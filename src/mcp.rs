@@ -278,7 +278,11 @@ impl Server {
                         serde_json::to_string(&table::shape(for_agent(value))).unwrap_or_default(),
                         false,
                     ),
-                    Err(error) => (format!("{error:#}"), true),
+                    // The sentence the CLI prints, on one line. (convention 7.7)
+                    Err(error) => (
+                        format!("{error:#}").split_whitespace().collect::<Vec<_>>().join(" "),
+                        true,
+                    ),
                 };
                 Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
             }
@@ -510,6 +514,7 @@ mod tests {
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert_eq!(reply["result"]["isError"], true);
         assert!(text.contains("no preset") && text.contains("ledger"), "{text}");
+        assert!(!text.contains('\n'), "a tool error is one line, as on the CLI: {text}");
     }
 
     #[test]
