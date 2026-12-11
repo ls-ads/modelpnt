@@ -503,6 +503,18 @@ mod tests {
         }
     }
 
+    /// An agent imports only modelpnt's own benchmark reports, by folder
+    /// name: never a folder elsewhere, even one that exists.
+    #[test]
+    fn an_agent_imports_only_modelpnts_own_reports() {
+        let mut s = server(Powers::default());
+        let elsewhere = env!("CARGO_MANIFEST_DIR");
+        for dir in [elsewhere, "..", "../.."] {
+            let reply = call(&mut s, "import_benchmark", json!({"dirs": [dir]}));
+            assert_eq!(reply["result"]["isError"], true, "{dir}: {reply}");
+        }
+    }
+
     /// A person may deploy a preset file; an agent names saved presets only,
     /// so it cannot make the server read a path it chose.
     #[test]

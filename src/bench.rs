@@ -5,7 +5,11 @@
 //! `import` reads those reports, and GuideLLM 0.9 reports from before.
 //! The endpoint key stays in this process; nothing else is handed a secret.
 
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -78,11 +82,8 @@ pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
         run_tag: format!("{:x}", (started * 1000.0) as u64),
     };
 
-    let data_dir = ops.db_path.parent().map(Path::to_path_buf).unwrap_or_default();
     let stamp = ledger::timestamp(started).replace([' ', ':', '-'], "");
-    let out = data_dir
-        .join("benchmarks")
-        .join(format!("{stamp}-{name}-{}", options.profile));
+    let out = reports_dir(ops).join(format!("{stamp}-{name}-{}", options.profile));
     fs::create_dir_all(&out)?;
     let window = Duration::from_secs(u64::from(options.seconds));
 
@@ -123,6 +124,28 @@ pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
         let imported = import(ops, &out, Some(name))?;
         Ok(json!({"report": out, "strategies": imported}))
     })
+}
+
+/// The folder modelpnt writes benchmark reports to, beside the ledger.
+pub fn reports_dir(ops: &Ops) -> PathBuf {
+    ops.db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+        .join("benchmarks")
+}
+
+/// A report folder an agent names: resolved inside modelpnt's own reports
+/// folder and refused anywhere else, so an agent cannot make the server read
+/// a folder of its choosing. A person may import any folder. (family
+/// convention 5.2)
+pub fn own_report(ops: &Ops, dir: &str) -> Result<PathBuf> {
+    let root = fs::canonicalize(reports_dir(ops)).context("there are no benchmark reports yet")?;
+    let folder = fs::canonicalize(root.join(dir)).with_context(|| format!("there is no report `{dir}`"))?;
+    if !folder.starts_with(&root) || folder == root {
+        bail!("`{dir}` is not one of modelpnt's benchmark reports; an agent imports those only, by folder name");
+    }
+    Ok(folder)
 }
 
 /// Read a report folder into the ledger: one of ours, or GuideLLM's. Older

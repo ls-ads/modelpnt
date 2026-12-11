@@ -187,6 +187,10 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
         .collect();
     assert_eq!(&words[..4], ["filepnt", "config", "set", "modelpnt-qwen4"]);
     assert!(words.contains(&"--key-env") && words.contains(&"--model") && !words.contains(&"--api-key-env"));
+    assert!(
+        filepnt["how"].as_str().unwrap().contains("--model modelpnt-qwen4"),
+        "{filepnt}"
+    );
     let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--allow", "lifecycle,bench"]);
     assert!(ok, "{err}");
     let mcp: Value = serde_json::from_str(&out).unwrap();
@@ -289,11 +293,19 @@ fn output_and_exits_follow_the_family() {
     let listed = run.raw(&["preset", "list"]);
     let listed = String::from_utf8_lossy(&listed.stdout);
     let header = listed.lines().next().unwrap();
-    assert!(header.starts_with("name") && header.contains("preset_id"), "{listed}");
+    assert!(header.starts_with("preset_id") && header.contains("label"), "{listed}");
     // A time in text is UTC with a space; in JSON it is RFC 3339.
     let row = listed.lines().nth(1).unwrap();
-    let time = &row[row.len() - 19..];
-    assert!(&time[10..11] == " " && !row.ends_with('Z'), "{row}");
+    // Columns are split by two or more spaces; the time has one inside it.
+    let time = row
+        .split("  ")
+        .map(str::trim)
+        .find(|cell| cell.len() == 19 && cell.as_bytes()[4] == b'-')
+        .unwrap_or_else(|| panic!("no time column in {row}"));
+    assert!(
+        &time[10..11] == " " && &time[13..14] == ":" && !row.contains('Z'),
+        "{row}"
+    );
     let (_, json, _) = run.modelpnt(&["preset", "list"]);
     let created = serde_json::from_str::<Value>(&json).unwrap()["items"][0]["created"].clone();
     assert!(

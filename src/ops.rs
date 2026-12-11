@@ -266,7 +266,7 @@ impl Ops {
         self.ledger.save_config(&config_id, None, &config.to_text())?;
         let spec = instance_spec(&settings, &recipe, name, &runtime, &data_center, &volume)?;
         let detail = json!({"recipe": recipe.name, "runtime": runtime, "data_center": data_center,
-                            "volume_id": volume, "image": spec.image, "config": config_id});
+                            "volume_id": volume, "image": spec.image, "preset_id": config_id});
         self.logged(Some(name), "deploy", detail, || {
             let requested = ledger::now();
             let instance = self.runpod()?.create_instance(&recipe, &spec)?;

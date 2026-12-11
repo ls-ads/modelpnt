@@ -220,7 +220,11 @@ pub const OPS: &[Op] = &[
     Op {
         name: "adopt",
         summary: "Record an existing Pod as a deployment. The Pod is not changed.",
-        params: &[NAME, must("pod_id", TEXT, "The provider's ID for the Pod."), RECIPE],
+        params: &[
+            NAME,
+            must("resource_id", TEXT, "The provider's ID for the Pod."),
+            RECIPE,
+        ],
         powers: &[],
         hints: acts(false, true, true),
     },
@@ -240,7 +244,8 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "import_benchmark",
-        summary: "Read benchmark report folders (modelpnt's, or GuideLLM 0.9's) into the ledger.",
+        summary: "Read benchmark report folders (modelpnt's, or GuideLLM 0.9's) into the ledger. \
+                  Over MCP, only modelpnt's own reports, by folder name.",
         params: &[must("dirs", Kind::TextList, "Report folders.")],
         powers: &[],
         hints: acts(false, true, false),

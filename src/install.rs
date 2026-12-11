@@ -143,11 +143,11 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power]) 
             if let Some(file) = env_file {
                 args.extend(["--env-file".into(), file.to_string_lossy().into_owned()]);
             }
-            json!({"how": "run this, or `modelpnt install filepnt --run`; re-running it updates the profile and keeps its privacy. \
+            json!({"how": format!("run this, or `modelpnt install filepnt --run`; re-running it updates the profile and keeps its privacy. \
                           modelpnt never grants --private: to let the profile read private folders, run the command \
                           yourself with --private in your own terminal, where filepnt asks you to confirm. Once a \
                           profile is private, filepnt also asks again when its endpoint changes, so a harness cannot \
-                          re-run this for you. Then annotate in batches: `filepnt annotate DIR --model PROFILE`",
+                          re-run this for you. Then annotate in batches: `filepnt annotate DIR --model modelpnt-{name}`"),
                    "command": args})
         }
         "mcp-claude-code" => {

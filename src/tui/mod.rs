@@ -502,7 +502,7 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
     frame.render_stateful_widget(table, body, &mut app.table);
     if empty {
         let hint = [
-            "No deployments yet: `modelpnt deploy` or `modelpnt adopt NAME --pod-id POD_ID`.",
+            "No deployments yet: `modelpnt deploy` or `modelpnt adopt NAME --resource-id POD_ID`.",
             "Nothing recorded yet.",
             "No benchmarks yet: `modelpnt benchmark run --profile short` or `modelpnt benchmark import DIR`.",
             "No experiments yet: `modelpnt experiment plan FILE`.",

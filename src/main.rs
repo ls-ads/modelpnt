@@ -199,7 +199,7 @@ enum Command {
         #[command(flatten)]
         target: Target,
         #[arg(long)]
-        pod_id: String,
+        resource_id: String,
     },
     /// Start a stopped Pod.
     Start(Target),
@@ -642,9 +642,9 @@ fn run() -> Result<u8> {
                        "data_center": data_center, "volume_id": volume_id, "confirm": yes}),
             ),
         )?),
-        Command::Adopt { target, pod_id } => print(&call(
+        Command::Adopt { target, resource_id } => print(&call(
             "adopt",
-            with_name(&target.name, json!({"pod_id": pod_id, "recipe": recipe_name})),
+            with_name(&target.name, json!({"resource_id": resource_id, "recipe": recipe_name})),
         )?),
         Command::Start(t) => print(&call("start", with_name(&t.name, json!({})))?),
         Command::Stop(t) => print(&call("stop", with_name(&t.name, json!({})))?),
@@ -850,8 +850,8 @@ fn secret_command(ops: &Ops, command: SecretCommand, env_file: Option<&std::path
         SecretCommand::Remove { name } => {
             store_off()?;
             let removed = secrets::delete(&name)?;
-            record("secret-delete", &[&name])?;
-            json!({"deleted": name, "was_stored": removed})
+            record("secret-remove", &[&name])?;
+            json!({"removed": name, "was_stored": removed})
         }
         SecretCommand::Import => {
             store_off()?;

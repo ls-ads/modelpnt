@@ -66,7 +66,7 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         "show_deployment" => ops.show_deployment(&name),
         "adopt" => ops.adopt(
             &name,
-            &text("pod_id").unwrap_or_default(),
+            &text("resource_id").unwrap_or_default(),
             &text("recipe").unwrap_or_default(),
         ),
         "list_events" => page(ops.ledger.events(args["name"].as_str(), enough()?)?),
@@ -74,7 +74,11 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         "import_benchmark" => {
             let mut reports = Vec::new();
             for dir in arg("dirs").as_array().into_iter().flatten().filter_map(Value::as_str) {
-                reports.push(json!({"report": dir, "strategies": bench::import(ops, dir.as_ref(), None)?}));
+                let folder = match reader {
+                    For::Person { .. } => std::path::PathBuf::from(dir),
+                    For::Agent => bench::own_report(ops, dir)?,
+                };
+                reports.push(json!({"report": dir, "strategies": bench::import(ops, &folder, None)?}));
             }
             Ok(json!({"imported": reports}))
         }

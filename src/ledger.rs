@@ -454,7 +454,7 @@ impl Ledger {
             .prepare("SELECT id, name, created_at FROM configs ORDER BY created_at DESC")?;
         let rows = statement.query_map([], |r| {
             Ok(
-                json!({"preset_id": r.get::<_, String>(0)?, "name": r.get::<_, Option<String>>(1)?,
+                json!({"preset_id": r.get::<_, String>(0)?, "label": r.get::<_, Option<String>>(1)?,
                       "created": rfc3339(r.get(2)?)}),
             )
         })?;
