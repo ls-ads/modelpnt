@@ -178,7 +178,7 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     let (ok, out, _) = run.modelpnt(&["terminate", "--yes"]);
     assert!(ok && out.contains("volume_kept"));
     let (_, out, _) = run.modelpnt(&["deployment", "list"]);
-    assert_eq!(out.trim(), r#"{"items":[]}"#);
+    assert_eq!(out.trim(), "{}", "an empty list leaves its fields out");
 
     let (_, out, _) = run.modelpnt(&["event", "list"]);
     let events: Value = serde_json::from_str(&out).unwrap();
@@ -335,4 +335,27 @@ fn config_names_keys_and_powers_need_both_halves() {
     std::fs::write(&file, text).unwrap();
     let started = run.raw(&["mcp", "--allow-bench"]);
     assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+}
+
+/// The CLI runs the same operations as MCP: lists page with a cursor and a
+/// write says which ledger events it recorded. (IFACE-007, IFACE-008)
+#[test]
+fn lists_page_and_writes_report_what_changed() {
+    let run = Run::new("http://127.0.0.1:9".into(), "paging");
+    for kv in ["k8v8", "k8v4", "k4v4"] {
+        let (ok, out, err) = run.modelpnt(&["preset", "add", "--label", kv, "--set", &format!("QW_KV={kv}")]);
+        assert!(ok, "{err}");
+        let added: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(added["changed"]["kinds"][0], "preset-add", "{added}");
+    }
+    let (_, out, _) = run.modelpnt(&["preset", "list", "--limit", "2"]);
+    let first: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let (_, out, _) = run.modelpnt(&["preset", "list", "--limit", "2", "--cursor", cursor]);
+    let second: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert!(second.get("next_cursor").is_none(), "{second}");
+    let (ok, _, err) = run.modelpnt(&["preset", "list", "--cursor", "made-up"]);
+    assert!(!ok && err.contains("cursor"), "{err}");
 }

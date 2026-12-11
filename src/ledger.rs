@@ -297,6 +297,14 @@ impl Ledger {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Events recorded after `id`, oldest first: what a write changed.
+    pub fn events_after(&self, id: i64) -> Result<Vec<Value>> {
+        let mut rows = self.events(None, 1000)?;
+        rows.retain(|e| e["event_id"].as_i64().is_some_and(|e| e > id));
+        rows.reverse();
+        Ok(rows)
+    }
+
     pub fn last_event_id(&self) -> Result<i64> {
         Ok(self
             .db

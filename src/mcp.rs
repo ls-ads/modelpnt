@@ -16,18 +16,15 @@
 use std::{
     io::{self, BufRead, Write},
     process::Child,
-    time::Duration,
 };
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::{
-    bench,
     config::Config,
-    endpoint, experiment, fanout, install,
-    ops::{DEFAULT_NAME, DEFAULT_RECIPE, DeployOptions, Ops},
-    provider::Action,
+    dispatch, install,
+    ops::{DEFAULT_NAME, DEFAULT_RECIPE, Ops},
     table::{self, Power},
     tunnel,
 };
@@ -122,37 +119,8 @@ impl Server {
         if op.needs_confirm() && args["confirm"] != true {
             bail!("{tool} spends money or cannot be undone: call it with confirm: true once the person agrees");
         }
-        let s = |k: &str| args[k].as_str();
-        let name = s("name").unwrap_or(DEFAULT_NAME).to_string();
-        let ops = &self.ops;
+        let name = op.arg(args, "name").as_str().unwrap_or(DEFAULT_NAME).to_string();
         match tool {
-            "list_recipes" => ops.recipes(),
-            "list_deployments" => ops.deployments(),
-            "status" => ops.status(),
-            "show_deployment" => ops.show_deployment(&name),
-            "list_events" => ops.events(s("name"), args["limit"].as_u64().unwrap_or(50) as u32),
-            "list_benchmarks" => Ok(json!(
-                ops.ledger.benchmarks(args["limit"].as_u64().unwrap_or(50) as u32)?
-            )),
-            "list_presets" => Ok(json!(ops.ledger.configs()?)),
-            "show_preset" => show_preset(ops, s("preset").unwrap_or_default()),
-            "add_preset" => {
-                let changes = args["set"].as_object().map(|m| {
-                    m.iter()
-                        .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_string)))
-                        .collect()
-                });
-                save_config(ops, &name, s("runtime"), s("label"), &changes.unwrap_or_default())
-            }
-            "plan_experiment" => experiment::describe(ops, &experiment::parse(s("text").unwrap_or_default())?),
-            "list_experiments" => Ok(json!(
-                ops.ledger.experiments(args["limit"].as_u64().unwrap_or(20) as u32)?
-            )),
-            "list_locations" => ops.locations(DEFAULT_RECIPE),
-            "list_volumes" => ops.volumes(),
-            "diagnose" => ops.diagnose(&name),
-            "show_log" => Ok(json!({"log": ops.logs(&name, args["lines"].as_u64().unwrap_or(200) as u32)?})),
-            "install" => install::snippet(ops, &name, s("target").unwrap_or_default(), install::For::Agent),
             "open_tunnel" => {
                 if self
                     .tunnels
@@ -184,48 +152,7 @@ impl Server {
                 });
                 Ok(json!({"closed": closed}))
             }
-            "wait" => endpoint::wait(
-                ops,
-                &name,
-                Duration::from_secs(args["timeout_s"].as_u64().unwrap_or(300)),
-            ),
-            "smoke" => endpoint::smoke(ops, &name),
-            "start" => ops.act(&name, Action::Start),
-            "stop" => ops.act(&name, Action::Stop),
-            "restart" => ops.act(&name, Action::Restart),
-            "switch" => ops.switch(&name, s("runtime").unwrap_or_default()),
-            "deploy" => deploy(ops, &name, args),
-            "terminate" => ops.act(&name, Action::Terminate),
-            "fanout" => fanout::search(
-                ops,
-                fanout::Request {
-                    name: &name,
-                    recipe: s("recipe").unwrap_or(DEFAULT_RECIPE),
-                    runtime: s("runtime"),
-                    selectors: args["regions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect(),
-                    interval: Duration::from_secs(args["interval_s"].as_u64().unwrap_or(60)),
-                    cleanup: false,
-                },
-            ),
-            "run_benchmark" => bench::run(
-                ops,
-                &name,
-                &bench::RunOptions {
-                    profile: s("profile").unwrap_or("short").to_string(),
-                    seconds: args["seconds"].as_u64().unwrap_or(90) as u32,
-                    input_tokens: args["input_tokens"].as_u64().map(|v| v as u32),
-                    reasoning: "off".into(),
-                    experiment_run: None,
-                    variant: None,
-                },
-            ),
-            "run_experiment" => experiment::run(ops, &experiment::parse(s("text").unwrap_or_default())?),
-            _ => unreachable!("every operation in the table is handled"),
+            _ => dispatch::call(&self.ops, tool, args, install::For::Agent),
         }
     }
 
@@ -370,6 +297,18 @@ pub fn show_preset(ops: &Ops, key: &str) -> Result<Value> {
     Ok(json!({"preset_id": id, "name": label, "text": text}))
 }
 
+/// Add a shared preset's text, checked against its recipe. Adding the same
+/// text again changes nothing. Shared by the CLI and MCP.
+pub fn add_preset_text(ops: &Ops, text: &str, label: Option<&str>) -> Result<Value> {
+    let config = Config::parse(text)?;
+    config.check(&ops.recipe_named(&config.recipe)?)?;
+    let id = config.id();
+    ops.ledger.save_config(&id, label, &config.to_text())?;
+    ops.ledger
+        .record(&ops.actor, None, "preset-add", "ok", json!({"preset_id": id}))?;
+    Ok(json!({"preset_id": id, "text": config.to_text()}))
+}
+
 /// Save the configuration a deployment (or the default recipe) would use,
 /// with changes. Shared by the CLI and MCP.
 pub fn save_config(
@@ -394,26 +333,11 @@ pub fn save_config(
     ops.ledger.record(
         &ops.actor,
         None,
-        "config-save",
+        "preset-add",
         "ok",
-        json!({"config": id, "label": label}),
+        json!({"preset_id": id, "label": label}),
     )?;
     Ok(json!({"preset_id": id, "text": config.to_text()}))
-}
-
-fn deploy(ops: &Ops, name: &str, args: &Value) -> Result<Value> {
-    let s = |k: &str| args[k].as_str().map(str::to_string);
-    crate::cli_deploy(
-        ops,
-        name,
-        s("recipe").as_deref(),
-        s("preset").as_deref(),
-        DeployOptions {
-            runtime: s("runtime"),
-            data_center: s("data_center"),
-            volume_id: s("volume_id"),
-        },
-    )
 }
 
 /// What an agent may receive: an operation's own products, never machine
@@ -547,7 +471,7 @@ mod tests {
                 .unwrap()
                 .contains("1 to 500")
         );
-        let extra = call(&mut s, "list_recipes", json!({"all": true}));
+        let extra = call(&mut s, "status", json!({"all": true}));
         assert!(
             extra["result"]["content"][0]["text"]
                 .as_str()

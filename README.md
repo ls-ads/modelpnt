@@ -39,7 +39,7 @@ modelpnt config check                         # every key readable, every file t
 export MODELPNT_ENV_FILE=~/path/to/.env      # PowerShell: $env:MODELPNT_ENV_FILE = "..."
 
 modelpnt recipe list
-modelpnt volume add --data-center EUR-NO-1    # once; put the id in RUNPOD_VOLUME_ID
+modelpnt volume add --data-center EUR-NO-1 --yes  # once; then `config set runpod --volume-id ID`
 modelpnt deploy --yes                         # billed from allocation; or: modelpnt adopt qwen4 --pod-id POD_ID
 modelpnt                                      # the viewer, in another terminal
 modelpnt tunnel open                          # leave open

@@ -5,7 +5,6 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::OnceLock,
-    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -15,12 +14,10 @@ use serde_json::{Value, json};
 mod config_cli;
 
 use modelpnt::{
-    bench, cli_deploy, endpoint, experiment, fanout, folders, install,
+    dispatch, fanout, folders, install,
     ledger::Ledger,
-    load_config,
     mcp::{self, Powers},
-    ops::{DEFAULT_NAME, DEFAULT_RECIPE, DeployOptions, Ops},
-    provider::Action,
+    ops::{DEFAULT_NAME, DEFAULT_RECIPE, Ops},
     secrets,
     settings::Settings,
     table::Power,
@@ -58,6 +55,44 @@ struct Target {
     name: String,
 }
 
+/// Paging, as on every list. (family convention 7.9)
+#[derive(clap::Args)]
+struct Page {
+    /// Page size.
+    #[arg(long, default_value_t = 50)]
+    limit: u32,
+    /// The last page's next_cursor.
+    #[arg(long)]
+    cursor: Option<String>,
+}
+
+impl Page {
+    fn args(&self) -> Value {
+        json!({"limit": self.limit, "cursor": self.cursor})
+    }
+}
+
+/// An experiment, from a file or as text.
+#[derive(clap::Args)]
+struct ExperimentText {
+    /// The experiment file.
+    #[arg(required_unless_present = "text")]
+    file: Option<PathBuf>,
+    /// The experiment's text instead of a file.
+    #[arg(long, conflicts_with = "file")]
+    text: Option<String>,
+}
+
+impl ExperimentText {
+    fn read(&self) -> Result<String> {
+        match (&self.text, &self.file) {
+            (Some(text), _) => Ok(text.clone()),
+            (None, Some(file)) => fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display())),
+            (None, None) => bail!("give an experiment file or --text"),
+        }
+    }
+}
+
 // CLI `noun verb` is MCP `verb_noun`; a domain verb with no noun is the
 // same word on both faces. (IFACE-002)
 #[derive(Subcommand)]
@@ -73,7 +108,7 @@ enum Command {
         /// Allow start, stop, restart and switch.
         #[arg(long)]
         allow_lifecycle: bool,
-        /// Allow deploy, fanout and terminate (they spend money).
+        /// Allow deploy, fanout, terminate and volume add (they spend money).
         #[arg(long)]
         allow_deploy: bool,
         /// Allow benchmark runs (and experiments with --allow-lifecycle).
@@ -91,7 +126,7 @@ enum Command {
         yes: bool,
         #[arg(long)]
         runtime: Option<String>,
-        /// A preset ID, name or file to deploy exactly.
+        /// A preset's ID, prefix, name or file to deploy exactly.
         #[arg(long)]
         preset: Option<String>,
         #[arg(long)]
@@ -112,7 +147,7 @@ enum Command {
     Stop(Target),
     /// Restart the container.
     Restart(Target),
-    /// Delete the Pod; its volume stays.
+    /// Delete the Pod; its volume stays. Needs --yes.
     Terminate {
         #[command(flatten)]
         target: Target,
@@ -149,6 +184,7 @@ enum Command {
         runtime: Option<String>,
         #[arg(long, default_value_t = 60)]
         interval_s: u64,
+        /// Release what an interrupted search left instead of searching.
         #[arg(long)]
         cleanup: bool,
     },
@@ -213,13 +249,13 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ListOnly {
-    List,
+    List(Page),
 }
 
 #[derive(Subcommand)]
 enum DeploymentCommand {
     /// Deployments recorded in the ledger.
-    List,
+    List(Page),
     /// Ask the provider for a deployment's state and cost, and record it.
     Show(Target),
 }
@@ -229,8 +265,8 @@ enum EventCommand {
     /// Newest first; give a deployment name to see only its events.
     List {
         name: Option<String>,
-        #[arg(long, default_value_t = 50)]
-        limit: u32,
+        #[command(flatten)]
+        page: Page,
     },
 }
 
@@ -253,11 +289,13 @@ enum TunnelCommand {
 
 #[derive(Subcommand)]
 enum VolumeCommand {
-    List,
-    /// Create the model cache volume.
+    List(Page),
+    /// Create the model cache volume. Billed while it exists: needs --yes.
     Add {
         #[arg(long)]
         data_center: Option<String>,
+        #[arg(long, required = true)]
+        yes: bool,
     },
 }
 
@@ -273,16 +311,16 @@ enum BenchmarkCommand {
         seconds: u32,
         #[arg(long)]
         input_tokens: Option<u32>,
-        #[arg(long, default_value = "off")]
+        #[arg(long, default_value = "off", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::REASONING))]
         reasoning: String,
     },
     /// Read report folders (ours or GuideLLM 0.9) into the ledger.
-    Import { dirs: Vec<PathBuf> },
-    /// Benchmark summaries, newest first.
-    List {
-        #[arg(long, default_value_t = 50)]
-        limit: u32,
+    Import {
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
     },
+    /// Benchmark summaries, newest first.
+    List(Page),
 }
 
 #[derive(Subcommand)]
@@ -299,19 +337,22 @@ enum SecretsCommand {
 
 #[derive(Subcommand)]
 enum PresetCommand {
-    List,
+    List(Page),
     /// A preset's canonical text: save it to a file to share it.
     Show {
         preset: String,
     },
-    /// Add a preset from a shared file, or from what a deployment (or the
-    /// recipe) would use, with changes. Adding the same text again is a no-op.
+    /// Add a preset from a shared file or text, or from what a deployment (or
+    /// the recipe) would use, with changes. Adding the same text again is a no-op.
     Add {
         #[command(flatten)]
         target: Target,
-        /// A shared preset file to read instead.
-        #[arg(long, conflicts_with_all = ["runtime", "set"])]
+        /// A shared preset file to read.
+        #[arg(long, conflicts_with_all = ["runtime", "set", "text"])]
         file: Option<PathBuf>,
+        /// A shared preset's text.
+        #[arg(long, conflicts_with_all = ["runtime", "set"])]
+        text: Option<String>,
         #[arg(long)]
         label: Option<String>,
         #[arg(long)]
@@ -325,22 +366,22 @@ enum PresetCommand {
 #[derive(Subcommand)]
 enum ExperimentCommand {
     /// Show each variant's preset without running anything.
-    Plan {
-        file: PathBuf,
-    },
-    /// Run every variant (reconfigures the deployment; spends GPU time).
+    Plan(ExperimentText),
+    /// Run every variant (reconfigures the deployment; spends GPU time). Needs --yes.
     Run {
-        file: PathBuf,
+        #[command(flatten)]
+        experiment: ExperimentText,
         #[arg(long, required = true)]
         yes: bool,
     },
-    /// Run a recorded experiment again from its stored text.
+    /// Run a recorded experiment again from its stored text. Needs --yes.
     Rerun {
         run_id: i64,
         #[arg(long, required = true)]
         yes: bool,
     },
-    List,
+    List(Page),
+    /// One run: its text, version, ranking and every benchmark row.
     Show {
         run_id: i64,
     },
@@ -436,7 +477,7 @@ fn run() -> Result<u8> {
         recipe: args.recipe.clone(),
         db_path,
     };
-    let recipe_name = args.recipe.as_deref().unwrap_or(DEFAULT_RECIPE);
+    let recipe_name = args.recipe.as_deref().unwrap_or(DEFAULT_RECIPE).to_string();
     let Some(command) = args.command else {
         if !io::stdout().is_terminal() {
             eprintln!("{}", Args::command().render_usage());
@@ -446,6 +487,23 @@ fn run() -> Result<u8> {
         tui::run(&ops.ledger)?;
         return Ok(0);
     };
+    // The CLI is the person: every operation runs through the same table
+    // and dispatcher as MCP, so `--json` is the MCP result. (IFACE-001)
+    let person = install::For::Person {
+        env_file: env_file.as_deref(),
+    };
+    // A flag left out is an argument left out, not a null.
+    let call = |tool: &str, args: Value| {
+        let args = match args {
+            Value::Object(map) => Value::Object(map.into_iter().filter(|(_, v)| !v.is_null()).collect()),
+            other => other,
+        };
+        dispatch::call(&ops, tool, &args, person)
+    };
+    let with_name = |name: &str, mut extra: Value| {
+        extra["name"] = json!(name);
+        extra
+    };
     match command {
         Command::View => {
             if !io::stdout().is_terminal() {
@@ -453,7 +511,7 @@ fn run() -> Result<u8> {
             }
             tui::run(&ops.ledger)?
         }
-        Command::Status => print(&ops.status()?),
+        Command::Status => print(&call("status", json!({}))?),
         Command::Tools => {
             let mut text = String::new();
             for op in modelpnt::table::OPS {
@@ -500,30 +558,34 @@ fn run() -> Result<u8> {
         }
         Command::Deploy {
             target,
-            yes: _,
+            yes,
             runtime,
             preset,
             data_center,
             volume_id,
-        } => print(&cli_deploy(
-            &ops,
-            &target.name,
-            args.recipe.as_deref(),
-            preset.as_deref(),
-            DeployOptions {
-                runtime,
-                data_center,
-                volume_id,
-            },
+        } => print(&call(
+            "deploy",
+            with_name(
+                &target.name,
+                json!({"recipe": recipe_name, "runtime": runtime, "preset": preset,
+                       "data_center": data_center, "volume_id": volume_id, "confirm": yes}),
+            ),
         )?),
-        Command::Adopt { target, pod_id } => print(&ops.adopt(&target.name, &pod_id, recipe_name)?),
-        Command::Start(t) => print(&ops.act(&t.name, Action::Start)?),
-        Command::Stop(t) => print(&ops.act(&t.name, Action::Stop)?),
-        Command::Restart(t) => print(&ops.act(&t.name, Action::Restart)?),
-        Command::Terminate { target, .. } => print(&ops.act(&target.name, Action::Terminate)?),
-        Command::Switch { target, runtime } => print(&ops.switch(&target.name, &runtime)?),
+        Command::Adopt { target, pod_id } => print(&call(
+            "adopt",
+            with_name(&target.name, json!({"pod_id": pod_id, "recipe": recipe_name})),
+        )?),
+        Command::Start(t) => print(&call("start", with_name(&t.name, json!({})))?),
+        Command::Stop(t) => print(&call("stop", with_name(&t.name, json!({})))?),
+        Command::Restart(t) => print(&call("restart", with_name(&t.name, json!({})))?),
+        Command::Terminate { target, yes } => {
+            print(&call("terminate", with_name(&target.name, json!({"confirm": yes})))?)
+        }
+        Command::Switch { target, runtime } => {
+            print(&call("switch", with_name(&target.name, json!({"runtime": runtime})))?)
+        }
         Command::Diagnose(t) => {
-            let d = ops.diagnose(&t.name)?;
+            let d = call("diagnose", with_name(&t.name, json!({})))?;
             let text: Vec<&str> = ["gpu", "memory", "volume"]
                 .iter()
                 .map(|k| d[*k].as_str().unwrap_or_default())
@@ -531,46 +593,52 @@ fn run() -> Result<u8> {
             print_as(&d, Some(&text.join("\n\n")));
         }
         Command::Wait { target, timeout_s } => {
-            print(&endpoint::wait(&ops, &target.name, Duration::from_secs(timeout_s))?)
+            print(&call("wait", with_name(&target.name, json!({"timeout_s": timeout_s})))?)
         }
-        Command::Smoke(t) => print(&endpoint::smoke(&ops, &t.name)?),
+        Command::Smoke(t) => print(&call("smoke", with_name(&t.name, json!({})))?),
         Command::Fanout {
             target,
-            yes: _,
+            yes,
             regions,
             runtime,
             interval_s,
             cleanup,
-        } => print(&fanout::search(
-            &ops,
-            fanout::Request {
-                name: &target.name,
-                recipe: recipe_name,
-                runtime: runtime.as_deref(),
-                selectors: regions,
-                interval: Duration::from_secs(interval_s),
-                cleanup,
-            },
+        } => print(&call(
+            "fanout",
+            with_name(
+                &target.name,
+                json!({"regions": regions, "recipe": recipe_name, "runtime": runtime,
+                       "interval_s": interval_s, "cleanup": cleanup, "confirm": yes}),
+            ),
         )?),
-        Command::Deployment(DeploymentCommand::List) => print(&ops.deployments()?),
-        Command::Deployment(DeploymentCommand::Show(t)) => print(&ops.show_deployment(&t.name)?),
-        Command::Recipe(ListOnly::List) => print(&ops.recipes()?),
-        Command::Event(EventCommand::List { name, limit }) => print(&ops.events(name.as_deref(), limit)?),
+        Command::Deployment(DeploymentCommand::List(page)) => print(&call("list_deployments", page.args())?),
+        Command::Deployment(DeploymentCommand::Show(t)) => {
+            print(&call("show_deployment", with_name(&t.name, json!({})))?)
+        }
+        Command::Recipe(ListOnly::List(page)) => print(&call("list_recipes", page.args())?),
+        Command::Event(EventCommand::List { name, page }) => {
+            let mut args = page.args();
+            args["name"] = json!(name);
+            print(&call("list_events", args)?)
+        }
         Command::Log(LogCommand::Show { target, lines }) => {
-            let log = ops.logs(&target.name, lines)?;
-            print_as(&json!({"log": log}), Some(&log));
+            let log = call("show_log", with_name(&target.name, json!({"lines": lines})))?;
+            print_as(&log, log["log"].as_str());
         }
         Command::Tunnel(TunnelCommand::Open(t)) => {
             let plan = tunnel::plan(&ops, &t.name)?;
             return child("ssh", tunnel::run(&ops, &t.name, &plan)?);
         }
-        Command::Volume(VolumeCommand::List) => print(&ops.volumes()?),
-        Command::Volume(VolumeCommand::Add { data_center }) => {
-            print(&ops.volume_create(recipe_name, data_center.as_deref())?)
-        }
-        Command::Location(ListOnly::List) => {
-            let sites = ops.locations(recipe_name)?;
-            let text = fanout::stock_table(sites.as_array().map(Vec::as_slice).unwrap_or_default());
+        Command::Volume(VolumeCommand::List(page)) => print(&call("list_volumes", page.args())?),
+        Command::Volume(VolumeCommand::Add { data_center, yes }) => print(&call(
+            "add_volume",
+            json!({"recipe": recipe_name, "data_center": data_center, "confirm": yes}),
+        )?),
+        Command::Location(ListOnly::List(page)) => {
+            let mut args = page.args();
+            args["recipe"] = json!(recipe_name);
+            let sites = call("list_locations", args)?;
+            let text = fanout::stock_table(sites["items"].as_array().map(Vec::as_slice).unwrap_or_default());
             print_as(&sites, Some(&text));
         }
         Command::Benchmark(BenchmarkCommand::Run {
@@ -579,83 +647,59 @@ fn run() -> Result<u8> {
             seconds,
             input_tokens,
             reasoning,
-        }) => print(&bench::run(
-            &ops,
-            &target.name,
-            &bench::RunOptions {
-                profile,
-                seconds,
-                input_tokens,
-                reasoning,
-                experiment_run: None,
-                variant: None,
-            },
+        }) => print(&call(
+            "run_benchmark",
+            with_name(
+                &target.name,
+                json!({"profile": profile, "seconds": seconds, "input_tokens": input_tokens, "reasoning": reasoning}),
+            ),
         )?),
-        Command::Benchmark(BenchmarkCommand::Import { dirs }) => {
-            let mut out = Vec::new();
-            for dir in dirs {
-                out.push(json!({"report": dir, "strategies": bench::import(&ops, &dir, None)?}));
-            }
-            print(&json!(out));
-        }
-        Command::Benchmark(BenchmarkCommand::List { limit }) => print(&json!(ops.ledger.benchmarks(limit)?)),
-        Command::Preset(PresetCommand::List) => print(&json!(ops.ledger.configs()?)),
+        Command::Benchmark(BenchmarkCommand::Import { dirs }) => print(&call(
+            "import_benchmark",
+            json!({"dirs": dirs.iter().map(|d| d.to_string_lossy()).collect::<Vec<_>>()}),
+        )?),
+        Command::Benchmark(BenchmarkCommand::List(page)) => print(&call("list_benchmarks", page.args())?),
+        Command::Preset(PresetCommand::List(page)) => print(&call("list_presets", page.args())?),
         Command::Preset(PresetCommand::Show { preset }) => {
-            let shown = mcp::show_preset(&ops, &preset)?;
+            let shown = call("show_preset", json!({"preset": preset}))?;
             print_as(&shown, shown["text"].as_str());
         }
         Command::Preset(PresetCommand::Add {
-            file: Some(file),
-            label,
-            ..
-        }) => {
-            let config = load_config(&ops, &file.to_string_lossy())?;
-            config.check(&ops.recipe_named(&config.recipe)?)?;
-            ops.ledger
-                .save_config(&config.id(), label.as_deref(), &config.to_text())?;
-            ops.ledger
-                .record(&ops.actor, None, "preset-add", "ok", json!({"preset": config.id()}))?;
-            print(&json!({"preset_id": config.id()}));
-        }
-        Command::Preset(PresetCommand::Add {
             target,
+            file,
+            text,
             label,
             runtime,
             set,
-            ..
-        }) => print(&mcp::save_config(
-            &ops,
-            &target.name,
-            runtime.as_deref(),
-            label.as_deref(),
-            &parse_sets(&set)?,
-        )?),
-        Command::Experiment(ExperimentCommand::Plan { file }) => print(&experiment::describe(
-            &ops,
-            &experiment::parse(&fs::read_to_string(&file)?)?,
-        )?),
-        Command::Experiment(ExperimentCommand::Run { file, .. }) => print(&experiment::run(
-            &ops,
-            &experiment::parse(&fs::read_to_string(&file)?)?,
-        )?),
-        Command::Experiment(ExperimentCommand::Rerun { run_id, .. }) => {
-            let recorded = ops
-                .ledger
-                .experiment(run_id)?
-                .with_context(|| format!("there is no experiment run {run_id}"))?;
-            print(&experiment::run(
-                &ops,
-                &experiment::parse(recorded["text"].as_str().unwrap_or_default())?,
+        }) => {
+            let text = match file {
+                Some(file) => {
+                    Some(fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?)
+                }
+                None => text,
+            };
+            let set = (!set.is_empty()).then(|| parse_sets(&set)).transpose()?;
+            print(&call(
+                "add_preset",
+                with_name(
+                    &target.name,
+                    json!({"text": text, "label": label, "runtime": runtime, "set": set}),
+                ),
             )?)
         }
-        Command::Experiment(ExperimentCommand::List) => print(&json!(ops.ledger.experiments(100)?)),
+        Command::Experiment(ExperimentCommand::Plan(experiment)) => {
+            print(&call("plan_experiment", json!({"text": experiment.read()?}))?)
+        }
+        Command::Experiment(ExperimentCommand::Run { experiment, yes }) => print(&call(
+            "run_experiment",
+            json!({"text": experiment.read()?, "confirm": yes}),
+        )?),
+        Command::Experiment(ExperimentCommand::Rerun { run_id, yes }) => {
+            print(&call("rerun_experiment", json!({"run_id": run_id, "confirm": yes}))?)
+        }
+        Command::Experiment(ExperimentCommand::List(page)) => print(&call("list_experiments", page.args())?),
         Command::Experiment(ExperimentCommand::Show { run_id }) => {
-            let mut recorded = ops
-                .ledger
-                .experiment(run_id)?
-                .with_context(|| format!("there is no experiment run {run_id}"))?;
-            recorded["benchmarks"] = json!(ops.ledger.experiment_benchmarks(run_id)?);
-            print(&recorded)
+            print(&call("show_experiment", json!({"run_id": run_id}))?)
         }
         Command::Install {
             target,
@@ -668,14 +712,7 @@ fn run() -> Result<u8> {
             } else if run {
                 bail!("--run works for filepnt; for {target}, follow the printed steps");
             } else {
-                print(&install::snippet(
-                    &ops,
-                    name,
-                    &target,
-                    install::For::Person {
-                        env_file: env_file.as_deref(),
-                    },
-                )?)
+                print(&call("install", with_name(name, json!({"target": target})))?)
             }
         }
         Command::Opencode { name, runtime, args } => {

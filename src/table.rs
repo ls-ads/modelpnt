@@ -62,7 +62,27 @@ pub struct Param {
     pub name: &'static str,
     pub kind: Kind,
     pub required: bool,
+    /// The value used when the call leaves it out, the same on both faces.
+    pub default: Option<Default>,
     pub help: &'static str,
+}
+
+/// A parameter's default, stated in the schema so a reader can recover it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Default {
+    Int(i64),
+    Text(&'static str),
+    Bool(bool),
+}
+
+impl Default {
+    pub fn json(self) -> Value {
+        match self {
+            Default::Int(n) => json!(n),
+            Default::Text(t) => json!(t),
+            Default::Bool(b) => json!(b),
+        }
+    }
 }
 
 /// MCP behaviour hints, kept accurate by tests. (family convention 7.4)
@@ -89,6 +109,7 @@ const fn p(name: &'static str, kind: Kind, help: &'static str) -> Param {
         name,
         kind,
         required: false,
+        default: None,
         help,
     }
 }
@@ -98,11 +119,22 @@ const fn must(name: &'static str, kind: Kind, help: &'static str) -> Param {
         name,
         kind,
         required: true,
+        default: None,
         help,
     }
 }
 
-const NAME: Param = p("name", Kind::Text, "Deployment name (default qwen4).");
+const fn or(name: &'static str, kind: Kind, default: Default, help: &'static str) -> Param {
+    Param {
+        name,
+        kind,
+        required: false,
+        default: Some(default),
+        help,
+    }
+}
+
+const NAME: Param = or("name", Kind::Text, Default::Text("qwen4"), "Deployment name.");
 /// Spending money, or what cannot be undone, needs `confirm: true`, as the
 /// CLI needs `--yes`. (IFACE-010)
 const CONFIRM: Param = must(
@@ -110,7 +142,12 @@ const CONFIRM: Param = must(
     Kind::Bool,
     "Must be true: this spends money or cannot be undone.",
 );
-const LIMIT: Param = p("limit", Kind::Int { min: 1, max: 500 }, "How many, newest first.");
+/// Paging, the same on every list. (family convention 7.9)
+const LIMIT: Param = or("limit", Kind::Int { min: 1, max: 500 }, Default::Int(50), "Page size.");
+const CURSOR: Param = p("cursor", Kind::Text, "The last page's next_cursor.");
+const RECIPE: Param = or("recipe", Kind::Text, Default::Text("qwen4-35b-a3b"), "Recipe name.");
+const EXPERIMENT_TEXT: Param = must("text", Kind::Text, "The experiment file's text.");
+const RUN_ID: Param = must("run_id", Kind::Int { min: 1, max: i64::MAX }, "An experiment run.");
 const TEXT: Kind = Kind::Text;
 
 /// Reads the ledger or the recipes only.
@@ -137,6 +174,11 @@ const fn acts(destructive: bool, idempotent: bool, open_world: bool) -> Hints {
 }
 
 pub const PROFILES: &[&str] = &["short", "coding", "document", "concurrency"];
+pub const REASONING: &[&str] = &["off", "low", "high"];
+
+/// Operations only the MCP server has, because the server holds them open
+/// for the agent; the CLI's `tunnel open` holds its tunnel until Ctrl-C.
+pub const MCP_ONLY: &[&str] = &["close_tunnel"];
 
 pub const OPS: &[Op] = &[
     Op {
@@ -149,15 +191,15 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "list_recipes",
-        summary: "List the recipes: pinned checkpoints, runtimes and compute.",
-        params: &[],
+        summary: "The recipes: pinned checkpoints, runtimes and compute.",
+        params: &[LIMIT, CURSOR],
         powers: &[],
         hints: LOCAL,
     },
     Op {
         name: "list_deployments",
-        summary: "List deployments recorded in the ledger.",
-        params: &[],
+        summary: "Deployments recorded in the ledger.",
+        params: &[LIMIT, CURSOR],
         powers: &[],
         hints: LOCAL,
     },
@@ -166,26 +208,40 @@ pub const OPS: &[Op] = &[
         summary: "Ask the provider for a deployment's state and cost, and record it.",
         params: &[NAME],
         powers: &[],
-        hints: REMOTE,
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "adopt",
+        summary: "Record an existing Pod as a deployment. The Pod is not changed.",
+        params: &[NAME, must("pod_id", TEXT, "The provider's ID for the Pod."), RECIPE],
+        powers: &[],
+        hints: acts(false, true, true),
     },
     Op {
         name: "list_events",
-        summary: "Recent actions from the ledger, newest first.",
-        params: &[NAME, LIMIT],
+        summary: "Recent actions from the ledger, newest first; give a name for one deployment's.",
+        params: &[p("name", TEXT, "Only this deployment's events."), LIMIT, CURSOR],
         powers: &[],
         hints: LOCAL,
     },
     Op {
         name: "list_benchmarks",
         summary: "Benchmark summaries, newest first, with cost per million output tokens.",
-        params: &[LIMIT],
+        params: &[LIMIT, CURSOR],
         powers: &[],
         hints: LOCAL,
     },
     Op {
+        name: "import_benchmark",
+        summary: "Read benchmark report folders (modelpnt's, or GuideLLM 0.9's) into the ledger.",
+        params: &[must("dirs", Kind::TextList, "Report folders.")],
+        powers: &[],
+        hints: acts(false, true, false),
+    },
+    Op {
         name: "list_presets",
         summary: "Saved presets (content IDs).",
-        params: &[],
+        params: &[LIMIT, CURSOR],
         powers: &[],
         hints: LOCAL,
     },
@@ -198,10 +254,11 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "add_preset",
-        summary: "Add a preset: what a deployment would use, with some values changed. Holds no secrets; \
-                  adding the same text again changes nothing.",
+        summary: "Add a preset: shared text, or what a deployment would use with some values changed. \
+                  Holds no secrets; adding the same text again changes nothing.",
         params: &[
             NAME,
+            p("text", TEXT, "A shared preset's text, instead of runtime and set."),
             p("label", TEXT, "A name to find it by."),
             p("runtime", TEXT, "A runtime of the recipe."),
             p(
@@ -216,30 +273,44 @@ pub const OPS: &[Op] = &[
     Op {
         name: "plan_experiment",
         summary: "Parse an experiment file's text and list each variant's preset without running it.",
-        params: &[must("text", TEXT, "The experiment file's text.")],
+        params: &[EXPERIMENT_TEXT],
         powers: &[],
         hints: LOCAL,
     },
     Op {
         name: "list_experiments",
         summary: "Experiment runs and their rankings.",
-        params: &[LIMIT],
+        params: &[LIMIT, CURSOR],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "show_experiment",
+        summary: "One experiment run: its text, version, ranking and every benchmark row.",
+        params: &[RUN_ID],
         powers: &[],
         hints: LOCAL,
     },
     Op {
         name: "list_locations",
         summary: "Data centers with stock for the recipe's GPU.",
-        params: &[],
+        params: &[RECIPE, LIMIT, CURSOR],
         powers: &[],
         hints: REMOTE,
     },
     Op {
         name: "list_volumes",
         summary: "Network volumes on the provider.",
-        params: &[],
+        params: &[LIMIT, CURSOR],
         powers: &[],
         hints: REMOTE,
+    },
+    Op {
+        name: "add_volume",
+        summary: "Create the recipe's model cache volume. Billed while it exists.",
+        params: &[RECIPE, p("data_center", TEXT, "Where to create it."), CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(false, false, true),
     },
     Op {
         name: "diagnose",
@@ -253,10 +324,11 @@ pub const OPS: &[Op] = &[
         summary: "The last lines of the engine log. They can echo prompts sent to the endpoint.",
         params: &[
             NAME,
-            p(
+            or(
                 "lines",
                 Kind::Int { min: 1, max: 5000 },
-                "How many lines (default 200).",
+                Default::Int(200),
+                "How many lines.",
             ),
         ],
         powers: &[Power::Content],
@@ -291,10 +363,11 @@ pub const OPS: &[Op] = &[
         summary: "Wait until the endpoint lists the model (tunnel must be open).",
         params: &[
             NAME,
-            p(
+            or(
                 "timeout_s",
                 Kind::Int { min: 1, max: 3600 },
-                "Seconds to wait (default 300).",
+                Default::Int(300),
+                "Seconds to wait.",
             ),
         ],
         powers: &[],
@@ -340,7 +413,7 @@ pub const OPS: &[Op] = &[
         summary: "Create a Pod for a recipe or a preset. Billed from allocation.",
         params: &[
             NAME,
-            p("recipe", TEXT, "Recipe name (default qwen4-35b-a3b)."),
+            RECIPE,
             p("runtime", TEXT, "A runtime of the recipe."),
             p("preset", TEXT, "A preset's ID, prefix or name."),
             p("data_center", TEXT, "Where to deploy."),
@@ -352,14 +425,14 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "terminate",
-        summary: "Delete the Pod (the volume stays). Needs confirm: true.",
+        summary: "Delete the Pod (the volume stays).",
         params: &[NAME, CONFIRM],
         powers: &[Power::Deploy],
         hints: acts(true, true, true),
     },
     Op {
         name: "fanout",
-        summary: "Search locations concurrently for capacity and keep one Pod.",
+        summary: "Search locations concurrently for capacity and keep one Pod; or clean up an interrupted search.",
         params: &[
             NAME,
             must(
@@ -367,17 +440,24 @@ pub const OPS: &[Op] = &[
                 Kind::TextList,
                 "Regions or data centers, most preferred first.",
             ),
-            p("recipe", TEXT, "Recipe name (default qwen4-35b-a3b)."),
+            RECIPE,
             p("runtime", TEXT, "A runtime of the recipe."),
-            p(
+            or(
                 "interval_s",
                 Kind::Int { min: 30, max: 3600 },
-                "Seconds between attempts (default 60).",
+                Default::Int(60),
+                "Seconds between attempts.",
+            ),
+            or(
+                "cleanup",
+                Kind::Bool,
+                Default::Bool(false),
+                "Release what an interrupted search left instead of searching.",
             ),
             CONFIRM,
         ],
         powers: &[Power::Deploy],
-        hints: acts(false, false, true),
+        hints: acts(true, false, true),
     },
     Op {
         name: "run_benchmark",
@@ -385,15 +465,22 @@ pub const OPS: &[Op] = &[
         params: &[
             NAME,
             must("profile", Kind::Choice(PROFILES), "The workload."),
-            p(
+            or(
                 "seconds",
                 Kind::Int { min: 1, max: 900 },
-                "Window per strategy (default 90).",
+                Default::Int(90),
+                "Window per strategy.",
             ),
             p(
                 "input_tokens",
                 Kind::Int { min: 1, max: 262_144 },
                 "Prompt tokens instead of the profile's.",
+            ),
+            or(
+                "reasoning",
+                Kind::Choice(REASONING),
+                Default::Text("off"),
+                "Reasoning effort.",
             ),
         ],
         powers: &[Power::Bench],
@@ -402,7 +489,14 @@ pub const OPS: &[Op] = &[
     Op {
         name: "run_experiment",
         summary: "Run an experiment file's variants on its deployment and rank them; reconfigures the Pod.",
-        params: &[must("text", TEXT, "The experiment file's text."), CONFIRM],
+        params: &[EXPERIMENT_TEXT, CONFIRM],
+        powers: &[Power::Bench, Power::Lifecycle],
+        hints: acts(true, false, true),
+    },
+    Op {
+        name: "rerun_experiment",
+        summary: "Run a recorded experiment again from its stored text; reconfigures the Pod.",
+        params: &[RUN_ID, CONFIRM],
         powers: &[Power::Bench, Power::Lifecycle],
         hints: acts(true, false, true),
     },
@@ -413,6 +507,21 @@ pub fn find(name: &str) -> Option<&'static Op> {
 }
 
 impl Op {
+    pub fn param(&self, name: &str) -> Option<&Param> {
+        self.params.iter().find(|p| p.name == name)
+    }
+
+    /// An argument, or the table's default for it.
+    pub fn arg(&self, args: &Value, name: &str) -> Value {
+        match args.get(name) {
+            Some(v) if !v.is_null() => v.clone(),
+            _ => self
+                .param(name)
+                .and_then(|p| p.default)
+                .map_or(Value::Null, Default::json),
+        }
+    }
+
     /// Whether a call must say `confirm: true`.
     pub fn needs_confirm(&self) -> bool {
         self.params.iter().any(|p| p.name == "confirm")
@@ -431,6 +540,9 @@ impl Op {
                 Kind::TextMap => json!({"type": "object", "additionalProperties": {"type": "string"}}),
             };
             schema["description"] = json!(param.help);
+            if let Some(default) = param.default {
+                schema["default"] = default.json();
+            }
             properties.insert(param.name.into(), schema);
         }
         let required: Vec<&str> = self.params.iter().filter(|p| p.required).map(|p| p.name).collect();

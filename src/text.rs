@@ -17,7 +17,20 @@ const CELL: usize = 60;
 pub fn render(value: &Value) -> String {
     let mut out = String::new();
     match value {
-        Value::Object(map) if map.len() == 1 && map.contains_key("items") => table(&map["items"], "", &mut out),
+        // A page of a list: the table, then how to get the next page.
+        Value::Object(map)
+            if map.contains_key("items")
+                && map
+                    .keys()
+                    .all(|k| ["items", "next_cursor", "changed"].contains(&k.as_str())) =>
+        {
+            table(&map["items"], "", &mut out);
+            if let Some(next) = map.get("next_cursor").and_then(Value::as_str) {
+                out.push_str(&format!("more: --cursor {next}\n"));
+            }
+        }
+        // Empty fields are left out of a result, so an empty list is `{}`.
+        Value::Object(map) if map.is_empty() => out.push_str("(none)\n"),
         Value::Object(_) => object(value, "", &mut out),
         Value::Array(_) => table(value, "", &mut out),
         other => {
@@ -158,6 +171,13 @@ mod tests {
         assert_eq!(lines[0], "name   requested            status");
         assert_eq!(lines[1], "qwen4  2026-12-11 09:00:00  RUNNING");
         assert_eq!(lines[2], "b      -                    -");
+    }
+
+    #[test]
+    fn a_page_says_how_to_get_the_next_and_nothing_says_none() {
+        let text = render(&json!({"items": [{"name": "a"}], "next_cursor": "bzE"}));
+        assert_eq!(text, "name\na\nmore: --cursor bzE\n");
+        assert_eq!(render(&json!({})), "(none)\n");
     }
 
     #[test]

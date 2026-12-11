@@ -7,6 +7,8 @@
 //! - `tui` — the viewer. A face: it reads the ledger and nothing else.
 //! - `table` — every operation an agent can call, defined once: schema,
 //!   powers and hints. MCP and `modelpnt tools` read it.
+//! - `dispatch` — runs any operation in the table, for both faces, so CLI
+//!   `--json` and the MCP result are one thing.
 //! - `mcp` — `modelpnt mcp`, the face an agent harness talks to. Its powers
 //!   are fixed at launch.
 //! - `ops` — every operation on a deployment, recorded in the ledger with
@@ -32,6 +34,7 @@
 
 pub mod bench;
 pub mod config;
+pub mod dispatch;
 pub mod endpoint;
 pub mod experiment;
 pub mod fanout;

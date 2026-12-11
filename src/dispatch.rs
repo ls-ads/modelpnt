@@ -1,0 +1,221 @@
+//! Every operation in the table, run the same way for both faces.
+//! (IFACE-001, IFACE-007, IFACE-008)
+//!
+//! The MCP server calls this after its power and confirm checks; the CLI
+//! turns its flags into the same arguments and calls it too. So a CLI
+//! command's `--json` is the MCP result by construction: same validation,
+//! same defaults, same paging, same report of what a write changed.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+
+use crate::{
+    bench, endpoint, experiment, fanout,
+    install::{self, For},
+    ops::{DeployOptions, Ops},
+    provider::Action,
+    table::{self, Op},
+};
+
+/// Run one operation. `args` are checked against the table first.
+pub fn call(ops: &Ops, tool: &str, args: &Value, reader: For) -> Result<Value> {
+    let op = table::find(tool).ok_or_else(|| anyhow!("modelpnt has no operation `{tool}`"))?;
+    op.check(args).map_err(|e| anyhow!(e))?;
+    if op.needs_confirm() && args["confirm"] != true {
+        bail!("{tool} spends money or cannot be undone: confirm it (--yes, or confirm: true)");
+    }
+    // A write reports what it changed: the ledger events it recorded.
+    // (family convention 7.10)
+    let before = (!op.hints.read_only).then(|| ops.ledger.last_event_id()).transpose()?;
+    let mut value = route(ops, op, args, reader)?;
+    if let Some(before) = before {
+        let events = ops.ledger.events_after(before)?;
+        if !value.is_object() {
+            value = json!({"items": value});
+        }
+        value["changed"] = json!({
+            "event_ids": events.iter().map(|e| e["event_id"].clone()).collect::<Vec<_>>(),
+            "kinds": events.iter().map(|e| e["kind"].clone()).collect::<Vec<_>>(),
+        });
+    }
+    Ok(value)
+}
+
+fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
+    let arg = |name: &str| op.arg(args, name);
+    let text = |name: &str| arg(name).as_str().map(str::to_string);
+    let int = |name: &str| arg(name).as_i64().unwrap_or_default();
+    let name = text("name").unwrap_or_default();
+    let limit = int("limit").max(0) as usize;
+    let cursor = text("cursor");
+    // Lists fetch one page past the cursor, plus one row to know if more remain.
+    let page = |rows: Vec<Value>| page(rows, limit, cursor.as_deref());
+    let enough = || -> Result<u32> { Ok((offset(cursor.as_deref())? + limit + 1) as u32) };
+    let items = |v: Value| v.as_array().cloned().unwrap_or_default();
+    match op.name {
+        "status" => ops.status(),
+        "list_recipes" => page(items(ops.recipes()?)),
+        "list_deployments" => page(items(ops.deployments()?)),
+        "show_deployment" => ops.show_deployment(&name),
+        "adopt" => ops.adopt(
+            &name,
+            &text("pod_id").unwrap_or_default(),
+            &text("recipe").unwrap_or_default(),
+        ),
+        "list_events" => page(ops.ledger.events(args["name"].as_str(), enough()?)?),
+        "list_benchmarks" => page(ops.ledger.benchmarks(enough()?)?),
+        "import_benchmark" => {
+            let mut reports = Vec::new();
+            for dir in arg("dirs").as_array().into_iter().flatten().filter_map(Value::as_str) {
+                reports.push(json!({"report": dir, "strategies": bench::import(ops, dir.as_ref(), None)?}));
+            }
+            Ok(json!({"imported": reports}))
+        }
+        "list_presets" => page(ops.ledger.configs()?),
+        "show_preset" => crate::mcp::show_preset(ops, &text("preset").unwrap_or_default()),
+        "add_preset" => match text("text") {
+            Some(shared) => {
+                if args.get("runtime").is_some() || args.get("set").is_some() {
+                    bail!("add_preset takes text, or runtime and set, not both");
+                }
+                crate::mcp::add_preset_text(ops, &shared, text("label").as_deref())
+            }
+            None => {
+                let changes = arg("set")
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                crate::mcp::save_config(
+                    ops,
+                    &name,
+                    text("runtime").as_deref(),
+                    text("label").as_deref(),
+                    &changes,
+                )
+            }
+        },
+        "plan_experiment" => experiment::describe(ops, &experiment::parse(&text("text").unwrap_or_default())?),
+        "list_experiments" => page(ops.ledger.experiments(enough()?)?),
+        "show_experiment" => {
+            let run_id = int("run_id");
+            let mut recorded = ops
+                .ledger
+                .experiment(run_id)?
+                .with_context(|| format!("there is no experiment run {run_id}"))?;
+            recorded["benchmarks"] = json!(ops.ledger.experiment_benchmarks(run_id)?);
+            Ok(recorded)
+        }
+        "list_locations" => page(items(ops.locations(&text("recipe").unwrap_or_default())?)),
+        "list_volumes" => page(items(ops.volumes()?)),
+        "add_volume" => ops.volume_create(&text("recipe").unwrap_or_default(), text("data_center").as_deref()),
+        "diagnose" => ops.diagnose(&name),
+        "show_log" => Ok(json!({"log": ops.logs(&name, int("lines") as u32)?})),
+        "install" => install::snippet(ops, &name, &text("target").unwrap_or_default(), reader),
+        "wait" => endpoint::wait(ops, &name, Duration::from_secs(int("timeout_s") as u64)),
+        "smoke" => endpoint::smoke(ops, &name),
+        "start" => ops.act(&name, Action::Start),
+        "stop" => ops.act(&name, Action::Stop),
+        "restart" => ops.act(&name, Action::Restart),
+        "switch" => ops.switch(&name, &text("runtime").unwrap_or_default()),
+        "terminate" => ops.act(&name, Action::Terminate),
+        "deploy" => crate::cli_deploy(
+            ops,
+            &name,
+            text("recipe").as_deref(),
+            text("preset").as_deref(),
+            DeployOptions {
+                runtime: text("runtime"),
+                data_center: text("data_center"),
+                volume_id: text("volume_id"),
+            },
+        ),
+        "fanout" => fanout::search(
+            ops,
+            fanout::Request {
+                name: &name,
+                recipe: &text("recipe").unwrap_or_default(),
+                runtime: text("runtime").as_deref(),
+                selectors: arg("regions")
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+                interval: Duration::from_secs(int("interval_s") as u64),
+                cleanup: arg("cleanup") == true,
+            },
+        ),
+        "run_benchmark" => bench::run(
+            ops,
+            &name,
+            &bench::RunOptions {
+                profile: text("profile").unwrap_or_default(),
+                seconds: int("seconds") as u32,
+                input_tokens: args["input_tokens"].as_u64().map(|v| v as u32),
+                reasoning: text("reasoning").unwrap_or_default(),
+                experiment_run: None,
+                variant: None,
+            },
+        ),
+        "run_experiment" => experiment::run(ops, &experiment::parse(&text("text").unwrap_or_default())?),
+        "rerun_experiment" => {
+            let run_id = int("run_id");
+            let recorded = ops
+                .ledger
+                .experiment(run_id)?
+                .with_context(|| format!("there is no experiment run {run_id}"))?;
+            experiment::run(ops, &experiment::parse(recorded["text"].as_str().unwrap_or_default())?)
+        }
+        "open_tunnel" | "close_tunnel" => bail!(
+            "{} is held by the MCP server; on the CLI run `modelpnt tunnel open`",
+            op.name
+        ),
+        other => unreachable!("the table's operation `{other}` has no route"),
+    }
+}
+
+/// One page of a list, and the opaque cursor for the next. (family
+/// convention 7.9)
+fn page(rows: Vec<Value>, limit: usize, cursor: Option<&str>) -> Result<Value> {
+    let start = offset(cursor)?;
+    let more = rows.len() > start + limit;
+    let items: Vec<Value> = rows.into_iter().skip(start).take(limit).collect();
+    let next = more.then(|| URL_SAFE_NO_PAD.encode(format!("o{}", start + limit)));
+    Ok(json!({"items": items, "next_cursor": next}))
+}
+
+fn offset(cursor: Option<&str>) -> Result<usize> {
+    let Some(cursor) = cursor else { return Ok(0) };
+    URL_SAFE_NO_PAD
+        .decode(cursor)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| t.strip_prefix('o').and_then(|n| n.parse().ok()))
+        .ok_or_else(|| anyhow!("`cursor` is not one this server gave; start again without it"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_follow_their_cursor_to_the_end() {
+        let rows: Vec<Value> = (0..5).map(|n| json!({"n": n})).collect();
+        let first = page(rows.clone(), 2, None).unwrap();
+        assert_eq!(first["items"], json!([{"n": 0}, {"n": 1}]));
+        let next = first["next_cursor"].as_str().unwrap().to_string();
+        let second = page(rows.clone(), 2, Some(&next)).unwrap();
+        assert_eq!(second["items"][0]["n"], 2);
+        let last = page(rows.clone(), 2, second["next_cursor"].as_str()).unwrap();
+        assert_eq!(last["items"], json!([{"n": 4}]));
+        assert!(last["next_cursor"].is_null());
+        assert!(page(rows, 2, Some("nonsense")).is_err());
+    }
+}
