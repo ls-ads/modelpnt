@@ -570,6 +570,32 @@ mod tests {
     }
 
     #[test]
+    fn cost_per_million_follows_rate_and_throughput() {
+        // $1.39/hr at 260.944 tok/s: about $1.48 per million output tokens.
+        let cost = cost_per_million(Some(1.39), Some(260.944)).unwrap();
+        assert!((cost - 1.4797).abs() < 0.001, "{cost}");
+        assert_eq!(cost_per_million(None, Some(100.0)), None);
+        assert_eq!(cost_per_million(Some(1.0), Some(0.0)), None);
+    }
+
+    #[test]
+    fn an_experiment_keeps_its_text_version_and_ranking() {
+        let ledger = Ledger::in_memory().unwrap();
+        let text = "[experiment]\nname = kv\n";
+        let id = ledger.start_experiment("kv", "abc123", text, "qwen4").unwrap();
+        ledger
+            .finish_experiment(id, "done", &json!([{"variant": "a"}]))
+            .unwrap();
+        let run = ledger.experiment(id).unwrap().unwrap();
+        assert_eq!(run["run_id"], id);
+        assert_eq!(run["text"], text);
+        assert_eq!(run["version"], "abc123");
+        assert_eq!(run["status"], "done");
+        assert_eq!(run["ranking"][0]["variant"], "a");
+        assert_eq!(ledger.experiments(10).unwrap().len(), 1);
+    }
+
+    #[test]
     fn importing_a_benchmark_twice_keeps_one_row() {
         let ledger = Ledger::in_memory().unwrap();
         let b = Benchmark {
