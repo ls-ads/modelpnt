@@ -100,7 +100,9 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, env_file: Option<&Path>) -> Re
             if let Some(file) = env_file {
                 args.extend(["--env-file".into(), file.to_string_lossy().into_owned()]);
             }
-            json!({"how": "run this, or `modelpnt install filepnt --run`; add --private to let it read private files",
+            json!({"how": "run this, or `modelpnt install filepnt --run`. modelpnt never grants --private: to let the profile read \
+                          private folders, run the command yourself with --private in your own terminal, where filepnt \
+                          asks you to confirm. Then annotate in batches: `filepnt DIR annotate --model PROFILE`",
                    "command": args})
         }
         "mcp-claude-code" => {
