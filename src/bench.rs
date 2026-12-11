@@ -301,6 +301,7 @@ mod tests {
             ttft_s: Some(0.5),
             latency_s: Some(1.0),
             prompt_tokens: Some(256),
+            cached_tokens: None,
             output_tokens: Some(128),
             outcome: load::Outcome::Successful,
         }];

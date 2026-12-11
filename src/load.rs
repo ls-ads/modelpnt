@@ -70,7 +70,9 @@ impl Workload {
     /// index, under a header no other request shares.
     pub fn prompt(&self, index: u64) -> String {
         let mut state = self.seed ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut text = format!("Run {} request {index}.", self.run_tag);
+        // A fixed-width number: tokenizers often split digits one by one,
+        // and calibration probes must cost what real requests cost.
+        let mut text = format!("Run {} request {:08}.", self.run_tag, index % 100_000_000);
         for _ in 0..self.words {
             let n = splitmix(&mut state) as usize % WORDS.len();
             text.push(' ');
@@ -106,18 +108,29 @@ fn splitmix(state: &mut u64) -> u64 {
 /// line and a third checks it. These requests also warm the endpoint.
 pub fn calibrate(endpoint: &Endpoint, workload: &mut Workload, target: u32) -> Result<Value> {
     let agent = http::loopback(REQUEST_TIMEOUT);
+    let mut probes = Vec::new();
     let mut probe = |words: usize| -> Result<f64> {
         workload.words = words;
-        // Probe indexes sit far above any run's so they never collide.
-        let body = workload.body(u64::MAX - words as u64, false, 1);
-        let reply = endpoint.post_with(&agent, "/v1/chat/completions", &body)?;
-        let status = reply.status;
-        let answer: Value = serde_json::from_reader(reply.body).context("a calibration reply was not JSON")?;
-        if status != 200 {
-            bail!("a calibration request answered HTTP {status}");
+        // The same streamed request as a measured one, with one output
+        // token: servers may count a streamed prompt differently. Probe
+        // indexes sit above any run's, so a probe never warms the cache
+        // for a request timed later.
+        let far = Instant::now() + REQUEST_TIMEOUT;
+        let r = stream_once(
+            endpoint,
+            &agent,
+            workload,
+            90_000_000 + words as u64,
+            1,
+            Instant::now(),
+            far,
+        );
+        if let Outcome::Errored(why) = &r.outcome {
+            bail!("a calibration request failed: {why}");
         }
-        answer["usage"]["prompt_tokens"]
-            .as_f64()
+        probes.push(json!({"words": words, "prompt_tokens": r.prompt_tokens, "cached_tokens": r.cached_tokens}));
+        r.prompt_tokens
+            .map(|n| n as f64)
             .context("the endpoint does not report usage.prompt_tokens, so prompts cannot be measured")
     };
     let small = 32;
@@ -139,7 +152,7 @@ pub fn calibrate(endpoint: &Endpoint, workload: &mut Workload, target: u32) -> R
     workload.words = words;
     Ok(
         json!({"words": words, "tokens_per_word": per_word, "template_tokens": overhead,
-              "measured_prompt_tokens": measured, "target_prompt_tokens": target}),
+              "measured_prompt_tokens": measured, "target_prompt_tokens": target, "probes": probes}),
     )
 }
 
@@ -162,6 +175,8 @@ pub struct Request {
     pub ttft_s: Option<f64>,
     pub latency_s: Option<f64>,
     pub prompt_tokens: Option<u64>,
+    /// Prompt tokens the server says it served from its prefix cache.
+    pub cached_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub outcome: Outcome,
 }
@@ -180,7 +195,8 @@ impl Request {
             Outcome::Incomplete => ("incomplete", None),
         };
         json!({"index": self.index, "start_s": self.start_s, "ttft_s": self.ttft_s, "latency_s": self.latency_s,
-               "itl_ms": self.itl_ms(), "prompt_tokens": self.prompt_tokens, "output_tokens": self.output_tokens,
+               "itl_ms": self.itl_ms(), "prompt_tokens": self.prompt_tokens, "cached_tokens": self.cached_tokens,
+               "output_tokens": self.output_tokens,
                "outcome": outcome, "reason": reason})
     }
 }
@@ -198,7 +214,15 @@ pub fn run_strategy(endpoint: &Endpoint, workload: &Workload, streams: usize, wi
                 let agent = http::loopback(REQUEST_TIMEOUT);
                 while Instant::now() < deadline {
                     let index = next.fetch_add(1, Ordering::Relaxed);
-                    let request = one_request(endpoint, &agent, workload, index, start, deadline);
+                    let request = stream_once(
+                        endpoint,
+                        &agent,
+                        workload,
+                        index,
+                        workload.output_tokens,
+                        start,
+                        deadline,
+                    );
                     done.lock().unwrap_or_else(|e| e.into_inner()).push(request);
                 }
             });
@@ -209,11 +233,12 @@ pub fn run_strategy(endpoint: &Endpoint, workload: &Workload, streams: usize, wi
     requests
 }
 
-fn one_request(
+fn stream_once(
     endpoint: &Endpoint,
     agent: &ureq::Agent,
     workload: &Workload,
     index: u64,
+    max_tokens: u32,
     start: Instant,
     deadline: Instant,
 ) -> Request {
@@ -224,10 +249,11 @@ fn one_request(
         ttft_s: None,
         latency_s: None,
         prompt_tokens: None,
+        cached_tokens: None,
         output_tokens: None,
         outcome: Outcome::Incomplete,
     };
-    let body = workload.body(index, true, workload.output_tokens);
+    let body = workload.body(index, true, max_tokens);
     let reply = match endpoint.post_with(agent, "/v1/chat/completions", &body) {
         Ok(reply) => reply,
         Err(_) if Instant::now() >= deadline => return request,
@@ -279,6 +305,7 @@ fn one_request(
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
             request.prompt_tokens = usage["prompt_tokens"].as_u64();
             request.output_tokens = usage["completion_tokens"].as_u64();
+            request.cached_tokens = usage["prompt_tokens_details"]["cached_tokens"].as_u64();
         }
     }
     request.outcome = Outcome::Errored("stream ended early".into());
@@ -362,7 +389,7 @@ mod tests {
         let w = workload(50);
         assert_eq!(w.prompt(3), w.prompt(3));
         assert_ne!(w.prompt(3), w.prompt(4));
-        assert!(w.prompt(3).starts_with("Run t request 3. "));
+        assert!(w.prompt(3).starts_with("Run t request 00000003. "));
         assert_eq!(w.prompt(3).split_whitespace().count(), 4 + 50 + 6);
     }
 
@@ -382,6 +409,7 @@ mod tests {
             ttft_s: Some(0.1),
             latency_s: Some(1.1),
             prompt_tokens: Some(256),
+            cached_tokens: None,
             output_tokens: Some(out),
             outcome: Outcome::Successful,
         };
@@ -395,8 +423,9 @@ mod tests {
         assert_eq!(s["ttft_ms"]["p95"], 100.0);
     }
 
-    /// A stand-in chat server: counts prompt words as tokens plus a
-    /// template of 7, and streams four tokens for every request.
+    /// A stand-in chat server: counts each prompt word and each digit as a
+    /// token (as real tokenizers split numbers), plus a template of 7, and
+    /// streams four tokens for every request.
     fn stand_in() -> (
         Endpoint,
         thread::JoinHandle<()>,
@@ -440,7 +469,7 @@ mod tests {
             stream.read_exact(&mut body).unwrap();
             let request: Value = serde_json::from_slice(&body).unwrap();
             let prompt = request["messages"][0]["content"].as_str().unwrap();
-            let tokens = prompt.split_whitespace().count() + 7;
+            let tokens = prompt.split_whitespace().count() + prompt.chars().filter(char::is_ascii_digit).count() + 7;
             let reply = if request["stream"] == true {
                 let mut events = String::new();
                 for word in ["a", "b", "c", "d"] {
@@ -452,7 +481,7 @@ mod tests {
                 );
                 events
             } else {
-                json!({"usage": {"prompt_tokens": tokens, "completion_tokens": 1}}).to_string()
+                unreachable!("every request streams")
             };
             let ok = stream
                 .write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{reply}", reply.len()).as_bytes());
