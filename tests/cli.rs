@@ -1,0 +1,203 @@
+//! The binary end to end against a local stand-in for the Runpod API:
+//! deploy, status, stop, a second deploy refused, terminate, and the
+//! ledger and events left behind. No network, no real keys.
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::PathBuf,
+    process::Command,
+    sync::{Arc, Mutex},
+    thread,
+};
+
+use serde_json::{Value, json};
+
+/// Method, path and body of each request the stand-in saw.
+type Seen = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+/// Answer Runpod-shaped requests and remember what was asked.
+fn stand_in() -> (String, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    thread::spawn(move || {
+        let mut status = "RUNNING".to_string();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let (mut length, mut auth) = (0, String::new());
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if lower.starts_with("authorization:") {
+                    auth = line.trim().to_string();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let mut parts = first.split_whitespace();
+            let (method, path) = (parts.next().unwrap().to_string(), parts.next().unwrap().to_string());
+            assert_eq!(
+                auth.to_ascii_lowercase(),
+                "authorization: bearer rpa_test",
+                "every call carries the key"
+            );
+            log.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
+            let pod = |status: &str| {
+                json!({"id": "pod123", "name": "modelpnt-qwen4", "status": status, "dataCenterId": "EUR-NO-1",
+                       "image": "ghcr.io/ls-ads/runpod-qwen4-35b-a3b-nvfp4-abliterated@sha256:85adbe3ef21117f7f55e6664e0aecc659f9da280a968dedd579309f14bdb79b8",
+                       "cost": 0.89, "mounts": {"network": [{"volumeId": "vol1", "path": "/runpod-volume"}]}})
+            };
+            let reply = match (method.as_str(), path.as_str()) {
+                ("POST", "/pods") => pod("RUNNING"),
+                ("GET", "/pods/pod123") => pod(&status),
+                ("POST", "/pods/pod123/action") => {
+                    status = match body["action"].as_str() {
+                        Some("stop") => "EXITED".into(),
+                        Some("terminate") => "TERMINATED".into(),
+                        _ => "RUNNING".into(),
+                    };
+                    pod(&status)
+                }
+                _ => json!({"code": "not_found"}),
+            };
+            let text = reply.to_string();
+            let code = if reply["code"] == "not_found" {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            write!(stream, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+        }
+    });
+    (base, seen)
+}
+
+struct Run {
+    home: PathBuf,
+    env_file: PathBuf,
+    api: String,
+}
+
+impl Run {
+    fn new(api: String, label: &str) -> Run {
+        let home = std::env::temp_dir().join(format!("modelpnt-cli-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let env_file = home.join("test.env");
+        std::fs::write(
+            &env_file,
+            "RUNPOD_API_KEY=rpa_test\nQW_API_KEY=abcdefghijklmnopqrstuvwxyz0123456789\nRUNPOD_DATACENTER=EUR-NO-1\nRUNPOD_VOLUME_ID=vol1\n",
+        )
+        .unwrap();
+        Run { home, env_file, api }
+    }
+
+    fn modelpnt(&self, args: &[&str]) -> (bool, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_modelpnt"))
+            .args(["--env-file", self.env_file.to_str().unwrap()])
+            .args(args)
+            .env("MODELPNT_HOME", &self.home)
+            .env("MODELPNT_RUNPOD_API", &self.api)
+            .env_remove("RUNPOD_API_KEY")
+            .env_remove("QW_API_KEY")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into(),
+            String::from_utf8_lossy(&out.stderr).into(),
+        )
+    }
+}
+
+#[test]
+fn a_deployment_lives_and_dies_in_the_ledger() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "life");
+
+    let (ok, out, err) = run.modelpnt(&["deploy"]);
+    assert!(ok, "{err}");
+    let deployed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(deployed["deployment"]["resource_id"], "pod123");
+    assert!(deployed["deployment"]["config"].as_str().is_some_and(|c| c.len() == 12));
+
+    // The create body carries the engine settings and the key, but the key
+    // never reaches our output or the ledger.
+    let create = seen.lock().unwrap()[0].2.clone();
+    assert_eq!(create["env"]["QW_KV"], "k8v8");
+    assert_eq!(create["gpu"]["id"], "NVIDIA GeForce RTX 5090");
+    assert!(!out.contains("abcdefghijklmnopqrstuvwxyz0123456789"));
+
+    let (ok, _, err) = run.modelpnt(&["deploy"]);
+    assert!(
+        !ok && err.contains("already exists"),
+        "a second deploy is refused: {err}"
+    );
+
+    let (ok, out, _) = run.modelpnt(&["stop"]);
+    assert!(ok);
+    assert!(out.contains("EXITED"));
+    let (_, out, _) = run.modelpnt(&["deployments"]);
+    assert!(out.contains("EXITED"));
+
+    let (ok, _, err) = run.modelpnt(&["terminate"]);
+    assert!(!ok && err.contains("--yes"), "terminate needs --yes");
+    let (ok, out, _) = run.modelpnt(&["terminate", "--yes"]);
+    assert!(ok && out.contains("volume_kept"));
+    let (_, out, _) = run.modelpnt(&["deployments"]);
+    assert_eq!(out.trim(), "[]");
+
+    let (_, out, _) = run.modelpnt(&["events"]);
+    let events: Value = serde_json::from_str(&out).unwrap();
+    let kinds: Vec<&str> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"deploy") && kinds.contains(&"stop") && kinds.contains(&"terminate"));
+    let ledger = std::fs::read(run.home.join("modelpnt.sqlite3")).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&ledger).contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+        "no key in the ledger"
+    );
+    assert!(!String::from_utf8_lossy(&ledger).contains("rpa_test"));
+}
+
+#[test]
+fn configurations_export_and_import_by_content() {
+    let run = Run::new("http://127.0.0.1:9".into(), "share");
+    let (ok, out, err) = run.modelpnt(&["config", "save", "--label", "kv4", "--set", "QW_KV=k8v4"]);
+    assert!(ok, "{err}");
+    let id = serde_json::from_str::<Value>(&out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let file = run.home.join("shared.ini");
+    let (ok, _, err) = run.modelpnt(&["config", "export", "kv4", "--out", file.to_str().unwrap()]);
+    assert!(ok, "{err}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("QW_KV = k8v4") && !text.contains("QW_API_KEY") && !text.contains("rpa_test"));
+
+    let other = Run::new("http://127.0.0.1:9".into(), "other");
+    let (ok, out, _) = other.modelpnt(&["config", "import", file.to_str().unwrap()]);
+    assert!(ok);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["id"],
+        id.as_str(),
+        "same text, same version"
+    );
+}

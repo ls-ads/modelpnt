@@ -1,0 +1,209 @@
+//! Put a deployment in the hands of a model harness or a datapnt tool.
+//! (INST-001..003, OPS-001)
+//!
+//! Every snippet points at the tunnel's loopback address and names the key
+//! by its variable, never its value, so a snippet can be pasted or
+//! committed without leaking it. (SAFE-001)
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use crate::{ops::Ops, settings::PROVIDER_SECRETS};
+
+pub const TARGETS: &[&str] = &["opencode", "filepnt", "mcp-claude-code", "mcp-opencode", "openai"];
+
+struct Target {
+    base_url: String,
+    model: String,
+    title: String,
+    context: u32,
+    vision: bool,
+}
+
+fn target(ops: &Ops, name: &str, runtime: Option<&str>) -> Result<Target> {
+    let deployment = ops.ledger.require(name)?;
+    let recipe = ops.recipe_for(&deployment)?;
+    let runtime = recipe.runtime(runtime.unwrap_or(&deployment.runtime))?;
+    Ok(Target {
+        base_url: format!("http://127.0.0.1:{}/v1", ops.settings.local_port()?),
+        model: recipe.model_id.clone(),
+        title: if recipe.title.is_empty() {
+            recipe.model_id.clone()
+        } else {
+            recipe.title.clone()
+        },
+        context: runtime.context_for(&ops.settings)?,
+        vision: runtime.vision,
+    })
+}
+
+/// An OpenCode profile for the private endpoint: this provider only,
+/// sharing off, and shell, edit and web tools denied.
+fn opencode_profile(t: &Target) -> Value {
+    json!({
+        "$schema": "https://opencode.ai/config.json",
+        "enabled_providers": ["modelpnt"],
+        "model": format!("modelpnt/{}", t.model),
+        "small_model": format!("modelpnt/{}", t.model),
+        "share": "disabled",
+        "autoupdate": false,
+        "permission": {"bash": "deny", "edit": "deny", "webfetch": "deny", "websearch": "deny"},
+        "provider": {"modelpnt": {
+            "npm": "@ai-sdk/openai-compatible", "name": "Private (modelpnt)",
+            "options": {"baseURL": t.base_url, "apiKey": "{env:QW_API_KEY}"},
+            "models": {t.model.clone(): {
+                "name": t.title, "attachment": t.vision,
+                "modalities": {"input": if t.vision { json!(["text", "image"]) } else { json!(["text"]) }, "output": ["text"]},
+                "limit": {"context": t.context, "output": 4096},
+            }},
+        }},
+    })
+}
+
+fn modelpnt_command(ops: &Ops, env_file: Option<&Path>) -> Vec<String> {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "modelpnt".into());
+    let mut command = vec![exe];
+    if let Some(file) = env_file {
+        command.extend(["--env-file".into(), file.to_string_lossy().into_owned()]);
+    }
+    command.extend(["--db".into(), ops.db_path.to_string_lossy().into_owned(), "mcp".into()]);
+    command
+}
+
+/// What to add, and where, for one harness or tool.
+pub fn snippet(ops: &Ops, name: &str, what: &str, env_file: Option<&Path>) -> Result<Value> {
+    let t = target(ops, name, None)?;
+    Ok(match what {
+        "opencode" => json!({
+            "how": "save as opencode.json in a workspace, or run `modelpnt opencode`; open the tunnel first",
+            "config": opencode_profile(&t),
+        }),
+        "filepnt" => {
+            let mut args = vec![
+                "filepnt".to_string(),
+                "configure-model".into(),
+                format!("modelpnt-{name}"),
+                "--endpoint".into(),
+                t.base_url.clone(),
+                "--model-id".into(),
+                t.model.clone(),
+                "--api-key-env".into(),
+                "QW_API_KEY".into(),
+            ];
+            if let Some(file) = env_file {
+                args.extend(["--env-file".into(), file.to_string_lossy().into_owned()]);
+            }
+            json!({"how": "run this, or `modelpnt install filepnt --run`; add --private to let it read private files",
+                   "command": args})
+        }
+        "mcp-claude-code" => {
+            let mut args = vec![
+                "claude".to_string(),
+                "mcp".into(),
+                "add".into(),
+                "modelpnt".into(),
+                "--".into(),
+            ];
+            args.extend(modelpnt_command(ops, env_file));
+            json!({"how": "run this to let Claude Code manage deployments; add --allow-* flags after `mcp` to grant powers",
+                   "command": args})
+        }
+        "mcp-opencode" => json!({
+            "how": "merge into opencode.json; add --allow-* flags to grant powers",
+            "config": {"mcp": {"modelpnt": {"type": "local", "command": modelpnt_command(ops, env_file), "enabled": true}}},
+        }),
+        "openai" => json!({
+            "how": "any OpenAI-compatible client, while `modelpnt tunnel` is open",
+            "base_url": t.base_url, "model": t.model, "api_key_env": "QW_API_KEY",
+            "context": t.context, "vision": t.vision,
+        }),
+        other => bail!("install targets: {} (not `{other}`)", TARGETS.join(", ")),
+    })
+}
+
+/// Register the deployment with filepnt by running its own command.
+pub fn run_filepnt(ops: &Ops, name: &str, env_file: Option<&Path>) -> Result<Value> {
+    let plan = snippet(ops, name, "filepnt", env_file)?;
+    let args: Vec<String> = serde_json::from_value(plan["command"].clone())?;
+    ops.logged(Some(name), "install-filepnt", json!({"profile": args[2]}), || {
+        let status = Command::new(&args[0])
+            .args(&args[1..])
+            .status()
+            .context("cannot run filepnt: is it on PATH?")?;
+        if !status.success() {
+            bail!("filepnt configure-model exited with {status}");
+        }
+        Ok(json!({"registered": args[2]}))
+    })
+}
+
+/// Start OpenCode against the private endpoint, from the folder the person
+/// is in, with the provider key and HF token kept out of its environment.
+pub fn launch_opencode(ops: &Ops, name: &str, runtime: Option<&str>, args: &[String]) -> Result<i32> {
+    let t = target(ops, name, runtime)?;
+    let key = ops.settings.endpoint_key()?.to_string();
+    let mut command = Command::new(opencode_program()?);
+    command
+        .args(args)
+        .env("QW_API_KEY", key)
+        .env("OPENCODE_CONFIG_CONTENT", opencode_profile(&t).to_string())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost");
+    for secret in PROVIDER_SECRETS {
+        command.env_remove(secret);
+    }
+    ops.ledger
+        .record(ops.actor, Some(name), "opencode", "ok", json!({"vision": t.vision}))?;
+    Ok(command.status().context("cannot run opencode")?.code().unwrap_or(1))
+}
+
+fn opencode_program() -> Result<PathBuf> {
+    // On Windows npm installs a .cmd wrapper that needs cmd.exe: use the
+    // native executable instead.
+    let names: &[&str] = if cfg!(windows) {
+        &["opencode.exe"]
+    } else {
+        &["opencode"]
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    bail!("install the OpenCode executable on PATH (on Windows the native opencode.exe, or run in WSL)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_opencode_profile_names_the_key_but_never_holds_it() {
+        let t = Target {
+            base_url: "http://127.0.0.1:8004/v1".into(),
+            model: "m".into(),
+            title: "M".into(),
+            context: 8192,
+            vision: true,
+        };
+        let profile = opencode_profile(&t);
+        assert_eq!(profile["provider"]["modelpnt"]["options"]["apiKey"], "{env:QW_API_KEY}");
+        assert_eq!(profile["permission"]["bash"], "deny");
+        assert_eq!(profile["share"], "disabled");
+        assert_eq!(
+            profile["provider"]["modelpnt"]["models"]["m"]["modalities"]["input"],
+            json!(["text", "image"])
+        );
+    }
+}

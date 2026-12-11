@@ -1,0 +1,88 @@
+//! modelpnt: private model endpoints on rented GPUs, for a person and for
+//! the agent they work with.
+//!
+//! Layout, from the outside in:
+//!
+//! - `main` — reads the command line.
+//! - `tui` — the viewer. A face: it reads the ledger and nothing else.
+//! - `mcp` — `modelpnt mcp`, the face an agent harness talks to. Its powers
+//!   are fixed at launch.
+//! - `ops` — every operation on a deployment, recorded in the ledger with
+//!   who asked. Both faces call it.
+//! - `experiment` — variants of a configuration tried on one deployment,
+//!   benchmarked alike and ranked.
+//! - `config` — portable, content-addressed configurations with no secrets.
+//! - `bench` — GuideLLM runs and report imports.
+//! - `endpoint` — readiness and smoke checks through the tunnel.
+//! - `tunnel` — SSH forwarding with a host key pinned through the provider.
+//! - `fanout` — concurrent capacity search across locations.
+//! - `install` — snippets and launchers for harnesses and datapnt tools.
+//! - `provider` — the provider interface, and Runpod behind it.
+//! - `recipe` — what to deploy, pinned.
+//! - `ledger` — SQLite: deployments, events, configs, benchmarks, experiments.
+//! - `settings` — environment and dotenv, never printed.
+
+pub mod bench;
+pub mod config;
+pub mod endpoint;
+pub mod experiment;
+pub mod fanout;
+pub mod folders;
+pub mod http;
+pub mod install;
+pub mod ledger;
+pub mod mcp;
+pub mod ops;
+pub mod provider;
+pub mod recipe;
+pub mod settings;
+pub mod tui;
+pub mod tunnel;
+
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::Value;
+
+use crate::{
+    config::Config,
+    ops::{DeployOptions, Ops},
+};
+
+/// A configuration by ledger ID, prefix or name, or from a file.
+pub fn load_config(ops: &Ops, key: &str) -> Result<Config> {
+    if let Some((_, _, text)) = ops.ledger.config(key)? {
+        return Config::parse(&text);
+    }
+    let path = Path::new(key);
+    if path.is_file() {
+        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+        return Config::parse(&text).with_context(|| format!("in {}", path.display()));
+    }
+    Err(anyhow!("there is no configuration `{key}` in the ledger or on disk"))
+}
+
+/// Deploy from a recipe, or from a saved or shared configuration.
+pub fn cli_deploy(
+    ops: &Ops,
+    name: &str,
+    recipe: Option<&str>,
+    config: Option<&str>,
+    options: DeployOptions,
+) -> Result<Value> {
+    match config {
+        Some(key) => {
+            let mut config = load_config(ops, key)?;
+            if let Some(runtime) = &options.runtime {
+                let recipe = ops.recipe_named(&config.recipe)?;
+                config = config.with(
+                    &[("runtime".to_string(), runtime.clone())].into(),
+                    &recipe,
+                    &ops.settings,
+                )?;
+            }
+            ops.deploy_with(name, &config, options)
+        }
+        None => ops.deploy(name, recipe.unwrap_or(ops::DEFAULT_RECIPE), options),
+    }
+}

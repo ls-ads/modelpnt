@@ -1,0 +1,373 @@
+//! The endpoint through the tunnel: readiness and smoke tests. (END-001)
+//!
+//! Every input is synthetic. The checks prove that the endpoint refuses
+//! requests without its key (SAFE-002), lists the model, streams, makes a
+//! structured tool call, and, for a vision runtime, reads images and keeps
+//! to its image limit.
+
+use std::{
+    io::{BufRead, BufReader, Read},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use serde_json::{Value, json};
+
+use crate::{http, ops::Ops, recipe::Recipe};
+
+pub struct Endpoint {
+    base: String,
+    key: String,
+    pub model: String,
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub body: Box<dyn Read + Send + Sync>,
+}
+
+impl Endpoint {
+    pub fn new(ops: &Ops, recipe: &Recipe) -> Result<Endpoint> {
+        Ok(Endpoint {
+            base: format!("http://127.0.0.1:{}", ops.settings.local_port()?),
+            key: ops.settings.endpoint_key()?.to_string(),
+            model: recipe.model_id.clone(),
+        })
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn send(&self, path: &str, body: Option<&Value>, authenticated: bool, timeout: Duration) -> Result<Reply> {
+        let agent = http::loopback(timeout);
+        let url = format!("{}{}", self.base, path);
+        let auth = format!("Bearer {}", self.key);
+        let result = match (body, authenticated) {
+            (None, true) => agent.get(&url).header("Authorization", &auth).call(),
+            (None, false) => agent.get(&url).call(),
+            (Some(body), true) => agent.post(&url).header("Authorization", &auth).send_json(body),
+            (Some(body), false) => agent.post(&url).send_json(body),
+        };
+        let response = result.with_context(|| format!("cannot reach {url}: is the tunnel open?"))?;
+        let status = response.status().as_u16();
+        Ok(Reply {
+            status,
+            body: Box::new(response.into_body().into_reader()),
+        })
+    }
+
+    pub fn json(&self, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value> {
+        let mut reply = self.send(path, body, true, timeout)?;
+        let mut text = String::new();
+        reply.body.read_to_string(&mut text)?;
+        if reply.status != 200 {
+            bail!("{path} answered HTTP {}", reply.status);
+        }
+        serde_json::from_str(&text).with_context(|| format!("{path} did not answer JSON"))
+    }
+
+    /// The model's entry in `/v1/models`.
+    pub fn model_entry(&self) -> Result<Value> {
+        let models = self.json("/v1/models", None, Duration::from_secs(30))?;
+        models["data"]
+            .as_array()
+            .and_then(|list| list.iter().find(|m| m["id"] == self.model.as_str()))
+            .cloned()
+            .ok_or_else(|| anyhow!("the endpoint does not serve {}", self.model))
+    }
+
+    fn refuses_without_key(&self, body: &Value) -> Result<()> {
+        let reply = self.send("/v1/chat/completions", Some(body), false, Duration::from_secs(60))?;
+        if !matches!(reply.status, 401 | 403) {
+            bail!(
+                "the inference endpoint accepted a request without its key (HTTP {})",
+                reply.status
+            );
+        }
+        Ok(())
+    }
+}
+
+fn deployment_endpoint(ops: &Ops, name: &str) -> Result<(Endpoint, Recipe, bool)> {
+    let deployment = ops.ledger.require(name)?;
+    let recipe = ops.recipe_for(&deployment)?;
+    let vision = recipe.runtime(&deployment.runtime)?.vision;
+    Ok((Endpoint::new(ops, &recipe)?, recipe, vision))
+}
+
+/// Poll `/v1/models` until the model is listed.
+pub fn wait(ops: &Ops, name: &str, timeout: Duration) -> Result<Value> {
+    let (endpoint, _, _) = deployment_endpoint(ops, name)?;
+    let requested = ops.ledger.require(name)?.requested_at;
+    ops.logged(Some(name), "wait", json!({"timeout_s": timeout.as_secs()}), || {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            if let Ok(reply) = endpoint.send("/v1/models", None, true, Duration::from_secs(3)) {
+                match reply.status {
+                    200 => {
+                        endpoint.model_entry()?;
+                        let since = requested.map(|at| crate::ledger::now() - at);
+                        return Ok(json!({"ready": true, "seconds_since_last_lifecycle_request": since,
+                                         "note": "includes tunnel setup"}));
+                    }
+                    502..=504 => {}
+                    status => bail!("/v1/models answered HTTP {status}"),
+                }
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        bail!("timed out waiting for the endpoint: check the tunnel and the Pod logs")
+    })
+}
+
+/// Run the checks that fit the deployment's runtime.
+pub fn smoke(ops: &Ops, name: &str) -> Result<Value> {
+    let (endpoint, recipe, vision) = deployment_endpoint(ops, name)?;
+    let max_images = recipe.runtime(&ops.ledger.require(name)?.runtime)?.max_images;
+    ops.logged(Some(name), "smoke", json!({"vision": vision}), || {
+        if vision {
+            vision_smoke(&endpoint, max_images)
+        } else {
+            text_smoke(&endpoint)
+        }
+    })
+}
+
+fn text_smoke(endpoint: &Endpoint) -> Result<Value> {
+    endpoint.model_entry()?;
+    let mut body = json!({
+        "model": endpoint.model, "stream": true, "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "Reply with the word READY."}],
+        "temperature": 0, "max_tokens": 32, "reasoning_effort": "off",
+    });
+    endpoint.refuses_without_key(&body)?;
+
+    let started = Instant::now();
+    let reply = endpoint.send("/v1/chat/completions", Some(&body), true, Duration::from_secs(120))?;
+    if reply.status != 200 {
+        bail!("streaming request answered HTTP {}", reply.status);
+    }
+    let (mut first, mut done) = (None, false);
+    for line in BufReader::new(reply.body).lines() {
+        let line = line?;
+        let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if payload == "[DONE]" {
+            done = true;
+            break;
+        }
+        let chunk: Value = serde_json::from_str(payload).context("a stream event was not JSON")?;
+        let has_text = chunk["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|c| c["delta"]["content"].as_str().is_some_and(|s| !s.is_empty()))
+        });
+        if has_text && first.is_none() {
+            first = Some(started.elapsed().as_secs_f64());
+        }
+    }
+    let Some(ttft) = first.filter(|_| done) else {
+        bail!("expected a complete stream with visible content");
+    };
+
+    body["stream"] = json!(false);
+    body["max_tokens"] = json!(256);
+    body.as_object_mut().map(|b| b.remove("stream_options"));
+    body["messages"] = json!([{"role": "user", "content": "Call record_status with the status ready."}]);
+    body["tool_choice"] = json!("auto");
+    body["tools"] = json!([{"type": "function", "function": {
+        "name": "record_status", "description": "Record a synthetic test status",
+        "parameters": {"type": "object", "properties": {"status": {"type": "string"}}, "required": ["status"]},
+    }}]);
+    let answer = endpoint.json("/v1/chat/completions", Some(&body), Duration::from_secs(120))?;
+    let called = answer["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .is_some_and(|calls| {
+            calls.iter().any(|call| {
+                call["function"]["name"] == "record_status"
+                    && call["function"]["arguments"]
+                        .as_str()
+                        .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                        .is_some_and(|a| a["status"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("ready")))
+            })
+        });
+    if !called {
+        bail!("expected a structured tool call with status=ready");
+    }
+    Ok(json!({"passed": ["auth", "model discovery", "streaming", "tool calling"], "ttft_s": ttft}))
+}
+
+fn vision_request(model: &str, prompt: &str, images: &[Value]) -> Value {
+    let mut content = vec![json!({"type": "text", "text": prompt})];
+    content.extend(images.iter().cloned());
+    json!({
+        "model": model, "temperature": 0, "max_tokens": 24,
+        "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "off"},
+        "messages": [{"role": "user", "content": content}],
+    })
+}
+
+fn vision_smoke(endpoint: &Endpoint, max_images: u32) -> Result<Value> {
+    let (red, blue, green) = (
+        image_part([255, 0, 0], 64),
+        image_part([0, 0, 255], 64),
+        image_part([0, 255, 0], 64),
+    );
+    let ask = "Name the dominant color. Reply with one color word.";
+    let tests = [
+        (
+            "text",
+            vision_request(&endpoint.model, "Reply with just READY.", &[]),
+            "READY",
+        ),
+        (
+            "small PNG",
+            vision_request(&endpoint.model, ask, std::slice::from_ref(&blue)),
+            "BLUE",
+        ),
+        (
+            "larger PNG",
+            vision_request(&endpoint.model, ask, &[image_part([255, 0, 0], 1024)]),
+            "RED",
+        ),
+        (
+            "two PNGs",
+            vision_request(
+                &endpoint.model,
+                "Name the colors in order. Reply with two words.",
+                &[green.clone(), red.clone()],
+            ),
+            "GREEN RED",
+        ),
+    ];
+    endpoint.refuses_without_key(&tests[0].1)?;
+    let mut results = Vec::new();
+    for (name, body, expected) in &tests {
+        let started = Instant::now();
+        let answer = endpoint.json("/v1/chat/completions", Some(body), Duration::from_secs(120))?;
+        let text = answer["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if upper_words(&text) != *expected {
+            bail!("{name}: expected {expected:?}, got {text:?}");
+        }
+        results.push(json!({"check": name, "answer": text.trim(), "seconds": started.elapsed().as_secs_f64()}));
+    }
+    if max_images > 0 {
+        let too_many: Vec<Value> = (0..=max_images)
+            .map(|i| [&red, &blue, &green][i as usize % 3].clone())
+            .collect();
+        let reply = endpoint.send(
+            "/v1/chat/completions",
+            Some(&vision_request(&endpoint.model, "Name the colors.", &too_many)),
+            true,
+            Duration::from_secs(120),
+        )?;
+        let mut text = String::new();
+        let mut body = reply.body;
+        body.read_to_string(&mut text)?;
+        if reply.status != 400 || !text.to_ascii_lowercase().contains("image") {
+            bail!(
+                "expected the endpoint to refuse {} images with HTTP 400 (got {})",
+                max_images + 1,
+                reply.status
+            );
+        }
+        results.push(
+            json!({"check": format!("{} PNGs", max_images + 1), "answer": "refused by the image limit (HTTP 400)"}),
+        );
+    }
+    Ok(json!({"passed": results}))
+}
+
+/// The upper-case words of an answer, so `Green, red.` reads `GREEN RED`.
+fn upper_words(text: &str) -> String {
+    text.to_ascii_uppercase()
+        .split(|c: char| !c.is_ascii_uppercase())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An inline image part for a chat message.
+pub fn image_part(rgb: [u8; 3], size: u32) -> Value {
+    let data = base64::engine::general_purpose::STANDARD.encode(solid_png(rgb, size));
+    json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{data}")}})
+}
+
+/// A square PNG of one colour.
+pub fn solid_png(rgb: [u8; 3], size: u32) -> Vec<u8> {
+    use std::io::Write;
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], body: &[u8]) {
+        out.extend((body.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend(kind);
+        out.extend(body);
+        out.extend(crc32(&out[start..]).to_be_bytes());
+    }
+    // Each row: filter type 0, then the pixels.
+    let mut row = vec![0u8];
+    for _ in 0..size {
+        row.extend(rgb);
+    }
+    let raw = row.repeat(size as usize);
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&raw).expect("writing to memory");
+    let compressed = encoder.finish().expect("writing to memory");
+    let mut header = Vec::new();
+    header.extend(size.to_be_bytes());
+    header.extend(size.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut png, b"IHDR", &header);
+    chunk(&mut png, b"IDAT", &compressed);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pngs_are_well_formed() {
+        let png = solid_png([255, 0, 0], 4);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        // The IEND CRC is fixed.
+        assert_eq!(&png[png.len() - 4..], &[0xAE, 0x42, 0x60, 0x82]);
+        assert!(
+            image_part([0, 0, 255], 8)["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+    }
+
+    #[test]
+    fn answers_are_read_as_upper_case_words() {
+        assert_eq!(upper_words("Green, red."), "GREEN RED");
+        assert_eq!(upper_words(" ready\n"), "READY");
+    }
+}

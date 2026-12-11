@@ -1,0 +1,37 @@
+# Security Policy
+
+## Reporting a vulnerability
+
+Please **do not open a public issue** for a security problem. Report it
+privately by emailing `andrew@datapnt.com`, with the steps to reproduce it.
+
+## Supported versions
+
+Only the newest release gets security fixes.
+
+## What modelpnt promises
+
+- **Secrets stay where you put them.** Provider keys, the endpoint key and
+  Hugging Face tokens are read from the environment or the dotenv file you
+  name with `--env-file`. modelpnt never prints them, never writes them to its
+  ledger, and never puts them in a configuration, an event or an error.
+  Provider error bodies, which can echo request values, are reduced to a
+  short code.
+- **Configurations hold no secrets.** A configuration file is safe to commit
+  or send: it refuses any value that is not an engine, compute or provider
+  setting.
+- **The endpoint is never public.** The engine listens on the container's
+  loopback. sshd allows key authentication only and only local forwarding to
+  the engine's port. modelpnt pins the Pod's SSH host key, read through the
+  provider's authenticated API, before the first connection. Every smoke test
+  checks that the endpoint refuses requests without its key.
+- **Tools get only what they need.** OpenCode and GuideLLM get the endpoint
+  key (GuideLLM through a private temporary file that is removed afterwards)
+  and never the provider key or HF token.
+- **Agents get only what you grant.** `modelpnt mcp` offers reading, the
+  tunnel and the checks. Starting, stopping, deploying, terminating and
+  benchmarking need `--allow-lifecycle`, `--allow-deploy` and
+  `--allow-bench` when you start it. Every call is recorded with who made it.
+
+What a request contains is readable by the model server while it processes
+it. Use hardware you control for data that must never leave it.

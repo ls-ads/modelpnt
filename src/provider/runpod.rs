@@ -1,0 +1,369 @@
+//! Runpod Pods and network volumes, through the REST API at
+//! `api.runpod.io/v2`. Ported from the Python CLI's `pod.py` and
+//! `fanout.py`.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
+use ureq::Agent;
+
+use super::{Action, Instance, InstanceSpec, Location, Provider, ProviderError, SshAddress, Volume};
+use crate::{http, recipe::Recipe, settings::Settings};
+
+const API: &str = "https://api.runpod.io/v2";
+
+pub struct Runpod {
+    base: String,
+    key: String,
+    agent: Agent,
+}
+
+impl Runpod {
+    pub fn new(settings: &Settings) -> Result<Runpod> {
+        Ok(Runpod {
+            // Tests point this at a local stand-in.
+            base: settings
+                .get_or("MODELPNT_RUNPOD_API", API)
+                .trim_end_matches('/')
+                .to_string(),
+            key: settings.required("RUNPOD_API_KEY")?.to_string(),
+            agent: http::remote(Duration::from_secs(30)),
+        })
+    }
+
+    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let url = format!("{}{}", self.base, path);
+        let auth = format!("Bearer {}", self.key);
+        let result = match (method, body) {
+            ("GET", _) => self.agent.get(&url).header("Authorization", &auth).call(),
+            ("DELETE", _) => self.agent.delete(&url).header("Authorization", &auth).call(),
+            ("PATCH", Some(body)) => self.agent.patch(&url).header("Authorization", &auth).send_json(body),
+            ("POST", Some(body)) => self.agent.post(&url).header("Authorization", &auth).send_json(body),
+            ("POST", None) => self.agent.post(&url).header("Authorization", &auth).send_empty(),
+            _ => unreachable!("unsupported request shape"),
+        };
+        // A transport error's text names the URL and cause, not the key.
+        let mut response = result.with_context(|| format!("cannot reach Runpod ({method} {path})"))?;
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(refusal(status, &text).into());
+        }
+        if text.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_str(&text).map_err(|_| anyhow!("Runpod returned something that is not JSON ({method} {path})"))
+    }
+}
+
+/// The safe part of an error body: a short code, and whether it was about
+/// capacity. The detail is read for that and then dropped.
+fn refusal(status: u16, body: &str) -> ProviderError {
+    let problem: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let code = problem["code"]
+        .as_str()
+        .or(problem["title"].as_str())
+        .unwrap_or("request rejected");
+    let safe = code.len() <= 100 && code.chars().all(|c| c.is_ascii_alphanumeric() || " ._-".contains(c));
+    let detail = problem["detail"]
+        .as_str()
+        .or(problem["error"].as_str())
+        .unwrap_or(body)
+        .to_ascii_lowercase();
+    let capacity = [
+        "no longer any instances available",
+        "not enough free",
+        "insufficient capacity",
+        "out of stock",
+        "no capacity",
+        "no available capacity",
+        "capacity unavailable",
+        "capacity is unavailable",
+        "capacity exhausted",
+        "capacity is exhausted",
+    ]
+    .iter()
+    .any(|phrase| detail.contains(phrase));
+    ProviderError {
+        status,
+        code: if safe {
+            code.to_string()
+        } else {
+            "request rejected".into()
+        },
+        capacity,
+    }
+}
+
+fn quote(id: &str) -> Result<&str> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(anyhow!("`{id}` is not a valid Runpod ID"));
+    }
+    Ok(id)
+}
+
+fn instance(value: &Value) -> Result<Instance> {
+    let id = value["id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Runpod returned a Pod without an ID"))?;
+    let direct = &value["ssh"]["direct"];
+    let ssh = match (direct["host"].as_str(), direct["port"].as_u64()) {
+        (Some(host), Some(port)) => Some(SshAddress {
+            host: host.to_string(),
+            port: u16::try_from(port).unwrap_or(22),
+            user: direct["username"].as_str().unwrap_or("root").to_string(),
+        }),
+        _ => None,
+    };
+    let mounts = value["mounts"]["network"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|m| Some((m["volumeId"].as_str()?.to_string(), m["path"].as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Instance {
+        id: id.to_string(),
+        name: value["name"].as_str().unwrap_or_default().to_string(),
+        status: value["status"].as_str().unwrap_or("UNKNOWN").to_string(),
+        data_center: value["dataCenterId"].as_str().map(str::to_string),
+        image: value["image"].as_str().map(str::to_string),
+        cost_per_hr: value["cost"].as_f64(),
+        ssh,
+        mounts,
+    })
+}
+
+fn volume(value: &Value) -> Result<Volume> {
+    // Creation answers with the volume itself or wrapped in `networkVolume`.
+    let value = if value["networkVolume"].is_object() {
+        &value["networkVolume"]
+    } else {
+        value
+    };
+    Ok(Volume {
+        id: value["id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Runpod returned a volume without an ID"))?
+            .to_string(),
+        name: value["name"].as_str().unwrap_or_default().to_string(),
+        data_center: value["dataCenter"]
+            .as_str()
+            .or(value["dataCenterId"].as_str())
+            .map(str::to_string),
+        size_gb: value["size"].as_u64(),
+        kind: value["type"].as_str().map(str::to_string),
+    })
+}
+
+/// The create body for one Pod: one GPU type, SSH only, the model volume
+/// mounted, the engine settings in its environment.
+pub fn pod_payload(recipe: &Recipe, spec: &InstanceSpec) -> Value {
+    let c = &recipe.compute;
+    let mut payload = json!({
+        "name": spec.name,
+        "cloud": c.cloud,
+        "image": spec.image,
+        "gpu": {"id": c.gpu, "count": c.gpu_count, "minRamPerGpu": c.min_ram_gb, "minCudaVersion": c.min_cuda},
+        "dataCenterIds": [spec.data_center],
+        "disk": c.container_disk_gb,
+        "mounts": {"network": [{"volumeId": spec.volume_id, "path": c.volume_path}]},
+        "ports": ["22/tcp"],
+        "startSsh": true,
+        "env": spec.env,
+    });
+    if let Some(registry) = &spec.registry {
+        payload["registry"] = json!(registry);
+    }
+    if let Some(stop_at) = &spec.stop_at {
+        payload["stopAt"] = json!(stop_at);
+    }
+    payload
+}
+
+impl Provider for Runpod {
+    fn name(&self) -> &'static str {
+        "runpod"
+    }
+
+    fn create_instance(&self, recipe: &Recipe, spec: &InstanceSpec) -> Result<Instance> {
+        instance(&self.call("POST", "/pods", Some(&pod_payload(recipe, spec)))?)
+    }
+
+    fn instance(&self, id: &str) -> Result<Instance> {
+        instance(&self.call("GET", &format!("/pods/{}", quote(id)?), None)?)
+    }
+
+    fn instances(&self) -> Result<Vec<Instance>> {
+        let listing = self.call("GET", "/pods", None)?;
+        let list = listing["pods"]
+            .as_array()
+            .or(listing.as_array())
+            .cloned()
+            .unwrap_or_default();
+        list.iter().map(instance).collect()
+    }
+
+    fn act(&self, id: &str, action: Action, stop_at: Option<&str>) -> Result<Option<Instance>> {
+        let mut body = json!({"action": action.word()});
+        if let (Some(stop_at), Action::Start | Action::Restart) = (stop_at, action) {
+            body["stopAt"] = json!(stop_at);
+        }
+        let result = self.call("POST", &format!("/pods/{}/action", quote(id)?), Some(&body))?;
+        Ok(if result["id"].is_string() {
+            Some(instance(&result)?)
+        } else {
+            None
+        })
+    }
+
+    fn set_image(&self, id: &str, image: &str) -> Result<Instance> {
+        instance(&self.call(
+            "PATCH",
+            &format!("/pods/{}", quote(id)?),
+            Some(&json!({"image": image})),
+        )?)
+    }
+
+    fn reconfigure(&self, id: &str, image: &str, env: &std::collections::BTreeMap<String, String>) -> Result<Instance> {
+        instance(&self.call(
+            "PATCH",
+            &format!("/pods/{}", quote(id)?),
+            Some(&json!({"image": image, "env": env})),
+        )?)
+    }
+
+    fn exec(&self, id: &str, command: &[&str]) -> Result<String> {
+        let result = self.call(
+            "POST",
+            &format!("/pods/{}/exec", quote(id)?),
+            Some(&json!({"command": command})),
+        )?;
+        if result["exitCode"].as_i64() != Some(0) || result["timedOut"] == true || result["truncated"] == true {
+            return Err(anyhow!(
+                "the command in the Pod failed: check the Pod console and startup logs"
+            ));
+        }
+        Ok(result["stdout"].as_str().unwrap_or_default().trim().to_string())
+    }
+
+    fn volumes(&self) -> Result<Vec<Volume>> {
+        let listing = self.call("GET", "/network-volumes", None)?;
+        let list = listing["networkVolumes"]
+            .as_array()
+            .or(listing.as_array())
+            .cloned()
+            .unwrap_or_default();
+        list.iter().map(volume).collect()
+    }
+
+    fn volume(&self, id: &str) -> Result<Volume> {
+        volume(&self.call("GET", &format!("/network-volumes/{}", quote(id)?), None)?)
+    }
+
+    fn create_volume(&self, name: &str, data_center: &str, size_gb: u32, kind: &str) -> Result<Volume> {
+        let body = json!({"name": name, "dataCenter": data_center, "size": size_gb, "type": kind});
+        volume(&self.call("POST", "/network-volumes", Some(&body))?)
+    }
+
+    fn delete_volume(&self, id: &str) -> Result<()> {
+        self.call("DELETE", &format!("/network-volumes/{}", quote(id)?), None)
+            .map(|_| ())
+    }
+
+    fn locations(&self) -> Result<Vec<Location>> {
+        let catalog = self.call("GET", "/catalog/datacenters?include=GPU_AVAILABILITY", None)?;
+        let sites = catalog["dataCenters"].as_array().cloned().unwrap_or_default();
+        Ok(sites
+            .iter()
+            .filter_map(|site| {
+                let strings = |v: &Value| -> Vec<String> {
+                    v.as_array()
+                        .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default()
+                };
+                Some(Location {
+                    id: site["id"].as_str()?.to_string(),
+                    region: site["region"].as_str().unwrap_or("UNKNOWN").to_string(),
+                    volume_types: strings(&site["networkVolumeTypes"]),
+                    gpu_stock: site["gpuAvailability"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|g| {
+                                    Some((g["id"].as_str()?.to_string(), g["availability"].as_str()?.to_string()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusals_keep_a_safe_code_and_spot_capacity() {
+        let e = refusal(
+            400,
+            r#"{"code":"bad_request","detail":"There are no longer any instances available"}"#,
+        );
+        assert_eq!((e.status, e.code.as_str(), e.capacity), (400, "bad_request", true));
+        let e = refusal(400, r#"{"code":"QW_API_KEY=supersecret!","detail":"x"}"#);
+        assert_eq!(e.code, "request rejected");
+        assert!(!e.to_string().contains("supersecret"));
+        assert!(!refusal(500, "oops").capacity);
+    }
+
+    #[test]
+    fn pods_and_volumes_are_read_from_either_shape() {
+        let pod = instance(&json!({
+            "id": "p1", "status": "RUNNING", "dataCenterId": "EUR-NO-1", "cost": 0.89,
+            "ssh": {"direct": {"host": "1.2.3.4", "port": 40022, "username": "root"}},
+            "mounts": {"network": [{"volumeId": "v1", "path": "/runpod-volume"}]}
+        }))
+        .unwrap();
+        assert_eq!(pod.ssh.unwrap().port, 40022);
+        assert_eq!(pod.mounts, [("v1".to_string(), "/runpod-volume".to_string())]);
+        assert_eq!(
+            volume(&json!({"networkVolume": {"id": "v2", "dataCenter": "US-KS-2"}}))
+                .unwrap()
+                .id,
+            "v2"
+        );
+        assert_eq!(volume(&json!({"id": "v3"})).unwrap().id, "v3");
+    }
+
+    #[test]
+    fn ids_are_checked_before_they_reach_a_url() {
+        assert!(quote("abc-123").is_ok());
+        assert!(quote("../pods").is_err());
+        assert!(quote("").is_err());
+    }
+
+    #[test]
+    fn the_pod_payload_matches_the_python_cli() {
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let spec = InstanceSpec {
+            name: "modelpnt-qwen4".into(),
+            image: recipe.runtimes[0].image.clone(),
+            data_center: "EUR-NO-1".into(),
+            volume_id: "v1".into(),
+            env: [("QW_KV".to_string(), "k8v8".to_string())].into(),
+            stop_at: None,
+            registry: None,
+        };
+        let payload = pod_payload(&recipe, &spec);
+        assert_eq!(payload["cloud"], "SECURE");
+        assert_eq!(payload["gpu"]["minCudaVersion"], "13.0");
+        assert_eq!(payload["mounts"]["network"][0]["path"], "/runpod-volume");
+        assert_eq!(payload["ports"], json!(["22/tcp"]));
+        assert!(payload.get("stopAt").is_none());
+    }
+}

@@ -1,0 +1,96 @@
+# modelpnt
+
+modelpnt runs open-weight models on GPUs you rent. It reaches them privately and measures them until it finds the cheapest, fastest way to serve them. It works from your terminal and for your AI agent.
+
+It is a sibling of [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](https://github.com/ls-ads/storypnt) and [filepnt](https://github.com/ls-ads/filepnt): one Rust binary, a SQLite ledger, a keyboard terminal viewer, and an MCP server an agent harness can drive. Whatever you or an agent does is recorded, and the viewer shows it as it happens.
+
+> **Status: early, no release yet.** Runpod is the first provider. The first recipe is Qwen4-35B-A3B NVFP4 on an RTX 5090, migrated from the [Runpod Qwen4 project](https://github.com/ls-ads/runpod-qwen4-35b-a3b-nvfp4-abliterated). Hyperscalers come next, behind the same interface.
+
+## What it does
+
+- **Deploys a pinned recipe.** A recipe pins the checkpoint revision, each runtime's container image by digest, the GPU, the storage, and the tokenizer used to count benchmark tokens.
+- **Manages the lifecycle.** `deploy`, `adopt`, `status`, `start`, `stop`, `restart`, `switch` (change runtime in place) and `terminate`. `fanout` searches several regions at once for capacity, keeps the best allocation and cleans up the rest.
+- **Keeps the endpoint private.** `tunnel` forwards a loopback port over SSH. The SSH host key is pinned from the provider's authenticated API before the first connection, and the inference port is never published.
+- **Shows status and logs.** `status`, `diagnose` (GPU, driver, memory, volume) and `logs`.
+- **Checks the endpoint.** `wait` and `smoke` test authentication, model discovery, streaming and tool calls. On vision runtimes they also send images and check the image limit.
+- **Benchmarks.** `bench run` runs pinned GuideLLM workloads; `bench import` reads existing reports. Each summary records TTFT, latency, throughput, error counts and **compute cost per million output tokens**.
+- **Shares configurations.** A configuration is a short text file: recipe, runtime, image digest, engine settings, compute shape, and a section per provider. Its ID is the hash of its content, so every change is a new version and the same file always deploys the same thing. It never holds a secret, so you can commit it or send it.
+- **Runs experiments.** An experiment lists variants of a configuration. `experiment run` applies each one to the same deployment, measures its cold start, smoke-tests it, benchmarks it, and ranks the variants by cost, latency, throughput or cold start within limits you set. The experiment's text, version and results stay in the ledger, and `experiment rerun N` repeats a run exactly.
+- **Connects your tools.** `install` prints the setup for OpenCode, filepnt, Claude Code or OpenCode over MCP, or any OpenAI-compatible client. `install filepnt --run` registers the endpoint with filepnt directly.
+
+## Quick start
+
+```sh
+cargo install --path .
+
+# Settings: an existing .env from the Runpod Qwen4 project works as it is.
+export MODELPNT_ENV_FILE=~/path/to/.env      # PowerShell: $env:MODELPNT_ENV_FILE = "..."
+
+modelpnt recipes
+modelpnt volume-create --datacenter EUR-NO-1  # once; put the id in RUNPOD_VOLUME_ID
+modelpnt deploy                               # or: modelpnt adopt POD_ID
+modelpnt                                      # the viewer, in another terminal
+modelpnt tunnel                               # leave open
+modelpnt wait --timeout 1800 && modelpnt smoke
+modelpnt bench run short
+modelpnt stop                                 # keeps the volume and its model cache
+```
+
+`--name` picks the deployment (default `qwen4`). `--db` and `MODELPNT_HOME` move the ledger.
+
+## Configurations and experiments
+
+```sh
+modelpnt config save --label kv4 --set QW_KV=k8v4     # prints the content ID
+modelpnt config export kv4 --out kv4.ini              # share it
+modelpnt config import kv4.ini                        # same text, same ID
+modelpnt deploy --config kv4                          # deploy it exactly
+
+modelpnt experiment plan examples/qwen4-kv-sweep.ini  # what each variant would run, without spending
+modelpnt experiment run  examples/qwen4-kv-sweep.ini --yes
+modelpnt experiment show 1                            # ranking and every benchmark row
+```
+
+Provider-specific settings sit in `[provider.NAME]` sections of a configuration. The engine, compute and image stay the same when you move it, so the file is portable.
+
+## Cold starts
+
+Every lifecycle action records when it was requested, and `wait` and experiments record when the endpoint answered.
+
+- The model is downloaded and verified once onto a persistent volume. Warm starts check sizes instead of rehashing.
+- `stop` keeps the Pod and its volume, so `start` reuses the cache.
+- An experiment switches variants by replacing the container on the same Pod, so the cache stays warm and each variant's start time is measured the same way.
+- `fanout` reuses your cache volume wherever it fits.
+
+## For agents
+
+```sh
+modelpnt mcp                                  # reading, tunnel, wait, smoke, configs, plans
+modelpnt mcp --allow-lifecycle --allow-bench  # + start/stop/switch, benchmarks, experiments
+modelpnt mcp --allow-deploy                   # + deploy, fanout, terminate (spends money)
+modelpnt install mcp-claude-code              # prints the registration command
+```
+
+## Security and privacy
+
+See [SECURITY.md](SECURITY.md). In short: secrets never reach output, the ledger or configurations; the endpoint is reachable only through your SSH tunnel and refuses requests without its key; and agents get only the powers you grant when you start the server.
+
+## Measured: Qwen4-35B-A3B on one RTX 5090 (Runpod, EUR-NO-1)
+
+These runs were recorded on December 10, 2026 with GuideLLM 0.9.0: one 90-second run per point, synthetic prompts, seed 42, temperature 0, reasoning off. `modelpnt bench import` reproduces these rows from the original reports.
+
+| Runtime | Workload | Streams | TTFT p50 | TTFT p95 | End-to-end p95 | Output tok/s | Completed / errors / incomplete |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| qwengine | Short (256 / 128) | 1 | 180 ms | 213 ms | 0.56 s | 251 | 185 / 0 / 1 |
+| qwengine | Coding (4,096 / 256) | 1 | 539 ms | 757 ms | 1.33 s | 211 | 81 / 0 / 1 |
+| qwengine | Document (16,384 / 256) | 1 | 1.59 s | 1.65 s | 2.33 s | 101 | 43 / 0 / 1 |
+| qwengine | Concurrency (4,096 / 256) | 2 | 1.01 s | 1.18 s | 1.88 s | 302 | 115 / 0 / 2 |
+| qwengine | Concurrency (4,096 / 256) | 8 | 5.64 s | 6.30 s | 6.86 s | 304 | 116 / 0 / 8 |
+| vLLM | Short (256 / 128) | 1 | 403 ms | 430 ms | 10.97 s | 11.8 | 9 / 0 / 1 |
+| vLLM | Coding (4,096 / 256) | 1 | 759 ms | 837 ms | 25.42 s | 8.5 | 3 / 0 / 1 |
+
+qwengine serves text with a 32,768-token context and the DFlash2 drafter. The vLLM runtime serves text and up to two images with an 8,192-token context and eager execution. [The recipe](recipes/qwen4-35b-a3b/README.md) describes both runtimes.
+
+## License
+
+GPL-3.0-only.

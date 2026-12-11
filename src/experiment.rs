@@ -1,0 +1,416 @@
+//! Experiments: try several configurations on one deployment, benchmark
+//! each the same way, and rank them. (EXP-001..004)
+//!
+//! An experiment is a small INI file: the deployment, a base
+//! configuration, the variants (each a few changed values), the benchmark
+//! profiles, and what "best" means. Its version is the hash of its text;
+//! every run is kept in the ledger with that text, so `experiment rerun`
+//! repeats it exactly, and every benchmark row names the configuration ID
+//! it measured.
+//!
+//! Moving between variants replaces the container's image and environment
+//! on the same Pod, so the model cache on the volume is reused and each
+//! variant's cold start is measured from that request to the endpoint
+//! answering.
+
+use std::{
+    collections::BTreeMap,
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{bench, config::Config, endpoint, ledger, ops::Ops, tunnel};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    pub name: String,
+    pub version: String,
+    pub text: String,
+    pub deployment: String,
+    pub base: Option<String>,
+    pub runtime: Option<String>,
+    pub profiles: Vec<String>,
+    pub seconds: u32,
+    pub objective: Objective,
+    pub max_ttft_p95_ms: Option<f64>,
+    pub max_error_rate: f64,
+    pub ready_timeout: Duration,
+    pub variants: Vec<(String, BTreeMap<String, String>)>,
+}
+
+/// What the ranking puts first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Objective {
+    /// Lowest compute cost per million output tokens at the best throughput.
+    Cost,
+    /// Lowest p95 time to first token on one stream.
+    Latency,
+    /// Highest aggregate output tokens per second.
+    Throughput,
+    /// Shortest time from reconfiguration to a ready endpoint.
+    ColdStart,
+}
+
+pub fn parse(text: &str) -> Result<Plan> {
+    let mut head = BTreeMap::new();
+    let mut variants: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+    let mut section = String::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with([';', '#']) {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_string();
+            if let Some(variant) = section.strip_prefix("variant.") {
+                if variants.iter().any(|(n, _)| n == variant) {
+                    bail!("variant `{variant}` appears twice");
+                }
+                variants.push((variant.to_string(), BTreeMap::new()));
+            } else if section != "experiment" {
+                bail!("unknown section [{section}]: use [experiment] and [variant.NAME]");
+            }
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| anyhow!("line {} is not `key = value`", number + 1))?;
+        let (k, v) = (k.trim().to_string(), v.trim().to_string());
+        match section.as_str() {
+            "experiment" => {
+                head.insert(k, v);
+            }
+            _ if section.starts_with("variant.") => {
+                variants.last_mut().expect("a variant").1.insert(k, v);
+            }
+            _ => bail!("line {} sits outside a section", number + 1),
+        }
+    }
+    let get = |k: &str| head.get(k).map(String::as_str).filter(|v| !v.is_empty());
+    if variants.is_empty() {
+        bail!("an experiment needs at least one [variant.NAME]");
+    }
+    let profiles: Vec<String> = get("profiles")
+        .unwrap_or("short")
+        .split(',')
+        .map(|p| p.trim().to_string())
+        .collect();
+    for p in &profiles {
+        if !bench::PROFILES.iter().any(|(name, ..)| name == p) {
+            bail!("unknown profile `{p}`: short, coding, document or concurrency");
+        }
+    }
+    let objective = match get("objective").unwrap_or("cost") {
+        "cost" => Objective::Cost,
+        "latency" | "ttft" => Objective::Latency,
+        "throughput" => Objective::Throughput,
+        "cold-start" | "coldstart" => Objective::ColdStart,
+        other => bail!("objective `{other}`: cost, latency, throughput or cold-start"),
+    };
+    let number = |k: &str| {
+        get(k)
+            .map(|v| v.parse::<f64>().map_err(|_| anyhow!("`{k}` must be a number")))
+            .transpose()
+    };
+    let digest = Sha256::digest(text.replace("\r\n", "\n").as_bytes());
+    Ok(Plan {
+        name: get("name")
+            .ok_or_else(|| anyhow!("[experiment] needs `name`"))?
+            .to_string(),
+        version: digest.iter().take(6).map(|b| format!("{b:02x}")).collect(),
+        text: text.to_string(),
+        deployment: get("deployment").unwrap_or(crate::ops::DEFAULT_NAME).to_string(),
+        base: get("base").map(str::to_string),
+        runtime: get("runtime").map(str::to_string),
+        profiles,
+        seconds: number("seconds")?.unwrap_or(60.0) as u32,
+        objective,
+        max_ttft_p95_ms: number("max_ttft_p95_ms")?,
+        max_error_rate: number("max_error_rate")?.unwrap_or(0.02),
+        ready_timeout: Duration::from_secs(number("ready_timeout")?.unwrap_or(1800.0) as u64),
+        variants,
+    })
+}
+
+/// The configuration each variant would run, without touching anything.
+/// Planning works before the deployment exists, from the default recipe,
+/// so an experiment file can be checked and shared on its own.
+pub fn configs(ops: &Ops, plan: &Plan) -> Result<Vec<(String, Config)>> {
+    let deployment = ops.ledger.deployment(&plan.deployment)?;
+    let recipe = match &deployment {
+        Some(d) => ops.recipe_for(d)?,
+        None => ops.recipe_named(crate::ops::DEFAULT_RECIPE)?,
+    };
+    let deployed_runtime = deployment
+        .as_ref()
+        .map_or(recipe.default_runtime.as_str(), |d| d.runtime.as_str());
+    let base = match &plan.base {
+        Some(key) => {
+            let (_, _, text) = ops
+                .ledger
+                .config(key)?
+                .ok_or_else(|| anyhow!("there is no configuration `{key}`"))?;
+            Config::parse(&text)?
+        }
+        None => Config::from_settings(
+            &recipe,
+            plan.runtime.as_deref().unwrap_or(deployed_runtime),
+            &ops.settings,
+        )?,
+    };
+    base.check(&recipe)?;
+    plan.variants
+        .iter()
+        .map(|(name, changes)| {
+            Ok((
+                name.clone(),
+                base.with(changes, &recipe, &ops.settings)
+                    .with_context(|| format!("variant {name}"))?,
+            ))
+        })
+        .collect()
+}
+
+pub fn describe(ops: &Ops, plan: &Plan) -> Result<Value> {
+    let variants: Vec<Value> = configs(ops, plan)?
+        .iter()
+        .map(|(name, c)| json!({"variant": name, "config": c.id(), "runtime": c.runtime, "engine": c.engine}))
+        .collect();
+    Ok(json!({
+        "name": plan.name, "version": plan.version, "deployment": plan.deployment,
+        "profiles": plan.profiles, "seconds": plan.seconds, "objective": format!("{:?}", plan.objective),
+        "variants": variants,
+        "estimate": format!("about {} minutes of GPU time plus one restart per variant",
+                            plan.variants.len() * plan.profiles.len() * (plan.seconds as usize * 4 / 60 + 1)),
+    }))
+}
+
+/// Run every variant and rank them.
+pub fn run(ops: &Ops, plan: &Plan) -> Result<Value> {
+    let variants = configs(ops, plan)?;
+    let run_id = ops
+        .ledger
+        .start_experiment(&plan.name, &plan.version, &plan.text, &plan.deployment)?;
+    let mut measured = Vec::new();
+    let outcome = (|| -> Result<()> {
+        for (name, config) in &variants {
+            eprintln!("experiment {run_id}: variant {name} (config {})", config.id());
+            measured.push(run_variant(ops, plan, run_id, name, config)?);
+        }
+        Ok(())
+    })();
+    let ranking = rank(plan, &measured);
+    let status = if outcome.is_ok() { "done" } else { "failed" };
+    ops.ledger.finish_experiment(run_id, status, &ranking)?;
+    ops.ledger.record(
+        ops.actor,
+        Some(&plan.deployment),
+        "experiment",
+        status,
+        json!({"run": run_id, "name": plan.name, "version": plan.version, "winner": ranking[0]["variant"]}),
+    )?;
+    outcome?;
+    Ok(json!({"run": run_id, "version": plan.version, "ranking": ranking}))
+}
+
+fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Config) -> Result<Value> {
+    let mut deployment = ops.ledger.require(&plan.deployment)?;
+    let recipe = ops.recipe_for(&deployment)?;
+    ops.ledger.save_config(&config.id(), None, &config.to_text())?;
+    let settings = config.apply(&recipe, &ops.settings)?;
+    let provider = ops.provider(&deployment.provider)?;
+    let env = recipe.pod_env(&settings)?;
+
+    let requested = ledger::now();
+    let current = provider.instance(&deployment.resource_id)?;
+    if current.status != "RUNNING" {
+        bail!("start the deployment before running an experiment on it");
+    }
+    let changed = deployment.config_id.as_deref() != Some(config.id().as_str());
+    if changed {
+        ops.logged(
+            Some(&plan.deployment),
+            "reconfigure",
+            json!({"config": config.id(), "variant": variant}),
+            || provider.reconfigure(&deployment.resource_id, &config.image, &env),
+        )?;
+    }
+    deployment.runtime = config.runtime.clone();
+    deployment.image = Some(config.image.clone());
+    deployment.config_id = Some(config.id());
+    deployment.requested_at = Some(requested);
+    ops.ledger.save_deployment(&deployment)?;
+
+    // The SSH address can change with the container: wait for it, then
+    // reopen the tunnel for this variant only.
+    let started = Instant::now();
+    let instance = loop {
+        let instance = provider.instance(&deployment.resource_id)?;
+        if instance.status == "RUNNING"
+            && instance.ssh.is_some()
+            && (!changed || started.elapsed() > Duration::from_secs(10))
+        {
+            break instance;
+        }
+        if started.elapsed() > plan.ready_timeout {
+            bail!("variant {variant}: the Pod did not come back within the ready timeout");
+        }
+        thread::sleep(Duration::from_secs(5));
+    };
+    let mut child = None;
+    let ready = loop {
+        if child.is_none()
+            && let Ok(tunnel_plan) = tunnel::plan(ops, &plan.deployment)
+        {
+            child = tunnel::spawn(&tunnel_plan).ok();
+        }
+        let left = plan.ready_timeout.saturating_sub(started.elapsed());
+        match endpoint::wait(ops, &plan.deployment, left.min(Duration::from_secs(60))) {
+            Ok(_) => break ledger::now() - requested,
+            Err(_) if !left.is_zero() => {
+                // SSH may have started before sshd did; try a fresh tunnel.
+                if let Some(mut c) = child.take() {
+                    c.kill().ok();
+                    c.wait().ok();
+                }
+            }
+            Err(error) => return Err(error.context(format!("variant {variant} never became ready"))),
+        }
+    };
+    let result = (|| -> Result<Value> {
+        endpoint::smoke(ops, &plan.deployment).with_context(|| format!("variant {variant} failed its smoke test"))?;
+        for profile in &plan.profiles {
+            bench::run(
+                ops,
+                &plan.deployment,
+                &bench::RunOptions {
+                    profile: profile.clone(),
+                    seconds: plan.seconds,
+                    input_tokens: None,
+                    reasoning: "off".into(),
+                    experiment_run: Some(run_id),
+                    variant: Some(variant.to_string()),
+                },
+            )?;
+        }
+        Ok(json!({"variant": variant, "config": config.id(), "cold_start_s": ready,
+                  "cost_per_hr": instance.cost_per_hr.or(deployment.cost_per_hr)}))
+    })();
+    if let Some(mut c) = child {
+        c.kill().ok();
+        c.wait().ok();
+    }
+    let mut summary = result?;
+    summary["benchmarks"] = json!(
+        ops.ledger
+            .experiment_benchmarks(run_id)?
+            .into_iter()
+            .filter(|b| b["variant"] == variant)
+            .collect::<Vec<_>>()
+    );
+    Ok(summary)
+}
+
+/// Score each variant and put the best first. A variant that breaks a
+/// limit (errors, latency) is ranked after every one that keeps them.
+pub fn rank(plan: &Plan, measured: &[Value]) -> Value {
+    let mut scored: Vec<Value> = measured
+        .iter()
+        .map(|m| {
+            let rows: Vec<&Value> = m["benchmarks"].as_array().into_iter().flatten().collect();
+            let best_tps = rows.iter().filter_map(|b| b["output_tps"].as_f64()).fold(0.0, f64::max);
+            let single = rows.iter().filter(|b| b["streams"].as_i64().unwrap_or(1) == 1);
+            let ttft_p95 = single
+                .filter_map(|b| b["ttft_p95_ms"].as_f64())
+                .fold(None, |a: Option<f64>, x| Some(a.map_or(x, |a| a.max(x))));
+            let (done, failed) = rows.iter().fold((0, 0), |(d, f), b| {
+                (
+                    d + b["completed"].as_i64().unwrap_or(0),
+                    f + b["errored"].as_i64().unwrap_or(0),
+                )
+            });
+            let error_rate = if done + failed > 0 {
+                failed as f64 / (done + failed) as f64
+            } else {
+                0.0
+            };
+            let cost = ledger::cost_per_million(m["cost_per_hr"].as_f64(), Some(best_tps));
+            let mut broken = Vec::new();
+            if error_rate > plan.max_error_rate {
+                broken.push(format!("error rate {:.1}%", error_rate * 100.0));
+            }
+            if let (Some(limit), Some(seen)) = (plan.max_ttft_p95_ms, ttft_p95)
+                && seen > limit
+            {
+                broken.push(format!("TTFT p95 {seen:.0} ms"));
+            }
+            json!({
+                "variant": m["variant"], "config": m["config"], "cold_start_s": m["cold_start_s"],
+                "best_output_tps": best_tps, "ttft_p95_ms_one_stream": ttft_p95, "error_rate": error_rate,
+                "cost_per_hr": m["cost_per_hr"], "cost_per_million_output_tokens": cost, "limits_broken": broken,
+            })
+        })
+        .collect();
+    let key = |v: &Value| -> f64 {
+        let n = |k: &str| v[k].as_f64();
+        match plan.objective {
+            Objective::Cost => n("cost_per_million_output_tokens").unwrap_or(f64::MAX),
+            Objective::Latency => n("ttft_p95_ms_one_stream").unwrap_or(f64::MAX),
+            Objective::Throughput => -n("best_output_tps").unwrap_or(0.0),
+            Objective::ColdStart => n("cold_start_s").unwrap_or(f64::MAX),
+        }
+    };
+    scored.sort_by(|a, b| {
+        let broken = |v: &Value| v["limits_broken"].as_array().is_some_and(|l| !l.is_empty());
+        broken(a).cmp(&broken(b)).then(key(a).total_cmp(&key(b)))
+    });
+    if scored.is_empty() {
+        return json!([{"variant": null}]);
+    }
+    json!(scored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = "[experiment]\nname = kv sweep\nprofiles = short, concurrency\nobjective = cost\nmax_ttft_p95_ms = 1000\n\n[variant.base]\n\n[variant.kv4]\nQW_KV = k8v4\n";
+
+    #[test]
+    fn experiments_parse_and_are_versioned_by_their_text() {
+        let plan = parse(FILE).unwrap();
+        assert_eq!(plan.variants.len(), 2);
+        assert_eq!(plan.variants[1].1["QW_KV"], "k8v4");
+        assert_eq!(plan.profiles, ["short", "concurrency"]);
+        assert_eq!(plan.version, parse(&FILE.replace('\n', "\r\n")).unwrap().version);
+        assert_ne!(plan.version, parse(&FILE.replace("k8v4", "k4v4")).unwrap().version);
+        assert!(parse("[experiment]\nname = x\n").is_err());
+        assert!(parse(&FILE.replace("short", "marathon")).is_err());
+        assert!(parse(&FILE.replace("[variant.kv4]", "[variant.base]")).is_err());
+    }
+
+    #[test]
+    fn ranking_puts_cheapest_first_and_limit_breakers_last() {
+        let plan = parse(FILE).unwrap();
+        let bench = |tps: f64, ttft: f64, errors: i64| json!([{"streams": 1, "output_tps": tps, "ttft_p95_ms": ttft, "completed": 100, "errored": errors}]);
+        let measured = [
+            json!({"variant": "slow", "cost_per_hr": 1.0, "benchmarks": bench(100.0, 500.0, 0)}),
+            json!({"variant": "fast", "cost_per_hr": 1.0, "benchmarks": bench(300.0, 400.0, 0)}),
+            json!({"variant": "fastest-but-laggy", "cost_per_hr": 1.0, "benchmarks": bench(400.0, 5000.0, 0)}),
+        ];
+        let ranking = rank(&plan, &measured);
+        let order: Vec<&str> = ranking
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["variant"].as_str().unwrap())
+            .collect();
+        assert_eq!(order, ["fast", "slow", "fastest-but-laggy"]);
+        let cost = ranking[0]["cost_per_million_output_tokens"].as_f64().unwrap();
+        assert!((cost - 1_000_000.0 / (3600.0 * 300.0)).abs() < 1e-9);
+    }
+}

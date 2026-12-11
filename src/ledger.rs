@@ -1,0 +1,570 @@
+//! The ledger: deployments, what was done to them and by whom, and the
+//! benchmarks run against them. (CORE-002)
+//!
+//! One SQLite file in WAL mode, so the viewer can read while a CLI command
+//! or the MCP server writes. No secret is ever stored here. (SAFE-001)
+
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde_json::{Value, json};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS deployments (
+    name TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    recipe TEXT NOT NULL,
+    runtime TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    data_center TEXT,
+    volume_id TEXT,
+    status TEXT,
+    image TEXT,
+    cost_per_hr REAL,
+    requested_at REAL,
+    config_id TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    time REAL NOT NULL,
+    actor TEXT NOT NULL,
+    deployment TEXT,
+    kind TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_deployment ON events(deployment, id);
+CREATE TABLE IF NOT EXISTS benchmarks (
+    id INTEGER PRIMARY KEY,
+    deployment TEXT,
+    recipe TEXT,
+    runtime TEXT,
+    profile TEXT NOT NULL,
+    streams INTEGER,
+    input_tokens INTEGER,
+    output_budget INTEGER,
+    seconds REAL,
+    ttft_p50_ms REAL,
+    ttft_p95_ms REAL,
+    itl_p50_ms REAL,
+    latency_p95_s REAL,
+    output_tps REAL,
+    completed INTEGER,
+    errored INTEGER,
+    incomplete INTEGER,
+    started_at REAL,
+    config_id TEXT,
+    experiment_run INTEGER,
+    variant TEXT,
+    cost_per_hr REAL,
+    report TEXT NOT NULL,
+    metadata TEXT NOT NULL,
+    UNIQUE(report, streams, started_at)
+);
+CREATE TABLE IF NOT EXISTS configs (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    text TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS experiment_runs (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL,
+    text TEXT NOT NULL,
+    deployment TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    finished_at REAL,
+    ranking TEXT
+);
+";
+
+pub struct Ledger {
+    db: Connection,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Deployment {
+    pub name: String,
+    pub provider: String,
+    pub recipe: String,
+    pub runtime: String,
+    pub resource_id: String,
+    pub data_center: Option<String>,
+    pub volume_id: Option<String>,
+    pub status: Option<String>,
+    pub image: Option<String>,
+    pub cost_per_hr: Option<f64>,
+    pub requested_at: Option<f64>,
+    /// The configuration it was deployed or last switched with.
+    pub config_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Benchmark {
+    pub deployment: Option<String>,
+    pub recipe: Option<String>,
+    pub runtime: Option<String>,
+    pub profile: String,
+    pub streams: Option<i64>,
+    pub input_tokens: Option<i64>,
+    pub output_budget: Option<i64>,
+    pub seconds: Option<f64>,
+    pub ttft_p50_ms: Option<f64>,
+    pub ttft_p95_ms: Option<f64>,
+    pub itl_p50_ms: Option<f64>,
+    pub latency_p95_s: Option<f64>,
+    pub output_tps: Option<f64>,
+    pub completed: Option<i64>,
+    pub errored: Option<i64>,
+    pub incomplete: Option<i64>,
+    pub started_at: Option<f64>,
+    pub config_id: Option<String>,
+    pub experiment_run: Option<i64>,
+    pub variant: Option<String>,
+    pub cost_per_hr: Option<f64>,
+    pub report: String,
+    pub metadata: Value,
+}
+
+pub fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs_f64()
+}
+
+/// Seconds since the epoch as `YYYY-MM-DD HH:MM:SS` UTC, for people.
+pub fn timestamp(seconds: f64) -> String {
+    let secs = seconds.max(0.0) as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil-from-days, Howard Hinnant's algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+impl Ledger {
+    pub fn open(path: &Path) -> Result<Ledger> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        let db = Connection::open(path).with_context(|| format!("cannot open the ledger {}", path.display()))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.execute_batch(SCHEMA)?;
+        Ok(Ledger { db })
+    }
+
+    pub fn in_memory() -> Result<Ledger> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        Ok(Ledger { db })
+    }
+
+    // ---- deployments
+
+    pub fn deployment(&self, name: &str) -> Result<Option<Deployment>> {
+        Ok(self
+            .db
+            .query_row("SELECT * FROM deployments WHERE name = ?1", [name], deployment_row)
+            .optional()?)
+    }
+
+    pub fn require(&self, name: &str) -> Result<Deployment> {
+        match self.deployment(name)? {
+            Some(deployment) => Ok(deployment),
+            None => bail!("there is no deployment `{name}`: deploy one, or `modelpnt adopt POD_ID --name {name}`"),
+        }
+    }
+
+    pub fn deployments(&self) -> Result<Vec<Deployment>> {
+        let mut statement = self.db.prepare("SELECT * FROM deployments ORDER BY name")?;
+        let rows = statement.query_map([], deployment_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_deployment(&self, d: &Deployment) -> Result<()> {
+        let at = now();
+        self.db.execute(
+            "INSERT INTO deployments (name, provider, recipe, runtime, resource_id, data_center, volume_id, status,
+                 image, cost_per_hr, requested_at, config_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12)
+             ON CONFLICT(name) DO UPDATE SET provider = ?2, recipe = ?3, runtime = ?4, resource_id = ?5,
+                 data_center = ?6, volume_id = ?7, status = ?8, image = ?9, cost_per_hr = ?10,
+                 requested_at = ?11, config_id = ?13, updated_at = ?12",
+            params![
+                d.name,
+                d.provider,
+                d.recipe,
+                d.runtime,
+                d.resource_id,
+                d.data_center,
+                d.volume_id,
+                d.status,
+                d.image,
+                d.cost_per_hr,
+                d.requested_at,
+                at,
+                d.config_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_deployment(&self, name: &str) -> Result<()> {
+        self.db.execute("DELETE FROM deployments WHERE name = ?1", [name])?;
+        Ok(())
+    }
+
+    // ---- events
+
+    /// Record what was done, by whom, and how it went. `detail` must hold
+    /// no secret: callers pass resource IDs, settings names and outcomes.
+    pub fn record(
+        &self,
+        actor: &str,
+        deployment: Option<&str>,
+        kind: &str,
+        outcome: &str,
+        detail: Value,
+    ) -> Result<i64> {
+        self.db.execute(
+            "INSERT INTO events (time, actor, deployment, kind, outcome, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![now(), actor, deployment, kind, outcome, detail.to_string()],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn events(&self, deployment: Option<&str>, limit: u32) -> Result<Vec<Value>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, time, actor, deployment, kind, outcome, detail FROM events
+             WHERE ?1 IS NULL OR deployment = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![deployment, limit], |row| {
+            let detail: String = row.get(6)?;
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "time": timestamp(row.get(1)?),
+                "actor": row.get::<_, String>(2)?,
+                "deployment": row.get::<_, Option<String>>(3)?,
+                "kind": row.get::<_, String>(4)?,
+                "outcome": row.get::<_, String>(5)?,
+                "detail": serde_json::from_str::<Value>(&detail).unwrap_or(Value::Null),
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn last_event_id(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |row| row.get(0))?)
+    }
+
+    // ---- benchmarks
+
+    /// Store one strategy's summary. Importing the same report twice keeps
+    /// one row per strategy.
+    pub fn add_benchmark(&self, b: &Benchmark) -> Result<bool> {
+        let changed = self.db.execute(
+            "INSERT OR IGNORE INTO benchmarks (deployment, recipe, runtime, profile, streams, input_tokens,
+                 output_budget, seconds, ttft_p50_ms, ttft_p95_ms, itl_p50_ms, latency_p95_s, output_tps,
+                 completed, errored, incomplete, started_at, report, metadata, config_id, experiment_run, variant,
+                 cost_per_hr)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+                 ?22, ?23)",
+            params![
+                b.deployment,
+                b.recipe,
+                b.runtime,
+                b.profile,
+                b.streams,
+                b.input_tokens,
+                b.output_budget,
+                b.seconds,
+                b.ttft_p50_ms,
+                b.ttft_p95_ms,
+                b.itl_p50_ms,
+                b.latency_p95_s,
+                b.output_tps,
+                b.completed,
+                b.errored,
+                b.incomplete,
+                b.started_at,
+                b.report,
+                b.metadata.to_string(),
+                b.config_id,
+                b.experiment_run,
+                b.variant,
+                b.cost_per_hr
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn benchmarks(&self, limit: u32) -> Result<Vec<Value>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, deployment, recipe, runtime, profile, streams, input_tokens, output_budget, seconds,
+                 ttft_p50_ms, ttft_p95_ms, itl_p50_ms, latency_p95_s, output_tps, completed, errored, incomplete,
+                 started_at, report, config_id, experiment_run, variant, cost_per_hr
+             FROM benchmarks ORDER BY started_at DESC, streams LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| {
+            let started: Option<f64> = row.get(17)?;
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "deployment": row.get::<_, Option<String>>(1)?,
+                "recipe": row.get::<_, Option<String>>(2)?,
+                "runtime": row.get::<_, Option<String>>(3)?,
+                "profile": row.get::<_, String>(4)?,
+                "streams": row.get::<_, Option<i64>>(5)?,
+                "input_tokens": row.get::<_, Option<i64>>(6)?,
+                "output_budget": row.get::<_, Option<i64>>(7)?,
+                "seconds": row.get::<_, Option<f64>>(8)?,
+                "ttft_p50_ms": row.get::<_, Option<f64>>(9)?,
+                "ttft_p95_ms": row.get::<_, Option<f64>>(10)?,
+                "itl_p50_ms": row.get::<_, Option<f64>>(11)?,
+                "latency_p95_s": row.get::<_, Option<f64>>(12)?,
+                "output_tps": row.get::<_, Option<f64>>(13)?,
+                "completed": row.get::<_, Option<i64>>(14)?,
+                "errored": row.get::<_, Option<i64>>(15)?,
+                "incomplete": row.get::<_, Option<i64>>(16)?,
+                "started": started.map(timestamp),
+                "report": row.get::<_, String>(18)?,
+                "config": row.get::<_, Option<String>>(19)?,
+                "experiment_run": row.get::<_, Option<i64>>(20)?,
+                "variant": row.get::<_, Option<String>>(21)?,
+                "cost_per_hr": row.get::<_, Option<f64>>(22)?,
+                "cost_per_million_output_tokens": cost_per_million(row.get(22)?, row.get(13)?),
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- configurations and experiments
+
+    /// Keep a configuration under its content ID. Saving the same text
+    /// again changes nothing but, when given, the name.
+    pub fn save_config(&self, id: &str, name: Option<&str>, text: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO configs (id, name, text, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET name = COALESCE(?2, name)",
+            params![id, name, text, now()],
+        )?;
+        Ok(())
+    }
+
+    /// A configuration by ID, unique ID prefix, or name (the newest one).
+    pub fn config(&self, key: &str) -> Result<Option<(String, Option<String>, String)>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, name, text FROM configs WHERE id = ?1 OR name = ?1 OR id LIKE ?1 || '%'
+             ORDER BY (id = ?1) DESC, (name = ?1) DESC, created_at DESC",
+        )?;
+        let found: Vec<(String, Option<String>, String)> = statement
+            .query_map([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let exact = found
+            .iter()
+            .any(|(id, name, _)| id == key || name.as_deref() == Some(key));
+        if !exact && found.len() > 1 {
+            bail!("`{key}` matches more than one configuration: give more of its ID");
+        }
+        Ok(found.into_iter().next())
+    }
+
+    pub fn configs(&self) -> Result<Vec<Value>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT id, name, created_at FROM configs ORDER BY created_at DESC")?;
+        let rows = statement.query_map([], |r| {
+            Ok(
+                json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, Option<String>>(1)?,
+                      "created": timestamp(r.get(2)?)}),
+            )
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn start_experiment(&self, name: &str, version: &str, text: &str, deployment: &str) -> Result<i64> {
+        self.db.execute(
+            "INSERT INTO experiment_runs (name, version, text, deployment, status, started_at)
+             VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+            params![name, version, text, deployment, now()],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn finish_experiment(&self, id: i64, status: &str, ranking: &Value) -> Result<()> {
+        self.db.execute(
+            "UPDATE experiment_runs SET status = ?2, finished_at = ?3, ranking = ?4 WHERE id = ?1",
+            params![id, status, now(), ranking.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn experiment(&self, id: i64) -> Result<Option<Value>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id, name, version, text, deployment, status, started_at, finished_at, ranking
+                 FROM experiment_runs WHERE id = ?1",
+                [id],
+                experiment_row,
+            )
+            .optional()?)
+    }
+
+    pub fn experiments(&self, limit: u32) -> Result<Vec<Value>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, name, version, text, deployment, status, started_at, finished_at, ranking
+             FROM experiment_runs ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], experiment_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The benchmark rows one experiment run produced.
+    pub fn experiment_benchmarks(&self, run: i64) -> Result<Vec<Value>> {
+        Ok(self
+            .benchmarks(10_000)?
+            .into_iter()
+            .filter(|b| b["experiment_run"] == run)
+            .collect())
+    }
+}
+
+fn experiment_row(row: &Row) -> rusqlite::Result<Value> {
+    let ranking: Option<String> = row.get(8)?;
+    let finished: Option<f64> = row.get(7)?;
+    Ok(json!({
+        "id": row.get::<_, i64>(0)?, "name": row.get::<_, String>(1)?, "version": row.get::<_, String>(2)?,
+        "text": row.get::<_, String>(3)?, "deployment": row.get::<_, String>(4)?,
+        "status": row.get::<_, String>(5)?, "started": timestamp(row.get(6)?),
+        "finished": finished.map(timestamp),
+        "ranking": ranking.and_then(|r| serde_json::from_str::<Value>(&r).ok()),
+    }))
+}
+
+/// Compute cost per million output tokens at a sustained rate: the hourly
+/// price over the tokens an hour produces. Storage and idle time are extra.
+pub fn cost_per_million(cost_per_hr: Option<f64>, output_tps: Option<f64>) -> Option<f64> {
+    match (cost_per_hr, output_tps) {
+        (Some(cost), Some(tps)) if tps > 0.0 => Some(cost * 1_000_000.0 / (3600.0 * tps)),
+        _ => None,
+    }
+}
+
+fn deployment_row(row: &Row) -> rusqlite::Result<Deployment> {
+    Ok(Deployment {
+        name: row.get("name")?,
+        provider: row.get("provider")?,
+        recipe: row.get("recipe")?,
+        runtime: row.get("runtime")?,
+        resource_id: row.get("resource_id")?,
+        data_center: row.get("data_center")?,
+        volume_id: row.get("volume_id")?,
+        status: row.get("status")?,
+        image: row.get("image")?,
+        cost_per_hr: row.get("cost_per_hr")?,
+        requested_at: row.get("requested_at")?,
+        config_id: row.get("config_id")?,
+    })
+}
+
+impl Deployment {
+    pub fn summary(&self) -> Value {
+        json!({
+            "name": self.name, "provider": self.provider, "recipe": self.recipe, "runtime": self.runtime,
+            "resource_id": self.resource_id, "data_center": self.data_center, "volume_id": self.volume_id,
+            "status": self.status, "image": self.image, "cost_per_hr": self.cost_per_hr,
+            "requested": self.requested_at.map(timestamp), "config": self.config_id,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Deployment {
+        Deployment {
+            name: "qwen4".into(),
+            provider: "runpod".into(),
+            recipe: "qwen4-35b-a3b".into(),
+            runtime: "qwengine".into(),
+            resource_id: "abc123".into(),
+            data_center: Some("EUR-NO-1".into()),
+            volume_id: Some("vol1".into()),
+            status: Some("RUNNING".into()),
+            image: None,
+            cost_per_hr: Some(0.89),
+            requested_at: Some(1.0),
+            config_id: None,
+        }
+    }
+
+    #[test]
+    fn deployments_round_trip_and_update() {
+        let ledger = Ledger::in_memory().unwrap();
+        ledger.save_deployment(&sample()).unwrap();
+        let mut changed = sample();
+        changed.status = Some("EXITED".into());
+        ledger.save_deployment(&changed).unwrap();
+        assert_eq!(ledger.require("qwen4").unwrap(), changed);
+        assert_eq!(ledger.deployments().unwrap().len(), 1);
+        ledger.forget_deployment("qwen4").unwrap();
+        assert!(ledger.require("qwen4").is_err());
+    }
+
+    #[test]
+    fn events_are_newest_first_and_filtered() {
+        let ledger = Ledger::in_memory().unwrap();
+        ledger.record("cli", Some("a"), "deploy", "ok", json!({})).unwrap();
+        ledger.record("mcp", Some("b"), "stop", "ok", json!({"x": 1})).unwrap();
+        let all = ledger.events(None, 10).unwrap();
+        assert_eq!(all[0]["actor"], "mcp");
+        assert_eq!(ledger.events(Some("a"), 10).unwrap().len(), 1);
+        assert_eq!(ledger.last_event_id().unwrap(), 2);
+    }
+
+    #[test]
+    fn importing_a_benchmark_twice_keeps_one_row() {
+        let ledger = Ledger::in_memory().unwrap();
+        let b = Benchmark {
+            profile: "short".into(),
+            streams: Some(1),
+            started_at: Some(5.0),
+            report: "r".into(),
+            ..Default::default()
+        };
+        assert!(ledger.add_benchmark(&b).unwrap());
+        assert!(!ledger.add_benchmark(&b).unwrap());
+        assert_eq!(ledger.benchmarks(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn timestamps_are_utc_civil_time() {
+        assert_eq!(timestamp(0.0), "1970-01-01 00:00:00");
+        assert_eq!(timestamp(1_796_939_025.7), "2026-12-10 21:43:45");
+    }
+}

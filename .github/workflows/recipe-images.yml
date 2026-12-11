@@ -1,0 +1,50 @@
+# Builds a recipe's container images. Manual only: CUDA builds are long and
+# publish packages, so a push never starts one. After a build, copy the digest
+# from the run summary into the recipe's recipe.ini.
+name: Recipe images
+
+on:
+  workflow_dispatch:
+    inputs:
+      recipe:
+        description: Recipe folder under recipes/
+        default: qwen4-35b-a3b
+        required: true
+      dockerfile:
+        description: Dockerfile to build (Dockerfile for qwengine, Dockerfile.vllm for vLLM)
+        default: Dockerfile
+        required: true
+      tag:
+        description: Tag to publish, e.g. qwengine or vllm
+        default: qwengine
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: recipes/${{ inputs.recipe }}
+          file: recipes/${{ inputs.recipe }}/${{ inputs.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/modelpnt-${{ inputs.recipe }}:${{ inputs.tag }}
+            ghcr.io/${{ github.repository_owner }}/modelpnt-${{ inputs.recipe }}:${{ inputs.tag }}-${{ github.sha }}
+      - env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/modelpnt-${{ inputs.recipe }}
+        run: printf 'Image: `%s@%s`\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"

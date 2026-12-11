@@ -1,0 +1,543 @@
+//! Search several locations at once for one Pod. (LIFE-002)
+//!
+//! Ported from the Python CLI's `fanout.py`. Each round tries one data
+//! center from every selected group concurrently; the group order is the
+//! preference when more than one succeeds. Locations other than the
+//! configured volume's get temporary volumes, because a Pod and its volume
+//! must share a data center. The winner is kept, extra Pods are terminated
+//! and their temporary volumes deleted.
+//!
+//! Progress is saved after every request, so an interrupted search can be
+//! resumed with the same arguments, or cleaned up with `--cleanup`.
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use crate::{
+    ledger::{self, Deployment},
+    ops::{Ops, check_name},
+    provider::{self, Location, Provider},
+    recipe::Recipe,
+};
+
+const STOCK_ORDER: &[&str] = &["HIGH", "MEDIUM", "LOW", "UNKNOWN", "NONE"];
+
+/// Groups of locations in preference order, each sorted best stock first.
+/// A selector is a region (`EUROPE`), `US` (every `US-` ID), `ALL`, or an
+/// exact data-center ID. A location appears in the first group that takes it.
+pub fn candidate_groups(
+    sites: &[Location],
+    selectors: &[String],
+    volume_type: &str,
+    gpu: &str,
+) -> Result<Vec<Vec<Location>>> {
+    let regions: BTreeSet<&str> = sites.iter().map(|s| s.region.as_str()).collect();
+    let ids: BTreeSet<&str> = sites.iter().map(|s| s.id.as_str()).collect();
+    let mut expanded = Vec::new();
+    for selector in selectors {
+        let upper = selector.to_ascii_uppercase();
+        let choice = if ids.contains(upper.as_str()) {
+            upper
+        } else {
+            upper.replace('-', "_")
+        };
+        if choice == "ALL" {
+            expanded.extend(regions.iter().map(|r| r.to_string()));
+        } else if choice == "US" || regions.contains(choice.as_str()) || ids.contains(choice.as_str()) {
+            expanded.push(choice);
+        } else {
+            bail!("unknown location `{selector}`: `modelpnt locations` lists the regions and data-center IDs");
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut groups = Vec::new();
+    for choice in expanded {
+        let mut group: Vec<Location> = sites
+            .iter()
+            .filter(|s| s.id == choice || s.region == choice || (choice == "US" && s.id.starts_with("US-")))
+            .filter(|s| s.volume_types.iter().any(|t| t == volume_type))
+            .filter(|s| seen.insert(s.id.clone()))
+            .cloned()
+            .collect();
+        group.sort_by_key(|s| {
+            (
+                STOCK_ORDER.iter().position(|o| *o == s.stock(gpu)).unwrap_or(3),
+                s.id.clone(),
+            )
+        });
+        if !group.is_empty() {
+            groups.push(group);
+        }
+    }
+    Ok(groups)
+}
+
+/// The saved state of one search.
+struct Search<'a> {
+    settings: &'a crate::settings::Settings,
+    provider: &'a dyn Provider,
+    recipe: &'a Recipe,
+    file: PathBuf,
+    data: Mutex<Value>,
+}
+
+impl Search<'_> {
+    fn persist(&self, data: &Value) -> Result<()> {
+        let temporary = self.file.with_extension("tmp");
+        fs::write(&temporary, serde_json::to_string_pretty(data)?)?;
+        fs::rename(&temporary, &self.file)?;
+        Ok(())
+    }
+
+    fn get(&self, pointer: &str) -> Value {
+        self.data
+            .lock()
+            .expect("search state")
+            .pointer(pointer)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn record(&self, dc: &str, values: Value) -> Result<()> {
+        let mut data = self.data.lock().expect("search state");
+        let entry = data["entries"]
+            .as_object_mut()
+            .expect("entries")
+            .entry(dc)
+            .or_insert_with(|| json!({}));
+        for (key, value) in values.as_object().expect("an object") {
+            entry[key] = value.clone();
+        }
+        self.persist(&data)
+    }
+
+    fn resource_name(&self, dc: &str) -> String {
+        format!(
+            "modelpnt-{}-{}",
+            self.get("/search_id").as_str().unwrap_or("search"),
+            dc.to_ascii_lowercase()
+        )
+    }
+
+    /// Settle requests whose answer was lost: find the resource by name.
+    fn reconcile(&self) -> Result<()> {
+        let entries = self.get("/entries");
+        for (dc, entry) in entries.as_object().into_iter().flatten() {
+            let Some(pending) = entry["pending"].as_str() else {
+                continue;
+            };
+            let name = self.resource_name(dc);
+            let found: Vec<String> = if pending == "volume" {
+                self.provider
+                    .volumes()?
+                    .into_iter()
+                    .filter(|v| v.name == name)
+                    .map(|v| v.id)
+                    .collect()
+            } else {
+                self.provider
+                    .instances()?
+                    .into_iter()
+                    .filter(|i| i.name == name)
+                    .map(|i| i.id)
+                    .collect()
+            };
+            if found.len() != 1 {
+                bail!(
+                    "unconfirmed {pending} request for {name}: check Runpod before clearing it in {}",
+                    self.file.display()
+                );
+            }
+            self.record(dc, json!({pending: found[0], "pending": null}))?;
+        }
+        Ok(())
+    }
+
+    /// Create a volume or a Pod; `None` when capacity or rate limits said no.
+    fn create(&self, dc: &str, kind: &str, work: impl FnOnce() -> Result<String>) -> Result<Option<String>> {
+        self.record(dc, json!({"pending": kind}))?;
+        match work() {
+            Ok(id) => {
+                self.record(dc, json!({kind: id, "pending": null}))?;
+                Ok(Some(id))
+            }
+            Err(error) => {
+                let status = provider::status_of(&error);
+                // A clear refusal means nothing was made; a 5xx or timeout may have.
+                if status.is_some_and(|s| s < 500 && s != 408) {
+                    self.record(dc, json!({"pending": null}))?;
+                }
+                if provider::is_capacity(&error) {
+                    eprintln!("{dc}: {kind} capacity or rate limit prevented allocation.");
+                    return Ok(None);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn try_site(&self, deployment: &str, runtime: &str, site: &Location) -> Result<Option<String>> {
+        let dc = site.id.as_str();
+        let volume = match self.get(&format!("/entries/{dc}/volume")).as_str() {
+            Some(id) => id.to_string(),
+            None => {
+                let name = self.resource_name(dc);
+                let (size, kind) = (
+                    self.get("/volume_size").as_u64().unwrap_or(75) as u32,
+                    self.get("/volume_type"),
+                );
+                let kind = kind.as_str().unwrap_or("STANDARD").to_string();
+                match self.create(dc, "volume", || {
+                    Ok(self.provider.create_volume(&name, dc, size, &kind)?.id)
+                })? {
+                    Some(id) => id,
+                    None => return Ok(None),
+                }
+            }
+        };
+        let mut spec = crate::ops::instance_spec(self.settings, self.recipe, deployment, runtime, dc, &volume)?;
+        spec.name = self.resource_name(dc);
+        eprintln!(
+            "{dc}: trying {} × {}.",
+            self.recipe.compute.gpu_count, self.recipe.compute.gpu
+        );
+        self.create(dc, "pod", || Ok(self.provider.create_instance(self.recipe, &spec)?.id))
+    }
+
+    fn select_winner(&self, ledger: &crate::ledger::Ledger, name: &str, dc: &str) -> Result<()> {
+        {
+            let mut data = self.data.lock().expect("search state");
+            data["winner"] = json!(dc);
+            self.persist(&data)?;
+        }
+        let pod = self
+            .get(&format!("/entries/{dc}/pod"))
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let volume = self.get(&format!("/entries/{dc}/volume")).as_str().map(str::to_string);
+        let instance = self.provider.instance(&pod)?;
+        ledger.save_deployment(&Deployment {
+            name: name.to_string(),
+            provider: self.provider.name().into(),
+            recipe: self.recipe.name.clone(),
+            runtime: self.get("/runtime").as_str().unwrap_or_default().to_string(),
+            resource_id: pod.clone(),
+            data_center: Some(dc.to_string()),
+            volume_id: volume.clone(),
+            status: Some(instance.status.clone()),
+            image: instance.image.clone(),
+            cost_per_hr: instance.cost_per_hr,
+            requested_at: Some(ledger::now()),
+            config_id: None,
+        })?;
+        eprintln!("Keeping {dc}: Pod {pod} with volume {}.", volume.unwrap_or_default());
+        Ok(())
+    }
+
+    fn cleanup(&self) -> Result<()> {
+        self.reconcile()?;
+        let winner = self.get("/winner");
+        let entries = self.get("/entries");
+        for (dc, entry) in entries.as_object().into_iter().flatten() {
+            if winner.as_str() == Some(dc) {
+                continue;
+            }
+            if let Some(pod) = entry["pod"].as_str() {
+                if let Err(error) = self.provider.act(pod, provider::Action::Terminate, None)
+                    && provider::status_of(&error) != Some(404)
+                {
+                    return Err(error);
+                }
+                self.record(dc, json!({"pod": null}))?;
+            }
+            if let Some(volume) = entry["volume"].as_str().filter(|_| entry["created_volume"] != false) {
+                for attempt in 0..6 {
+                    match self.provider.delete_volume(volume) {
+                        Ok(()) => break,
+                        Err(error) => match provider::status_of(&error) {
+                            Some(404) => break,
+                            Some(409 | 429 | 500 | 502 | 503 | 504) if attempt < 5 => {
+                                thread::sleep(Duration::from_secs(5))
+                            }
+                            _ => return Err(error),
+                        },
+                    }
+                }
+                eprintln!("{dc}: cleaned up temporary volume {volume}.");
+                self.record(dc, json!({"volume": null}))?;
+            }
+        }
+        fs::remove_file(&self.file).ok();
+        Ok(())
+    }
+}
+
+/// Removes the lock file when the search ends, however it ends.
+struct Lock(PathBuf);
+
+impl Lock {
+    fn take(path: &Path) -> Result<Lock> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "a fanout is already running or was interrupted: check before removing {}",
+                    path.display()
+                )
+            })?;
+        Ok(Lock(path.to_path_buf()))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        fs::remove_file(&self.0).ok();
+    }
+}
+
+pub struct Request<'a> {
+    pub name: &'a str,
+    pub recipe: &'a str,
+    pub runtime: Option<&'a str>,
+    pub selectors: Vec<String>,
+    pub interval: Duration,
+    pub cleanup: bool,
+}
+
+pub fn search(ops: &Ops, request: Request) -> Result<Value> {
+    check_name(request.name)?;
+    if request.interval < Duration::from_secs(30) {
+        bail!("use a retry interval of at least 30 seconds");
+    }
+    let recipe = ops.recipe_named(request.recipe)?;
+    let runtime = request.runtime.unwrap_or(&recipe.default_runtime).to_string();
+    recipe.runtime(&runtime)?.image_for(&ops.settings)?;
+    recipe.pod_env(&ops.settings)?;
+    let dir = ops.db_path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let file = dir.join(format!("fanout-{}.json", request.name));
+    let _lock = Lock::take(&file.with_extension("lock"))?;
+    let provider = ops.provider("runpod")?;
+    let volume_type = ops
+        .settings
+        .get_or("RUNPOD_VOLUME_TYPE", &recipe.compute.volume_type)
+        .to_string();
+    let volume_size: u32 = ops.settings.number("RUNPOD_VOLUME_GB", recipe.compute.volume_gb)?;
+
+    let fresh = !file.exists();
+    if request.cleanup && fresh {
+        return Ok(json!({"cleaned": false, "note": "no fanout to clean up"}));
+    }
+    let data = if fresh {
+        if ops.ledger.deployment(request.name)?.is_some() {
+            bail!(
+                "deployment `{}` exists: terminate it, or pick another --name for the search",
+                request.name
+            );
+        }
+        json!({
+            "search_id": format!("{:x}", (ledger::now() * 1000.0) as u64 % 0xffff_ffff),
+            "selectors": request.selectors, "runtime": runtime, "recipe": recipe.name,
+            "volume_type": volume_type, "volume_size": volume_size, "entries": {},
+        })
+    } else {
+        serde_json::from_str(&fs::read_to_string(&file)?).with_context(|| format!("cannot read {}", file.display()))?
+    };
+    let search = Search {
+        settings: &ops.settings,
+        provider: provider.as_ref(),
+        recipe: &recipe,
+        file: file.clone(),
+        data: Mutex::new(data),
+    };
+    search.persist(&search.data.lock().expect("search state"))?;
+    search.reconcile()?;
+
+    let detail = json!({"selectors": request.selectors, "runtime": runtime, "cleanup": request.cleanup});
+    ops.logged(Some(request.name), "fanout", detail, || {
+        if let Some(dc) = search.get("/winner").as_str().map(str::to_string) {
+            if ops.ledger.deployment(request.name)?.is_none() {
+                search.select_winner(&ops.ledger, request.name, &dc)?;
+            }
+            search.cleanup()?;
+            return Ok(json!({"winner": dc, "resumed": true}));
+        }
+        if request.cleanup {
+            let entries = search.get("/entries");
+            if entries
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(_, e)| e["pod"].is_string())
+            {
+                bail!("a search Pod exists: resume the search to choose the winner");
+            }
+            search.cleanup()?;
+            return Ok(json!({"cleaned": true}));
+        }
+        let same = (
+            search.get("/selectors"),
+            search.get("/runtime"),
+            search.get("/volume_type"),
+            search.get("/volume_size"),
+        ) == (
+            json!(request.selectors),
+            json!(runtime),
+            json!(volume_type),
+            json!(volume_size),
+        );
+        if !same {
+            bail!("resume with the original locations, runtime and volume settings, or use --cleanup");
+        }
+        loop {
+            let groups = candidate_groups(
+                &provider.locations()?,
+                &request.selectors,
+                &volume_type,
+                &recipe.compute.gpu,
+            )?;
+            if groups.is_empty() {
+                bail!("no matching data centers support {volume_type} network volumes");
+            }
+            // Reuse the configured cache volume where it fits.
+            if let (Some(configured), Some(dc), true) = (
+                ops.settings.get("RUNPOD_VOLUME_ID"),
+                ops.settings.get("RUNPOD_DATACENTER"),
+                search.get("/entries").as_object().is_some_and(|e| e.is_empty()),
+            ) && groups.iter().flatten().any(|s| s.id == dc)
+            {
+                let volume = provider.volume(configured)?;
+                if volume.data_center.as_deref() == Some(dc)
+                    && volume.kind.as_deref() == Some(volume_type.as_str())
+                    && volume.size_gb.unwrap_or(0) >= u64::from(volume_size)
+                {
+                    search.record(dc, json!({"volume": configured, "created_volume": false}))?;
+                }
+            }
+            let longest = groups.iter().map(Vec::len).max().unwrap_or(0);
+            for round in 0..longest {
+                let sites: Vec<&Location> = groups
+                    .iter()
+                    .filter_map(|g| g.get(round))
+                    .filter(|s| s.stock(&recipe.compute.gpu) != "NONE")
+                    .collect();
+                let recovered = groups
+                    .iter()
+                    .flatten()
+                    .find(|s| search.get(&format!("/entries/{}/pod", s.id)).is_string());
+                if let Some(site) = recovered {
+                    search.select_winner(&ops.ledger, request.name, &site.id)?;
+                    search.cleanup()?;
+                    return Ok(json!({"winner": site.id}));
+                }
+                if sites.is_empty() {
+                    continue;
+                }
+                let results: Vec<Result<Option<String>>> = thread::scope(|scope| {
+                    let handles: Vec<_> = sites
+                        .iter()
+                        .map(|site| scope.spawn(|| search.try_site(request.name, &runtime, site)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a worker panicked"))))
+                        .collect()
+                });
+                let mut winner = None;
+                for (site, result) in sites.iter().zip(results) {
+                    if result?.is_some() && winner.is_none() {
+                        winner = Some(site.id.clone());
+                    }
+                }
+                if let Some(dc) = winner {
+                    search.select_winner(&ops.ledger, request.name, &dc)?;
+                    search.cleanup()?;
+                    return Ok(json!({"winner": dc}));
+                }
+            }
+            eprintln!(
+                "No allocation this round. Retrying in {} seconds.",
+                request.interval.as_secs()
+            );
+            thread::sleep(request.interval);
+        }
+    })
+}
+
+/// Region and stock, for `modelpnt locations`.
+pub fn stock_table(sites: &[Value]) -> String {
+    let mut out = format!(
+        "{:16} {:12} {:28} {}\n",
+        "Region", "Data center", "Volume types", "GPU stock"
+    );
+    for s in sites {
+        let types: Vec<&str> = s["volume_types"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        out += &format!(
+            "{:16} {:12} {:28} {}\n",
+            s["region"].as_str().unwrap_or_default(),
+            s["id"].as_str().unwrap_or_default(),
+            types.join(","),
+            s["stock"].as_str().unwrap_or_default()
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn site(id: &str, region: &str, stock: &str) -> Location {
+        Location {
+            id: id.into(),
+            region: region.into(),
+            volume_types: vec!["STANDARD".into()],
+            gpu_stock: vec![("GPU".into(), stock.into())],
+        }
+    }
+
+    #[test]
+    fn groups_follow_selector_order_and_stock() {
+        let sites = [
+            site("EUR-NO-1", "EUROPE", "LOW"),
+            site("EUR-IS-1", "EUROPE", "HIGH"),
+            site("US-KS-2", "NORTH_AMERICA", "MEDIUM"),
+            site("CA-MTL-1", "NORTH_AMERICA", "HIGH"),
+        ];
+        let groups = candidate_groups(&sites, &["US".into(), "EUROPE".into()], "STANDARD", "GPU").unwrap();
+        let ids: Vec<Vec<&str>> = groups
+            .iter()
+            .map(|g| g.iter().map(|s| s.id.as_str()).collect())
+            .collect();
+        assert_eq!(ids, [vec!["US-KS-2"], vec!["EUR-IS-1", "EUR-NO-1"]]);
+        // ALL adds what is left; nothing appears twice.
+        let all = candidate_groups(&sites, &["eur-no-1".into(), "ALL".into()], "STANDARD", "GPU").unwrap();
+        assert_eq!(all.iter().map(Vec::len).sum::<usize>(), 4);
+        assert_eq!(all[0][0].id, "EUR-NO-1");
+        assert!(candidate_groups(&sites, &["MARS".into()], "STANDARD", "GPU").is_err());
+        assert!(
+            candidate_groups(&sites, &["US".into()], "HIGH_PERFORMANCE", "GPU")
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

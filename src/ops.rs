@@ -1,0 +1,432 @@
+//! Operations on deployments: the one place the CLI and the MCP server
+//! both call. Every operation is recorded in the ledger with who asked for
+//! it and how it went, so the viewer shows an agent's work as it happens.
+
+use std::path::PathBuf;
+
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+
+use crate::{
+    ledger::{self, Deployment, Ledger},
+    provider::{self, Action, Instance, InstanceSpec, Provider},
+    recipe::{self, Recipe},
+    settings::Settings,
+};
+
+pub const DEFAULT_NAME: &str = "qwen4";
+pub const DEFAULT_RECIPE: &str = "qwen4-35b-a3b";
+const LOG_FILE: &str = "/var/log/modelpnt/engine.log";
+
+pub struct Ops {
+    pub settings: Settings,
+    pub ledger: Ledger,
+    /// `cli` or `mcp`: who is asking, for the ledger.
+    pub actor: &'static str,
+    /// `--recipe`, when given: a name or a path.
+    pub recipe: Option<String>,
+    pub db_path: PathBuf,
+}
+
+/// What a deploy should use, beyond the recipe's defaults.
+#[derive(Default)]
+pub struct DeployOptions {
+    pub runtime: Option<String>,
+    pub data_center: Option<String>,
+    pub volume_id: Option<String>,
+}
+
+impl Ops {
+    /// Run `work` and record it, whether it worked or not.
+    pub fn logged<T>(
+        &self,
+        deployment: Option<&str>,
+        kind: &str,
+        detail: Value,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let result = work();
+        let (outcome, detail) = match &result {
+            Ok(_) => ("ok", detail),
+            Err(error) => ("error", json!({"input": detail, "error": error.to_string()})),
+        };
+        self.ledger.record(self.actor, deployment, kind, outcome, detail)?;
+        result
+    }
+
+    pub fn recipe_named(&self, name: &str) -> Result<Recipe> {
+        recipe::load(self.recipe.as_deref().unwrap_or(name))
+    }
+
+    pub fn recipe_for(&self, deployment: &Deployment) -> Result<Recipe> {
+        self.recipe_named(&deployment.recipe)
+    }
+
+    pub fn provider(&self, name: &str) -> Result<Box<dyn Provider>> {
+        provider::by_name(name, &self.settings)
+    }
+
+    fn runpod(&self) -> Result<Box<dyn Provider>> {
+        self.provider("runpod")
+    }
+
+    // ---- reading
+
+    pub fn recipes(&self) -> Result<Value> {
+        let mut list = Vec::new();
+        for name in recipe::built_in_names() {
+            list.push(recipe::load(name)?.summary());
+        }
+        if let Some(path) = &self.recipe
+            && !recipe::built_in_names().contains(&path.as_str())
+        {
+            list.push(recipe::load(path)?.summary());
+        }
+        Ok(json!(list))
+    }
+
+    pub fn deployments(&self) -> Result<Value> {
+        Ok(json!(
+            self.ledger
+                .deployments()?
+                .iter()
+                .map(Deployment::summary)
+                .collect::<Vec<_>>()
+        ))
+    }
+
+    /// The provider's view of a deployment, saved to the ledger.
+    pub fn status(&self, name: &str) -> Result<Value> {
+        let mut deployment = self.ledger.require(name)?;
+        self.logged(Some(name), "status", json!({}), || {
+            let instance = self.provider(&deployment.provider)?.instance(&deployment.resource_id)?;
+            self.refresh(&mut deployment, &instance)?;
+            Ok(json!({"deployment": deployment.summary(), "instance": instance.summary()}))
+        })
+    }
+
+    fn refresh(&self, deployment: &mut Deployment, instance: &Instance) -> Result<()> {
+        deployment.status = Some(instance.status.clone());
+        deployment.image = instance.image.clone().or(deployment.image.take());
+        deployment.cost_per_hr = instance.cost_per_hr.or(deployment.cost_per_hr);
+        deployment.data_center = instance.data_center.clone().or(deployment.data_center.take());
+        if let Some(image) = &instance.image
+            && let Some(runtime) = self.recipe_for(deployment)?.runtime_for_image(image, &self.settings)
+        {
+            deployment.runtime = runtime.name.clone();
+        }
+        self.ledger.save_deployment(deployment)
+    }
+
+    pub fn volumes(&self) -> Result<Value> {
+        self.logged(None, "volumes", json!({}), || {
+            Ok(json!(
+                self.runpod()?
+                    .volumes()?
+                    .iter()
+                    .map(|v| v.summary())
+                    .collect::<Vec<_>>()
+            ))
+        })
+    }
+
+    pub fn locations(&self, recipe_name: &str) -> Result<Value> {
+        let recipe = self.recipe_named(recipe_name)?;
+        self.logged(None, "locations", json!({}), || {
+            let mut sites = self.runpod()?.locations()?;
+            sites.sort_by(|a, b| (&a.region, &a.id).cmp(&(&b.region, &b.id)));
+            Ok(json!(
+                sites
+                    .iter()
+                    .map(
+                        |s| json!({"region": s.region, "id": s.id, "volume_types": s.volume_types,
+                                "gpu": recipe.compute.gpu, "stock": s.stock(&recipe.compute.gpu)})
+                    )
+                    .collect::<Vec<_>>()
+            ))
+        })
+    }
+
+    pub fn diagnose(&self, name: &str) -> Result<Value> {
+        let deployment = self.ledger.require(name)?;
+        let recipe = self.recipe_for(&deployment)?;
+        self.logged(Some(name), "diagnose", json!({}), || {
+            let provider = self.provider(&deployment.provider)?;
+            let id = &deployment.resource_id;
+            Ok(json!({
+                "gpu": provider.exec(id, &["nvidia-smi", "--query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu", "--format=csv"])?,
+                "memory": provider.exec(id, &["free", "-m"])?,
+                "volume": provider.exec(id, &["df", "-h", &recipe.compute.volume_path])?,
+            }))
+        })
+    }
+
+    /// The last lines of the engine's log. (OBS-001)
+    pub fn logs(&self, name: &str, lines: u32) -> Result<String> {
+        let deployment = self.ledger.require(name)?;
+        let lines = lines.clamp(1, 5000).to_string();
+        self.logged(Some(name), "logs", json!({"lines": lines}), || {
+            let provider = self.provider(&deployment.provider)?;
+            provider
+                .exec(&deployment.resource_id, &["tail", "-n", &lines, LOG_FILE])
+                .map_err(|_| {
+                    anyhow!(
+                        "no engine log at {LOG_FILE}. Images built before modelpnt log only to the provider console: \
+                     open the Pod's logs in the Runpod console, or rebuild the recipe image"
+                    )
+                })
+        })
+    }
+
+    pub fn events(&self, name: Option<&str>, limit: u32) -> Result<Value> {
+        Ok(json!(self.ledger.events(name, limit.clamp(1, 500))?))
+    }
+
+    // ---- changing
+
+    pub fn volume_create(&self, recipe_name: &str, data_center: Option<&str>) -> Result<Value> {
+        let recipe = self.recipe_named(recipe_name)?;
+        let data_center = self.data_center(data_center)?;
+        let size: u32 = self.settings.number("RUNPOD_VOLUME_GB", recipe.compute.volume_gb)?;
+        let kind = self
+            .settings
+            .get_or("RUNPOD_VOLUME_TYPE", &recipe.compute.volume_type)
+            .to_string();
+        let name = format!("{}-model-cache", recipe.name);
+        self.logged(
+            None,
+            "volume-create",
+            json!({"data_center": data_center, "size_gb": size, "type": kind}),
+            || {
+                let volume = self.runpod()?.create_volume(&name, &data_center, size, &kind)?;
+                Ok(json!({"volume": volume.summary(),
+                      "next": "put this id in RUNPOD_VOLUME_ID, or pass --volume to deploy"}))
+            },
+        )
+    }
+
+    fn data_center(&self, given: Option<&str>) -> Result<String> {
+        match given {
+            Some(id) => Ok(id.to_string()),
+            None => Ok(self.settings.required("RUNPOD_DATACENTER")?.to_string()),
+        }
+    }
+
+    /// Create a Pod for a recipe. Refuses when the name is already in use,
+    /// so a second deploy cannot double the bill. (LIFE-001)
+    pub fn deploy(&self, name: &str, recipe_name: &str, options: DeployOptions) -> Result<Value> {
+        let config = self.deploy_config(recipe_name, options.runtime.as_deref())?;
+        self.deploy_with(name, &config, options)
+    }
+
+    /// The configuration a deploy without `--config` uses: the recipe and
+    /// the person's settings, as now.
+    pub fn deploy_config(&self, recipe_name: &str, runtime: Option<&str>) -> Result<crate::config::Config> {
+        let recipe = self.recipe_named(recipe_name)?;
+        let runtime = runtime.unwrap_or(&recipe.default_runtime).to_string();
+        crate::config::Config::from_settings(&recipe, &runtime, &self.settings)
+    }
+
+    /// Deploy exactly this configuration, saved to the ledger first so the
+    /// deployment names its version.
+    pub fn deploy_with(&self, name: &str, config: &crate::config::Config, options: DeployOptions) -> Result<Value> {
+        let recipe_name = config.recipe.as_str();
+        check_name(name)?;
+        if self.ledger.deployment(name)?.is_some() {
+            bail!("deployment `{name}` already exists: use status/start, or terminate it before deploying again");
+        }
+        let recipe = self.recipe_named(recipe_name)?;
+        config.check(&recipe)?;
+        let settings = config.apply(&recipe, &self.settings)?;
+        let runtime = config.runtime.clone();
+        let data_center = match options.data_center {
+            Some(dc) => dc,
+            None => settings.required("RUNPOD_DATACENTER")?.to_string(),
+        };
+        let volume = match options.volume_id {
+            Some(v) => v,
+            None => settings.required("RUNPOD_VOLUME_ID")?.to_string(),
+        };
+        let config_id = config.id();
+        self.ledger.save_config(&config_id, None, &config.to_text())?;
+        let spec = instance_spec(&settings, &recipe, name, &runtime, &data_center, &volume)?;
+        let detail = json!({"recipe": recipe.name, "runtime": runtime, "data_center": data_center,
+                            "volume_id": volume, "image": spec.image, "config": config_id});
+        self.logged(Some(name), "deploy", detail, || {
+            let requested = ledger::now();
+            let instance = self.runpod()?.create_instance(&recipe, &spec)?;
+            let deployment = Deployment {
+                name: name.to_string(),
+                provider: "runpod".into(),
+                recipe: recipe.name.clone(),
+                runtime: runtime.clone(),
+                resource_id: instance.id.clone(),
+                data_center: instance.data_center.clone().or(Some(data_center.clone())),
+                volume_id: Some(volume.clone()),
+                status: Some(instance.status.clone()),
+                image: instance.image.clone(),
+                cost_per_hr: instance.cost_per_hr,
+                requested_at: Some(requested),
+                config_id: Some(config_id.clone()),
+            };
+            self.ledger.save_deployment(&deployment)?;
+            Ok(json!({"deployment": deployment.summary(), "instance": instance.summary()}))
+        })
+    }
+
+    /// Record an existing Pod, such as the one the Python CLI made.
+    pub fn adopt(&self, name: &str, resource_id: &str, recipe_name: &str) -> Result<Value> {
+        check_name(name)?;
+        if let Some(existing) = self.ledger.deployment(name)?
+            && existing.resource_id != resource_id
+        {
+            bail!(
+                "deployment `{name}` already points at {}: pick another --name",
+                existing.resource_id
+            );
+        }
+        let recipe = self.recipe_named(recipe_name)?;
+        self.logged(
+            Some(name),
+            "adopt",
+            json!({"resource_id": resource_id, "recipe": recipe.name}),
+            || {
+                let instance = self.runpod()?.instance(resource_id)?;
+                let runtime = instance
+                    .image
+                    .as_deref()
+                    .and_then(|image| recipe.runtime_for_image(image, &self.settings))
+                    .map_or_else(|| recipe.default_runtime.clone(), |r| r.name.clone());
+                let volume = instance
+                    .mounts
+                    .iter()
+                    .find(|(_, path)| *path == recipe.compute.volume_path)
+                    .map(|(v, _)| v.clone());
+                let deployment = Deployment {
+                    name: name.to_string(),
+                    provider: "runpod".into(),
+                    recipe: recipe.name.clone(),
+                    runtime,
+                    resource_id: instance.id.clone(),
+                    data_center: instance.data_center.clone(),
+                    volume_id: volume,
+                    status: Some(instance.status.clone()),
+                    image: instance.image.clone(),
+                    cost_per_hr: instance.cost_per_hr,
+                    requested_at: None,
+                    config_id: None,
+                };
+                self.ledger.save_deployment(&deployment)?;
+                Ok(json!({"deployment": deployment.summary(), "instance": instance.summary()}))
+            },
+        )
+    }
+
+    /// Start, stop, restart or terminate. Terminating forgets the
+    /// deployment but leaves its volume, which is billed on its own.
+    pub fn act(&self, name: &str, action: Action) -> Result<Value> {
+        let mut deployment = self.ledger.require(name)?;
+        self.logged(
+            Some(name),
+            action.word(),
+            json!({"resource_id": deployment.resource_id}),
+            || {
+                let stop_at = self.settings.get("RUNPOD_STOP_AT");
+                let requested = ledger::now();
+                let result = self
+                    .provider(&deployment.provider)?
+                    .act(&deployment.resource_id, action, stop_at)?;
+                if action == Action::Terminate {
+                    self.ledger.forget_deployment(name)?;
+                    return Ok(
+                        json!({"terminated": deployment.resource_id, "volume_kept": deployment.volume_id,
+                                 "note": "the network volume is billed until you delete it"}),
+                    );
+                }
+                if matches!(action, Action::Start | Action::Restart) {
+                    deployment.requested_at = Some(requested);
+                }
+                match &result {
+                    Some(instance) => self.refresh(&mut deployment, instance)?,
+                    None => self.ledger.save_deployment(&deployment)?,
+                }
+                Ok(json!({"action": action.word(), "instance": result.map(|i| i.summary())}))
+            },
+        )
+    }
+
+    /// Replace the container image with another runtime's, keeping the Pod,
+    /// its volume and its environment. Interrupts active requests.
+    pub fn switch(&self, name: &str, runtime: &str) -> Result<Value> {
+        let mut deployment = self.ledger.require(name)?;
+        let recipe = self.recipe_for(&deployment)?;
+        let image = recipe.runtime(runtime)?.image_for(&self.settings)?;
+        self.logged(
+            Some(name),
+            "switch",
+            json!({"runtime": runtime, "image": image}),
+            || {
+                let provider = self.provider(&deployment.provider)?;
+                let current = provider.instance(&deployment.resource_id)?;
+                if current.image.as_deref() == Some(image.as_str()) {
+                    return Ok(json!({"unchanged": true, "runtime": runtime}));
+                }
+                if current.status != "RUNNING" {
+                    bail!("start the Pod before switching its image");
+                }
+                let volume = deployment
+                    .volume_id
+                    .clone()
+                    .or_else(|| self.settings.get("RUNPOD_VOLUME_ID").map(str::to_string));
+                let mounted = current
+                    .mounts
+                    .iter()
+                    .any(|(v, p)| Some(v) == volume.as_ref() && *p == recipe.compute.volume_path);
+                if !mounted {
+                    bail!(
+                        "the model volume is not mounted on this Pod at {}",
+                        recipe.compute.volume_path
+                    );
+                }
+                let requested = ledger::now();
+                let updated = provider.set_image(&deployment.resource_id, &image)?;
+                if updated.image.as_deref() != Some(image.as_str()) {
+                    bail!("the Pod did not take the requested image");
+                }
+                deployment.requested_at = Some(requested);
+                deployment.runtime = runtime.to_string();
+                self.refresh(&mut deployment, &updated)?;
+                Ok(json!({"previous_image": current.image, "instance": updated.summary(),
+                      "next": "reopen the tunnel and wait for the new engine"}))
+            },
+        )
+    }
+}
+
+/// The instance a recipe needs, with these settings.
+pub fn instance_spec(
+    settings: &Settings,
+    recipe: &Recipe,
+    name: &str,
+    runtime: &str,
+    data_center: &str,
+    volume: &str,
+) -> Result<InstanceSpec> {
+    Ok(InstanceSpec {
+        name: format!("modelpnt-{name}"),
+        image: recipe.runtime(runtime)?.image_for(settings)?,
+        data_center: data_center.to_string(),
+        volume_id: volume.to_string(),
+        env: recipe.pod_env(settings)?,
+        stop_at: settings.get("RUNPOD_STOP_AT").map(str::to_string),
+        registry: settings.get("RUNPOD_REGISTRY_ID").map(str::to_string),
+    })
+}
+
+/// Deployment names become Pod names and file names.
+pub fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 40 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("a deployment name is 1–40 letters, digits, `-` or `_`");
+    }
+    Ok(())
+}

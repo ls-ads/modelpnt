@@ -1,0 +1,14 @@
+FROM ghcr.io/ls-ads/runpod-qwen4-35b-a3b-nvfp4-abliterated@sha256:85adbe3ef21117f7f55e6664e0aecc659f9da280a968dedd579309f14bdb79b8 AS cache
+FROM vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server tini util-linux \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=cache /opt/qwengine/runtime-manifest.json /opt/qwengine/model-cache.py /opt/qwengine/
+COPY --from=cache /opt/qwengine/scripts/download_model.py /opt/qwengine/scripts/
+COPY --chmod=755 deploy/start-vllm.sh /usr/local/bin/start-vllm
+COPY deploy/vllm-model.py /opt/qwengine/
+RUN bash -n /usr/local/bin/start-vllm && command -v vllm && python3 -c 'import huggingface_hub'
+ENV HF_HUB_DISABLE_TELEMETRY=1 VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 PYTHONUNBUFFERED=1
+EXPOSE 22
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/start-vllm"]
+CMD []

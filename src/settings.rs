@@ -1,0 +1,177 @@
+//! Settings: the process environment, over an optional dotenv file.
+//!
+//! The variable names are the ones the Runpod Qwen4 Python CLI used, so an
+//! existing `.env` works as it is: point `--env-file` (or
+//! `MODELPNT_ENV_FILE`) at it. (MIG-002)
+//!
+//! Values are secrets more often than not. Nothing here prints one, and
+//! `Debug` shows names only. (SAFE-001)
+
+use std::{collections::BTreeMap, fmt, fs, path::Path};
+
+use anyhow::{Context, Result, bail};
+
+#[derive(Clone, Default)]
+pub struct Settings {
+    values: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Settings")
+            .field("names", &self.values.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Names whose values are never handed to child processes other than the
+/// one that needs them. (SAFE-003)
+pub const PROVIDER_SECRETS: &[&str] = &["RUNPOD_API_KEY", "HF_TOKEN"];
+
+impl Settings {
+    /// The dotenv file, if any, with the process environment on top: a
+    /// variable set in the shell wins, as it did in the Python CLI.
+    pub fn load(env_file: Option<&Path>) -> Result<Settings> {
+        let mut values = BTreeMap::new();
+        if let Some(path) = env_file {
+            let text = fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+            values = parse_dotenv(&text).with_context(|| format!("in {}", path.display()))?;
+        }
+        values.extend(std::env::vars());
+        Ok(Settings { values })
+    }
+
+    pub fn from_pairs(pairs: &[(&str, &str)]) -> Settings {
+        Settings {
+            values: pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        }
+    }
+
+    /// A value, treating an empty one as unset.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(String::as_str).filter(|v| !v.is_empty())
+    }
+
+    pub fn get_or<'a>(&'a self, name: &str, default: &'a str) -> &'a str {
+        self.get(name).unwrap_or(default)
+    }
+
+    pub fn required(&self, name: &str) -> Result<&str> {
+        match self.get(name) {
+            Some(value) => Ok(value),
+            None => bail!("set {name} in the environment or the --env-file"),
+        }
+    }
+
+    pub fn number<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T> {
+        match self.get(name) {
+            None => Ok(default),
+            Some(text) => text
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("{name} must be a number")),
+        }
+    }
+
+    pub fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    pub fn set(&mut self, name: &str, value: impl Into<String>) {
+        self.values.insert(name.to_string(), value.into());
+    }
+
+    /// The local port the tunnel forwards to.
+    pub fn local_port(&self) -> Result<u16> {
+        let port: u32 = self.number("LOCAL_PORT", 8004)?;
+        if !(1024..=65535).contains(&port) {
+            bail!("LOCAL_PORT must be 1024–65535");
+        }
+        Ok(port as u16)
+    }
+
+    /// The key the inference endpoint checks, validated the way the Pod's
+    /// start script expects it.
+    pub fn endpoint_key(&self) -> Result<&str> {
+        let key = self.required("QW_API_KEY")?;
+        if key.len() < 32 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            bail!("QW_API_KEY must be a URL-safe token of at least 32 characters");
+        }
+        Ok(key)
+    }
+}
+
+/// `NAME=value` lines; blank lines and `#` comments skipped; one pair of
+/// matching quotes stripped. A line that is not a pair is an error, but the
+/// error never quotes the line, which may hold a secret.
+pub fn parse_dotenv(text: &str) -> Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for (number, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+        let Some((key, value)) = trimmed.split_once('=') else {
+            bail!("line {} is not NAME=value", number + 1);
+        };
+        let key = key.trim();
+        let valid = key.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && key
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !valid {
+            bail!("line {} does not start with an upper-case NAME", number + 1);
+        }
+        let mut value = value.trim();
+        if value.len() >= 2 {
+            let (first, last) = (value.as_bytes()[0], value.as_bytes()[value.len() - 1]);
+            if first == last && (first == b'"' || first == b'\'') {
+                value = &value[1..value.len() - 1];
+            }
+        }
+        values.insert(key.to_string(), value.to_string());
+    }
+    Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dotenv_reads_pairs_quotes_and_comments() {
+        let parsed = parse_dotenv("\u{feff}# note\nA=1\n\nexport B = 'two words'\nC=\"x\"\nEMPTY=\n").unwrap();
+        assert_eq!(parsed["A"], "1");
+        assert_eq!(parsed["B"], "two words");
+        assert_eq!(parsed["C"], "x");
+        assert_eq!(parsed["EMPTY"], "");
+    }
+
+    #[test]
+    fn dotenv_errors_never_quote_the_line() {
+        let error = parse_dotenv("A=1\nsecret-value-here\n").unwrap_err().to_string();
+        assert!(error.contains("line 2"));
+        assert!(!error.contains("secret"));
+        assert!(parse_dotenv("lower=1").is_err());
+    }
+
+    #[test]
+    fn debug_shows_names_only() {
+        let settings = Settings::from_pairs(&[("RUNPOD_API_KEY", "rpa_secret")]);
+        let shown = format!("{settings:?}");
+        assert!(shown.contains("RUNPOD_API_KEY"));
+        assert!(!shown.contains("rpa_secret"));
+    }
+
+    #[test]
+    fn empty_values_count_as_unset_and_keys_are_checked() {
+        let settings = Settings::from_pairs(&[("QW_API_KEY", ""), ("LOCAL_PORT", "80")]);
+        assert!(settings.get("QW_API_KEY").is_none());
+        assert!(settings.local_port().is_err());
+        let short = Settings::from_pairs(&[("QW_API_KEY", "short")]);
+        assert!(short.endpoint_key().is_err());
+        let good = Settings::from_pairs(&[("QW_API_KEY", "abcdefghijklmnopqrstuvwxyz0123456789_-")]);
+        assert!(good.endpoint_key().is_ok());
+    }
+}
