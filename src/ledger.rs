@@ -193,7 +193,7 @@ impl Ledger {
     pub fn require(&self, name: &str) -> Result<Deployment> {
         match self.deployment(name)? {
             Some(deployment) => Ok(deployment),
-            None => bail!("there is no deployment `{name}`: deploy one, or `modelpnt adopt POD_ID --name {name}`"),
+            None => bail!("there is no deployment `{name}`: deploy one, or `modelpnt adopt {name} --pod-id POD_ID`"),
         }
     }
 

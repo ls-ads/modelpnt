@@ -38,119 +38,29 @@ struct Args {
     /// A recipe by name or path, instead of the one a deployment records.
     #[arg(long, global = true)]
     recipe: Option<String>,
-    /// The deployment to act on.
-    #[arg(long, short, global = true, default_value = DEFAULT_NAME)]
-    name: String,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
+/// The deployment a command acts on. (family convention 3.1: target after
+/// the verb)
+#[derive(clap::Args)]
+struct Target {
+    /// Deployment name.
+    #[arg(default_value = DEFAULT_NAME)]
+    name: String,
+}
+
+// CLI `noun verb` is MCP `verb_noun`; a domain verb with no noun is the
+// same word on both faces. (IFACE-002)
 #[derive(Subcommand)]
 enum Command {
-    /// Open the viewer (the default).
+    /// Open the viewer (the default on a terminal).
     View,
-    /// List the recipes.
-    Recipes,
-    /// List deployments in the ledger.
-    Deployments,
-    /// Create a Pod from a recipe or a configuration.
-    Deploy {
-        #[arg(long)]
-        runtime: Option<String>,
-        /// A configuration ID, name or file to deploy exactly.
-        #[arg(long)]
-        config: Option<String>,
-        #[arg(long)]
-        datacenter: Option<String>,
-        #[arg(long)]
-        volume: Option<String>,
-    },
-    /// Record an existing Pod as a deployment.
-    Adopt {
-        pod_id: String,
-    },
-    /// The provider's state for a deployment.
+    /// An overview from the ledger, with no provider call.
     Status,
-    Start,
-    Stop,
-    Restart,
-    /// Delete the Pod; its volume stays.
-    Terminate {
-        #[arg(long, required = true)]
-        yes: bool,
-    },
-    /// Replace the container with another runtime (interrupts requests).
-    Switch {
-        runtime: String,
-    },
-    /// GPU, driver, memory and volume space inside the container.
-    Diagnose,
-    /// The last lines of the engine log.
-    Logs {
-        #[arg(long, default_value_t = 200)]
-        lines: u32,
-    },
-    /// Hold an SSH tunnel to the endpoint open.
-    Tunnel,
-    /// Wait for the endpoint to list the model.
-    Wait {
-        #[arg(long, default_value_t = 300)]
-        timeout: u64,
-    },
-    /// Synthetic checks: auth, discovery, streaming, tool calls, images.
-    Smoke,
-    /// List network volumes.
-    Volumes,
-    /// Create the model cache volume.
-    VolumeCreate {
-        #[arg(long)]
-        datacenter: Option<String>,
-    },
-    /// Data centers and their stock for the recipe's GPU.
-    Locations,
-    /// Search locations concurrently for one Pod.
-    Fanout {
-        #[arg(long, num_args = 1.., default_values_t = ["US".to_string(), "EUROPE".to_string()])]
-        regions: Vec<String>,
-        #[arg(long)]
-        runtime: Option<String>,
-        #[arg(long, default_value_t = 60)]
-        interval: u64,
-        #[arg(long)]
-        cleanup: bool,
-    },
-    /// Load benchmarks with the built-in generator.
-    #[command(subcommand)]
-    Bench(BenchCommand),
-    /// Portable, versioned configurations.
-    #[command(subcommand)]
-    Config(ConfigCommand),
-    /// Try configurations and rank them.
-    #[command(subcommand)]
-    Experiment(ExperimentCommand),
-    /// How to use the deployment from a harness or datapnt tool.
-    Install {
-        /// opencode, filepnt, mcp-claude-code, mcp-opencode or openai.
-        target: String,
-        /// Run the registration instead of printing it (filepnt).
-        #[arg(long)]
-        run: bool,
-    },
-    /// Start OpenCode against the private endpoint.
-    Opencode {
-        #[arg(long)]
-        runtime: Option<String>,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Secrets in the OS credential store: list, set, delete, import.
-    #[command(subcommand)]
-    Secrets(SecretsCommand),
-    /// Recent actions from the ledger.
-    Events {
-        #[arg(long, default_value_t = 50)]
-        limit: u32,
-    },
+    /// The operations an agent can call, with the powers each needs.
+    Tools,
     /// Serve MCP on stdio for an agent harness.
     Mcp {
         /// Allow start, stop, restart and switch.
@@ -166,14 +76,184 @@ enum Command {
         #[arg(long)]
         allow_content: bool,
     },
-    /// The operations an agent can call, with the powers each needs.
-    Tools,
+    /// Create a Pod from a recipe or a preset.
+    Deploy {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        runtime: Option<String>,
+        /// A preset ID, name or file to deploy exactly.
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long)]
+        data_center: Option<String>,
+        #[arg(long)]
+        volume_id: Option<String>,
+    },
+    /// Record an existing Pod as a deployment.
+    Adopt {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        pod_id: String,
+    },
+    /// Start a stopped Pod.
+    Start(Target),
+    /// Stop the Pod, keeping its volume.
+    Stop(Target),
+    /// Restart the container.
+    Restart(Target),
+    /// Delete the Pod; its volume stays.
+    Terminate {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
+    /// Replace the container with another runtime (interrupts requests).
+    Switch {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        runtime: String,
+    },
+    /// GPU, driver, memory and volume space inside the container.
+    Diagnose(Target),
+    /// Wait for the endpoint to list the model (the tunnel must be open).
+    Wait {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, default_value_t = 300)]
+        timeout_s: u64,
+    },
+    /// Synthetic checks: auth, discovery, streaming, tool calls, images.
+    Smoke(Target),
+    /// Search locations concurrently for one Pod.
+    Fanout {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, num_args = 1.., default_values_t = ["US".to_string(), "EUROPE".to_string()])]
+        regions: Vec<String>,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long, default_value_t = 60)]
+        interval_s: u64,
+        #[arg(long)]
+        cleanup: bool,
+    },
+    /// Deployments: list, or show one with the provider's current state.
+    #[command(subcommand)]
+    Deployment(DeploymentCommand),
+    /// The recipes: pinned checkpoints, runtimes and compute.
+    #[command(subcommand)]
+    Recipe(ListOnly),
+    /// Recent actions from the ledger.
+    #[command(subcommand)]
+    Event(EventCommand),
+    /// The engine log.
+    #[command(subcommand)]
+    Log(LogCommand),
+    /// The SSH tunnel to the endpoint.
+    #[command(subcommand)]
+    Tunnel(TunnelCommand),
+    /// Network volumes.
+    #[command(subcommand)]
+    Volume(VolumeCommand),
+    /// Data centers and their stock for the recipe's GPU.
+    #[command(subcommand)]
+    Location(ListOnly),
+    /// Load benchmarks with the built-in generator.
+    #[command(subcommand)]
+    Benchmark(BenchmarkCommand),
+    /// Saved serving setups: portable, content-addressed, no secrets.
+    #[command(subcommand)]
+    Preset(PresetCommand),
+    /// Try presets and rank them.
+    #[command(subcommand)]
+    Experiment(ExperimentCommand),
+    /// How to use a deployment from a harness or datapnt tool.
+    Install {
+        /// Where to install.
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(install::TARGETS))]
+        target: String,
+        #[command(flatten)]
+        deployment: Target,
+        /// Run the registration instead of printing it (filepnt).
+        #[arg(long)]
+        run: bool,
+    },
+    /// Start OpenCode against the private endpoint.
+    Opencode {
+        /// Deployment name.
+        #[arg(long, default_value = DEFAULT_NAME)]
+        name: String,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Secrets in the OS credential store: list, set, delete, import.
+    #[command(subcommand)]
+    Secrets(SecretsCommand),
 }
 
 #[derive(Subcommand)]
-enum BenchCommand {
-    /// Run a profile: short, coding, document or concurrency.
+enum ListOnly {
+    List,
+}
+
+#[derive(Subcommand)]
+enum DeploymentCommand {
+    /// Deployments recorded in the ledger.
+    List,
+    /// Ask the provider for a deployment's state and cost, and record it.
+    Show(Target),
+}
+
+#[derive(Subcommand)]
+enum EventCommand {
+    /// Newest first; give a deployment name to see only its events.
+    List {
+        name: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum LogCommand {
+    /// The last lines of the engine log.
+    Show {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, default_value_t = 200)]
+        lines: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum TunnelCommand {
+    /// Hold the tunnel open until interrupted.
+    Open(Target),
+}
+
+#[derive(Subcommand)]
+enum VolumeCommand {
+    List,
+    /// Create the model cache volume.
+    Add {
+        #[arg(long)]
+        data_center: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BenchmarkCommand {
+    /// Run a profile over the open tunnel and record it.
     Run {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::PROFILES))]
         profile: String,
         #[arg(long, default_value_t = 90)]
         seconds: u32,
@@ -182,9 +262,9 @@ enum BenchCommand {
         #[arg(long, default_value = "off")]
         reasoning: String,
     },
-    /// Read report folders (ours or GuideLLM 0.9)s into the ledger.
+    /// Read report folders (ours or GuideLLM 0.9) into the ledger.
     Import { dirs: Vec<PathBuf> },
-    /// Benchmark summaries.
+    /// Benchmark summaries, newest first.
     List {
         #[arg(long, default_value_t = 50)]
         limit: u32,
@@ -204,9 +284,20 @@ enum SecretsCommand {
 }
 
 #[derive(Subcommand)]
-enum ConfigCommand {
-    /// Save the configuration the deployment (or recipe) would use, with changes.
-    Save {
+enum PresetCommand {
+    List,
+    /// A preset's canonical text: save it to a file to share it.
+    Show {
+        preset: String,
+    },
+    /// Add a preset from a shared file, or from what a deployment (or the
+    /// recipe) would use, with changes. Adding the same text again is a no-op.
+    Add {
+        #[command(flatten)]
+        target: Target,
+        /// A shared preset file to read instead.
+        #[arg(long, conflicts_with_all = ["runtime", "set"])]
+        file: Option<PathBuf>,
         #[arg(long)]
         label: Option<String>,
         #[arg(long)]
@@ -215,27 +306,11 @@ enum ConfigCommand {
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
     },
-    List,
-    Show {
-        config: String,
-    },
-    /// Write a configuration to a file to share it.
-    Export {
-        config: String,
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-    /// Read a shared configuration into the ledger.
-    Import {
-        file: PathBuf,
-        #[arg(long)]
-        label: Option<String>,
-    },
 }
 
 #[derive(Subcommand)]
 enum ExperimentCommand {
-    /// Show each variant's configuration without running anything.
+    /// Show each variant's preset without running anything.
     Plan {
         file: PathBuf,
     },
@@ -247,13 +322,13 @@ enum ExperimentCommand {
     },
     /// Run a recorded experiment again from its stored text.
     Rerun {
-        run: i64,
+        run_id: i64,
         #[arg(long, required = true)]
         yes: bool,
     },
     List,
     Show {
-        run: i64,
+        run_id: i64,
     },
 }
 
@@ -305,7 +380,6 @@ fn run() -> Result<u8> {
         recipe: args.recipe.clone(),
         db_path,
     };
-    let name = args.name.as_str();
     let recipe_name = args.recipe.as_deref().unwrap_or(DEFAULT_RECIPE);
     let Some(command) = args.command else {
         if !io::stdout().is_terminal() {
@@ -316,163 +390,7 @@ fn run() -> Result<u8> {
     };
     match command {
         Command::View => tui::run(&ops.ledger)?,
-        Command::Recipes => print(&ops.recipes()?),
-        Command::Deployments => print(&ops.deployments()?),
-        Command::Deploy {
-            runtime,
-            config,
-            datacenter,
-            volume,
-        } => print(&cli_deploy(
-            &ops,
-            name,
-            args.recipe.as_deref(),
-            config.as_deref(),
-            DeployOptions {
-                runtime,
-                data_center: datacenter,
-                volume_id: volume,
-            },
-        )?),
-        Command::Adopt { pod_id } => print(&ops.adopt(name, &pod_id, recipe_name)?),
-        Command::Status => print(&ops.status(name)?),
-        Command::Start => print(&ops.act(name, Action::Start)?),
-        Command::Stop => print(&ops.act(name, Action::Stop)?),
-        Command::Restart => print(&ops.act(name, Action::Restart)?),
-        Command::Terminate { .. } => print(&ops.act(name, Action::Terminate)?),
-        Command::Switch { runtime } => print(&ops.switch(name, &runtime)?),
-        Command::Diagnose => {
-            let d = ops.diagnose(name)?;
-            for key in ["gpu", "memory", "volume"] {
-                println!("{}\n", d[key].as_str().unwrap_or_default());
-            }
-        }
-        Command::Logs { lines } => println!("{}", ops.logs(name, lines)?),
-        Command::Tunnel => {
-            let plan = tunnel::plan(&ops, name)?;
-            return Ok(tunnel::run(&ops, name, &plan)?.clamp(0, 255) as u8);
-        }
-        Command::Wait { timeout } => print(&endpoint::wait(&ops, name, Duration::from_secs(timeout))?),
-        Command::Smoke => print(&endpoint::smoke(&ops, name)?),
-        Command::Volumes => print(&ops.volumes()?),
-        Command::VolumeCreate { datacenter } => print(&ops.volume_create(recipe_name, datacenter.as_deref())?),
-        Command::Locations => {
-            let sites = ops.locations(recipe_name)?;
-            print!(
-                "{}",
-                fanout::stock_table(sites.as_array().map(Vec::as_slice).unwrap_or_default())
-            );
-        }
-        Command::Fanout {
-            regions,
-            runtime,
-            interval,
-            cleanup,
-        } => print(&fanout::search(
-            &ops,
-            fanout::Request {
-                name,
-                recipe: recipe_name,
-                runtime: runtime.as_deref(),
-                selectors: regions,
-                interval: Duration::from_secs(interval),
-                cleanup,
-            },
-        )?),
-        Command::Bench(BenchCommand::Run {
-            profile,
-            seconds,
-            input_tokens,
-            reasoning,
-        }) => print(&bench::run(
-            &ops,
-            name,
-            &bench::RunOptions {
-                profile,
-                seconds,
-                input_tokens,
-                reasoning,
-                experiment_run: None,
-                variant: None,
-            },
-        )?),
-        Command::Bench(BenchCommand::Import { dirs }) => {
-            let mut out = Vec::new();
-            for dir in dirs {
-                out.push(json!({"report": dir, "strategies": bench::import(&ops, &dir, None)?}));
-            }
-            print(&json!(out));
-        }
-        Command::Bench(BenchCommand::List { limit }) => print(&json!(ops.ledger.benchmarks(limit)?)),
-        Command::Config(ConfigCommand::Save { label, runtime, set }) => print(&mcp::save_config(
-            &ops,
-            name,
-            runtime.as_deref(),
-            label.as_deref(),
-            &parse_sets(&set)?,
-        )?),
-        Command::Config(ConfigCommand::List) => print(&json!(ops.ledger.configs()?)),
-        Command::Config(ConfigCommand::Show { config }) => print!("{}", load_config(&ops, &config)?.to_text()),
-        Command::Config(ConfigCommand::Export { config, out }) => {
-            let config = load_config(&ops, &config)?;
-            let text = format!("; modelpnt configuration {}\n{}", config.id(), config.to_text());
-            match out {
-                Some(path) => {
-                    fs::write(&path, text)?;
-                    eprintln!("wrote {} ({})", path.display(), config.id());
-                }
-                None => print!("{text}"),
-            }
-        }
-        Command::Config(ConfigCommand::Import { file, label }) => {
-            let config = load_config(&ops, &file.to_string_lossy())?;
-            config.check(&ops.recipe_named(&config.recipe)?)?;
-            ops.ledger
-                .save_config(&config.id(), label.as_deref(), &config.to_text())?;
-            ops.ledger
-                .record(ops.actor, None, "config-import", "ok", json!({"config": config.id()}))?;
-            print(&json!({"id": config.id()}));
-        }
-        Command::Experiment(ExperimentCommand::Plan { file }) => print(&experiment::describe(
-            &ops,
-            &experiment::parse(&fs::read_to_string(&file)?)?,
-        )?),
-        Command::Experiment(ExperimentCommand::Run { file, .. }) => print(&experiment::run(
-            &ops,
-            &experiment::parse(&fs::read_to_string(&file)?)?,
-        )?),
-        Command::Experiment(ExperimentCommand::Rerun { run, .. }) => {
-            let recorded = ops
-                .ledger
-                .experiment(run)?
-                .with_context(|| format!("there is no experiment run {run}"))?;
-            print(&experiment::run(
-                &ops,
-                &experiment::parse(recorded["text"].as_str().unwrap_or_default())?,
-            )?)
-        }
-        Command::Experiment(ExperimentCommand::List) => print(&json!(ops.ledger.experiments(100)?)),
-        Command::Experiment(ExperimentCommand::Show { run }) => {
-            let mut recorded = ops
-                .ledger
-                .experiment(run)?
-                .with_context(|| format!("there is no experiment run {run}"))?;
-            recorded["benchmarks"] = json!(ops.ledger.experiment_benchmarks(run)?);
-            print(&recorded)
-        }
-        Command::Install { target, run } => {
-            if run && target == "filepnt" {
-                print(&install::run_filepnt(&ops, name, env_file.as_deref())?)
-            } else if run {
-                bail!("--run works for filepnt; for {target}, follow the printed steps");
-            } else {
-                print(&install::snippet(&ops, name, &target, env_file.as_deref())?)
-            }
-        }
-        Command::Opencode { runtime, args } => {
-            return Ok(install::launch_opencode(&ops, name, runtime.as_deref(), &args)?.clamp(0, 255) as u8);
-        }
-        Command::Events { limit } => print(&ops.events(None, limit)?),
+        Command::Status => print(&ops.status()?),
         Command::Tools => {
             for op in modelpnt::table::OPS {
                 let powers: Vec<String> = op.powers.iter().map(|p| p.flag()).collect();
@@ -484,7 +402,6 @@ fn run() -> Result<u8> {
                 println!("{:<18} {}{needs}", op.name, op.summary);
             }
         }
-        Command::Secrets(command) => print(&secrets_command(&ops, command, env_file.as_deref())?),
         Command::Mcp {
             allow_lifecycle,
             allow_deploy,
@@ -502,6 +419,175 @@ fn run() -> Result<u8> {
                 .serve(io::stdin().lock(), io::stdout().lock())
                 .context("the connection to the agent failed")?;
         }
+        Command::Deploy {
+            target,
+            runtime,
+            preset,
+            data_center,
+            volume_id,
+        } => print(&cli_deploy(
+            &ops,
+            &target.name,
+            args.recipe.as_deref(),
+            preset.as_deref(),
+            DeployOptions {
+                runtime,
+                data_center,
+                volume_id,
+            },
+        )?),
+        Command::Adopt { target, pod_id } => print(&ops.adopt(&target.name, &pod_id, recipe_name)?),
+        Command::Start(t) => print(&ops.act(&t.name, Action::Start)?),
+        Command::Stop(t) => print(&ops.act(&t.name, Action::Stop)?),
+        Command::Restart(t) => print(&ops.act(&t.name, Action::Restart)?),
+        Command::Terminate { target, .. } => print(&ops.act(&target.name, Action::Terminate)?),
+        Command::Switch { target, runtime } => print(&ops.switch(&target.name, &runtime)?),
+        Command::Diagnose(t) => {
+            let d = ops.diagnose(&t.name)?;
+            for key in ["gpu", "memory", "volume"] {
+                println!("{}\n", d[key].as_str().unwrap_or_default());
+            }
+        }
+        Command::Wait { target, timeout_s } => {
+            print(&endpoint::wait(&ops, &target.name, Duration::from_secs(timeout_s))?)
+        }
+        Command::Smoke(t) => print(&endpoint::smoke(&ops, &t.name)?),
+        Command::Fanout {
+            target,
+            regions,
+            runtime,
+            interval_s,
+            cleanup,
+        } => print(&fanout::search(
+            &ops,
+            fanout::Request {
+                name: &target.name,
+                recipe: recipe_name,
+                runtime: runtime.as_deref(),
+                selectors: regions,
+                interval: Duration::from_secs(interval_s),
+                cleanup,
+            },
+        )?),
+        Command::Deployment(DeploymentCommand::List) => print(&ops.deployments()?),
+        Command::Deployment(DeploymentCommand::Show(t)) => print(&ops.show_deployment(&t.name)?),
+        Command::Recipe(ListOnly::List) => print(&ops.recipes()?),
+        Command::Event(EventCommand::List { name, limit }) => print(&ops.events(name.as_deref(), limit)?),
+        Command::Log(LogCommand::Show { target, lines }) => println!("{}", ops.logs(&target.name, lines)?),
+        Command::Tunnel(TunnelCommand::Open(t)) => {
+            let plan = tunnel::plan(&ops, &t.name)?;
+            return Ok(tunnel::run(&ops, &t.name, &plan)?.clamp(0, 255) as u8);
+        }
+        Command::Volume(VolumeCommand::List) => print(&ops.volumes()?),
+        Command::Volume(VolumeCommand::Add { data_center }) => {
+            print(&ops.volume_create(recipe_name, data_center.as_deref())?)
+        }
+        Command::Location(ListOnly::List) => {
+            let sites = ops.locations(recipe_name)?;
+            print!(
+                "{}",
+                fanout::stock_table(sites.as_array().map(Vec::as_slice).unwrap_or_default())
+            );
+        }
+        Command::Benchmark(BenchmarkCommand::Run {
+            target,
+            profile,
+            seconds,
+            input_tokens,
+            reasoning,
+        }) => print(&bench::run(
+            &ops,
+            &target.name,
+            &bench::RunOptions {
+                profile,
+                seconds,
+                input_tokens,
+                reasoning,
+                experiment_run: None,
+                variant: None,
+            },
+        )?),
+        Command::Benchmark(BenchmarkCommand::Import { dirs }) => {
+            let mut out = Vec::new();
+            for dir in dirs {
+                out.push(json!({"report": dir, "strategies": bench::import(&ops, &dir, None)?}));
+            }
+            print(&json!(out));
+        }
+        Command::Benchmark(BenchmarkCommand::List { limit }) => print(&json!(ops.ledger.benchmarks(limit)?)),
+        Command::Preset(PresetCommand::List) => print(&json!(ops.ledger.configs()?)),
+        Command::Preset(PresetCommand::Show { preset }) => print!("{}", load_config(&ops, &preset)?.to_text()),
+        Command::Preset(PresetCommand::Add {
+            file: Some(file),
+            label,
+            ..
+        }) => {
+            let config = load_config(&ops, &file.to_string_lossy())?;
+            config.check(&ops.recipe_named(&config.recipe)?)?;
+            ops.ledger
+                .save_config(&config.id(), label.as_deref(), &config.to_text())?;
+            ops.ledger
+                .record(ops.actor, None, "preset-add", "ok", json!({"preset": config.id()}))?;
+            print(&json!({"id": config.id()}));
+        }
+        Command::Preset(PresetCommand::Add {
+            target,
+            label,
+            runtime,
+            set,
+            ..
+        }) => print(&mcp::save_config(
+            &ops,
+            &target.name,
+            runtime.as_deref(),
+            label.as_deref(),
+            &parse_sets(&set)?,
+        )?),
+        Command::Experiment(ExperimentCommand::Plan { file }) => print(&experiment::describe(
+            &ops,
+            &experiment::parse(&fs::read_to_string(&file)?)?,
+        )?),
+        Command::Experiment(ExperimentCommand::Run { file, .. }) => print(&experiment::run(
+            &ops,
+            &experiment::parse(&fs::read_to_string(&file)?)?,
+        )?),
+        Command::Experiment(ExperimentCommand::Rerun { run_id, .. }) => {
+            let recorded = ops
+                .ledger
+                .experiment(run_id)?
+                .with_context(|| format!("there is no experiment run {run_id}"))?;
+            print(&experiment::run(
+                &ops,
+                &experiment::parse(recorded["text"].as_str().unwrap_or_default())?,
+            )?)
+        }
+        Command::Experiment(ExperimentCommand::List) => print(&json!(ops.ledger.experiments(100)?)),
+        Command::Experiment(ExperimentCommand::Show { run_id }) => {
+            let mut recorded = ops
+                .ledger
+                .experiment(run_id)?
+                .with_context(|| format!("there is no experiment run {run_id}"))?;
+            recorded["benchmarks"] = json!(ops.ledger.experiment_benchmarks(run_id)?);
+            print(&recorded)
+        }
+        Command::Install {
+            target,
+            deployment,
+            run,
+        } => {
+            let name = &deployment.name;
+            if run && target == "filepnt" {
+                print(&install::run_filepnt(&ops, name, env_file.as_deref())?)
+            } else if run {
+                bail!("--run works for filepnt; for {target}, follow the printed steps");
+            } else {
+                print(&install::snippet(&ops, name, &target, env_file.as_deref())?)
+            }
+        }
+        Command::Opencode { name, runtime, args } => {
+            return Ok(install::launch_opencode(&ops, &name, runtime.as_deref(), &args)?.clamp(0, 255) as u8);
+        }
+        Command::Secrets(command) => print(&secrets_command(&ops, command, env_file.as_deref())?),
     }
     Ok(0)
 }

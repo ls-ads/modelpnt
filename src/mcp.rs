@@ -45,8 +45,8 @@ const INVALID_PARAMS: i64 = -32602;
 const UNSUPPORTED_VERSION: i64 = -32022;
 
 const INSTRUCTIONS: &str = "modelpnt manages private model endpoints on rented GPUs. Deployments are named \
-(default `qwen4`). Call list_deployments first. To use an endpoint: open_tunnel, then wait_ready, then smoke. \
-Configurations are content-addressed and hold no secrets; experiments try variants on one deployment and rank \
+(default `qwen4`). Call status first. To use an endpoint: open_tunnel, then wait, then smoke. \
+Presets are content-addressed and hold no secrets; experiments try variants on one deployment and rank \
 them. Every tool is listed; one that needs a power the person did not grant is refused, naming the power.";
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -124,21 +124,22 @@ impl Server {
         match tool {
             "list_recipes" => ops.recipes(),
             "list_deployments" => ops.deployments(),
-            "deployment_status" => ops.status(&name),
+            "status" => ops.status(),
+            "show_deployment" => ops.show_deployment(&name),
             "list_events" => ops.events(s("name"), args["limit"].as_u64().unwrap_or(50) as u32),
             "list_benchmarks" => Ok(json!(
                 ops.ledger.benchmarks(args["limit"].as_u64().unwrap_or(50) as u32)?
             )),
-            "list_configs" => Ok(json!(ops.ledger.configs()?)),
-            "show_config" => {
-                let key = s("config").unwrap_or_default();
+            "list_presets" => Ok(json!(ops.ledger.configs()?)),
+            "show_preset" => {
+                let key = s("preset").unwrap_or_default();
                 let (id, label, text) = ops
                     .ledger
                     .config(key)?
-                    .ok_or_else(|| anyhow!("there is no configuration `{key}`"))?;
+                    .ok_or_else(|| anyhow!("there is no preset `{key}`: list_presets names them"))?;
                 Ok(json!({"id": id, "name": label, "text": text}))
             }
-            "save_config" => {
+            "add_preset" => {
                 let changes = args["set"].as_object().map(|m| {
                     m.iter()
                         .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_string)))
@@ -150,11 +151,11 @@ impl Server {
             "list_experiments" => Ok(json!(
                 ops.ledger.experiments(args["limit"].as_u64().unwrap_or(20) as u32)?
             )),
-            "locations" => ops.locations(DEFAULT_RECIPE),
-            "volumes" => ops.volumes(),
+            "list_locations" => ops.locations(DEFAULT_RECIPE),
+            "list_volumes" => ops.volumes(),
             "diagnose" => ops.diagnose(&name),
-            "logs" => Ok(json!({"log": ops.logs(&name, args["lines"].as_u64().unwrap_or(200) as u32)?})),
-            "install_snippet" => install::snippet(ops, &name, s("target").unwrap_or_default(), None),
+            "show_log" => Ok(json!({"log": ops.logs(&name, args["lines"].as_u64().unwrap_or(200) as u32)?})),
+            "install" => install::snippet(ops, &name, s("target").unwrap_or_default(), None),
             "open_tunnel" => {
                 if self
                     .tunnels
@@ -169,7 +170,7 @@ impl Server {
                 self.tunnels.push((name, child));
                 Ok(
                     json!({"open": true, "base_url": format!("http://127.0.0.1:{}/v1", plan.local_port),
-                          "next": "wait_ready, then smoke"}),
+                          "next": "wait, then smoke"}),
                 )
             }
             "close_tunnel" => {
@@ -186,7 +187,7 @@ impl Server {
                 });
                 Ok(json!({"closed": closed}))
             }
-            "wait_ready" => endpoint::wait(
+            "wait" => endpoint::wait(
                 ops,
                 &name,
                 Duration::from_secs(args["timeout_s"].as_u64().unwrap_or(300)),
@@ -195,7 +196,7 @@ impl Server {
             "start" => ops.act(&name, Action::Start),
             "stop" => ops.act(&name, Action::Stop),
             "restart" => ops.act(&name, Action::Restart),
-            "switch_runtime" => ops.switch(&name, s("runtime").unwrap_or_default()),
+            "switch" => ops.switch(&name, s("runtime").unwrap_or_default()),
             "deploy" => deploy(ops, &name, args),
             "terminate" => {
                 if args["confirm"] != true {
@@ -395,7 +396,7 @@ fn deploy(ops: &Ops, name: &str, args: &Value) -> Result<Value> {
         ops,
         name,
         s("recipe").as_deref(),
-        s("config").as_deref(),
+        s("preset").as_deref(),
         DeployOptions {
             runtime: s("runtime"),
             data_center: s("data_center"),
@@ -475,7 +476,7 @@ mod tests {
             "stop",
             "run_benchmark",
             "run_experiment",
-            "logs",
+            "show_log",
         ] {
             assert!(plain.contains(&name.to_string()), "{name}");
         }
@@ -489,7 +490,7 @@ mod tests {
         assert_eq!(reply["result"]["isError"], true);
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("--allow-deploy"), "{text}");
-        let logs = call(&mut s, "logs", json!({}));
+        let logs = call(&mut s, "show_log", json!({}));
         assert!(
             logs["result"]["content"][0]["text"]
                 .as_str()
@@ -562,12 +563,12 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_config_is_listed_and_shown() {
+    fn an_added_preset_is_shown() {
         let mut s = server(Powers::default());
         let saved = s
-            .call("save_config", &json!({"label": "kv4", "set": {"QW_KV": "k8v4"}}))
+            .call("add_preset", &json!({"label": "kv4", "set": {"QW_KV": "k8v4"}}))
             .unwrap();
-        let shown = s.call("show_config", &json!({"config": "kv4"})).unwrap();
+        let shown = s.call("show_preset", &json!({"preset": "kv4"})).unwrap();
         assert_eq!(shown["id"], saved["id"]);
         assert!(shown["text"].as_str().unwrap().contains("QW_KV = k8v4"));
     }

@@ -55,7 +55,7 @@ pub fn candidate_groups(
         } else if choice == "US" || regions.contains(choice.as_str()) || ids.contains(choice.as_str()) {
             expanded.push(choice);
         } else {
-            bail!("unknown location `{selector}`: `modelpnt locations` lists the regions and data-center IDs");
+            bail!("unknown location `{selector}`: `modelpnt location list` lists the regions and data-center IDs");
         }
     }
     let mut seen = BTreeSet::new();
@@ -478,7 +478,7 @@ pub fn search(ops: &Ops, request: Request) -> Result<Value> {
     })
 }
 
-/// Region and stock, for `modelpnt locations`.
+/// Region and stock, for `modelpnt location list`.
 pub fn stock_table(sites: &[Value]) -> String {
     let mut out = format!(
         "{:16} {:12} {:28} {}\n",

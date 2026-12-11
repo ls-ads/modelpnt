@@ -151,17 +151,17 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     let (ok, out, _) = run.modelpnt(&["stop"]);
     assert!(ok);
     assert!(out.contains("EXITED"));
-    let (_, out, _) = run.modelpnt(&["deployments"]);
+    let (_, out, _) = run.modelpnt(&["deployment", "list"]);
     assert!(out.contains("EXITED"));
 
     let (ok, _, err) = run.modelpnt(&["terminate"]);
     assert!(!ok && err.contains("--yes"), "terminate needs --yes");
     let (ok, out, _) = run.modelpnt(&["terminate", "--yes"]);
     assert!(ok && out.contains("volume_kept"));
-    let (_, out, _) = run.modelpnt(&["deployments"]);
+    let (_, out, _) = run.modelpnt(&["deployment", "list"]);
     assert_eq!(out.trim(), "[]");
 
-    let (_, out, _) = run.modelpnt(&["events"]);
+    let (_, out, _) = run.modelpnt(&["event", "list"]);
     let events: Value = serde_json::from_str(&out).unwrap();
     let kinds: Vec<&str> = events
         .as_array()
@@ -179,26 +179,37 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
 }
 
 #[test]
-fn configurations_export_and_import_by_content() {
+fn presets_are_shown_and_added_by_content() {
     let run = Run::new("http://127.0.0.1:9".into(), "share");
-    let (ok, out, err) = run.modelpnt(&["config", "save", "--label", "kv4", "--set", "QW_KV=k8v4"]);
+    let (ok, out, err) = run.modelpnt(&["preset", "add", "--label", "kv4", "--set", "QW_KV=k8v4"]);
     assert!(ok, "{err}");
     let id = serde_json::from_str::<Value>(&out).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();
     let file = run.home.join("shared.ini");
-    let (ok, _, err) = run.modelpnt(&["config", "export", "kv4", "--out", file.to_str().unwrap()]);
+    let (ok, text, err) = run.modelpnt(&["preset", "show", "kv4"]);
     assert!(ok, "{err}");
-    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, &text).unwrap();
     assert!(text.contains("QW_KV = k8v4") && !text.contains("QW_API_KEY") && !text.contains("rpa_test"));
 
     let other = Run::new("http://127.0.0.1:9".into(), "other");
-    let (ok, out, _) = other.modelpnt(&["config", "import", file.to_str().unwrap()]);
+    let (ok, out, _) = other.modelpnt(&["preset", "add", "--file", file.to_str().unwrap()]);
     assert!(ok);
     assert_eq!(
         serde_json::from_str::<Value>(&out).unwrap()["id"],
         id.as_str(),
         "same text, same version"
     );
+}
+
+/// `status` reads the ledger only: it works with no provider reachable.
+/// (IFACE-005)
+#[test]
+fn status_needs_no_provider() {
+    let run = Run::new("http://127.0.0.1:9".into(), "status");
+    let (ok, out, err) = run.modelpnt(&["status"]);
+    assert!(ok, "{err}");
+    let overview: Value = serde_json::from_str(&out).unwrap();
+    assert!(overview["deployments"].is_array(), "{overview}");
 }

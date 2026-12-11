@@ -33,32 +33,36 @@ modelpnt secrets list                         # where each comes from; never val
 # `modelpnt secrets import` moves its keys into the store; then delete them there.
 export MODELPNT_ENV_FILE=~/path/to/.env      # PowerShell: $env:MODELPNT_ENV_FILE = "..."
 
-modelpnt recipes
-modelpnt volume-create --datacenter EUR-NO-1  # once; put the id in RUNPOD_VOLUME_ID
-modelpnt deploy                               # or: modelpnt adopt POD_ID
+modelpnt recipe list
+modelpnt volume add --data-center EUR-NO-1    # once; put the id in RUNPOD_VOLUME_ID
+modelpnt deploy                               # or: modelpnt adopt qwen4 --pod-id POD_ID
 modelpnt                                      # the viewer, in another terminal
-modelpnt tunnel                               # leave open
-modelpnt wait --timeout 1800 && modelpnt smoke
-modelpnt bench run short
+modelpnt tunnel open                          # leave open
+modelpnt wait --timeout-s 1800 && modelpnt smoke
+modelpnt benchmark run --profile short
 modelpnt stop                                 # keeps the volume and its model cache
+modelpnt status                               # what the ledger knows, without asking the provider
+modelpnt deployment show                      # the provider's current state and cost
 ```
 
-`--name` picks the deployment (default `qwen4`). `--db` and `MODELPNT_HOME` move the ledger.
+Commands name the deployment after the verb (`modelpnt stop qwen4`); it defaults to `qwen4`. `--db` and `MODELPNT_HOME` move the ledger.
 
-## Configurations and experiments
+## Presets and experiments
+
+A preset is a saved serving setup: canonical text whose ID is the start of its SHA-256, the same on any machine.
 
 ```sh
-modelpnt config save --label kv4 --set QW_KV=k8v4     # prints the content ID
-modelpnt config export kv4 --out kv4.ini              # share it
-modelpnt config import kv4.ini                        # same text, same ID
-modelpnt deploy --config kv4                          # deploy it exactly
+modelpnt preset add --label kv4 --set QW_KV=k8v4      # prints the content ID
+modelpnt preset show kv4 > kv4.ini                    # share it
+modelpnt preset add --file kv4.ini                    # same text, same ID
+modelpnt deploy --preset kv4                          # deploy it exactly
 
 modelpnt experiment plan examples/qwen4-kv-sweep.ini  # what each variant would run, without spending
 modelpnt experiment run  examples/qwen4-kv-sweep.ini --yes
 modelpnt experiment show 1                            # ranking and every benchmark row
 ```
 
-Provider-specific settings sit in `[provider.NAME]` sections of a configuration. The engine, compute and image stay the same when you move it, so the file is portable.
+Provider-specific settings sit in `[provider.NAME]` sections of a preset. The engine, compute and image stay the same when you move it, so the file is portable.
 
 ## Cold starts
 
@@ -90,7 +94,7 @@ See [SECURITY.md](SECURITY.md). In short: secrets never reach output, the ledger
 
 ## Measured: Qwen4-35B-A3B on one RTX 5090 (Runpod, EUR-NO-1)
 
-These runs were recorded on December 10, 2026 with GuideLLM 0.9.0: one 90-second run per point, synthetic prompts, seed 42, temperature 0, reasoning off. `modelpnt bench import` reproduces these rows from the original reports. The built-in generator counts prompt tokens as the server does, chat template included, so its prompts run a few tokens shorter than GuideLLM's for the same profile.
+These runs were recorded on December 10, 2026 with GuideLLM 0.9.0: one 90-second run per point, synthetic prompts, seed 42, temperature 0, reasoning off. `modelpnt benchmark import` reproduces these rows from the original reports. The built-in generator counts prompt tokens as the server does, chat template included, so its prompts run a few tokens shorter than GuideLLM's for the same profile.
 
 | Runtime | Workload | Streams | TTFT p50 | TTFT p95 | End-to-end p95 | Output tok/s | Completed / errors / incomplete |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |

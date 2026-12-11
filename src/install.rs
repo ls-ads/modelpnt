@@ -125,7 +125,7 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, env_file: Option<&Path>) -> Re
             "config": {"mcp": {"modelpnt": {"type": "local", "command": modelpnt_command(ops, env_file), "enabled": true}}},
         }),
         "openai" => json!({
-            "how": "any OpenAI-compatible client, while `modelpnt tunnel` is open",
+            "how": "any OpenAI-compatible client, while `modelpnt tunnel open` runs",
             "base_url": t.base_url, "model": t.model, "api_key_env": "QW_API_KEY",
             "context": t.context, "vision": t.vision,
         }),

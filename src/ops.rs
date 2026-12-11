@@ -95,10 +95,24 @@ impl Ops {
         ))
     }
 
+    /// An overview from the ledger alone: no provider or endpoint is asked,
+    /// so it is cheap and safe as an agent's first call. (IFACE-005)
+    pub fn status(&self) -> Result<Value> {
+        let latest = |rows: Vec<Value>| rows.into_iter().next();
+        Ok(json!({
+            "deployments": self.deployments()?,
+            "presets": self.ledger.configs()?.len(),
+            "latest_benchmark": latest(self.ledger.benchmarks(1)?),
+            "latest_experiment": latest(self.ledger.experiments(1)?),
+            "latest_event": latest(self.ledger.events(None, 1)?),
+            "note": "states are as last recorded; show_deployment asks the provider",
+        }))
+    }
+
     /// The provider's view of a deployment, saved to the ledger.
-    pub fn status(&self, name: &str) -> Result<Value> {
+    pub fn show_deployment(&self, name: &str) -> Result<Value> {
         let mut deployment = self.ledger.require(name)?;
-        self.logged(Some(name), "status", json!({}), || {
+        self.logged(Some(name), "deployment-show", json!({}), || {
             let instance = self.provider(&deployment.provider)?.instance(&deployment.resource_id)?;
             self.refresh(&mut deployment, &instance)?;
             Ok(json!({"deployment": deployment.summary(), "instance": instance.summary()}))

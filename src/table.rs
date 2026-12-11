@@ -133,6 +133,14 @@ pub const PROFILES: &[&str] = &["short", "coding", "document", "concurrency"];
 
 pub const OPS: &[Op] = &[
     Op {
+        name: "status",
+        summary: "Overview from the ledger: deployments as last recorded, latest benchmark, experiment and event. \
+                  No provider call; call this first.",
+        params: &[],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
         name: "list_recipes",
         summary: "List the recipes: pinned checkpoints, runtimes and compute.",
         params: &[],
@@ -147,7 +155,7 @@ pub const OPS: &[Op] = &[
         hints: LOCAL,
     },
     Op {
-        name: "deployment_status",
+        name: "show_deployment",
         summary: "Ask the provider for a deployment's state and cost, and record it.",
         params: &[NAME],
         powers: &[],
@@ -168,22 +176,23 @@ pub const OPS: &[Op] = &[
         hints: LOCAL,
     },
     Op {
-        name: "list_configs",
-        summary: "Saved configurations (content IDs).",
+        name: "list_presets",
+        summary: "Saved presets (content IDs).",
         params: &[],
         powers: &[],
         hints: LOCAL,
     },
     Op {
-        name: "show_config",
-        summary: "A configuration's text, by ID, ID prefix or name.",
-        params: &[must("config", TEXT, "ID, ID prefix or name.")],
+        name: "show_preset",
+        summary: "A preset's canonical text, by ID, ID prefix or name.",
+        params: &[must("preset", TEXT, "ID, ID prefix or name.")],
         powers: &[],
         hints: LOCAL,
     },
     Op {
-        name: "save_config",
-        summary: "Save the configuration a deployment would use with some values changed. Holds no secrets.",
+        name: "add_preset",
+        summary: "Add a preset: what a deployment would use, with some values changed. Holds no secrets; \
+                  adding the same text again changes nothing.",
         params: &[
             NAME,
             p("label", TEXT, "A name to find it by."),
@@ -199,7 +208,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "plan_experiment",
-        summary: "Parse an experiment file's text and list each variant's configuration without running it.",
+        summary: "Parse an experiment file's text and list each variant's preset without running it.",
         params: &[must("text", TEXT, "The experiment file's text.")],
         powers: &[],
         hints: LOCAL,
@@ -212,14 +221,14 @@ pub const OPS: &[Op] = &[
         hints: LOCAL,
     },
     Op {
-        name: "locations",
+        name: "list_locations",
         summary: "Data centers with stock for the recipe's GPU.",
         params: &[],
         powers: &[],
         hints: REMOTE,
     },
     Op {
-        name: "volumes",
+        name: "list_volumes",
         summary: "Network volumes on the provider.",
         params: &[],
         powers: &[],
@@ -233,7 +242,7 @@ pub const OPS: &[Op] = &[
         hints: REMOTE,
     },
     Op {
-        name: "logs",
+        name: "show_log",
         summary: "The last lines of the engine log. They can echo prompts sent to the endpoint.",
         params: &[
             NAME,
@@ -247,8 +256,8 @@ pub const OPS: &[Op] = &[
         hints: REMOTE,
     },
     Op {
-        name: "install_snippet",
-        summary: "How to point a harness or datapnt tool at the deployment (no secrets in it).",
+        name: "install",
+        summary: "Print how to point a harness or datapnt tool at the deployment (no secrets in it).",
         params: &[
             NAME,
             must("target", Kind::Choice(install::TARGETS), "Where to install."),
@@ -271,7 +280,7 @@ pub const OPS: &[Op] = &[
         hints: acts(false, true, false),
     },
     Op {
-        name: "wait_ready",
+        name: "wait",
         summary: "Wait until the endpoint lists the model (tunnel must be open).",
         params: &[
             NAME,
@@ -313,7 +322,7 @@ pub const OPS: &[Op] = &[
         hints: acts(true, false, true),
     },
     Op {
-        name: "switch_runtime",
+        name: "switch",
         summary: "Replace the container with another runtime of the recipe; interrupts requests.",
         params: &[NAME, must("runtime", TEXT, "A runtime of the recipe.")],
         powers: &[Power::Lifecycle],
@@ -321,12 +330,12 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "deploy",
-        summary: "Create a Pod for a recipe or a saved configuration. Billed from allocation.",
+        summary: "Create a Pod for a recipe or a preset. Billed from allocation.",
         params: &[
             NAME,
             p("recipe", TEXT, "Recipe name (default qwen4-35b-a3b)."),
             p("runtime", TEXT, "A runtime of the recipe."),
-            p("config", TEXT, "A saved configuration's ID, prefix or name."),
+            p("preset", TEXT, "A preset's ID, prefix or name."),
             p("data_center", TEXT, "Where to deploy."),
             p("volume_id", TEXT, "A network volume to attach."),
         ],
@@ -542,12 +551,12 @@ mod tests {
             assert!(!(acts && h.read_only), "{}", op.name);
         }
         assert!(find("terminate").unwrap().hints.destructive);
-        assert!(find("logs").unwrap().powers.contains(&Power::Content));
+        assert!(find("show_log").unwrap().powers.contains(&Power::Content));
     }
 
     #[test]
     fn arguments_are_checked_not_clamped() {
-        let logs = find("logs").unwrap();
+        let logs = find("show_log").unwrap();
         assert!(logs.check(&json!({"lines": 200})).is_ok());
         assert!(logs.check(&json!({"lines": 9000})).unwrap_err().contains("1 to 5000"));
         assert!(logs.check(&json!({"lines": "many"})).is_err());
