@@ -60,10 +60,7 @@ pub fn plan(ops: &Ops, name: &str) -> Result<Plan> {
         "-o".into(),
         format!("HostKeyAlias={alias}"),
         "-o".into(),
-        format!(
-            "UserKnownHostsFile=\"{}\"",
-            known_hosts.to_string_lossy().replace('\\', "/")
-        ),
+        known_hosts_option(&known_hosts),
         "-o".into(),
         "IdentitiesOnly=yes".into(),
         "-i".into(),
@@ -84,6 +81,32 @@ pub fn plan(ops: &Ops, name: &str) -> Result<Plan> {
         local_port,
         known_hosts,
     })
+}
+
+/// `UserKnownHostsFile=PATH`, forward slashes, quoted only when the path
+/// has a space: some ssh builds (MSYS's, under Git Bash) refuse quotes
+/// they do not need.
+fn known_hosts_option(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    if path.contains(char::is_whitespace) {
+        format!("UserKnownHostsFile=\"{path}\"")
+    } else {
+        format!("UserKnownHostsFile={path}")
+    }
+}
+
+/// The OpenSSH client: Windows' own when it is there, since a shell's PATH
+/// may put another build first; `ssh` from PATH otherwise.
+fn ssh_program() -> PathBuf {
+    if cfg!(windows)
+        && let Some(root) = std::env::var_os("SystemRoot")
+    {
+        let system = PathBuf::from(root).join("System32").join("OpenSSH").join("ssh.exe");
+        if system.is_file() {
+            return system;
+        }
+    }
+    PathBuf::from("ssh")
 }
 
 /// The key type and body of an Ed25519 public key line, comment dropped.
@@ -111,7 +134,7 @@ fn expand_home(path: &str) -> PathBuf {
 /// Hold the tunnel open in this terminal until SSH exits.
 pub fn run(plan: &Plan) -> Result<i32> {
     eprintln!("Forwarding http://127.0.0.1:{}/v1 while SSH is open.", plan.local_port);
-    let status = Command::new("ssh")
+    let status = Command::new(ssh_program())
         .args(&plan.args)
         .status()
         .context("cannot run ssh: install OpenSSH")?;
@@ -120,7 +143,7 @@ pub fn run(plan: &Plan) -> Result<i32> {
 
 /// Open the tunnel as a child of this process, for the MCP server.
 pub fn spawn(plan: &Plan) -> Result<Child> {
-    Command::new("ssh")
+    Command::new(ssh_program())
         .args(&plan.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -132,6 +155,18 @@ pub fn spawn(plan: &Plan) -> Result<Child> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_known_hosts_path_is_quoted_only_when_it_must_be() {
+        assert_eq!(
+            known_hosts_option(Path::new("C:\\data\\kh")),
+            "UserKnownHostsFile=C:/data/kh"
+        );
+        assert_eq!(
+            known_hosts_option(Path::new("/home/a b/kh")),
+            "UserKnownHostsFile=\"/home/a b/kh\""
+        );
+    }
 
     #[test]
     fn only_ed25519_host_keys_are_pinned() {
