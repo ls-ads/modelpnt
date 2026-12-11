@@ -72,7 +72,7 @@ pub fn plan(ops: &Ops, name: &str) -> Result<Plan> {
     ops.ledger.record(
         ops.actor,
         Some(name),
-        "tunnel",
+        "host-key-pinned",
         "ok",
         json!({"local_port": local_port, "host_key_alias": alias}),
     )?;
@@ -131,14 +131,25 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
-/// Hold the tunnel open in this terminal until SSH exits.
-pub fn run(plan: &Plan) -> Result<i32> {
+/// Hold the tunnel open in this terminal until SSH exits, and record how
+/// it ended.
+pub fn run(ops: &Ops, name: &str, plan: &Plan) -> Result<i32> {
     eprintln!("Forwarding http://127.0.0.1:{}/v1 while SSH is open.", plan.local_port);
     let status = Command::new(ssh_program())
         .args(&plan.args)
         .status()
         .context("cannot run ssh: install OpenSSH")?;
-    Ok(status.code().unwrap_or(1))
+    let code = status.code().unwrap_or(1);
+    // 255 is ssh's own failure; other codes come from a closed session.
+    let outcome = if code == 255 { "error" } else { "ok" };
+    ops.ledger.record(
+        ops.actor,
+        Some(name),
+        "tunnel",
+        outcome,
+        json!({"local_port": plan.local_port, "exit": code}),
+    )?;
+    Ok(code)
 }
 
 /// Open the tunnel as a child of this process, for the MCP server.

@@ -327,7 +327,10 @@ fn run() -> Result<u8> {
             }
         }
         Command::Logs { lines } => println!("{}", ops.logs(name, lines)?),
-        Command::Tunnel => return Ok(tunnel::run(&tunnel::plan(&ops, name)?)?.clamp(0, 255) as u8),
+        Command::Tunnel => {
+            let plan = tunnel::plan(&ops, name)?;
+            return Ok(tunnel::run(&ops, name, &plan)?.clamp(0, 255) as u8);
+        }
         Command::Wait { timeout } => print(&endpoint::wait(&ops, name, Duration::from_secs(timeout))?),
         Command::Smoke => print(&endpoint::smoke(&ops, name)?),
         Command::Volumes => print(&ops.volumes()?),
