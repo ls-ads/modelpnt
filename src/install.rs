@@ -88,7 +88,8 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, env_file: Option<&Path>) -> Re
         "filepnt" => {
             let mut args = vec![
                 "filepnt".to_string(),
-                "configure-model".into(),
+                "config".into(),
+                "--model".into(),
                 format!("modelpnt-{name}"),
                 "--endpoint".into(),
                 t.base_url.clone(),
@@ -100,9 +101,11 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, env_file: Option<&Path>) -> Re
             if let Some(file) = env_file {
                 args.extend(["--env-file".into(), file.to_string_lossy().into_owned()]);
             }
-            json!({"how": "run this, or `modelpnt install filepnt --run`. modelpnt never grants --private: to let the profile read \
-                          private folders, run the command yourself with --private in your own terminal, where filepnt \
-                          asks you to confirm. Then annotate in batches: `filepnt DIR annotate --model PROFILE`",
+            json!({"how": "run this, or `modelpnt install filepnt --run`; re-running it updates the profile and keeps its privacy. \
+                          modelpnt never grants --private: to let the profile read private folders, run the command \
+                          yourself with --private in your own terminal, where filepnt asks you to confirm. Once a \
+                          profile is private, filepnt also asks again when its endpoint changes, so a harness cannot \
+                          re-run this for you. Then annotate in batches: `filepnt DIR annotate --model PROFILE`",
                    "command": args})
         }
         "mcp-claude-code" => {
@@ -134,15 +137,18 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, env_file: Option<&Path>) -> Re
 pub fn run_filepnt(ops: &Ops, name: &str, env_file: Option<&Path>) -> Result<Value> {
     let plan = snippet(ops, name, "filepnt", env_file)?;
     let args: Vec<String> = serde_json::from_value(plan["command"].clone())?;
-    ops.logged(Some(name), "install-filepnt", json!({"profile": args[2]}), || {
+    ops.logged(Some(name), "install-filepnt", json!({"profile": args[3]}), || {
         let status = Command::new(&args[0])
             .args(&args[1..])
             .status()
             .context("cannot run filepnt: is it on PATH?")?;
         if !status.success() {
-            bail!("filepnt configure-model exited with {status}");
+            bail!(
+                "filepnt config exited with {status}; if the profile is private, run the printed command yourself \
+                 in a terminal: `modelpnt install filepnt`"
+            );
         }
-        Ok(json!({"registered": args[2]}))
+        Ok(json!({"registered": args[3]}))
     })
 }
 
