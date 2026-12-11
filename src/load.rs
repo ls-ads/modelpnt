@@ -497,10 +497,20 @@ mod tests {
         let mut w = workload(0);
         let found = calibrate(&endpoint, &mut w, 300).unwrap();
         assert_eq!(found["measured_prompt_tokens"], 300.0);
-        let requests = run_strategy(&endpoint, &w, 2, Duration::from_millis(400));
+        // This checks the summary, not the machine's speed: a freshly built
+        // test binary's first connections can stall on Windows while it is
+        // scanned, so a starved window is run again, up to three times.
+        let window = Duration::from_millis(1500);
+        let mut requests = run_strategy(&endpoint, &w, 2, window);
+        for _ in 0..2 {
+            if summarize(&requests, window)["successful"].as_u64().unwrap_or(0) > 2 {
+                break;
+            }
+            requests = run_strategy(&endpoint, &w, 2, window);
+        }
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
-        let s = summarize(&requests, Duration::from_millis(400));
+        let s = summarize(&requests, window);
         assert!(s["successful"].as_u64().unwrap() > 2, "{s}");
         assert_eq!(s["errored"], 0);
         assert_eq!(s["prompt_tokens_mean"], 300.0);

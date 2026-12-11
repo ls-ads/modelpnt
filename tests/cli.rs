@@ -167,6 +167,34 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
         "a second deploy is refused: {err}"
     );
 
+    // filepnt is registered through its own `config set`, and granting
+    // powers prints both halves of the grant. (IFACE-015)
+    let (ok, out, err) = run.modelpnt(&["install", "filepnt"]);
+    assert!(ok, "{err}");
+    let filepnt: Value = serde_json::from_str(&out).unwrap();
+    let words: Vec<&str> = filepnt["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(&words[..4], ["filepnt", "config", "set", "modelpnt-qwen4"]);
+    assert!(words.contains(&"--key-env") && words.contains(&"--model") && !words.contains(&"--api-key-env"));
+    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--allow", "lifecycle,bench"]);
+    assert!(ok, "{err}");
+    let mcp: Value = serde_json::from_str(&out).unwrap();
+    let command = mcp["command"].to_string();
+    assert!(
+        command.contains("--allow-lifecycle") && command.contains("--allow-bench"),
+        "{mcp}"
+    );
+    assert_eq!(
+        mcp["allowance"]["command"],
+        serde_json::json!(["modelpnt", "config", "set", "ledger", "--allow", "lifecycle,bench"])
+    );
+    let (ok, _, err) = run.modelpnt(&["install", "filepnt", "--allow", "deploy"]);
+    assert!(!ok && err.contains("MCP server"), "{err}");
+
     let (ok, out, _) = run.modelpnt(&["stop"]);
     assert!(ok);
     assert!(out.contains("EXITED"));

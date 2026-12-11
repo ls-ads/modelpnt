@@ -27,6 +27,11 @@ pub enum Power {
 
 impl Power {
     pub const ALL: [Power; 4] = [Power::Lifecycle, Power::Deploy, Power::Bench, Power::Content];
+    pub const WORDS: &[&str] = &["lifecycle", "deploy", "bench", "content"];
+
+    pub fn named(word: &str) -> Option<Power> {
+        Power::ALL.into_iter().find(|p| p.word() == word)
+    }
 
     pub fn word(self) -> &'static str {
         match self {
@@ -342,6 +347,12 @@ pub const OPS: &[Op] = &[
         params: &[
             NAME,
             must("target", Kind::Choice(install::TARGETS), "Where to install."),
+            p(
+                "allow",
+                Kind::TextList,
+                "Powers to grant the MCP server (lifecycle, deploy, bench, content); \
+                 the snippet then also gives the ledger allowance to set.",
+            ),
         ],
         powers: &[],
         hints: LOCAL,

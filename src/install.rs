@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::{ops::Ops, settings::PROVIDER_SECRETS};
+use crate::{ops::Ops, settings::PROVIDER_SECRETS, table::Power};
 
 pub const TARGETS: &[&str] = &["opencode", "filepnt", "mcp-claude-code", "mcp-opencode", "openai"];
 
@@ -88,8 +88,34 @@ fn modelpnt_command(ops: &Ops, reader: For) -> Vec<String> {
     command
 }
 
-/// What to add, and where, for one harness or tool.
-pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For) -> Result<Value> {
+/// The launch flags for the powers asked for, and the per-ledger allowance
+/// that must also be given: an agent gets a power only with both, and only
+/// a person at a terminal gives the allowance. (IFACE-009, IFACE-015)
+fn grant(allow: &[Power]) -> (Vec<String>, Option<Value>) {
+    if allow.is_empty() {
+        return (Vec::new(), None);
+    }
+    let flags = allow.iter().map(|p| p.flag()).collect();
+    let words: Vec<&str> = allow.iter().map(|p| p.word()).collect();
+    let allowance = json!({
+        "how": "also allow these powers for this ledger, once, in your own terminal (it asks you to type the ledger's name)",
+        "command": ["modelpnt", "config", "set", "ledger", "--allow", words.join(",")],
+    });
+    (flags, Some(allowance))
+}
+
+/// What to add, and where, for one harness or tool. `allow` grants powers
+/// to the MCP server the snippet starts.
+pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power]) -> Result<Value> {
+    if !allow.is_empty() && !what.starts_with("mcp-") {
+        bail!("powers are for the MCP server: install mcp-claude-code or mcp-opencode with them");
+    }
+    let (flags, allowance) = grant(allow);
+    let server = || {
+        let mut command = modelpnt_command(ops, reader);
+        command.extend(flags.iter().cloned());
+        command
+    };
     let env_file = match reader {
         For::Person { env_file } => env_file,
         For::Agent => None,
@@ -101,16 +127,17 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For) -> Result<Value> 
             "config": opencode_profile(&t),
         }),
         "filepnt" => {
+            // filepnt's own setup command. (family convention 4, IFACE-015)
             let mut args = vec![
                 "filepnt".to_string(),
                 "config".into(),
-                "--model".into(),
+                "set".into(),
                 format!("modelpnt-{name}"),
                 "--endpoint".into(),
                 t.base_url.clone(),
-                "--model-id".into(),
+                "--model".into(),
                 t.model.clone(),
-                "--api-key-env".into(),
+                "--key-env".into(),
                 "QW_API_KEY".into(),
             ];
             if let Some(file) = env_file {
@@ -120,7 +147,7 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For) -> Result<Value> 
                           modelpnt never grants --private: to let the profile read private folders, run the command \
                           yourself with --private in your own terminal, where filepnt asks you to confirm. Once a \
                           profile is private, filepnt also asks again when its endpoint changes, so a harness cannot \
-                          re-run this for you. Then annotate in batches: `filepnt DIR annotate --model PROFILE`",
+                          re-run this for you. Then annotate in batches: `filepnt annotate DIR --model PROFILE`",
                    "command": args})
         }
         "mcp-claude-code" => {
@@ -131,13 +158,14 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For) -> Result<Value> 
                 "modelpnt".into(),
                 "--".into(),
             ];
-            args.extend(modelpnt_command(ops, reader));
-            json!({"how": "run this to let Claude Code manage deployments; add --allow-* flags after `mcp` to grant powers",
-                   "command": args})
+            args.extend(server());
+            json!({"how": "run this to let Claude Code manage deployments; install again with --allow to grant powers",
+                   "command": args, "allowance": allowance})
         }
         "mcp-opencode" => json!({
-            "how": "merge into opencode.json; add --allow-* flags to grant powers",
-            "config": {"mcp": {"modelpnt": {"type": "local", "command": modelpnt_command(ops, reader), "enabled": true}}},
+            "how": "merge into opencode.json; install again with --allow to grant powers",
+            "config": {"mcp": {"modelpnt": {"type": "local", "command": server(), "enabled": true}}},
+            "allowance": allowance,
         }),
         "openai" => json!({
             "how": "any OpenAI-compatible client, while `modelpnt tunnel open` runs",
@@ -150,7 +178,7 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For) -> Result<Value> 
 
 /// Register the deployment with filepnt by running its own command.
 pub fn run_filepnt(ops: &Ops, name: &str, env_file: Option<&Path>) -> Result<Value> {
-    let plan = snippet(ops, name, "filepnt", For::Person { env_file })?;
+    let plan = snippet(ops, name, "filepnt", For::Person { env_file }, &[])?;
     let args: Vec<String> = serde_json::from_value(plan["command"].clone())?;
     ops.logged(Some(name), "install-filepnt", json!({"profile": args[3]}), || {
         let status = Command::new(&args[0])

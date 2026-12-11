@@ -285,6 +285,8 @@ enum Command {
         target: String,
         #[command(flatten)]
         deployment: Target,
+        #[arg(long, value_delimiter = ',', value_parser = clap::builder::PossibleValuesParser::new(Power::WORDS))]
+        allow: Vec<String>,
         /// Run the registration instead of printing it (filepnt).
         #[arg(long)]
         run: bool,
@@ -772,6 +774,7 @@ fn run() -> Result<u8> {
         Command::Install {
             target,
             deployment,
+            allow,
             run,
         } => {
             let name = &deployment.name;
@@ -780,7 +783,11 @@ fn run() -> Result<u8> {
             } else if run {
                 bail!("--run works for filepnt; for {target}, follow the printed steps");
             } else {
-                print(&call("install", with_name(name, json!({"target": target})))?)
+                let allow = (!allow.is_empty()).then_some(allow);
+                print(&call(
+                    "install",
+                    with_name(name, json!({"target": target, "allow": allow})),
+                )?)
             }
         }
         Command::Opencode { name, runtime, args } => {

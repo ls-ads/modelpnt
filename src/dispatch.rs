@@ -17,7 +17,7 @@ use crate::{
     install::{self, For},
     ops::{DeployOptions, Ops},
     provider::Action,
-    table::{self, Op},
+    table::{self, Op, Power},
 };
 
 /// Run one operation. `args` are checked against the table first.
@@ -117,7 +117,16 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         "add_volume" => ops.volume_create(&text("recipe").unwrap_or_default(), text("data_center").as_deref()),
         "diagnose" => ops.diagnose(&name),
         "show_log" => Ok(json!({"log": ops.logs(&name, int("lines") as u32)?})),
-        "install" => install::snippet(ops, &name, &text("target").unwrap_or_default(), reader),
+        "install" => {
+            let mut allow = Vec::new();
+            for word in arg("allow").as_array().into_iter().flatten().filter_map(Value::as_str) {
+                allow.push(
+                    Power::named(word)
+                        .ok_or_else(|| anyhow!("`allow` takes {}, not `{word}`", Power::WORDS.join(", ")))?,
+                );
+            }
+            install::snippet(ops, &name, &text("target").unwrap_or_default(), reader, &allow)
+        }
         "wait" => endpoint::wait(ops, &name, Duration::from_secs(int("timeout_s") as u64)),
         "smoke" => endpoint::smoke(ops, &name),
         "start" => ops.act(&name, Action::Start),
