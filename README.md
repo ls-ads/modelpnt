@@ -29,7 +29,12 @@ modelpnt secrets set RUNPOD_API_KEY
 modelpnt secrets set QW_API_KEY               # a URL-safe token, 32+ characters
 modelpnt secrets list                         # where each comes from; never values
 
-# Other settings: an existing .env from the Runpod Qwen4 project works as it is.
+# Machine setup: where each key is, defaults, the tunnel port. Never the keys.
+modelpnt config set runpod --key-store RUNPOD_API_KEY --data-center EUR-NO-1 --ssh-key ~/.ssh/id_ed25519
+modelpnt config set endpoint --key-command "op read op://private/qwen/key"   # or --key-env, --key-store
+modelpnt config check                         # every key readable, every file there
+
+# An existing .env from the Runpod Qwen4 project still works and wins over config.
 # `modelpnt secrets import` moves its keys into the store; then delete them there.
 export MODELPNT_ENV_FILE=~/path/to/.env      # PowerShell: $env:MODELPNT_ENV_FILE = "..."
 
@@ -78,7 +83,7 @@ Every lifecycle action records when it was requested, and `wait` and experiments
 ## For agents
 
 ```sh
-modelpnt mcp                                  # reading, tunnel, wait, smoke, configs, plans
+modelpnt mcp                                  # reading, tunnel, wait, smoke, presets, plans
 modelpnt mcp --allow-lifecycle --allow-bench  # + start/stop/switch, benchmarks, experiments
 modelpnt mcp --allow-deploy                   # + deploy, fanout, terminate (spends money)
 modelpnt mcp --allow-content                  # + engine logs, which can echo prompts
@@ -89,6 +94,18 @@ modelpnt tools                                # every operation and the power it
 Every tool is always listed. A call without its power is refused with the
 flag that grants it, and arguments outside a tool's schema are refused rather
 than adjusted.
+
+A power takes two halves: the launch flag, and an allowance for the ledger in
+your per-user config. You give the allowance in a terminal, where it asks you
+to type the ledger's name, so no agent or project file can do it for you:
+
+```sh
+modelpnt config set ledger --allow lifecycle,bench
+```
+
+Without the allowance, `modelpnt mcp --allow-bench` refuses to start and says
+what is missing. Give an agent the MCP server, not a shell: the CLI is you and
+is not gated.
 
 ## Security and privacy
 

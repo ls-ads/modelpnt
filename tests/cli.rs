@@ -122,6 +122,12 @@ impl Run {
             .args(["--env-file", self.env_file.to_str().unwrap()])
             .args(args)
             .env("MODELPNT_HOME", &self.home)
+            // The per-user config folder is resolved from the OS's own
+            // variables, never MODELPNT_HOME; point them at the test home.
+            .env("APPDATA", &self.home)
+            .env("XDG_CONFIG_HOME", &self.home)
+            .env("HOME", &self.home)
+            .stdin(std::process::Stdio::null())
             .env("MODELPNT_KEYRING", "off")
             .env("MODELPNT_RUNPOD_API", &self.api)
             .env_remove("RUNPOD_API_KEY")
@@ -267,4 +273,64 @@ fn output_and_exits_follow_the_family() {
     // No command off a terminal is a usage error; so is a bad flag.
     assert_eq!(run.raw(&[]).status.code(), Some(2));
     assert_eq!(run.raw(&["status", "--bogus"]).status.code(), Some(2));
+}
+
+/// Machine setup names keys and never holds them; agent powers need both
+/// halves, the launch flag and this ledger's allowance. (IFACE-004, IFACE-009)
+#[test]
+fn config_names_keys_and_powers_need_both_halves() {
+    let run = Run::new("http://127.0.0.1:9".into(), "config");
+    let (ok, out, err) = run.modelpnt(&[
+        "config",
+        "set",
+        "runpod",
+        "--data-center",
+        "EUR-NO-1",
+        "--key-env",
+        "MY_RUNPOD",
+    ]);
+    assert!(ok, "{err}");
+    let entry: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(entry["data_center"], "EUR-NO-1");
+    let (ok, _, err) = run.modelpnt(&[
+        "config",
+        "set",
+        "runpod",
+        "--volume-id",
+        "rpa_ABCDEFGHIJKLMNOPQRSTUV0123",
+    ]);
+    assert!(!ok && err.contains("looks like a secret"), "{err}");
+
+    // An unset key variable is an error for `check`, which exits 1.
+    let checked = run.raw(&["config", "check"]);
+    assert_eq!(checked.status.code(), Some(1));
+
+    // Off a terminal, nothing grants an allowance.
+    let (ok, _, err) = run.modelpnt(&["config", "set", "ledger", "--allow", "bench"]);
+    assert!(!ok && err.contains("type the ledger's name"), "{err}");
+    let refused = run.raw(&["mcp", "--allow-bench"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        err.contains("--allow-bench") && err.contains("config set ledger --allow bench"),
+        "{err}"
+    );
+
+    // The person's own file can allow it; then the server starts.
+    let (_, path, _) = run.modelpnt(&["config", "path"]);
+    let dir = serde_json::from_str::<Value>(&path).unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ledger = run.home.join("modelpnt.sqlite3");
+    let key = std::fs::canonicalize(&ledger)
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let key = key.strip_prefix("//?/").unwrap_or(&key).to_string();
+    let file = std::path::Path::new(&dir).join("config.ini");
+    let text = std::fs::read_to_string(&file).unwrap() + &format!("\n[ledger {key}]\nallow = bench\n");
+    std::fs::write(&file, text).unwrap();
+    let started = run.raw(&["mcp", "--allow-bench"]);
+    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
 }

@@ -36,7 +36,14 @@ Only the newest release gets security fixes.
   tunnel and the checks. Starting, stopping, deploying, terminating and
   benchmarking need `--allow-lifecycle`, `--allow-deploy` and
   `--allow-bench` when you start it, and engine logs, which can echo
-  prompts, need `--allow-content`. Every call is recorded with who made it.
+  prompts, need `--allow-content`. Each power also needs an allowance for
+  the ledger in your per-user config, given only by typing the ledger's name
+  in a terminal (`modelpnt config set ledger --allow ...`); the file is read
+  from the OS's own config folder, never from `MODELPNT_HOME`. Every call is
+  recorded with who made it.
+- **The config names keys, never holds them.** It says a key is in an
+  environment variable, the credential store or a command's output; a value
+  that looks like a key is refused.
 
 What a request contains is readable by the model server while it processes
 it. Use hardware you control for data that must never leave it.

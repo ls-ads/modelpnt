@@ -1,0 +1,396 @@
+//! `modelpnt config`: per-user machine setup, for a person at a terminal.
+//! Never on MCP. (IFACE-004, family convention 4, 8.7, 9)
+//!
+//! Allowing an agent power on a ledger is trust, so it is only ever done
+//! with the ledger's name typed on a terminal, through `set` or `edit`.
+
+use std::{
+    fs,
+    io::{self, BufRead, IsTerminal, Write},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use anyhow::{Context, Result, bail};
+use clap::Subcommand;
+use serde_json::{Value, json};
+
+use modelpnt::{
+    machine::{self, Entry},
+    table::Power,
+};
+
+#[derive(Subcommand)]
+pub enum ConfigCommand {
+    /// The folder the per-user config file is in.
+    Path,
+    /// Every entry.
+    List,
+    /// One entry: runpod, endpoint, huggingface or ledger (this ledger's allowances).
+    Show { name: String },
+    /// Merge settings into an entry. With no flags on a terminal it asks for each.
+    Set {
+        /// runpod, endpoint, huggingface or ledger.
+        name: String,
+        #[command(flatten)]
+        flags: SetFlags,
+    },
+    /// Remove an entry. Asks on a terminal, or takes --yes.
+    Remove {
+        name: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Check every entry (or one): keys readable, files present. Exit 1 on errors.
+    Check { name: Option<String> },
+    /// Edit the file in $VISUAL or $EDITOR; it is checked before it is saved.
+    Edit,
+}
+
+#[derive(clap::Args, Default)]
+pub struct SetFlags {
+    /// The key is in this environment variable.
+    #[arg(long)]
+    key_env: Option<String>,
+    /// The key is the first line this command prints (a password manager, say).
+    #[arg(long)]
+    key_command: Option<String>,
+    /// The key is in the OS credential store under this name (`modelpnt secrets set`).
+    #[arg(long)]
+    key_store: Option<String>,
+    /// runpod: the data center for deploy and volume add.
+    #[arg(long)]
+    data_center: Option<String>,
+    /// runpod: the model cache volume.
+    #[arg(long)]
+    volume_id: Option<String>,
+    /// runpod: the SSH private key whose public half the provider holds.
+    #[arg(long)]
+    ssh_key: Option<String>,
+    /// runpod: a UTC shutdown deadline applied on create, start and restart.
+    #[arg(long)]
+    stop_at: Option<String>,
+    /// endpoint: the local end of the SSH tunnel.
+    #[arg(long)]
+    local_port: Option<u16>,
+    /// ledger: agent powers this ledger allows (lifecycle, deploy, bench, content).
+    #[arg(long, value_delimiter = ',', value_parser = ["lifecycle", "deploy", "bench", "content"])]
+    allow: Vec<String>,
+}
+
+impl SetFlags {
+    fn pairs(&self) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        let mut add = |k: &str, v: &Option<String>| {
+            if let Some(v) = v {
+                pairs.push((k.to_string(), v.clone()));
+            }
+        };
+        add("key-env", &self.key_env);
+        add("key-command", &self.key_command);
+        add("key-store", &self.key_store);
+        add("data-center", &self.data_center);
+        add("volume-id", &self.volume_id);
+        add("ssh-key", &self.ssh_key);
+        add("stop-at", &self.stop_at);
+        add("local-port", &self.local_port.map(|p| p.to_string()));
+        if !self.allow.is_empty() {
+            pairs.push(("allow".into(), self.allow.join(" ")));
+        }
+        pairs
+    }
+}
+
+/// `ledger` means the ledger this command would use.
+fn entry_name(name: &str, db: &Path) -> Result<String> {
+    match name {
+        "ledger" => Ok(format!("ledger {}", machine::ledger_key(db))),
+        n if machine::ENTRIES.iter().any(|(e, _)| *e == n) => Ok(n.to_string()),
+        n => bail!("`{n}` is not an entry: runpod, endpoint, huggingface or ledger"),
+    }
+}
+
+fn as_json(entry: &Entry) -> Value {
+    let mut value = json!({"name": entry.name});
+    for (k, v) in &entry.values {
+        value[k.replace('-', "_")] = json!(v);
+    }
+    value
+}
+
+pub fn run(command: ConfigCommand, db: &Path, print: impl Fn(&Value)) -> Result<u8> {
+    match command {
+        ConfigCommand::Path => {
+            let dir = machine::dir().context("cannot find the per-user config folder")?;
+            print(&json!({"path": dir.display().to_string()}));
+        }
+        ConfigCommand::List => {
+            let entries = machine::load()?;
+            print(&json!({"items": entries.iter().map(as_json).collect::<Vec<_>>()}));
+        }
+        ConfigCommand::Show { name } => {
+            let name = entry_name(&name, db)?;
+            let entries = machine::load()?;
+            let found = machine::find(&entries, &name).cloned().unwrap_or(Entry {
+                name,
+                values: Default::default(),
+            });
+            print(&as_json(&found));
+        }
+        ConfigCommand::Set { name, flags } => {
+            let name = entry_name(&name, db)?;
+            let mut pairs = flags.pairs();
+            if pairs.is_empty() {
+                pairs = ask_for_settings(&name)?;
+            }
+            if name.starts_with("ledger ") && pairs.iter().any(|(k, _)| k != "allow") {
+                bail!("a ledger entry takes only --allow");
+            }
+            if !name.starts_with("ledger ") && pairs.iter().any(|(k, _)| k == "allow") {
+                bail!("--allow goes on the ledger entry: `modelpnt config set ledger --allow ...`");
+            }
+            let mut entries = machine::load()?;
+            if let Some((_, powers)) = pairs.iter().find(|(k, _)| k == "allow") {
+                confirm_allowance(db, &powers.split(' ').collect::<Vec<_>>())?;
+            }
+            let entry = machine::set(&mut entries, &name, &pairs)?;
+            machine::write(&entries)?;
+            print(&as_json(&entry));
+        }
+        ConfigCommand::Remove { name, yes } => {
+            let name = entry_name(&name, db)?;
+            if !yes {
+                ask_yes(&format!("Remove [{name}] from the per-user config?"))?;
+            }
+            let mut entries = machine::load()?;
+            let before = entries.len();
+            entries.retain(|e| !e.name.eq_ignore_ascii_case(&name));
+            machine::write(&entries)?;
+            print(&json!({"removed": entries.len() != before, "name": name}));
+        }
+        ConfigCommand::Check { name } => {
+            let entries = machine::load()?;
+            let only = name.map(|n| entry_name(&n, db)).transpose()?;
+            let mut errors = Vec::new();
+            for entry in entries
+                .iter()
+                .filter(|e| only.as_ref().is_none_or(|o| e.name.eq_ignore_ascii_case(o)))
+            {
+                errors.extend(check(entry).into_iter().map(|e| format!("[{}] {e}", entry.name)));
+            }
+            let failed = !errors.is_empty();
+            print(&json!({"errors": errors.len(), "problems": errors,
+                          "note": if failed { Value::Null } else { json!("every entry checks out") }}));
+            return Ok(u8::from(failed));
+        }
+        ConfigCommand::Edit => edit(db, &print)?,
+    }
+    Ok(0)
+}
+
+/// What could stop an entry from working. Never shows a key.
+fn check(entry: &Entry) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(ledger) = entry.ledger() {
+        if !Path::new(ledger).exists() {
+            problems.push(format!("the ledger {ledger} is not there; `modelpnt config remove` it"));
+        }
+        return problems;
+    }
+    match machine::resolve_key(entry) {
+        Ok(Some(_)) => {}
+        Ok(None) if KEYED.iter().any(|k| entry.values.contains_key(*k)) => {
+            problems.push("its key is not set where it is named".into())
+        }
+        Ok(None) => {}
+        Err(e) => problems.push(format!("{e:#}")),
+    }
+    if let Some(path) = entry.values.get("ssh-key") {
+        let path = expand_home(path);
+        if !path.exists() {
+            problems.push(format!("ssh-key {} is not there", path.display()));
+        }
+    }
+    problems
+}
+
+const KEYED: &[&str] = &["key-env", "key-command", "key-store"];
+
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        Some(rest) => std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(|h| PathBuf::from(h).join(rest))
+            .unwrap_or_else(|| PathBuf::from(path)),
+        None => PathBuf::from(path),
+    }
+}
+
+/// The typed confirmation that grants trust: the ledger's name, on a
+/// terminal. Never `--yes`, never MCP. (family convention 8.7)
+fn confirm_allowance(db: &Path, powers: &[&str]) -> Result<()> {
+    let name = db
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "modelpnt".into());
+    let effects: Vec<&str> = powers
+        .iter()
+        .map(|p| match *p {
+            "lifecycle" => "start, stop, restart and switch deployments",
+            "deploy" => "create and terminate Pods, which spends money",
+            "bench" => "run benchmarks and experiments",
+            _ => "read engine logs, which can echo prompts",
+        })
+        .collect();
+    eprintln!(
+        "Agents started with --allow-{} on the ledger {} will be able to {}.",
+        powers.join(" --allow-"),
+        db.display(),
+        effects.join("; ")
+    );
+    typed(&name, "allow it")
+}
+
+fn typed(name: &str, what: &str) -> Result<()> {
+    if !io::stdin().is_terminal() {
+        bail!("allowing agent powers needs a person at a terminal to type the ledger's name");
+    }
+    eprint!("Type the ledger's name ({name}) to {what}: ");
+    io::stderr().flush().ok();
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    if answer.trim() != name {
+        bail!("left as it was");
+    }
+    Ok(())
+}
+
+fn ask_yes(question: &str) -> Result<()> {
+    if !io::stdin().is_terminal() {
+        bail!("say --yes, or run it in a terminal to be asked");
+    }
+    eprint!("{question} [y/N] ");
+    io::stderr().flush().ok();
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        bail!("left as it was");
+    }
+    Ok(())
+}
+
+/// With no flags on a terminal, ask for each setting; a blank answer skips it.
+fn ask_for_settings(name: &str) -> Result<Vec<(String, String)>> {
+    if !io::stdin().is_terminal() {
+        bail!("say what to set: `modelpnt config set {name} --help` lists the flags");
+    }
+    let settings: Vec<&str> = if name.starts_with("ledger ") {
+        vec!["allow"]
+    } else {
+        let own = machine::ENTRIES
+            .iter()
+            .find(|(e, _)| *e == name)
+            .map(|(_, s)| s.to_vec())
+            .unwrap_or_default();
+        KEYED.iter().copied().chain(own).collect()
+    };
+    let mut pairs = Vec::new();
+    for setting in settings {
+        if setting.starts_with("key-") && pairs.iter().any(|(k, _): &(String, String)| k.starts_with("key-")) {
+            continue;
+        }
+        eprint!("{setting} (blank to skip): ");
+        io::stderr().flush().ok();
+        let mut answer = String::new();
+        io::stdin().lock().read_line(&mut answer)?;
+        let answer = answer.trim();
+        if !answer.is_empty() {
+            pairs.push((setting.to_string(), answer.to_string()));
+        }
+    }
+    if pairs.is_empty() {
+        bail!("nothing to set");
+    }
+    Ok(pairs)
+}
+
+/// Edit a private copy, check it, and save it only if the file did not
+/// change meanwhile. A wider allowance asks for the typed confirmation.
+fn edit(db: &Path, print: &impl Fn(&Value)) -> Result<()> {
+    if !io::stdin().is_terminal() {
+        bail!("config edit needs a terminal");
+    }
+    let path = machine::path()?;
+    let before = fs::read_to_string(&path).unwrap_or_default();
+    let old = machine::parse(&before).unwrap_or_default();
+    let copy = std::env::temp_dir().join(format!("modelpnt-config-{}.ini", std::process::id()));
+    fs::write(
+        &copy,
+        if before.is_empty() {
+            machine::render(&[])
+        } else {
+            before.clone()
+        },
+    )?;
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| if cfg!(windows) { "notepad".into() } else { "vi".into() });
+    let mut words = editor.split_whitespace();
+    let status = Command::new(words.next().context("$EDITOR is empty")?)
+        .args(words)
+        .arg(&copy)
+        .status()
+        .with_context(|| format!("cannot start {editor}"))?;
+    let edited = fs::read_to_string(&copy);
+    fs::remove_file(&copy).ok();
+    if !status.success() {
+        bail!(
+            "{editor} exited with code {}; nothing saved",
+            status.code().unwrap_or(1)
+        );
+    }
+    let edited = edited?;
+    let entries = machine::parse(&edited).context("nothing saved")?;
+    if fs::read_to_string(&path).unwrap_or_default() != before {
+        bail!("the config changed while you edited it; nothing saved, edit again");
+    }
+    let widened: Vec<String> = entries
+        .iter()
+        .filter_map(|e| e.ledger().map(|l| (l, e.allowed())))
+        .flat_map(|(ledger, allowed)| {
+            let was = old
+                .iter()
+                .find(|o| o.ledger().is_some_and(|ol| ol.eq_ignore_ascii_case(ledger)))
+                .map(|o| o.allowed().into_iter().map(str::to_string).collect::<Vec<_>>())
+                .unwrap_or_default();
+            allowed
+                .into_iter()
+                .filter(move |p| !was.iter().any(|w| w == p))
+                .map(move |p| format!("{p} on {ledger}"))
+        })
+        .collect();
+    if !widened.is_empty() {
+        eprintln!("This edit allows agent powers: {}.", widened.join(", "));
+        typed(
+            &db.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            "save it",
+        )?;
+    }
+    machine::write(&entries)?;
+    print(&json!({"saved": path.display().to_string(), "entries": entries.len()}));
+    Ok(())
+}
+
+/// The launch half of a grant meets the per-user half: every power granted
+/// at `mcp` launch must be allowed for this ledger. (family convention 8.3)
+pub fn missing_allowances(db: &Path, granted: &[Power]) -> Result<Vec<Power>> {
+    let entries = machine::load()?;
+    let allowed = machine::allowed(&entries, db);
+    Ok(granted
+        .iter()
+        .copied()
+        .filter(|p| !allowed.iter().any(|a| a == p.word()))
+        .collect())
+}

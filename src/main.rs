@@ -12,6 +12,8 @@ use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::{Value, json};
 
+mod config_cli;
+
 use modelpnt::{
     bench, cli_deploy, endpoint, experiment, fanout, folders, install,
     ledger::Ledger,
@@ -21,6 +23,7 @@ use modelpnt::{
     provider::Action,
     secrets,
     settings::Settings,
+    table::Power,
     tui, tunnel,
 };
 
@@ -199,6 +202,9 @@ enum Command {
     /// Secrets in the OS credential store: list, set, delete, import.
     #[command(subcommand)]
     Secrets(SecretsCommand),
+    /// Per-user machine setup: how keys are named, defaults, agent powers per ledger.
+    #[command(subcommand)]
+    Config(config_cli::ConfigCommand),
 }
 
 #[derive(Subcommand)]
@@ -405,6 +411,14 @@ fn run() -> Result<u8> {
             .context("cannot find a per-user data folder: pass --db")?
             .join("modelpnt.sqlite3"),
     };
+    // Machine setup comes first, so a config that stops settings loading
+    // can still be fixed with `config edit`.
+    let Args { command, .. } = args;
+    let command = match command {
+        Some(Command::Config(c)) => return config_cli::run(c, &db_path, print),
+        other => other,
+    };
+    let args = Args { command, ..args };
     let actor = if matches!(args.command, Some(Command::Mcp { .. })) {
         "mcp"
     } else {
@@ -461,6 +475,19 @@ fn run() -> Result<u8> {
                 bench: allow_bench,
                 content: allow_content,
             };
+            // Both halves of a grant, or the server does not start. (IFACE-009)
+            let granted: Vec<Power> = Power::ALL.into_iter().filter(|p| powers.has(*p)).collect();
+            let missing = config_cli::missing_allowances(&ops.db_path, &granted)?;
+            if !missing.is_empty() {
+                let words: Vec<&str> = missing.iter().map(|p| p.word()).collect();
+                bail!(
+                    "{} granted at launch, but this ledger does not allow {}: run `modelpnt config set ledger --allow {}` \
+                     in a terminal (it asks you to type the ledger's name)",
+                    missing.iter().map(|p| p.flag()).collect::<Vec<_>>().join(" "),
+                    words.join(", "),
+                    words.join(",")
+                );
+            }
             let mut server = mcp::Server::new(ops, powers);
             server
                 .serve(io::stdin().lock(), io::stdout().lock())
@@ -644,6 +671,7 @@ fn run() -> Result<u8> {
             );
         }
         Command::Secrets(command) => print(&secrets_command(&ops, command, env_file.as_deref())?),
+        Command::Config(_) => unreachable!("config runs before settings load"),
     }
     Ok(0)
 }
