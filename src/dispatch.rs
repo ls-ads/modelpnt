@@ -201,6 +201,11 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
                 .with_context(|| format!("there is no experiment run {run_id}"))?;
             experiment::run(ops, &experiment::parse(recorded["text"].as_str().unwrap_or_default())?)
         }
+        // The one documented exception to running every operation here: a
+        // tunnel is a long-lived ssh child, which the MCP server holds across
+        // calls (open_tunnel, close_tunnel) and the CLI holds until Ctrl-C
+        // (`tunnel open`). Both go through the same table check of power and
+        // arguments first; only the holding differs. (convention audit 2)
         "open_tunnel" | "close_tunnel" => bail!(
             "{} is held by the MCP server; on the CLI run `modelpnt tunnel open`",
             op.name
