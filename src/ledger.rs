@@ -395,10 +395,36 @@ impl Ledger {
 
     /// Keep a configuration under its content ID. Saving the same text
     /// again changes nothing but, when given, the name.
+    /// Save a preset. Nothing saved is ever changed: the same text again
+    /// is a no-op, and a label already given to a preset, or a new label for
+    /// a labelled preset, is refused, so a later preset can never take the
+    /// place of one someone named. (family convention 8.1, 8.7)
     pub fn save_config(&self, id: &str, name: Option<&str>, text: &str) -> Result<()> {
+        if let Some(name) = name {
+            let holder: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT id FROM configs WHERE name = ?1 AND id != ?2",
+                    params![name, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(holder) = holder {
+                bail!("the label `{name}` is already preset {holder}; choose another label");
+            }
+            let current: Option<Option<String>> = self
+                .db
+                .query_row("SELECT name FROM configs WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?;
+            if let Some(Some(current)) = current
+                && current != name
+            {
+                bail!("preset {id} is already labelled `{current}`; a saved preset is not relabelled");
+            }
+        }
         self.db.execute(
             "INSERT INTO configs (id, name, text, created_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET name = COALESCE(?2, name)",
+             ON CONFLICT(id) DO UPDATE SET name = COALESCE(name, ?2)",
             params![id, name, text, now()],
         )?;
         Ok(())
@@ -584,6 +610,23 @@ mod tests {
         assert!((cost - 1.4797).abs() < 0.001, "{cost}");
         assert_eq!(cost_per_million(None, Some(100.0)), None);
         assert_eq!(cost_per_million(Some(1.0), Some(0.0)), None);
+    }
+
+    #[test]
+    fn a_saved_preset_is_never_replaced_or_relabelled() {
+        let ledger = Ledger::in_memory().unwrap();
+        ledger.save_config("aaa", Some("fast"), "one").unwrap();
+        assert!(
+            ledger.save_config("bbb", Some("fast"), "two").is_err(),
+            "a used label is refused"
+        );
+        assert!(
+            ledger.save_config("aaa", Some("other"), "one").is_err(),
+            "no relabelling"
+        );
+        ledger.save_config("aaa", Some("fast"), "one").unwrap();
+        ledger.save_config("aaa", None, "one").unwrap();
+        assert_eq!(ledger.config("fast").unwrap().unwrap().0, "aaa");
     }
 
     #[test]
