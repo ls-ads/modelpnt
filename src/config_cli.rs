@@ -63,7 +63,7 @@ pub struct SetFlags {
     /// The key is the first line this command prints (a password manager, say).
     #[arg(long)]
     key_command: Option<String>,
-    /// The key is in the OS credential store under this name (`modelpnt secrets set`).
+    /// The key is in the OS credential store under this name (`modelpnt secret set`).
     #[arg(long)]
     key_store: Option<String>,
     /// runpod: the data center for deploy and volume add.

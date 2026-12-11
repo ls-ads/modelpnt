@@ -181,7 +181,7 @@ pub fn describe(ops: &Ops, plan: &Plan) -> Result<Value> {
         .map(|(name, c)| json!({"variant": name, "preset_id": c.id(), "runtime": c.runtime, "engine": c.engine}))
         .collect();
     Ok(json!({
-        "name": plan.name, "version": plan.version, "deployment": plan.deployment,
+        "name": plan.name, "text_id": plan.version, "deployment": plan.deployment,
         "profiles": plan.profiles, "seconds": plan.seconds, "objective": format!("{:?}", plan.objective),
         "variants": variants,
         "estimate": format!("about {} minutes of GPU time plus one restart per variant",
@@ -211,10 +211,10 @@ pub fn run(ops: &Ops, plan: &Plan) -> Result<Value> {
         Some(&plan.deployment),
         "experiment",
         status,
-        json!({"run_id": run_id, "name": plan.name, "version": plan.version, "winner": ranking[0]["variant"]}),
+        json!({"run_id": run_id, "name": plan.name, "text_id": plan.version, "winner": ranking[0]["variant"]}),
     )?;
     outcome?;
-    Ok(json!({"run_id": run_id, "version": plan.version, "ranking": ranking}))
+    Ok(json!({"run_id": run_id, "text_id": plan.version, "ranking": ranking}))
 }
 
 fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Config) -> Result<Value> {

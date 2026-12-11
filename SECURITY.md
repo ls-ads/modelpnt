@@ -11,7 +11,7 @@ Only the newest release gets security fixes.
 
 ## What modelpnt promises
 
-- **Secrets live in the OS credential store.** `modelpnt secrets set` keeps
+- **Secrets live in the OS credential store.** `modelpnt secret set` keeps
   the provider key, the endpoint key and the Hugging Face token in Windows
   Credential Manager, the macOS Keychain or the Secret Service, encrypted with
   your login, instead of a text file that every tool in a project folder can
@@ -41,9 +41,12 @@ Only the newest release gets security fixes.
   in a terminal (`modelpnt config set ledger --allow ...`); the file is read
   from the OS's own config folder, never from `MODELPNT_HOME`. Every call is
   recorded with who made it.
+- **Give an agent the MCP server, not a shell.** The CLI is you and is not
+  gated: an agent that can run `modelpnt` in a shell has every power, and
+  modelpnt does not try to stop it.
 - **Agents get an operation's own products, nothing more.** Over MCP a
-  result never carries the Pod's SSH address, local report folders or the
-  ledger's path, and spending or irreversible calls (deploy, fanout,
+  result never carries the Pod's SSH address or host key alias, local report
+  folders, the ledger's path or a preset file it names, and spending or irreversible calls (deploy, fanout,
   terminate, experiment runs) need `confirm: true` as the CLI needs `--yes`.
   The ledger records each MCP call with the client's name.
 - **The config names keys, never holds them.** It says a key is in an

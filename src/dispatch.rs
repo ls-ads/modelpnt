@@ -134,6 +134,17 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         "restart" => ops.act(&name, Action::Restart),
         "switch" => ops.switch(&name, &text("runtime").unwrap_or_default()),
         "terminate" => ops.act(&name, Action::Terminate),
+        "deploy"
+            if matches!(reader, For::Agent)
+                && text("preset").is_some_and(|p| ops.ledger.config(&p).ok().flatten().is_none()) =>
+        {
+            // A person may name a preset file; an agent names a saved preset
+            // only, so the server never reads a path an agent chose.
+            bail!(
+                "there is no preset `{}` in the ledger; add it with add_preset first",
+                text("preset").unwrap_or_default()
+            )
+        }
         "deploy" => crate::cli_deploy(
             ops,
             &name,

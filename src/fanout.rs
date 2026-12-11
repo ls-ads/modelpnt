@@ -494,7 +494,7 @@ pub fn stock_table(sites: &[Value]) -> String {
         out += &format!(
             "{:16} {:12} {:28} {}\n",
             s["region"].as_str().unwrap_or_default(),
-            s["id"].as_str().unwrap_or_default(),
+            s["data_center"].as_str().unwrap_or_default(),
             types.join(","),
             s["stock"].as_str().unwrap_or_default()
         );

@@ -453,7 +453,7 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
                 .collect(),
         ),
         _ => (
-            vec!["Run", "Name", "Version", "Deployment", "Status", "Winner", "Started"],
+            vec!["Run", "Name", "Text", "Deployment", "Status", "Winner", "Started"],
             vec![
                 Constraint::Length(5),
                 Constraint::Length(18),
@@ -475,7 +475,7 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
                     Row::new(vec![
                         Cell::from(text(&x["run_id"])),
                         Cell::from(text(&x["name"])).style(Style::new().fg(theme.text)),
-                        Cell::from(text(&x["version"])),
+                        Cell::from(text(&x["text_id"])),
                         Cell::from(text(&x["deployment"])),
                         Cell::from(status).style(Style::new().fg(color)),
                         Cell::from(text(&x["ranking"][0]["variant"])).style(Style::new().fg(theme.mauve)),

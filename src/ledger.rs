@@ -487,7 +487,7 @@ fn experiment_row(row: &Row) -> rusqlite::Result<Value> {
     let ranking: Option<String> = row.get(8)?;
     let finished: Option<f64> = row.get(7)?;
     Ok(json!({
-        "run_id": row.get::<_, i64>(0)?, "name": row.get::<_, String>(1)?, "version": row.get::<_, String>(2)?,
+        "run_id": row.get::<_, i64>(0)?, "name": row.get::<_, String>(1)?, "text_id": row.get::<_, String>(2)?,
         "text": row.get::<_, String>(3)?, "deployment": row.get::<_, String>(4)?,
         "status": row.get::<_, String>(5)?, "started": rfc3339(row.get(6)?),
         "finished": finished.map(rfc3339),
@@ -597,7 +597,7 @@ mod tests {
         let run = ledger.experiment(id).unwrap().unwrap();
         assert_eq!(run["run_id"], id);
         assert_eq!(run["text"], text);
-        assert_eq!(run["version"], "abc123");
+        assert_eq!(run["text_id"], "abc123");
         assert_eq!(run["status"], "done");
         assert_eq!(run["ranking"][0]["variant"], "a");
         assert_eq!(ledger.experiments(10).unwrap().len(), 1);

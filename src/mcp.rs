@@ -294,7 +294,7 @@ pub fn show_preset(ops: &Ops, key: &str) -> Result<Value> {
         .ledger
         .config(key)?
         .ok_or_else(|| anyhow!("there is no preset `{key}`: `modelpnt preset list` names them"))?;
-    Ok(json!({"preset_id": id, "name": label, "text": text}))
+    Ok(json!({"preset_id": id, "label": label, "text": text}))
 }
 
 /// Add a shared preset's text, checked against its recipe. Adding the same
@@ -344,7 +344,7 @@ pub fn save_config(
 /// setup. The SSH address and local report folders are taken out of every
 /// result. (IFACE-012, family convention 5.2)
 pub fn for_agent(value: Value) -> Value {
-    const WITHHELD: &[&str] = &["ssh", "report", "report_dir", "db_path", "env_file"];
+    const WITHHELD: &[&str] = &["ssh", "host_key_alias", "report", "report_dir", "db_path", "env_file"];
     match value {
         Value::Object(map) => Value::Object(
             map.into_iter()
@@ -495,6 +495,21 @@ mod tests {
             let text = reply["result"]["content"][0]["text"].as_str().unwrap();
             assert!(text.contains("confirm"), "{tool}: {text}");
         }
+    }
+
+    /// A person may deploy a preset file; an agent names saved presets only,
+    /// so it cannot make the server read a path it chose.
+    #[test]
+    fn an_agent_cannot_point_deploy_at_a_file() {
+        let mut s = server(Powers {
+            deploy: true,
+            ..Powers::default()
+        });
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let reply = call(&mut s, "deploy", json!({"preset": file, "confirm": true}));
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(text.contains("no preset") && text.contains("ledger"), "{text}");
     }
 
     #[test]

@@ -143,7 +143,7 @@ pub fn by_name(name: &str, settings: &Settings) -> Result<Box<dyn Provider>> {
 impl Instance {
     pub fn summary(&self) -> Value {
         json!({
-            "id": self.id, "name": self.name, "status": self.status, "data_center": self.data_center,
+            "resource_id": self.id, "name": self.name, "status": self.status, "data_center": self.data_center,
             "image": self.image, "cost_per_hr": self.cost_per_hr,
             "ssh": self.ssh.as_ref().map(|s| format!("{}@{}:{}", s.user, s.host, s.port)),
         })
@@ -152,7 +152,7 @@ impl Instance {
 
 impl Volume {
     pub fn summary(&self) -> Value {
-        json!({"id": self.id, "name": self.name, "data_center": self.data_center,
+        json!({"volume_id": self.id, "name": self.name, "data_center": self.data_center,
                "size_gb": self.size_gb, "type": self.kind})
     }
 }

@@ -144,7 +144,7 @@ impl Settings {
                 {
                     bail!("{name} is not set: {problem}; check it with `modelpnt config check`");
                 }
-                bail!("set {name} with `modelpnt secrets set {name}`, in the environment, or in the --env-file")
+                bail!("set {name} with `modelpnt secret set {name}`, in the environment, or in the --env-file")
             }
         }
     }

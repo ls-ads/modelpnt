@@ -154,7 +154,7 @@ impl Ops {
                 sites
                     .iter()
                     .map(
-                        |s| json!({"region": s.region, "id": s.id, "volume_types": s.volume_types,
+                        |s| json!({"region": s.region, "data_center": s.id, "volume_types": s.volume_types,
                                 "gpu": recipe.compute.gpu, "stock": s.stock(&recipe.compute.gpu)})
                     )
                     .collect::<Vec<_>>()

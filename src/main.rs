@@ -303,9 +303,9 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Secrets in the OS credential store: list, set, delete, import.
+    /// Secrets in the OS credential store: list, set, remove, import.
     #[command(subcommand)]
-    Secrets(SecretsCommand),
+    Secret(SecretCommand),
     /// Per-user machine setup: how keys are named, defaults, agent powers per ledger.
     #[command(subcommand)]
     Config(config_cli::ConfigCommand),
@@ -388,17 +388,17 @@ enum BenchmarkCommand {
 }
 
 #[derive(Subcommand)]
-enum SecretsCommand {
+enum SecretCommand {
     /// Where each secret comes from (never its value).
     List,
     /// Store a secret, typed without echo or piped on standard input.
     Set {
-        /// The secret's name, as `secrets list` shows it.
+        /// The secret's name, as `secret list` shows it.
         name: String,
     },
     /// Remove a stored secret.
-    Delete {
-        /// The secret's name, as `secrets list` shows it.
+    Remove {
+        /// The secret's name, as `secret list` shows it.
         name: String,
     },
     /// Copy the secrets in the --env-file into the store, without printing them.
@@ -796,7 +796,7 @@ fn run() -> Result<u8> {
                 install::launch_opencode(&ops, &name, runtime.as_deref(), &args)?,
             );
         }
-        Command::Secrets(command) => print(&secrets_command(&ops, command, env_file.as_deref())?),
+        Command::Secret(command) => print(&secret_command(&ops, command, env_file.as_deref())?),
         Command::Config(_) => unreachable!("config runs before settings load"),
     }
     Ok(0)
@@ -804,7 +804,7 @@ fn run() -> Result<u8> {
 
 /// `modelpnt secrets`: names and where they come from, never values. Each
 /// change is recorded in the ledger by name. (SAFE-004)
-fn secrets_command(ops: &Ops, command: SecretsCommand, env_file: Option<&std::path::Path>) -> Result<Value> {
+fn secret_command(ops: &Ops, command: SecretCommand, env_file: Option<&std::path::Path>) -> Result<Value> {
     let store_off = || -> Result<()> {
         if !secrets::enabled() {
             bail!("MODELPNT_KEYRING=off: the credential store is not used");
@@ -813,7 +813,7 @@ fn secrets_command(ops: &Ops, command: SecretsCommand, env_file: Option<&std::pa
     };
     let record = |kind: &str, names: &[&str]| ops.ledger.record(&ops.actor, None, kind, "ok", json!({"names": names}));
     Ok(match command {
-        SecretsCommand::List => {
+        SecretCommand::List => {
             let mut rows = Vec::new();
             for name in secrets::NAMES {
                 // Ask the store directly, so a value set elsewhere still
@@ -830,7 +830,7 @@ fn secrets_command(ops: &Ops, command: SecretsCommand, env_file: Option<&std::pa
             }
             json!(rows)
         }
-        SecretsCommand::Set { name } => {
+        SecretCommand::Set { name } => {
             store_off()?;
             if !secrets::NAMES.contains(&name.as_str()) {
                 bail!("modelpnt keeps these secrets: {}", secrets::NAMES.join(", "));
@@ -846,13 +846,13 @@ fn secrets_command(ops: &Ops, command: SecretsCommand, env_file: Option<&std::pa
             }
             reply
         }
-        SecretsCommand::Delete { name } => {
+        SecretCommand::Remove { name } => {
             store_off()?;
             let removed = secrets::delete(&name)?;
             record("secret-delete", &[&name])?;
             json!({"deleted": name, "was_stored": removed})
         }
-        SecretsCommand::Import => {
+        SecretCommand::Import => {
             store_off()?;
             let path = env_file.context("name the file with --env-file or MODELPNT_ENV_FILE")?;
             let file = Settings::load_file(path)?;
@@ -865,7 +865,7 @@ fn secrets_command(ops: &Ops, command: SecretsCommand, env_file: Option<&std::pa
             }
             record("secret-import", &imported)?;
             json!({"imported": imported, "next": "remove these lines from the file (or the file), then check with \
-                   `modelpnt secrets list`"})
+                   `modelpnt secret list`"})
         }
     })
 }

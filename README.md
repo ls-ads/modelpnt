@@ -25,9 +25,9 @@ cargo install --path .
 
 # Secrets go in the OS credential store (Windows Credential Manager, macOS
 # Keychain, Secret Service on Linux). Typed without echo, or piped in:
-modelpnt secrets set RUNPOD_API_KEY
-modelpnt secrets set QW_API_KEY               # a URL-safe token, 32+ characters
-modelpnt secrets list                         # where each comes from; never values
+modelpnt secret set RUNPOD_API_KEY
+modelpnt secret set QW_API_KEY               # a URL-safe token, 32+ characters
+modelpnt secret list                         # where each comes from; never values
 
 # Machine setup: where each key is, defaults, the tunnel port. Never the keys.
 modelpnt config set runpod --key-store RUNPOD_API_KEY --data-center EUR-NO-1 --ssh-key ~/.ssh/id_ed25519
@@ -35,7 +35,7 @@ modelpnt config set endpoint --key-command "op read op://private/qwen/key"   # o
 modelpnt config check                         # every key readable, every file there
 
 # An existing .env from the Runpod Qwen4 project still works and wins over config.
-# `modelpnt secrets import` moves its keys into the store; then delete them there.
+# `modelpnt secret import` moves its keys into the store; then delete them there.
 export MODELPNT_ENV_FILE=~/path/to/.env      # PowerShell: $env:MODELPNT_ENV_FILE = "..."
 
 modelpnt recipe list
