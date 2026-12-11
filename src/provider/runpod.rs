@@ -21,14 +21,17 @@ pub struct Runpod {
 
 impl Runpod {
     pub fn new(settings: &Settings) -> Result<Runpod> {
+        let timeout = Duration::from_secs(30);
+        let (base, agent) = match settings.get("MODELPNT_RUNPOD_API") {
+            None => (API.to_string(), http::remote(timeout)),
+            // A stand-in for tests: the key goes with every request, so only
+            // this machine may receive it, and never through a proxy.
+            Some(url) => (loopback_base(url)?, http::loopback(timeout)),
+        };
         Ok(Runpod {
-            // Tests point this at a local stand-in.
-            base: settings
-                .get_or("MODELPNT_RUNPOD_API", API)
-                .trim_end_matches('/')
-                .to_string(),
+            base,
             key: settings.required("RUNPOD_API_KEY")?.to_string(),
-            agent: http::remote(Duration::from_secs(30)),
+            agent,
         })
     }
 
@@ -304,9 +307,68 @@ impl Provider for Runpod {
     }
 }
 
+/// The override URL, if it names this machine: `http(s)://` then
+/// `127.0.0.1`, `localhost` or `[::1]`, an optional port and path, and no
+/// user part that could hide another host. (IFACE-013, SAFE-001)
+fn loopback_base(url: &str) -> Result<String> {
+    let refuse = || {
+        anyhow!(
+            "MODELPNT_RUNPOD_API must name this machine (http://127.0.0.1:PORT, localhost or [::1]): \
+             the provider key is sent with every request"
+        )
+    };
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .ok_or_else(refuse)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err(refuse());
+    }
+    // Split the host from what follows it, which must be nothing or `:PORT`.
+    let (host, after) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (inside, after) = v6.split_once(']').ok_or_else(refuse)?;
+            (format!("[{inside}]"), after)
+        }
+        None => {
+            let end = authority.find(':').unwrap_or(authority.len());
+            (authority[..end].to_ascii_lowercase(), &authority[end..])
+        }
+    };
+    let port_ok = after.is_empty() || after.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok());
+    if !["127.0.0.1", "localhost", "[::1]"].contains(&host.as_str()) || !port_ok {
+        return Err(refuse());
+    }
+    Ok(url.trim_end_matches('/').to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_api_override_must_name_this_machine() {
+        for good in [
+            "http://127.0.0.1:5000",
+            "http://localhost:5000/",
+            "https://[::1]:8443/v2",
+        ] {
+            assert!(loopback_base(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "https://api.example.com/v2",
+            "http://127.0.0.1@example.com/",
+            "http://127.0.0.1.example.com:80",
+            "http://localhost:80@example.com",
+            "http://example.com/127.0.0.1",
+            "ftp://127.0.0.1",
+            "http://127.0.0.1:notaport",
+            "http://[::1].example.com",
+        ] {
+            assert!(loopback_base(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn refusals_keep_a_safe_code_and_spot_capacity() {
