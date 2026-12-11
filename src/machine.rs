@@ -281,7 +281,11 @@ fn check_value(entry: &Entry, key: &str, value: &str) -> Result<()> {
         if key != "allow" {
             bail!("a ledger entry holds only `allow`");
         }
-        for power in value.split([' ', ',']).filter(|p| !p.is_empty()) {
+        let powers: Vec<&str> = value.split([' ', ',']).filter(|p| !p.is_empty()).collect();
+        if powers.contains(&"none") && powers.len() > 1 {
+            bail!("`none` stands alone: it allows no power");
+        }
+        for power in powers.into_iter().filter(|p| *p != "none") {
             if !Power::ALL.iter().any(|p| p.word() == power) {
                 bail!("`{power}` is not a power: {}", power_words());
             }
@@ -384,14 +388,16 @@ pub fn set(entries: &mut Vec<Entry>, name: &str, values: &[(String, String)]) ->
             entry.values.retain(|k, _| !KEY_SOURCES.contains(&k.as_str()));
         }
         if key == "allow" {
-            // Allowances merge: setting more never takes one away.
-            let mut allowed: Vec<String> = entry.allowed().into_iter().map(str::to_string).collect();
-            for power in value.split([' ', ',']).filter(|p| !p.is_empty()) {
-                if !allowed.iter().any(|a| a == power) {
-                    allowed.push(power.to_string());
-                }
+            // `--allow` states the whole list; `none` clears it. (A4)
+            let allowed: Vec<&str> = value
+                .split([' ', ','])
+                .filter(|p| !p.is_empty() && *p != "none")
+                .collect();
+            if allowed.is_empty() {
+                entry.values.remove("allow");
+            } else {
+                entry.values.insert(key.clone(), allowed.join(" "));
             }
-            entry.values.insert(key.clone(), allowed.join(" "));
         } else {
             entry.values.insert(key.clone(), value.clone());
         }
@@ -513,11 +519,20 @@ mod tests {
     }
 
     #[test]
-    fn setting_merges_allowances_and_replaces_the_key_source() {
+    fn setting_states_the_whole_allowance_and_replaces_the_key_source() {
         let mut entries = Vec::new();
         set(&mut entries, "ledger /x", &[("allow".into(), "bench".into())]).unwrap();
         set(&mut entries, "ledger /x", &[("allow".into(), "content,bench".into())]).unwrap();
-        assert_eq!(entries[0].allowed(), vec!["bench", "content"]);
+        assert_eq!(entries[0].allowed(), vec!["content", "bench"]);
+        set(&mut entries, "ledger /x", &[("allow".into(), "content".into())]).unwrap();
+        assert_eq!(
+            entries[0].allowed(),
+            vec!["content"],
+            "the list given is the whole list"
+        );
+        set(&mut entries, "ledger /x", &[("allow".into(), "none".into())]).unwrap();
+        assert!(entries[0].allowed().is_empty());
+        assert!(set(&mut entries, "ledger /x", &[("allow".into(), "none bench".into())]).is_err());
         set(&mut entries, "runpod", &[("key-env".into(), "MY_RUNPOD".into())]).unwrap();
         let e = set(&mut entries, "runpod", &[("key-store".into(), "RUNPOD_API_KEY".into())]).unwrap();
         assert_eq!(e.values.get("key-env"), None);

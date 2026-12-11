@@ -610,16 +610,23 @@ fn run() -> Result<u8> {
             };
             // Both halves of a grant, or the server does not start. (IFACE-009)
             let granted: Vec<Power> = Power::ALL.into_iter().filter(|p| powers.has(*p)).collect();
-            let (file, missing) = config_cli::missing_allowances(&ops.db_path, &granted)?;
+            let (file, allowed, missing) = config_cli::missing_allowances(&ops.db_path, &granted)?;
             if !missing.is_empty() {
                 let words: Vec<&str> = missing.iter().map(|p| p.word()).collect();
+                // `--allow` states the whole list, so the fix keeps what is
+                // already allowed. (A4)
+                let whole: Vec<&str> = allowed
+                    .iter()
+                    .map(String::as_str)
+                    .chain(words.iter().copied())
+                    .collect();
                 bail!(
                     "{} granted at launch, but {} does not allow {} for this ledger: run `modelpnt config set ledger --allow {}` \
                      in a terminal (it asks you to type the ledger's full path)",
                     missing.iter().map(|p| p.flag()).collect::<Vec<_>>().join(" "),
                     file.display(),
                     words.join(", "),
-                    words.join(",")
+                    whole.join(",")
                 );
             }
             let mut server = mcp::Server::new(ops, powers);

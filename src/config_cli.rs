@@ -81,8 +81,8 @@ pub struct SetFlags {
     /// endpoint: the local end of the SSH tunnel.
     #[arg(long)]
     local_port: Option<u16>,
-    /// ledger: agent powers this ledger allows (lifecycle, deploy, bench, content).
-    #[arg(long, value_delimiter = ',', value_parser = ["lifecycle", "deploy", "bench", "content"])]
+    /// ledger: every agent power this ledger allows (lifecycle, deploy, bench, content), or none.
+    #[arg(long, value_delimiter = ',', value_parser = ["lifecycle", "deploy", "bench", "content", "none"])]
     allow: Vec<String>,
 }
 
@@ -158,8 +158,18 @@ pub fn run(command: ConfigCommand, db: &Path, print: impl Fn(&Value)) -> Result<
                 bail!("--allow goes on the ledger entry: `modelpnt config set ledger --allow ...`");
             }
             let mut entries = machine::load()?;
+            // Only a widening grants trust and asks for the typed path.
             if let Some((_, powers)) = pairs.iter().find(|(k, _)| k == "allow") {
-                confirm_allowance(db, &powers.split(' ').collect::<Vec<_>>())?;
+                let current: Vec<String> = machine::find(&entries, &name)
+                    .map(|e| e.allowed().into_iter().map(str::to_string).collect())
+                    .unwrap_or_default();
+                let added: Vec<&str> = powers
+                    .split(' ')
+                    .filter(|p| *p != "none" && !current.iter().any(|c| c == p))
+                    .collect();
+                if !added.is_empty() {
+                    confirm_allowance(db, &added)?;
+                }
             }
             let entry = machine::set(&mut entries, &name, &pairs)?;
             machine::write(&entries)?;
@@ -407,9 +417,9 @@ fn edit(print: &impl Fn(&Value)) -> Result<()> {
 
 /// The launch half of a grant meets the per-user half: every power granted
 /// at `mcp` launch must be allowed for this ledger. (family convention 8.3)
-/// The powers granted at launch that the ledger's allowance lacks, and
-/// the allowance file that was read, which a refusal names. (A12)
-pub fn missing_allowances(db: &Path, granted: &[Power]) -> Result<(PathBuf, Vec<Power>)> {
+/// The allowance file that was read, which a refusal names (A12); the
+/// powers the ledger allows now; and those granted at launch that it lacks.
+pub fn missing_allowances(db: &Path, granted: &[Power]) -> Result<(PathBuf, Vec<String>, Vec<Power>)> {
     let path = machine::path()?;
     let entries = machine::load()?;
     let allowed = machine::allowed(&entries, db);
@@ -418,7 +428,7 @@ pub fn missing_allowances(db: &Path, granted: &[Power]) -> Result<(PathBuf, Vec<
         .copied()
         .filter(|p| !allowed.iter().any(|a| a == p.word()))
         .collect();
-    Ok((path, missing))
+    Ok((path, allowed, missing))
 }
 
 #[cfg(test)]

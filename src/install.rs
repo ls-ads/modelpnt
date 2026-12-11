@@ -98,7 +98,8 @@ fn grant(allow: &[Power]) -> (Vec<String>, Option<Value>) {
     let flags = allow.iter().map(|p| p.flag()).collect();
     let words: Vec<&str> = allow.iter().map(|p| p.word()).collect();
     let allowance = json!({
-        "how": "also allow these powers for this ledger, once, in your own terminal (it asks you to type the ledger's full path)",
+        "how": "also allow these powers for this ledger, once, in your own terminal (it asks you to type the ledger's \
+                full path); --allow states the whole list, so add any power the ledger already allows",
         "command": ["modelpnt", "config", "set", "ledger", "--allow", words.join(",")],
     });
     (flags, Some(allowance))
