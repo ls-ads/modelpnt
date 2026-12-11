@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     bench, endpoint, experiment, fanout,
@@ -25,7 +26,9 @@ pub fn call(ops: &Ops, tool: &str, args: &Value, reader: For) -> Result<Value> {
     let op = table::find(tool).ok_or_else(|| anyhow!("modelpnt has no operation `{tool}`"))?;
     op.check(args).map_err(|e| anyhow!(e))?;
     if op.needs_confirm() && args["confirm"] != true {
-        bail!("{tool} spends money or cannot be undone: confirm it (--yes, or confirm: true)");
+        bail!(
+            "`{tool}` spends money or cannot be undone: confirm it with --yes, or confirm: true over MCP, once the person agrees"
+        );
     }
     // A write reports what it changed: the ledger events it recorded.
     // (family convention 7.10)
@@ -51,9 +54,10 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
     let name = text("name").unwrap_or_default();
     let limit = int("limit").max(0) as usize;
     let cursor = text("cursor");
+    let query = query_key(op.name, args);
     // Lists fetch one page past the cursor, plus one row to know if more remain.
-    let page = |rows: Vec<Value>| page(rows, limit, cursor.as_deref());
-    let enough = || -> Result<u32> { Ok((offset(cursor.as_deref())? + limit + 1) as u32) };
+    let page = |rows: Vec<Value>| page(rows, limit, cursor.as_deref(), &query);
+    let enough = || -> Result<u32> { Ok((offset(cursor.as_deref(), &query)? + limit + 1) as u32) };
     let items = |v: Value| v.as_array().cloned().unwrap_or_default();
     match op.name {
         "status" => ops.status(),
@@ -201,24 +205,47 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
     }
 }
 
-/// One page of a list, and the opaque cursor for the next. (family
-/// convention 7.9)
-fn page(rows: Vec<Value>, limit: usize, cursor: Option<&str>) -> Result<Value> {
-    let start = offset(cursor)?;
+/// What a cursor is bound to: the operation and every argument except the
+/// cursor and the page size. (A11)
+fn query_key(tool: &str, args: &Value) -> String {
+    let mut args = args.clone();
+    if let Some(map) = args.as_object_mut() {
+        map.remove("cursor");
+        map.remove("limit");
+    }
+    let digest = Sha256::digest(format!("{tool}\n{args}").as_bytes());
+    digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
+}
+
+/// One page of a list, and the opaque cursor for the next, which is null on
+/// the last page. (family convention 7.9, A1, A11)
+fn page(rows: Vec<Value>, limit: usize, cursor: Option<&str>, query: &str) -> Result<Value> {
+    let start = offset(cursor, query)?;
+    if cursor.is_some() && start >= rows.len() {
+        bail!("`cursor` is past the end of this list; start again without it");
+    }
     let more = rows.len() > start + limit;
     let items: Vec<Value> = rows.into_iter().skip(start).take(limit).collect();
-    let next = more.then(|| URL_SAFE_NO_PAD.encode(format!("o{}", start + limit)));
+    let next = more.then(|| URL_SAFE_NO_PAD.encode(format!("{query}:{}", start + limit)));
     Ok(json!({"items": items, "next_cursor": next}))
 }
 
-fn offset(cursor: Option<&str>) -> Result<usize> {
+/// The offset a cursor names, if this server gave it for this query.
+fn offset(cursor: Option<&str>, query: &str) -> Result<usize> {
     let Some(cursor) = cursor else { return Ok(0) };
-    URL_SAFE_NO_PAD
+    let text = URL_SAFE_NO_PAD
         .decode(cursor)
         .ok()
         .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|t| t.strip_prefix('o').and_then(|n| n.parse().ok()))
-        .ok_or_else(|| anyhow!("`cursor` is not one this server gave; start again without it"))
+        .ok_or_else(|| anyhow!("`cursor` is not one this server gave; start again without it"))?;
+    let (bound, n) = text
+        .split_once(':')
+        .ok_or_else(|| anyhow!("`cursor` is not one this server gave; start again without it"))?;
+    if bound != query {
+        bail!("`cursor` belongs to a different list or filter; start again without it");
+    }
+    n.parse()
+        .map_err(|_| anyhow!("`cursor` is not one this server gave; start again without it"))
 }
 
 #[cfg(test)]
@@ -228,14 +255,23 @@ mod tests {
     #[test]
     fn pages_follow_their_cursor_to_the_end() {
         let rows: Vec<Value> = (0..5).map(|n| json!({"n": n})).collect();
-        let first = page(rows.clone(), 2, None).unwrap();
+        let q = query_key("list_events", &json!({"name": "a", "limit": 2}));
+        let first = page(rows.clone(), 2, None, &q).unwrap();
         assert_eq!(first["items"], json!([{"n": 0}, {"n": 1}]));
         let next = first["next_cursor"].as_str().unwrap().to_string();
-        let second = page(rows.clone(), 2, Some(&next)).unwrap();
+        let second = page(rows.clone(), 2, Some(&next), &q).unwrap();
         assert_eq!(second["items"][0]["n"], 2);
-        let last = page(rows.clone(), 2, second["next_cursor"].as_str()).unwrap();
+        let last = page(rows.clone(), 2, second["next_cursor"].as_str(), &q).unwrap();
         assert_eq!(last["items"], json!([{"n": 4}]));
         assert!(last["next_cursor"].is_null());
-        assert!(page(rows, 2, Some("nonsense")).is_err());
+        assert!(page(rows.clone(), 2, Some("nonsense"), &q).is_err());
+        // Bound to its query: another filter or list refuses it; the page
+        // size may change. (A11)
+        let other = query_key("list_events", &json!({"name": "b"}));
+        assert!(page(rows.clone(), 2, Some(&next), &other).is_err());
+        assert_eq!(query_key("list_events", &json!({"name": "a", "limit": 9})), q);
+        // A cursor past the end is refused, not answered with nothing.
+        let far = URL_SAFE_NO_PAD.encode(format!("{q}:9"));
+        assert!(page(rows, 2, Some(&far), &q).is_err());
     }
 }

@@ -213,7 +213,11 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     let (ok, out, _) = run.modelpnt(&["terminate", "--yes"]);
     assert!(ok && out.contains("volume_kept"));
     let (_, out, _) = run.modelpnt(&["deployment", "list"]);
-    assert_eq!(out.trim(), "{}", "an empty list leaves its fields out");
+    assert_eq!(
+        out.trim(),
+        r#"{"items":[],"next_cursor":null}"#,
+        "a page always has items and next_cursor (A1, A3)"
+    );
 
     let (_, out, _) = run.modelpnt(&["event", "list"]);
     let events: Value = serde_json::from_str(&out).unwrap();
@@ -410,7 +414,7 @@ fn lists_page_and_writes_report_what_changed() {
     let (_, out, _) = run.modelpnt(&["preset", "list", "--limit", "2", "--cursor", cursor]);
     let second: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(second["items"].as_array().unwrap().len(), 1);
-    assert!(second.get("next_cursor").is_none(), "{second}");
+    assert!(second["next_cursor"].is_null(), "null on the last page: {second}");
     let (ok, _, err) = run.modelpnt(&["preset", "list", "--cursor", "made-up"]);
     assert!(!ok && err.contains("cursor"), "{err}");
 }

@@ -107,18 +107,17 @@ impl Server {
     }
 
     fn call(&mut self, tool: &str, args: &Value) -> Result<Value> {
-        let op = table::find(tool).ok_or_else(|| anyhow!("modelpnt has no tool `{tool}`"))?;
+        let op = table::find(tool).ok_or_else(|| anyhow!("there is no tool `{tool}`"))?;
         op.check(args).map_err(|e| anyhow!(e))?;
         if let Some(missing) = op.powers.iter().find(|p| !self.powers.has(**p)) {
+            // The family's one refusal sentence. (A6)
             bail!(
-                "{tool} needs the {} power, which the person grants by starting `modelpnt mcp {}`",
-                missing.word(),
+                "`{tool}` needs {}, which the person grants when starting `modelpnt mcp` and allows for this ledger \
+                 with `modelpnt config set`",
                 missing.flag()
             );
         }
-        if op.needs_confirm() && args["confirm"] != true {
-            bail!("{tool} spends money or cannot be undone: call it with confirm: true once the person agrees");
-        }
+        // The confirm refusal is the dispatcher's, the same on both faces.
         let name = op.arg(args, "name").as_str().unwrap_or(DEFAULT_NAME).to_string();
         match tool {
             "open_tunnel" => {
@@ -268,10 +267,7 @@ impl Server {
                     return Err((INVALID_PARAMS, "a tool's arguments are an object".to_string()));
                 }
                 if table::find(name).is_none() {
-                    return Err((
-                        INVALID_PARAMS,
-                        format!("modelpnt has no tool `{name}`; tools/list names them"),
-                    ));
+                    return Err((INVALID_PARAMS, format!("there is no tool `{name}`")));
                 }
                 let (text, failed) = match self.call(name, &arguments) {
                     Ok(value) => (
@@ -365,10 +361,11 @@ pub fn for_agent(value: Value) -> Value {
 /// no spaces, at most 40 characters. (IFACE-017)
 fn client_actor(name: &str) -> String {
     let clean: String = name.chars().filter(|c| c.is_ascii_graphic()).take(40).collect();
+    // `mcp:CLIENT`, the same in every datapnt tool. (A10)
     if clean.is_empty() {
-        "mcp".into()
+        "mcp:unknown".into()
     } else {
-        format!("mcp {clean}")
+        format!("mcp:{clean}")
     }
 }
 
@@ -445,7 +442,12 @@ mod tests {
         let reply = call(&mut s, "terminate", json!({"confirm": true}));
         assert_eq!(reply["result"]["isError"], true);
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("--allow-deploy"), "{text}");
+        assert_eq!(
+            text,
+            "`terminate` needs --allow-deploy, which the person grants when starting `modelpnt mcp` and allows for \
+             this ledger with `modelpnt config set`",
+            "the family's one refusal sentence (A6)"
+        );
         let logs = call(&mut s, "show_log", json!({}));
         assert!(
             logs["result"]["content"][0]["text"]
@@ -523,10 +525,10 @@ mod tests {
         s.answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                          "params": {"clientInfo": {"name": "claude code\n", "version": "1"}}}))
             .unwrap();
-        assert_eq!(s.ops.actor, "mcp claudecode");
+        assert_eq!(s.ops.actor, "mcp:claudecode");
         call(&mut s, "add_preset", json!({"label": "x"}));
         let events = s.ops.ledger.events(None, 1).unwrap();
-        assert_eq!(events[0]["actor"], "mcp claudecode");
+        assert_eq!(events[0]["actor"], "mcp:claudecode");
         let shown = for_agent(json!({"instance": {"id": "p", "ssh": "root@1.2.3.4:22"},
                                      "rows": [{"report": "C:/x", "profile": "short"}]}));
         assert_eq!(shown, json!({"instance": {"id": "p"}, "rows": [{"profile": "short"}]}));

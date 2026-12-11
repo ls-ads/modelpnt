@@ -374,7 +374,7 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
             vec!["Time", "By", "Deployment", "Action", "Outcome"],
             vec![
                 Constraint::Length(20),
-                Constraint::Length(4),
+                Constraint::Length(16),
                 Constraint::Length(14),
                 Constraint::Length(18),
                 Constraint::Min(8),
@@ -386,7 +386,7 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
                     let outcome = text(&e["outcome"]);
                     Row::new(vec![
                         Cell::from(text(&e["time"])).style(Style::new().fg(theme.subtext)),
-                        Cell::from(by.clone()).style(Style::new().fg(if by == "mcp" {
+                        Cell::from(by.clone()).style(Style::new().fg(if by.starts_with("mcp") {
                             theme.mauve
                         } else {
                             theme.blue

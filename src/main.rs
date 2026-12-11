@@ -536,7 +536,7 @@ fn run() -> Result<u8> {
     let args = Args { command, ..args };
     // An MCP server learns its client's name at initialize.
     let actor = if matches!(args.command, Some(Command::Mcp { .. })) {
-        "mcp".to_string()
+        "mcp:unknown".to_string()
     } else {
         "cli".to_string()
     };

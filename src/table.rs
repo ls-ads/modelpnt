@@ -640,7 +640,18 @@ fn check_value(param: &Param, value: &Value) -> Result<(), String> {
 /// or null in it; a bare list becomes `items`. MCP sends it, and CLI
 /// `--json` prints it. (family convention 6.1, 7.6)
 pub fn shape(value: Value) -> Value {
-    let value = compact(value);
+    // A page keeps `items` and `next_cursor` even when empty or null, so a
+    // reader can tell an empty page from a result without a list. (A1, A3)
+    let page = value.get("items").is_some() && value.get("next_cursor").is_some();
+    let mut value = compact(value);
+    if page {
+        if value.get("items").is_none() {
+            value["items"] = json!([]);
+        }
+        if value.get("next_cursor").is_none() {
+            value["next_cursor"] = Value::Null;
+        }
+    }
     if value.is_object() {
         value
     } else {

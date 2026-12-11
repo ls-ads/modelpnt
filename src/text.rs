@@ -29,7 +29,7 @@ pub fn render(value: &Value) -> String {
                 out.push_str(&format!("more: --cursor {next}\n"));
             }
         }
-        // Empty fields are left out of a result, so an empty list is `{}`.
+        // Empty fields are left out of a result.
         Value::Object(map) if map.is_empty() => out.push_str("(none)\n"),
         Value::Object(_) => object(value, "", &mut out),
         Value::Array(_) => table(value, "", &mut out),
@@ -178,6 +178,7 @@ mod tests {
         let text = render(&json!({"items": [{"name": "a"}], "next_cursor": "bzE"}));
         assert_eq!(text, "name\na\nmore: --cursor bzE\n");
         assert_eq!(render(&json!({})), "(none)\n");
+        assert_eq!(render(&json!({"items": [], "next_cursor": null})), "(none)\n");
     }
 
     #[test]
