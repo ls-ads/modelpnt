@@ -81,24 +81,123 @@ impl Entry {
     }
 }
 
-/// The OS's per-user config folder for modelpnt, ignoring `MODELPNT_HOME`.
-pub fn dir() -> Option<PathBuf> {
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+/// The per-user config folder for modelpnt, asked of the operating system.
+///
+/// The file it holds grants agents powers and names the commands that
+/// produce keys, so it is never found through an environment variable:
+/// APPDATA, HOME, XDG_CONFIG_HOME and MODELPNT_HOME cannot move it. If the
+/// OS cannot be asked, nothing in it is honoured. (family convention 8.9,
+/// A12)
+pub fn dir() -> Result<PathBuf> {
+    // Debug builds alone take a test folder, so the tests never touch the
+    // person's real config; a release binary compiles this out.
+    #[cfg(debug_assertions)]
+    if let Some(home) = std::env::var_os("MODELPNT_TEST_OS_HOME") {
+        return Ok(PathBuf::from(home).join("modelpnt"));
+    }
+    let base = os_config_base().map_err(|why| {
+        anyhow::anyhow!(
+            "cannot ask the operating system for your config folder ({why}), so no allowance or key source is honoured"
+        )
+    })?;
+    if !base.is_absolute() {
+        bail!(
+            "the operating system named a relative config folder `{}`; no allowance is honoured",
+            base.display()
+        );
+    }
+    Ok(base.join("modelpnt"))
+}
+
+/// Run an OS tool found at one of its fixed, absolute paths, and return
+/// its output. Never a name looked up on PATH.
+fn os_tool(candidates: &[&str], args: &[&str]) -> std::result::Result<String, String> {
+    let program = candidates
+        .iter()
+        .find(|p| Path::new(p).is_file())
+        .ok_or_else(|| format!("none of {} exists", candidates.join(", ")))?;
+    let out = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{program} did not run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("{program} failed"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(windows)]
+fn os_config_base() -> std::result::Result<PathBuf, String> {
+    // "Shell Folders" holds the expanded path Windows itself uses.
+    let out = os_tool(
+        &[r"C:\Windows\System32\reg.exe"],
+        &[
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+            "/v",
+            "AppData",
+        ],
+    )?;
+    reg_value(&out, "AppData")
+        .map(PathBuf::from)
+        .ok_or_else(|| "the registry has no AppData folder".into())
+}
+
+#[cfg(target_os = "macos")]
+fn os_config_base() -> std::result::Result<PathBuf, String> {
+    let user = os_tool(&["/usr/bin/id"], &["-un"])?;
+    let user = user.trim();
+    let out = os_tool(
+        &["/usr/bin/dscl"],
+        &[".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"],
+    )?;
+    let home = out
+        .lines()
+        .find_map(|l| l.strip_prefix("NFSHomeDirectory:"))
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or("the directory service has no home folder for you")?;
+    Ok(PathBuf::from(home).join("Library/Application Support"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn os_config_base() -> std::result::Result<PathBuf, String> {
+    const ID: &[&str] = &["/usr/bin/id", "/bin/id", "/run/current-system/sw/bin/id"];
+    const GETENT: &[&str] = &["/usr/bin/getent", "/bin/getent", "/run/current-system/sw/bin/getent"];
+    let uid = os_tool(ID, &["-u"])?.trim().to_string();
+    let entry = match os_tool(GETENT, &["passwd", &uid]) {
+        Ok(line) => line,
+        Err(_) => fs::read_to_string("/etc/passwd").map_err(|e| format!("cannot read /etc/passwd: {e}"))?,
     };
-    base.map(|b| b.join("modelpnt"))
+    passwd_home(&entry, &uid)
+        .map(|home| PathBuf::from(home).join(".config"))
+        .ok_or_else(|| format!("no home folder for user {uid}"))
+}
+
+/// A value from `reg query` output: `    NAME    REG_SZ    VALUE`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reg_value(out: &str, name: &str) -> Option<String> {
+    out.lines().find_map(|line| {
+        let mut parts = line.trim().splitn(2, "REG_SZ");
+        let key = parts.next()?.trim();
+        let value = parts.next()?.trim();
+        (key.eq_ignore_ascii_case(name) && !value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// The home folder of `uid` in passwd lines: `name:x:uid:gid:gecos:home:shell`.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn passwd_home(text: &str, uid: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        (fields.len() >= 7 && fields[2] == uid && !fields[5].is_empty()).then(|| fields[5].to_string())
+    })
 }
 
 pub fn path() -> Result<PathBuf> {
-    dir()
-        .map(|d| d.join("config.ini"))
-        .context("cannot find the per-user config folder")
+    Ok(dir()?.join("config.ini"))
 }
 
 /// A ledger as the file names it: absolute, forward slashes.
@@ -382,6 +481,19 @@ fn run_key_command(command: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_os_answers_are_read_exactly() {
+        let reg = "\r\nHKEY_CURRENT_USER\\Software\\Shell Folders\r\n    AppData    REG_SZ    C:\\Users\\a b\\AppData\\Roaming\r\n";
+        assert_eq!(
+            reg_value(reg, "AppData").as_deref(),
+            Some("C:\\Users\\a b\\AppData\\Roaming")
+        );
+        assert_eq!(reg_value(reg, "Local AppData"), None);
+        let passwd = "root:x:0:0:root:/root:/bin/sh\nann:x:1000:1000:Ann:/home/ann:/bin/bash\n";
+        assert_eq!(passwd_home(passwd, "1000").as_deref(), Some("/home/ann"));
+        assert_eq!(passwd_home(passwd, "100"), None);
+    }
 
     #[test]
     fn the_file_names_keys_and_never_holds_them() {

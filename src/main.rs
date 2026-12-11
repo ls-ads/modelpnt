@@ -610,13 +610,14 @@ fn run() -> Result<u8> {
             };
             // Both halves of a grant, or the server does not start. (IFACE-009)
             let granted: Vec<Power> = Power::ALL.into_iter().filter(|p| powers.has(*p)).collect();
-            let missing = config_cli::missing_allowances(&ops.db_path, &granted)?;
+            let (file, missing) = config_cli::missing_allowances(&ops.db_path, &granted)?;
             if !missing.is_empty() {
                 let words: Vec<&str> = missing.iter().map(|p| p.word()).collect();
                 bail!(
-                    "{} granted at launch, but this ledger does not allow {}: run `modelpnt config set ledger --allow {}` \
+                    "{} granted at launch, but {} does not allow {} for this ledger: run `modelpnt config set ledger --allow {}` \
                      in a terminal (it asks you to type the ledger's name)",
                     missing.iter().map(|p| p.flag()).collect::<Vec<_>>().join(" "),
+                    file.display(),
                     words.join(", "),
                     words.join(",")
                 );

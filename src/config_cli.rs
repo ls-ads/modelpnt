@@ -129,7 +129,7 @@ fn as_json(entry: &Entry) -> Value {
 pub fn run(command: ConfigCommand, db: &Path, print: impl Fn(&Value)) -> Result<u8> {
     match command {
         ConfigCommand::Path => {
-            let dir = machine::dir().context("cannot find the per-user config folder")?;
+            let dir = machine::dir()?;
             print(&json!({"path": dir.display().to_string()}));
         }
         ConfigCommand::List => {
@@ -393,12 +393,16 @@ fn edit(db: &Path, print: &impl Fn(&Value)) -> Result<()> {
 
 /// The launch half of a grant meets the per-user half: every power granted
 /// at `mcp` launch must be allowed for this ledger. (family convention 8.3)
-pub fn missing_allowances(db: &Path, granted: &[Power]) -> Result<Vec<Power>> {
+/// The powers granted at launch that the ledger's allowance lacks, and
+/// the allowance file that was read, which a refusal names. (A12)
+pub fn missing_allowances(db: &Path, granted: &[Power]) -> Result<(PathBuf, Vec<Power>)> {
+    let path = machine::path()?;
     let entries = machine::load()?;
     let allowed = machine::allowed(&entries, db);
-    Ok(granted
+    let missing = granted
         .iter()
         .copied()
         .filter(|p| !allowed.iter().any(|a| a == p.word()))
-        .collect())
+        .collect();
+    Ok((path, missing))
 }

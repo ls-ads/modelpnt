@@ -38,8 +38,11 @@ Only the newest release gets security fixes.
   `--allow-bench` when you start it, and engine logs, which can echo
   prompts, need `--allow-content`. Each power also needs an allowance for
   the ledger in your per-user config, given only by typing the ledger's name
-  in a terminal (`modelpnt config set ledger --allow ...`); the file is read
-  from the OS's own config folder, never from `MODELPNT_HOME`. Every call is
+  in a terminal (`modelpnt config set ledger --allow ...`). The file's folder
+  is asked of the operating system (the registry's Shell Folders on Windows,
+  the user database on Linux and macOS), never taken from `APPDATA`, `HOME`,
+  `XDG_CONFIG_HOME` or `MODELPNT_HOME`; if the OS cannot be asked, no
+  allowance or key command in it is honoured. Every call is
   recorded with who made it.
 - **Give an agent the MCP server, not a shell.** The CLI is you and is not
   gated: an agent that can run `modelpnt` in a shell has every power, and

@@ -2,6 +2,11 @@
 //! deploy, status, stop, a second deploy refused, terminate, and the
 //! ledger and events left behind. No network, no real keys.
 
+// A release binary ignores the test config folder and would read and write
+// the person's real config, so these tests build only in a debug profile.
+#[cfg(not(debug_assertions))]
+compile_error!("run the CLI tests in a debug build: a release binary uses your real per-user config");
+
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -122,11 +127,13 @@ impl Run {
             .args(["--env-file", self.env_file.to_str().unwrap()])
             .args(args)
             .env("MODELPNT_HOME", &self.home)
-            // The per-user config folder is resolved from the OS's own
-            // variables, never MODELPNT_HOME; point them at the test home.
-            .env("APPDATA", &self.home)
-            .env("XDG_CONFIG_HOME", &self.home)
-            .env("HOME", &self.home)
+            // The per-user config folder is asked of the OS; only a debug
+            // build takes this test folder instead. The variables a decoy
+            // would use point elsewhere, and must never be honoured. (A12)
+            .env("MODELPNT_TEST_OS_HOME", self.home.join("os"))
+            .env("APPDATA", self.home.join("decoy"))
+            .env("XDG_CONFIG_HOME", self.home.join("decoy"))
+            .env("HOME", self.home.join("decoy"))
             .stdin(std::process::Stdio::null())
             .env("MODELPNT_KEYRING", "off")
             .env("MODELPNT_RUNPOD_API", &self.api)
@@ -346,18 +353,38 @@ fn config_names_keys_and_powers_need_both_halves() {
         "{err}"
     );
 
-    // The person's own file can allow it; then the server starts.
-    let (_, path, _) = run.modelpnt(&["config", "path"]);
-    let dir = serde_json::from_str::<Value>(&path).unwrap()["path"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    // An allowance planted where APPDATA, HOME or XDG_CONFIG_HOME point
+    // is not honoured, and the refusal names the file that was read. (A12)
     let ledger = run.home.join("modelpnt.sqlite3");
     let key = std::fs::canonicalize(&ledger)
         .unwrap()
         .to_string_lossy()
         .replace('\\', "/");
     let key = key.strip_prefix("//?/").unwrap_or(&key).to_string();
+    let decoy = run.home.join("decoy");
+    for dir in [
+        decoy.join("modelpnt"),
+        decoy.join(".config/modelpnt"),
+        decoy.join("Library/Application Support/modelpnt"),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.ini"), format!("[ledger {key}]\nallow = bench\n")).unwrap();
+    }
+    let refused = run.raw(&["mcp", "--allow-bench"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&refused.stderr);
+    let real = run.home.join("os").join("modelpnt").join("config.ini");
+    assert!(
+        err.contains(&real.display().to_string()),
+        "the refusal names the file read: {err}"
+    );
+
+    // The person's own file can allow it; then the server starts.
+    let (_, path, _) = run.modelpnt(&["config", "path"]);
+    let dir = serde_json::from_str::<Value>(&path).unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let file = std::path::Path::new(&dir).join("config.ini");
     let text = std::fs::read_to_string(&file).unwrap() + &format!("\n[ledger {key}]\nallow = bench\n");
     std::fs::write(&file, text).unwrap();

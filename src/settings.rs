@@ -46,9 +46,18 @@ impl Settings {
                 .then(|| crate::secrets::get(name).ok().flatten())
                 .flatten()
         };
-        let entries =
-            crate::machine::load().context("the per-user config is not usable: fix it with `modelpnt config edit`")?;
-        let (base, problems) = crate::machine::settings_values(&entries);
+        // Without the OS's answer the config file is not read at all; the
+        // environment and --env-file still work. (A12)
+        let (entries, unreadable) = match crate::machine::path() {
+            Ok(_) => (
+                crate::machine::load()
+                    .context("the per-user config is not usable: fix it with `modelpnt config edit`")?,
+                None,
+            ),
+            Err(why) => (Vec::new(), Some(format!("{why:#}"))),
+        };
+        let (base, mut problems) = crate::machine::settings_values(&entries);
+        problems.extend(unreadable);
         let mut settings = Settings::load_with(env_file, base, std::env::vars().collect(), store)?;
         settings.problems = problems;
         Ok(settings)
