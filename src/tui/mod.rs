@@ -7,7 +7,7 @@
 
 pub mod theme;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use ratatui::{
@@ -25,33 +25,86 @@ use theme::Theme;
 
 const VIEWS: [&str; 4] = ["Deployments", "Activity", "Benchmarks", "Experiments"];
 
+/// Every key, as `?` lists them. (IFACE-014, family convention 11.3, 11.4)
+const KEYS: &[(&str, &str)] = &[
+    ("gt / gT", "next / previous view"),
+    ("Ngt", "view N (1-4)"),
+    ("Tab / Shift-Tab", "move between the table and the detail"),
+    ("j / k, ↓ / ↑", "down / up (with a count: 5j)"),
+    ("gg / G", "first / last row (12gg: row 12)"),
+    ("0", "first row"),
+    ("Ctrl-d / Ctrl-u", "half a page down / up"),
+    ("/", "find; Enter to search, Esc to cancel"),
+    ("n / N", "next / previous match"),
+    ("?", "this help; any key closes it"),
+    ("Ctrl-l", "redraw and re-read the ledger"),
+    ("q", "quit"),
+    ("Ctrl-c", "quit (the viewer runs no work of its own)"),
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Pane {
+    Table,
+    Detail,
+}
+
 struct App {
     view: usize,
     table: TableState,
     rows: Vec<Value>,
     last_event: i64,
-    loaded: Option<Instant>,
+    loaded: bool,
     note: Option<String>,
+    /// Digits typed before a motion, and a pending `g`.
+    count: Option<usize>,
+    pending_g: bool,
+    focus: Pane,
+    detail_scroll: u16,
+    /// The search being typed, and the last one searched.
+    typing: Option<String>,
+    query: Option<String>,
+    help: bool,
+}
+
+impl App {
+    fn new(note: Option<String>) -> App {
+        App {
+            view: 0,
+            table: TableState::default(),
+            rows: Vec::new(),
+            last_event: -1,
+            loaded: false,
+            note,
+            count: None,
+            pending_g: false,
+            focus: Pane::Table,
+            detail_scroll: 0,
+            typing: None,
+            query: None,
+            help: false,
+        }
+    }
+}
+
+#[derive(PartialEq, Debug)]
+enum Outcome {
+    Stay,
+    Quit,
 }
 
 pub fn run(ledger: &Ledger) -> Result<()> {
     let (theme, problem) = theme::load();
     let mut terminal = ratatui::init();
-    let mut app = App {
-        view: 0,
-        table: TableState::default(),
-        rows: Vec::new(),
-        last_event: -1,
-        loaded: None,
-        note: problem,
-    };
+    let mut app = App::new(problem);
     let result = (|| -> Result<()> {
         loop {
+            // The ledger is local: a cheap check each tick follows what
+            // the CLI and agents record, with no remote call. (11.5)
             let last = ledger.last_event_id()?;
-            if last != app.last_event || app.loaded.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+            if last != app.last_event || !app.loaded {
                 app.rows = load(ledger, app.view)?;
                 app.last_event = last;
-                app.loaded = Some(Instant::now());
+                app.loaded = true;
                 let len = app.rows.len();
                 app.table.select(if len == 0 {
                     None
@@ -67,24 +120,15 @@ pub fn run(ledger: &Ledger) -> Result<()> {
             if key.kind != KeyEventKind::Press {
                 continue;
             }
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
-                KeyCode::Char(c @ '1'..='4') => switch(&mut app, usize::from(c as u8 - b'1')),
-                KeyCode::Tab => {
-                    let next = (app.view + 1) % VIEWS.len();
-                    switch(&mut app, next)
-                }
-                KeyCode::BackTab => {
-                    let next = (app.view + VIEWS.len() - 1) % VIEWS.len();
-                    switch(&mut app, next)
-                }
-                KeyCode::Down | KeyCode::Char('j') => app.table.select_next(),
-                KeyCode::Up | KeyCode::Char('k') => app.table.select_previous(),
-                KeyCode::Char('g') | KeyCode::Home => app.table.select_first(),
-                KeyCode::Char('G') | KeyCode::End => app.table.select_last(),
-                KeyCode::Char('r') => app.loaded = None,
-                _ => {}
+            let page = terminal
+                .size()
+                .map(|s| usize::from(s.height.saturating_sub(12)).max(2))
+                .unwrap_or(10);
+            if key.code == KeyCode::Char('l') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                terminal.clear()?;
+            }
+            if press(&mut app, key.code, key.modifiers, page) == Outcome::Quit {
+                return Ok(());
             }
         }
     })();
@@ -92,10 +136,157 @@ pub fn run(ledger: &Ledger) -> Result<()> {
     result
 }
 
+/// One key press. Pure, so the keys are tested without a terminal.
+fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers, page: usize) -> Outcome {
+    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && code == KeyCode::Char('c') {
+        return Outcome::Quit;
+    }
+    if app.help {
+        app.help = false;
+        return Outcome::Stay;
+    }
+    if let Some(typing) = &mut app.typing {
+        match code {
+            KeyCode::Enter => {
+                app.query = app.typing.take().filter(|q| !q.is_empty());
+                find(app, true);
+            }
+            KeyCode::Esc => app.typing = None,
+            KeyCode::Backspace => {
+                typing.pop();
+            }
+            KeyCode::Char(c) => typing.push(c),
+            _ => {}
+        }
+        return Outcome::Stay;
+    }
+    if ctrl {
+        match code {
+            KeyCode::Char('l') => app.loaded = false,
+            KeyCode::Char('d') => step(app, page / 2, true),
+            KeyCode::Char('u') => step(app, page / 2, false),
+            _ => {}
+        }
+        app.count = None;
+        app.pending_g = false;
+        return Outcome::Stay;
+    }
+    if let KeyCode::Char(d @ '0'..='9') = code
+        && (d != '0' || app.count.is_some())
+    {
+        let digit = (d as u8 - b'0') as usize;
+        app.count = Some(app.count.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+        return Outcome::Stay;
+    }
+    let count = app.count.take();
+    if std::mem::take(&mut app.pending_g) {
+        match code {
+            KeyCode::Char('g') => match count {
+                Some(n) => select(app, n.saturating_sub(1)),
+                None => select(app, 0),
+            },
+            KeyCode::Char('t') => {
+                let view = match count {
+                    Some(n) if (1..=VIEWS.len()).contains(&n) => n - 1,
+                    Some(_) => app.view,
+                    None => (app.view + 1) % VIEWS.len(),
+                };
+                switch(app, view);
+            }
+            KeyCode::Char('T') => switch(app, (app.view + VIEWS.len() - 1) % VIEWS.len()),
+            _ => {}
+        }
+        return Outcome::Stay;
+    }
+    let n = count.unwrap_or(1);
+    match code {
+        KeyCode::Char('q') => return Outcome::Quit,
+        KeyCode::Char('g') => {
+            app.pending_g = true;
+            app.count = count;
+        }
+        KeyCode::Char('G') | KeyCode::End => select(app, count.map_or(usize::MAX, |c| c.saturating_sub(1))),
+        KeyCode::Char('0') | KeyCode::Home => select(app, 0),
+        KeyCode::Down | KeyCode::Char('j') => step(app, n, true),
+        KeyCode::Up | KeyCode::Char('k') => step(app, n, false),
+        KeyCode::Tab | KeyCode::BackTab => {
+            app.focus = if app.focus == Pane::Table {
+                Pane::Detail
+            } else {
+                Pane::Table
+            }
+        }
+        KeyCode::Char('/') => app.typing = Some(String::new()),
+        KeyCode::Char('n') => find(app, true),
+        KeyCode::Char('N') => find(app, false),
+        KeyCode::Char('?') => app.help = true,
+        _ => {}
+    }
+    Outcome::Stay
+}
+
+/// Move the focused pane by `n`: rows in the table, lines in the detail.
+fn step(app: &mut App, n: usize, down: bool) {
+    match app.focus {
+        Pane::Detail => {
+            let n = u16::try_from(n).unwrap_or(u16::MAX);
+            app.detail_scroll = if down {
+                app.detail_scroll.saturating_add(n)
+            } else {
+                app.detail_scroll.saturating_sub(n)
+            };
+        }
+        Pane::Table => {
+            let at = app.table.selected().unwrap_or(0);
+            select(
+                app,
+                if down {
+                    at.saturating_add(n)
+                } else {
+                    at.saturating_sub(n)
+                },
+            );
+        }
+    }
+}
+
+fn select(app: &mut App, row: usize) {
+    if app.rows.is_empty() {
+        app.table.select(None);
+    } else {
+        app.table.select(Some(row.min(app.rows.len() - 1)));
+        app.detail_scroll = 0;
+    }
+}
+
+/// The next (or previous) row whose text holds the query, wrapping.
+fn find(app: &mut App, forward: bool) {
+    let Some(query) = app.query.as_ref().map(|q| q.to_lowercase()) else {
+        return;
+    };
+    let len = app.rows.len();
+    let at = app.table.selected().unwrap_or(0);
+    let hit = (1..=len)
+        .map(|i| {
+            if forward {
+                (at + i) % len
+            } else {
+                (at + len - i % len) % len
+            }
+        })
+        .find(|&i| app.rows[i].to_string().to_lowercase().contains(&query));
+    match hit {
+        Some(i) => select(app, i),
+        None => app.note = Some(format!("no match for /{query}")),
+    }
+}
+
 fn switch(app: &mut App, view: usize) {
     app.view = view;
-    app.loaded = None;
+    app.loaded = false;
     app.table.select(Some(0));
+    app.detail_scroll = 0;
 }
 
 fn load(ledger: &Ledger, view: usize) -> Result<Vec<Value>> {
@@ -301,7 +492,11 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
         .block(
             Block::new()
                 .borders(Borders::ALL)
-                .border_style(Style::new().fg(theme.mauve))
+                .border_style(if app.focus == Pane::Table {
+                    Style::new().fg(theme.mauve)
+                } else {
+                    Style::new().fg(theme.surface2)
+                })
                 .title(VIEWS[app.view]),
         );
     frame.render_stateful_widget(table, body, &mut app.table);
@@ -330,23 +525,62 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
         };
         serde_json::to_string(&shown).unwrap_or_default()
     });
+    let focused = |pane: Pane| {
+        if app.focus == pane {
+            Style::new().fg(theme.mauve)
+        } else {
+            Style::new().fg(theme.surface2)
+        }
+    };
     frame.render_widget(
         Paragraph::new(detail_text)
             .style(Style::new().fg(theme.subtext))
             .wrap(Wrap { trim: true })
+            .scroll((app.detail_scroll, 0))
             .block(
                 Block::new()
                     .borders(Borders::ALL)
-                    .border_style(Style::new().fg(theme.surface2))
+                    .border_style(focused(Pane::Detail))
                     .title("Detail"),
             ),
         detail,
     );
-    let keys = app
-        .note
-        .clone()
-        .unwrap_or_else(|| "1-4/Tab views   ↑↓ jk select   g/G ends   r refresh   q quit".into());
-    frame.render_widget(Paragraph::new(keys).style(Style::new().fg(theme.overlay)), foot);
+    // The footer: a search being typed, else a note, else the key hints.
+    let footer = match (&app.typing, &app.note) {
+        (Some(typing), _) => format!("/{typing}"),
+        (None, Some(note)) => note.clone(),
+        (None, None) => "gt/gT views   Tab pane   jk move   gg/G ends   / find   ? keys   q quit".into(),
+    };
+    frame.render_widget(Paragraph::new(footer).style(Style::new().fg(theme.overlay)), foot);
+    if app.help {
+        let width = 64.min(frame.area().width);
+        let height = (KEYS.len() as u16 + 2).min(frame.area().height);
+        let area = Rect {
+            x: frame.area().width.saturating_sub(width) / 2,
+            y: frame.area().height.saturating_sub(height) / 2,
+            width,
+            height,
+        };
+        let lines: Vec<Line> = KEYS
+            .iter()
+            .map(|(key, what)| {
+                Line::from(vec![
+                    Span::styled(format!("{key:<18}"), Style::new().fg(theme.mauve)),
+                    Span::styled(*what, Style::new().fg(theme.text)),
+                ])
+            })
+            .collect();
+        frame.render_widget(ratatui::widgets::Clear, area);
+        frame.render_widget(
+            Paragraph::new(lines).block(
+                Block::new()
+                    .borders(Borders::ALL)
+                    .border_style(Style::new().fg(theme.mauve))
+                    .title("Keys"),
+            ),
+            area,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -354,6 +588,71 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
     use serde_json::json;
+
+    fn app_with(rows: usize) -> App {
+        let mut app = App::new(None);
+        app.rows = (0..rows).map(|i| json!({"name": format!("row{i}")})).collect();
+        app.table.select(Some(0));
+        app
+    }
+
+    fn keys(app: &mut App, typed: &str) {
+        for c in typed.chars() {
+            press(app, KeyCode::Char(c), KeyModifiers::NONE, 10);
+        }
+    }
+
+    #[test]
+    fn counts_and_g_motions_move_and_switch_views() {
+        let mut app = app_with(20);
+        keys(&mut app, "5j");
+        assert_eq!(app.table.selected(), Some(5));
+        keys(&mut app, "12gg");
+        assert_eq!(app.table.selected(), Some(11));
+        keys(&mut app, "G");
+        assert_eq!(app.table.selected(), Some(19));
+        keys(&mut app, "0");
+        assert_eq!(app.table.selected(), Some(0));
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL, 10);
+        assert_eq!(app.table.selected(), Some(5));
+        keys(&mut app, "gt");
+        assert_eq!(app.view, 1);
+        keys(&mut app, "gT");
+        assert_eq!(app.view, 0);
+        keys(&mut app, "3gt");
+        assert_eq!(app.view, 2);
+        // A bare digit is a count, not a view switch.
+        keys(&mut app, "4");
+        assert_eq!(app.view, 2);
+    }
+
+    #[test]
+    fn find_tab_help_and_quitting() {
+        let mut app = app_with(5);
+        keys(&mut app, "/row3");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, 10);
+        assert_eq!(app.table.selected(), Some(3));
+        keys(&mut app, "n");
+        assert_eq!(app.table.selected(), Some(3), "the only match wraps to itself");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE, 10);
+        keys(&mut app, "3j");
+        assert_eq!((app.table.selected(), app.detail_scroll), (Some(3), 3));
+        keys(&mut app, "?");
+        assert!(app.help);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE, 10),
+            Outcome::Stay
+        );
+        assert!(!app.help);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL, 10),
+            Outcome::Quit
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE, 10),
+            Outcome::Quit
+        );
+    }
 
     #[test]
     fn every_view_draws_with_and_without_rows() {
@@ -368,14 +667,9 @@ mod tests {
                 ledger.record("cli", Some("qwen4"), "stop", "error", json!({})).unwrap();
             }
             for (view, title) in VIEWS.iter().enumerate() {
-                let mut app = App {
-                    view,
-                    table: TableState::default(),
-                    rows: load(&ledger, view).unwrap(),
-                    last_event: 0,
-                    loaded: None,
-                    note: None,
-                };
+                let mut app = App::new(None);
+                app.view = view;
+                app.rows = load(&ledger, view).unwrap();
                 app.table.select(Some(0));
                 terminal.draw(|frame| draw(frame, &mut app, &theme)).unwrap();
                 let screen: String = terminal
