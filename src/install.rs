@@ -148,7 +148,7 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power]) 
                           modelpnt never grants --private: to let the profile read private folders, run the command \
                           yourself with --private in your own terminal, where filepnt asks you to confirm. Once a \
                           profile is private, filepnt also asks again when its endpoint changes, so a harness cannot \
-                          re-run this for you. Then annotate in batches: `filepnt annotate DIR --model modelpnt-{name}`"),
+                          re-run this for you. Then annotate in batches: `filepnt file annotate DIR --model modelpnt-{name}`"),
                    "command": args})
         }
         "mcp-claude-code" => {
