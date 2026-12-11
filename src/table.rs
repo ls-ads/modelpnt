@@ -73,6 +73,7 @@ pub enum Default {
     Int(i64),
     Text(&'static str),
     Bool(bool),
+    List(&'static [&'static str]),
 }
 
 impl Default {
@@ -81,6 +82,7 @@ impl Default {
             Default::Int(n) => json!(n),
             Default::Text(t) => json!(t),
             Default::Bool(b) => json!(b),
+            Default::List(l) => json!(l),
         }
     }
 }
@@ -435,9 +437,10 @@ pub const OPS: &[Op] = &[
         summary: "Search locations concurrently for capacity and keep one Pod; or clean up an interrupted search.",
         params: &[
             NAME,
-            must(
+            or(
                 "regions",
                 Kind::TextList,
+                Default::List(&["US", "EUROPE"]),
                 "Regions or data centers, most preferred first.",
             ),
             RECIPE,

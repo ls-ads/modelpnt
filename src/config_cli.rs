@@ -27,7 +27,10 @@ pub enum ConfigCommand {
     /// Every entry.
     List,
     /// One entry: runpod, endpoint, huggingface or ledger (this ledger's allowances).
-    Show { name: String },
+    Show {
+        /// runpod, endpoint, huggingface or ledger.
+        name: String,
+    },
     /// Merge settings into an entry. With no flags on a terminal it asks for each.
     Set {
         /// runpod, endpoint, huggingface or ledger.
@@ -37,12 +40,17 @@ pub enum ConfigCommand {
     },
     /// Remove an entry. Asks on a terminal, or takes --yes.
     Remove {
+        /// runpod, endpoint, huggingface or ledger.
         name: String,
+        /// Remove it without asking.
         #[arg(long)]
         yes: bool,
     },
     /// Check every entry (or one): keys readable, files present. Exit 1 on errors.
-    Check { name: Option<String> },
+    Check {
+        /// One entry instead of all.
+        name: Option<String>,
+    },
     /// Edit the file in $VISUAL or $EDITOR; it is checked before it is saved.
     Edit,
 }

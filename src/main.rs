@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::{Value, json};
 
 mod config_cli;
@@ -44,6 +44,66 @@ struct Args {
     json: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+/// The CLI, with every operation's summary and argument help taken from the
+/// operation table, so `--help`, `tools` and the MCP manifest say one thing.
+/// (IFACE-001, IFACE-016)
+fn cli() -> clap::Command {
+    let mut cli = Args::command();
+    for op in modelpnt::table::OPS {
+        if modelpnt::table::MCP_ONLY.contains(&op.name) {
+            continue;
+        }
+        cli = at(cli, &cli_path(op.name), &|mut sub: clap::Command| {
+            sub = sub.about(op.summary);
+            // In place: mut_arg would move the argument, reordering positionals.
+            sub.mut_args(|arg| match op.params.iter().find(|p| arg.get_id() == p.name) {
+                Some(param) => arg.help(param.help),
+                None if arg.get_id() == "yes" => arg.help("Confirm: this spends money or cannot be undone."),
+                None => arg,
+            })
+        });
+    }
+    cli
+}
+
+/// Change the subcommand at `path`.
+fn at(cli: clap::Command, path: &[String], change: &dyn Fn(clap::Command) -> clap::Command) -> clap::Command {
+    match path.split_first() {
+        None => change(cli),
+        Some((first, rest)) => cli.mut_subcommand(first, |sub| at(sub, rest, change)),
+    }
+}
+
+/// MCP `verb_noun` is CLI `noun verb`; a domain verb is the same word on
+/// both faces. (IFACE-002)
+fn cli_path(op: &str) -> Vec<String> {
+    const DOMAIN: &[&str] = &[
+        "status",
+        "adopt",
+        "deploy",
+        "start",
+        "stop",
+        "restart",
+        "switch",
+        "terminate",
+        "diagnose",
+        "wait",
+        "smoke",
+        "fanout",
+        "install",
+    ];
+    if DOMAIN.contains(&op) {
+        return vec![op.to_string()];
+    }
+    let (verb, noun) = op.split_once('_').unwrap_or((op, ""));
+    let noun = if verb == "list" {
+        noun.strip_suffix('s').unwrap_or(noun)
+    } else {
+        noun
+    };
+    vec![noun.to_string(), verb.to_string()]
 }
 
 /// The deployment a command acts on. (family convention 3.1: target after
@@ -234,8 +294,10 @@ enum Command {
         /// Deployment name.
         #[arg(long, default_value = DEFAULT_NAME)]
         name: String,
+        /// A runtime of the recipe, instead of the deployment's.
         #[arg(long)]
         runtime: Option<String>,
+        /// Passed on to OpenCode.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -328,9 +390,15 @@ enum SecretsCommand {
     /// Where each secret comes from (never its value).
     List,
     /// Store a secret, typed without echo or piped on standard input.
-    Set { name: String },
+    Set {
+        /// The secret's name, as `secrets list` shows it.
+        name: String,
+    },
     /// Remove a stored secret.
-    Delete { name: String },
+    Delete {
+        /// The secret's name, as `secrets list` shows it.
+        name: String,
+    },
     /// Copy the secrets in the --env-file into the store, without printing them.
     Import,
 }
@@ -444,7 +512,7 @@ fn child(program: &str, code: i32) -> Result<u8> {
 }
 
 fn run() -> Result<u8> {
-    let args = Args::parse();
+    let args = Args::from_arg_matches(&cli().get_matches()).unwrap_or_else(|e| e.exit());
     JSON.set(args.json).ok();
     let env_file = args
         .env_file
@@ -793,4 +861,123 @@ fn secrets_command(ops: &Ops, command: SecretsCommand, env_file: Option<&std::pa
                    `modelpnt secrets list`"})
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use modelpnt::table::{Default, Kind, MCP_ONLY, OPS};
+    use std::collections::BTreeSet;
+
+    fn sub<'a>(cli: &'a clap::Command, path: &[String]) -> Option<&'a clap::Command> {
+        path.iter().try_fold(cli, |c, name| c.find_subcommand(name))
+    }
+
+    fn default_text(default: Default) -> String {
+        match default {
+            Default::Int(n) => n.to_string(),
+            Default::Text(t) => t.to_string(),
+            Default::Bool(b) => b.to_string(),
+            Default::List(l) => l.join(","),
+        }
+    }
+
+    /// Fails when the CLI and the operation table disagree: a missing
+    /// twin, an argument on one face only, a different default, a
+    /// requirement or a choice. (IFACE-001, IFACE-007)
+    #[test]
+    fn the_cli_and_the_table_agree() {
+        let cli = cli();
+        assert!(cli.get_arguments().any(|a| a.get_id() == "recipe" && a.is_global_set()));
+        for op in OPS.iter().filter(|op| !MCP_ONLY.contains(&op.name)) {
+            let path = cli_path(op.name);
+            let sub = sub(&cli, &path).unwrap_or_else(|| panic!("{} has no CLI twin `{}`", op.name, path.join(" ")));
+            let has_text = op.params.iter().any(|p| p.name == "text");
+            // Words only one face has, each for a reason: --yes is confirm;
+            // a person may give a file where an agent gives text; install
+            // --run registers with filepnt on this machine; the recipe is a
+            // global flag on the CLI.
+            let cli_args: BTreeSet<&str> = sub
+                .get_arguments()
+                .map(|a| a.get_id().as_str())
+                .filter(|id| !["help", "yes"].contains(id))
+                .filter(|id| !(*id == "file" && has_text))
+                .filter(|id| !(*id == "run" && op.name == "install"))
+                .collect();
+            let table_args: BTreeSet<&str> = op
+                .params
+                .iter()
+                .map(|p| p.name)
+                .filter(|n| !["confirm", "recipe"].contains(n))
+                .collect();
+            assert_eq!(
+                cli_args,
+                table_args,
+                "{} and `{}` take different arguments",
+                op.name,
+                path.join(" ")
+            );
+            assert_eq!(
+                sub.get_arguments().any(|a| a.get_id() == "yes"),
+                op.needs_confirm(),
+                "{}: --yes and confirm disagree",
+                op.name
+            );
+            for param in op.params.iter().filter(|p| table_args.contains(p.name)) {
+                let arg = sub.get_arguments().find(|a| a.get_id() == param.name).unwrap();
+                let defaults: Vec<String> = arg
+                    .get_default_values()
+                    .iter()
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .collect();
+                let want = match param.default {
+                    Some(d) => default_text(d),
+                    None if matches!(param.kind, Kind::Bool) => "false".to_string(),
+                    None => String::new(),
+                };
+                // clap adds a flag's `false` only when it builds the command.
+                let defaults = if defaults.is_empty() && matches!(param.kind, Kind::Bool) {
+                    vec!["false".to_string()]
+                } else {
+                    defaults
+                };
+                assert_eq!(defaults.join(","), want, "{}.{}: defaults differ", op.name, param.name);
+                // An experiment's text may come from a file instead.
+                let required = arg.is_required_set() || (param.name == "text" && op.name.ends_with("_experiment"));
+                assert_eq!(required, param.required, "{}.{}: required differs", op.name, param.name);
+                if let Kind::Choice(choices) = param.kind {
+                    let values: Vec<String> = arg
+                        .get_possible_values()
+                        .iter()
+                        .map(|v| v.get_name().to_string())
+                        .collect();
+                    assert_eq!(values, choices.to_vec(), "{}.{}: choices differ", op.name, param.name);
+                }
+            }
+        }
+    }
+
+    /// Every command, and every flag of it, says what it is. (IFACE-016)
+    #[test]
+    fn help_describes_every_command_and_flag() {
+        fn walk(cmd: &clap::Command, path: &str, missing: &mut Vec<String>) {
+            for arg in cmd.get_arguments().filter(|a| !a.is_hide_set()) {
+                if arg.get_help().is_none() && arg.get_id() != "help" && arg.get_id() != "version" {
+                    missing.push(format!("{path} {}", arg.get_id()));
+                }
+            }
+            for sub in cmd.get_subcommands().filter(|s| s.get_name() != "help") {
+                let here = format!("{path} {}", sub.get_name());
+                if sub.get_about().is_none() {
+                    missing.push(here.clone());
+                }
+                walk(sub, &here, missing);
+            }
+        }
+        let mut cli = cli();
+        cli.build();
+        let mut missing = Vec::new();
+        walk(&cli, "modelpnt", &mut missing);
+        assert!(missing.is_empty(), "no help for: {missing:#?}");
+    }
 }
