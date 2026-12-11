@@ -3,8 +3,21 @@
 ## Before working
 
 Requirements live in `spec/`, a separate private repository that is ignored by
-this one. If `spec/` exists, read `spec/README.md` first and follow its read
-order. If it does not exist, stop and ask — do not guess at requirements.
+this one and kept by specpnt. If `spec/` exists, run `specpnt overview` (or the
+`overview` MCP tool) and read the documents in its read order, starting with
+`spec/README.md`. If it does not exist, stop and ask — do not guess at
+requirements.
+
+## The spec
+
+- Change the spec only through specpnt — the `specpnt` CLI, the specpnt MCP
+  server, or the viewer — never by editing files in `spec/`: they are written
+  from specpnt's database and hand edits are not read back.
+- New requirements are `proposed`; only the owner accepts. Mark one `built`
+  only with a note citing the test or record that proves it.
+- specpnt commits each spec change itself. Push `spec/` only when Andrew asks.
+- Adding a dependency requires a written justification in the spec's
+  `dependencies` document first, written through specpnt.
 
 ## Rules
 
@@ -13,8 +26,6 @@ order. If it does not exist, stop and ask — do not guess at requirements.
 - Commits are authored as `andrew@datapnt.com` (set in local git config for
   both this repo and `spec/`). Check `git config user.email` before the first
   commit in a fresh clone.
-- `spec/` is committed separately: `git -C spec ...`.
-- Adding a dependency requires a written justification in the spec first.
 - Code is written to be read by a person: small modules, plain names, comments
   that explain why.
 - Stage named files only; never `git add -A` or `git add .`.
