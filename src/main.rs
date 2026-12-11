@@ -118,7 +118,7 @@ enum Command {
         #[arg(long)]
         cleanup: bool,
     },
-    /// GuideLLM benchmarks.
+    /// Load benchmarks with the built-in generator.
     #[command(subcommand)]
     Bench(BenchCommand),
     /// Portable, versioned configurations.
@@ -173,7 +173,7 @@ enum BenchCommand {
         #[arg(long, default_value = "off")]
         reasoning: String,
     },
-    /// Read GuideLLM report folders into the ledger.
+    /// Read report folders (ours or GuideLLM 0.9)s into the ledger.
     Import { dirs: Vec<PathBuf> },
     /// Benchmark summaries.
     List {

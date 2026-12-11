@@ -219,7 +219,7 @@ impl Server {
                 json!({"name": name, "regions": {"type": "array", "items": text}, "runtime": text, "interval_s": {"type": "integer", "minimum": 30}}), &["regions"]));
         }
         if self.powers.bench {
-            tools.push(tool("run_benchmark", "Run a GuideLLM profile over the open tunnel and record it.",
+            tools.push(tool("run_benchmark", "Run a load benchmark profile over the open tunnel and record it.",
                 json!({"name": name, "profile": {"enum": ["short", "coding", "document", "concurrency"]},
                        "seconds": {"type": "integer", "minimum": 1, "maximum": 900}, "input_tokens": {"type": "integer", "minimum": 1}}),
                 &["profile"]));

@@ -8,12 +8,12 @@ It is a sibling of [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](http
 
 ## What it does
 
-- **Deploys a pinned recipe.** A recipe pins the checkpoint revision, each runtime's container image by digest, the GPU, the storage, and the tokenizer used to count benchmark tokens.
+- **Deploys a pinned recipe.** A recipe pins the checkpoint revision, each runtime's container image by digest, the GPU and the storage.
 - **Manages the lifecycle.** `deploy`, `adopt`, `status`, `start`, `stop`, `restart`, `switch` (change runtime in place) and `terminate`. `fanout` searches several regions at once for capacity, keeps the best allocation and cleans up the rest.
 - **Keeps the endpoint private.** `tunnel` forwards a loopback port over SSH. The SSH host key is pinned from the provider's authenticated API before the first connection, and the inference port is never published.
 - **Shows status and logs.** `status`, `diagnose` (GPU, driver, memory, volume) and `logs`.
 - **Checks the endpoint.** `wait` and `smoke` test authentication, model discovery, streaming and tool calls. On vision runtimes they also send images and check the image limit.
-- **Benchmarks.** `bench run` runs pinned GuideLLM workloads; `bench import` reads existing reports. Each summary records TTFT, latency, throughput, error counts and **compute cost per million output tokens**.
+- **Benchmarks, built in.** `bench run` drives the endpoint itself: seeded synthetic prompts calibrated to the endpoint's own token count, synchronous or concurrent streams over a fixed window, and a report with every request. Nothing else to install. `bench import` reads those reports and older GuideLLM 0.9 ones. Each summary records TTFT, latency, throughput, error counts and **compute cost per million output tokens**.
 - **Shares configurations.** A configuration is a short text file: recipe, runtime, image digest, engine settings, compute shape, and a section per provider. Its ID is the hash of its content, so every change is a new version and the same file always deploys the same thing. It never holds a secret, so you can commit it or send it.
 - **Runs experiments.** An experiment lists variants of a configuration. `experiment run` applies each one to the same deployment, measures its cold start, smoke-tests it, benchmarks it, and ranks the variants by cost, latency, throughput or cold start within limits you set. The experiment's text, version and results stay in the ledger, and `experiment rerun N` repeats a run exactly.
 - **Connects your tools.** `install` prints the setup for OpenCode, filepnt, Claude Code or OpenCode over MCP, or any OpenAI-compatible client. `install filepnt --run` registers the endpoint with filepnt directly.
@@ -77,7 +77,7 @@ See [SECURITY.md](SECURITY.md). In short: secrets never reach output, the ledger
 
 ## Measured: Qwen4-35B-A3B on one RTX 5090 (Runpod, EUR-NO-1)
 
-These runs were recorded on December 10, 2026 with GuideLLM 0.9.0: one 90-second run per point, synthetic prompts, seed 42, temperature 0, reasoning off. `modelpnt bench import` reproduces these rows from the original reports.
+These runs were recorded on December 10, 2026 with GuideLLM 0.9.0: one 90-second run per point, synthetic prompts, seed 42, temperature 0, reasoning off. `modelpnt bench import` reproduces these rows from the original reports. The built-in generator counts prompt tokens as the server does, chat template included, so its prompts run a few tokens shorter than GuideLLM's for the same profile.
 
 | Runtime | Workload | Streams | TTFT p50 | TTFT p95 | End-to-end p95 | Output tok/s | Completed / errors / incomplete |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |

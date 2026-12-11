@@ -2,8 +2,8 @@
 //!
 //! A recipe is an INI file: the checkpoint and its revision, the runtimes
 //! that can serve it (each a container image pinned by digest), the
-//! compute and storage it needs, and the tokenizer files GuideLLM counts
-//! with. The built-in recipes are compiled in so the binary works on its
+//! compute and storage it needs, and the tokenizer files it was published
+//! with, pinned as provenance. The built-in recipes are compiled in so the binary works on its
 //! own; `--recipe PATH` loads another.
 
 use std::{collections::BTreeMap, fs, path::Path};

@@ -12,7 +12,9 @@
 //! - `experiment` — variants of a configuration tried on one deployment,
 //!   benchmarked alike and ranked.
 //! - `config` — portable, content-addressed configurations with no secrets.
-//! - `bench` — GuideLLM runs and report imports.
+//! - `bench` — benchmark profiles, reports, and imports of old GuideLLM
+//!   reports.
+//! - `load` — the built-in load generator `bench` drives.
 //! - `endpoint` — readiness and smoke checks through the tunnel.
 //! - `tunnel` — SSH forwarding with a host key pinned through the provider.
 //! - `fanout` — concurrent capacity search across locations.
@@ -31,6 +33,7 @@ pub mod folders;
 pub mod http;
 pub mod install;
 pub mod ledger;
+pub mod load;
 pub mod mcp;
 pub mod ops;
 pub mod provider;

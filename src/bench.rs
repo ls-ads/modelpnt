@@ -1,40 +1,32 @@
-//! Load benchmarks with GuideLLM, and their summaries in the ledger.
-//! (BENCH-001, MIG-003)
+//! Load benchmarks and their summaries in the ledger. (BENCH-001, MIG-003)
 //!
-//! Ported from the Python CLI's `benchmark.py`. Inputs are synthetic with
-//! seed 42 and are counted with the checkpoint's own tokenizer, downloaded
-//! at the pinned revision and checked against pinned SHA-256 sums.
-//! GuideLLM gets the endpoint key in a private temporary file and no other
-//! secret. (SAFE-003)
+//! `run` drives the endpoint with the built-in load generator (`load`,
+//! D-013) and writes a `modelpnt-bench/1` report holding every request.
+//! `import` reads those reports, and GuideLLM 0.9 reports from before.
+//! The endpoint key stays in this process; nothing else is handed a secret.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
-};
+use std::{fs, path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::{
     endpoint::Endpoint,
-    http,
     ledger::{self, Benchmark},
+    load::{self, Workload},
     ops::Ops,
-    recipe::Recipe,
-    settings::PROVIDER_SECRETS,
 };
 
-pub const GUIDELLM_VERSION: &str = "0.9.0";
+/// The report format `run` writes.
+pub const FORMAT: &str = "modelpnt-bench/1";
 
-/// Profiles: input tokens, output budget, GuideLLM profile.
-pub const PROFILES: &[(&str, u32, u32, &str)] = &[
-    ("short", 256, 128, "kind=synchronous"),
-    ("coding", 4096, 256, "kind=synchronous"),
-    ("document", 16384, 256, "kind=synchronous"),
-    ("concurrency", 4096, 256, r#"{"kind":"concurrent","streams":[1,2,4,8]}"#),
+/// Profiles: name, prompt tokens, output budget, stream counts in turn.
+/// One stream is the synchronous strategy.
+pub const PROFILES: &[(&str, u32, u32, &[usize])] = &[
+    ("short", 256, 128, &[1]),
+    ("coding", 4096, 256, &[1]),
+    ("document", 16384, 256, &[1]),
+    ("concurrency", 4096, 256, &[1, 2, 4, 8]),
 ];
 
 pub struct RunOptions {
@@ -46,90 +38,10 @@ pub struct RunOptions {
     pub variant: Option<String>,
 }
 
-/// Download, or reuse, the pinned tokenizer files; returns the folder
-/// GuideLLM runs in (it resolves the model ID as a subfolder).
-pub fn prepare_tokenizer(recipe: &Recipe, data_dir: &Path) -> Result<PathBuf> {
-    let parent = data_dir.join("tokenizer").join(&recipe.revision);
-    let dir = parent.join(&recipe.model_id);
-    fs::create_dir_all(&dir)?;
-    let agent = http::remote(Duration::from_secs(90));
-    for (name, digest) in &recipe.tokenizer.files {
-        let target = dir.join(name);
-        if fs::read(&target).is_ok_and(|bytes| hex(&Sha256::digest(&bytes)) == *digest) {
-            continue;
-        }
-        let path = if recipe.tokenizer.path.is_empty() {
-            name.clone()
-        } else {
-            format!("{}/{name}", recipe.tokenizer.path)
-        };
-        let url = format!(
-            "https://huggingface.co/{}/resolve/{}/{path}",
-            recipe.checkpoint, recipe.revision
-        );
-        let mut response = agent
-            .get(&url)
-            .call()
-            .with_context(|| format!("cannot download {name}"))?;
-        if response.status().as_u16() != 200 {
-            bail!("downloading {name} answered HTTP {}", response.status().as_u16());
-        }
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024 * 1024)
-            .read_to_vec()?;
-        if hex(&Sha256::digest(&bytes)) != *digest {
-            bail!("the pinned checksum failed for {name}");
-        }
-        fs::write(&target, bytes)?;
-    }
-    Ok(parent)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn guidellm(ops: &Ops) -> String {
-    ops.settings.get_or("GUIDELLM", "guidellm").to_string()
-}
-
-/// Holds the endpoint key for GuideLLM and removes it afterwards.
-struct KeyFile(PathBuf);
-
-impl KeyFile {
-    fn new(key: &str) -> Result<KeyFile> {
-        let dir = std::env::temp_dir().join(format!("modelpnt-{}-{}", std::process::id(), ledger::now() as u64));
-        fs::create_dir(&dir)?;
-        let path = dir.join("api_key");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-            options.mode(0o600);
-        }
-        use std::io::Write;
-        options.open(&path)?.write_all(key.as_bytes())?;
-        Ok(KeyFile(path))
-    }
-}
-
-impl Drop for KeyFile {
-    fn drop(&mut self) {
-        fs::remove_file(&self.0).ok();
-        if let Some(dir) = self.0.parent() {
-            fs::remove_dir(dir).ok();
-        }
-    }
-}
-
 pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
     let deployment = ops.ledger.require(name)?;
     let recipe = ops.recipe_for(&deployment)?;
-    let (_, input, output, profile) = *PROFILES
+    let (_, input, output, streams) = *PROFILES
         .iter()
         .find(|p| p.0 == options.profile)
         .ok_or_else(|| anyhow!("profiles: short, coding, document, concurrency"))?;
@@ -139,20 +51,6 @@ pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
     }
     if !["off", "low", "high"].contains(&options.reasoning.as_str()) {
         bail!("--reasoning is off, low or high");
-    }
-    let version = Command::new(guidellm(ops)).arg("--version").output();
-    let version = version.map(|o| String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr));
-    match version {
-        Err(_) => {
-            bail!("cannot run guidellm: install guidellm=={GUIDELLM_VERSION} (Linux, macOS or WSL) or set GUIDELLM")
-        }
-        Ok(text) if !text.contains(GUIDELLM_VERSION) => {
-            eprintln!(
-                "warning: results were recorded with GuideLLM {GUIDELLM_VERSION}; this one says {}",
-                text.trim()
-            )
-        }
-        Ok(_) => {}
     }
 
     let endpoint = Endpoint::new(ops, &recipe)?;
@@ -170,84 +68,69 @@ pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
     } else {
         json!({"temperature": 0, "reasoning_effort": options.reasoning})
     };
-    let mut warm = sampling.clone();
-    warm["model"] = json!(recipe.model_id);
-    warm["messages"] = json!([{"role": "user", "content": "Reply with OK."}]);
-    warm["max_tokens"] = json!(32);
-    endpoint.json("/v1/chat/completions", Some(&warm), Duration::from_secs(120))?;
+    let started = ledger::now();
+    let mut workload = Workload {
+        model: recipe.model_id.clone(),
+        words: 0,
+        output_tokens: output,
+        sampling,
+        seed: 42,
+        run_tag: format!("{:x}", (started * 1000.0) as u64),
+    };
 
     let data_dir = ops.db_path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let tokenizer = prepare_tokenizer(&recipe, &data_dir)?;
-    let stamp = ledger::timestamp(ledger::now()).replace([' ', ':', '-'], "");
+    let stamp = ledger::timestamp(started).replace([' ', ':', '-'], "");
     let out = data_dir
         .join("benchmarks")
         .join(format!("{stamp}-{name}-{}", options.profile));
     fs::create_dir_all(&out)?;
-    let metadata = json!({
-        "guide_llm": GUIDELLM_VERSION, "checkpoint": recipe.checkpoint, "model_revision": recipe.revision,
-        "recipe": recipe.name, "deployment": name, "runtime": runtime, "profile": options.profile,
-        "seconds_per_strategy": options.seconds, "seed": 42, "input_tokens": input, "output_token_budget": output,
-        "reasoning_effort": options.reasoning, "context_limit": context, "image": deployment.image,
-        "config": deployment.config_id, "data_center": deployment.data_center, "cost_per_hr": deployment.cost_per_hr,
-        "experiment_run": options.experiment_run, "variant": options.variant,
-    });
-    fs::write(
-        out.join("metadata.json"),
-        serde_json::to_string_pretty(&metadata)? + "\n",
-    )?;
+    let window = Duration::from_secs(u64::from(options.seconds));
 
     let detail = json!({"profile": options.profile, "seconds": options.seconds, "input_tokens": input, "report": out});
     ops.logged(Some(name), "benchmark", detail, || {
-        let key = KeyFile::new(ops.settings.endpoint_key()?)?;
-        let mut body = sampling.clone();
-        body["ignore_eos"] = json!(false);
-        let backend = json!({
-            "kind": "openai_http", "target": endpoint.base(), "model": recipe.model_id,
-            "request_format": "/v1/chat/completions", "api_key_file": key.0, "timeout": 300,
-            "extras": {"body": body},
+        let calibration = load::calibrate(&endpoint, &mut workload, input)?;
+        let metadata = json!({
+            "engine": format!("modelpnt {}", env!("CARGO_PKG_VERSION")), "checkpoint": recipe.checkpoint,
+            "model_revision": recipe.revision, "recipe": recipe.name, "deployment": name, "runtime": runtime,
+            "profile": options.profile, "seconds_per_strategy": options.seconds, "seed": workload.seed,
+            "input_tokens": input, "output_token_budget": output, "reasoning_effort": options.reasoning,
+            "context_limit": context, "image": deployment.image, "config": deployment.config_id,
+            "data_center": deployment.data_center, "cost_per_hr": deployment.cost_per_hr,
+            "experiment_run": options.experiment_run, "variant": options.variant, "calibration": calibration,
         });
-        let output_arg = |kind: &str, file: &str| json!({"kind": kind, "path": out.join(file)}).to_string();
-        let mut command = Command::new(guidellm(ops));
-        command
-            .args(["run", "--backend", &backend.to_string()])
-            .args([
-                "--data",
-                &format!("kind=synthetic_text,prompt_tokens={input},output_tokens={output}"),
-            ])
-            .args(["--profile", profile])
-            .args([
-                "--constraint",
-                &format!("kind=max_duration,seconds={}", options.seconds),
-            ])
-            .args(["--seed", "kind=static,value=42"])
-            .args(["--output", &output_arg("json", "benchmarks.json")])
-            .args(["--output", &output_arg("csv", "benchmarks.csv")])
-            .current_dir(&tokenizer)
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost")
-            .env("HF_HUB_OFFLINE", "1")
-            .env("HF_HUB_DISABLE_TELEMETRY", "1");
-        for secret in PROVIDER_SECRETS.iter().chain(&["QW_API_KEY"]) {
-            command.env_remove(secret);
-        }
-        let status = command.status().context("cannot run guidellm")?;
-        drop(key);
-        if !status.success() {
-            bail!(
-                "guidellm exited with {status}; partial reports are in {}",
-                out.display()
-            );
+        fs::write(
+            out.join("metadata.json"),
+            serde_json::to_string_pretty(&metadata)? + "\n",
+        )?;
+        let mut strategies = Vec::new();
+        for &n in streams {
+            let start_time = ledger::now();
+            let requests = load::run_strategy(&endpoint, &workload, n, window);
+            strategies.push(json!({
+                "streams": n, "start_time": start_time, "duration": window.as_secs_f64(),
+                "summary": load::summarize(&requests, window),
+                "requests": requests.iter().map(load::Request::to_json).collect::<Vec<_>>(),
+            }));
+            // Write after each strategy, so a stopped run keeps what it has.
+            let report = json!({
+                "format": FORMAT,
+                "workload": {"prompt_tokens": input, "output_tokens": output, "words": workload.words,
+                             "seed": workload.seed, "sampling": workload.sampling},
+                "benchmarks": strategies,
+            });
+            fs::write(out.join("benchmarks.json"), serde_json::to_string(&report)? + "\n")?;
         }
         let imported = import(ops, &out, Some(name))?;
         Ok(json!({"report": out, "strategies": imported}))
     })
 }
 
-/// Read a GuideLLM report folder into the ledger. Older folders from the
-/// Python CLI work too: their metadata names the image, not the runtime.
+/// Read a report folder into the ledger: one of ours, or GuideLLM's. Older
+/// folders from the Python CLI work too: their metadata names the image,
+/// not the runtime.
 pub fn import(ops: &Ops, dir: &Path, deployment: Option<&str>) -> Result<Vec<Value>> {
     let report = dir.join("benchmarks.json");
-    let text = fs::read_to_string(&report).with_context(|| format!("no GuideLLM report at {}", report.display()))?;
+    let text = fs::read_to_string(&report).with_context(|| format!("no benchmarks.json at {}", report.display()))?;
     let report_json: Value =
         serde_json::from_str(&text).with_context(|| format!("{} is not JSON", report.display()))?;
     let metadata: Value = fs::read_to_string(dir.join("metadata.json"))
@@ -269,7 +152,12 @@ pub fn import(ops: &Ops, dir: &Path, deployment: Option<&str>) -> Result<Vec<Val
         Some(recipe.runtime_for_image(image?, &ops.settings)?.name.clone())
     });
     let mut rows = Vec::new();
-    for strategy in summaries(&report_json) {
+    let strategies = if report_json["format"] == FORMAT {
+        native_summaries(&report_json)
+    } else {
+        summaries(&report_json)
+    };
+    for strategy in strategies {
         let b = Benchmark {
             deployment: deployment
                 .map(str::to_string)
@@ -300,6 +188,35 @@ pub fn import(ops: &Ops, dir: &Path, deployment: Option<&str>) -> Result<Vec<Val
         json!({"report": dir, "strategies": rows.len()}),
     )?;
     Ok(rows)
+}
+
+/// One summary per strategy in a report `run` wrote.
+pub fn native_summaries(report: &Value) -> Vec<Benchmark> {
+    let workload = &report["workload"];
+    report["benchmarks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|b| {
+            let s = &b["summary"];
+            Benchmark {
+                streams: b["streams"].as_i64(),
+                input_tokens: workload["prompt_tokens"].as_i64(),
+                output_budget: workload["output_tokens"].as_i64(),
+                seconds: b["duration"].as_f64(),
+                ttft_p50_ms: s["ttft_ms"]["p50"].as_f64(),
+                ttft_p95_ms: s["ttft_ms"]["p95"].as_f64(),
+                itl_p50_ms: s["itl_ms"]["p50"].as_f64(),
+                latency_p95_s: s["latency_s"]["p95"].as_f64(),
+                output_tps: s["output_tps"].as_f64(),
+                completed: s["successful"].as_i64(),
+                errored: s["errored"].as_i64(),
+                incomplete: s["incomplete"].as_i64(),
+                started_at: b["start_time"].as_f64(),
+                ..Default::default()
+            }
+        })
+        .collect()
 }
 
 /// One summary per strategy in a GuideLLM 0.9 report.
@@ -377,12 +294,27 @@ mod tests {
     }
 
     #[test]
-    fn the_key_file_is_removed() {
-        let path = {
-            let key = KeyFile::new("test-key").unwrap();
-            assert_eq!(fs::read_to_string(&key.0).unwrap(), "test-key");
-            key.0.clone()
-        };
-        assert!(!path.exists());
+    fn our_report_gives_one_summary_per_strategy() {
+        let requests = [load::Request {
+            index: 0,
+            start_s: 0.0,
+            ttft_s: Some(0.5),
+            latency_s: Some(1.0),
+            prompt_tokens: Some(256),
+            output_tokens: Some(128),
+            outcome: load::Outcome::Successful,
+        }];
+        let window = Duration::from_secs(2);
+        let report = json!({
+            "format": FORMAT, "workload": {"prompt_tokens": 256, "output_tokens": 128},
+            "benchmarks": [{"streams": 1, "start_time": 5.0, "duration": 2.0,
+                            "summary": load::summarize(&requests, window)}],
+        });
+        let rows = native_summaries(&report);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ttft_p50_ms, Some(500.0));
+        assert_eq!(rows[0].output_tps, Some(64.0));
+        assert_eq!(rows[0].completed, Some(1));
+        assert_eq!(rows[0].input_tokens, Some(256));
     }
 }

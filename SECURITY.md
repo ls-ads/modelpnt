@@ -25,9 +25,9 @@ Only the newest release gets security fixes.
   the engine's port. modelpnt pins the Pod's SSH host key, read through the
   provider's authenticated API, before the first connection. Every smoke test
   checks that the endpoint refuses requests without its key.
-- **Tools get only what they need.** OpenCode and GuideLLM get the endpoint
-  key (GuideLLM through a private temporary file that is removed afterwards)
-  and never the provider key or HF token.
+- **Tools get only what they need.** OpenCode gets the endpoint key and
+  never the provider key or HF token. Benchmarks run inside modelpnt, so the
+  key is never handed to another program or written to disk.
 - **Agents get only what you grant.** `modelpnt mcp` offers reading, the
   tunnel and the checks. Starting, stopping, deploying, terminating and
   benchmarking need `--allow-lifecycle`, `--allow-deploy` and

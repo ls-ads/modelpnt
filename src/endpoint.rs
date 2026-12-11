@@ -41,6 +41,31 @@ impl Endpoint {
         &self.base
     }
 
+    /// An endpoint on a local test server, with a throwaway key.
+    #[cfg(test)]
+    pub fn for_test(port: u16, model: &str) -> Endpoint {
+        Endpoint {
+            base: format!("http://127.0.0.1:{port}"),
+            key: "test-key".into(),
+            model: model.into(),
+        }
+    }
+
+    /// POST with the caller's agent, so a load worker keeps one connection
+    /// through the tunnel instead of opening one per request.
+    pub fn post_with(&self, agent: &ureq::Agent, path: &str, body: &Value) -> Result<Reply> {
+        let url = format!("{}{}", self.base, path);
+        let response = agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {}", self.key))
+            .send_json(body)
+            .with_context(|| format!("cannot reach {url}: is the tunnel open?"))?;
+        Ok(Reply {
+            status: response.status().as_u16(),
+            body: Box::new(response.into_body().into_reader()),
+        })
+    }
+
     pub fn send(&self, path: &str, body: Option<&Value>, authenticated: bool, timeout: Duration) -> Result<Reply> {
         let agent = http::loopback(timeout);
         let url = format!("{}{}", self.base, path);
