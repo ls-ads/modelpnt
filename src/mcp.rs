@@ -5,11 +5,13 @@
 //! the 2025 revisions with `initialize`, and the 2026 one where each
 //! request names its version in `_meta`.
 //!
-//! What an agent may do is fixed when the server starts (D-005): reading,
-//! the tunnel and the checks always; lifecycle, deploying and benchmarking
-//! only with `--allow-lifecycle`, `--allow-deploy` and `--allow-bench`.
-//! Every call goes through `ops` and is recorded with actor `mcp`, so the
-//! viewer shows it. Nothing but replies is written to standard output.
+//! Every operation comes from `table` and is always listed. What an agent
+//! may do is fixed when the server starts (D-019): reading, the tunnel and
+//! the checks always; `--allow-lifecycle`, `--allow-deploy`, `--allow-bench`
+//! and `--allow-content` for the rest. A call without its power is refused
+//! by naming it. Every call goes through `ops` and is recorded with actor
+//! `mcp`, so the viewer shows it. Nothing but replies is written to
+//! standard output.
 
 use std::{
     io::{self, BufRead, Write},
@@ -26,6 +28,7 @@ use crate::{
     endpoint, experiment, fanout, install,
     ops::{DEFAULT_NAME, DEFAULT_RECIPE, DeployOptions, Ops},
     provider::Action,
+    table::{self, Power},
     tunnel,
 };
 
@@ -42,15 +45,39 @@ const INVALID_PARAMS: i64 = -32602;
 const UNSUPPORTED_VERSION: i64 = -32022;
 
 const INSTRUCTIONS: &str = "modelpnt manages private model endpoints on rented GPUs. Deployments are named \
-(default `qwen4`). To use an endpoint: open_tunnel, then wait_ready, then smoke. Configurations are \
-content-addressed and hold no secrets; experiments try variants on one deployment and rank them. \
-Actions that spend money or interrupt work are only listed when the person granted them.";
+(default `qwen4`). Call list_deployments first. To use an endpoint: open_tunnel, then wait_ready, then smoke. \
+Configurations are content-addressed and hold no secrets; experiments try variants on one deployment and rank \
+them. Every tool is listed; one that needs a power the person did not grant is refused, naming the power.";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Powers {
     pub lifecycle: bool,
     pub deploy: bool,
     pub bench: bool,
+    pub content: bool,
+}
+
+impl Powers {
+    pub fn has(&self, power: Power) -> bool {
+        match power {
+            Power::Lifecycle => self.lifecycle,
+            Power::Deploy => self.deploy,
+            Power::Bench => self.bench,
+            Power::Content => self.content,
+        }
+    }
+
+    /// The instructions, saying which powers this server holds.
+    fn instructions(&self) -> String {
+        let granted: Vec<&str> = Power::ALL.iter().filter(|p| self.has(**p)).map(|p| p.word()).collect();
+        let all: Vec<&str> = Power::ALL.iter().map(|p| p.word()).collect();
+        let granted = if granted.is_empty() {
+            "none".to_string()
+        } else {
+            granted.join(", ")
+        };
+        format!("{INSTRUCTIONS} Powers: {}. Granted: {granted}.", all.join(", "))
+    }
 }
 
 pub struct Server {
@@ -68,12 +95,6 @@ impl Drop for Server {
     }
 }
 
-fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-    json!({"name": name, "description": description, "inputSchema": {
-        "type": "object", "properties": properties, "required": required, "additionalProperties": false
-    }})
-}
-
 impl Server {
     pub fn new(ops: Ops, powers: Powers) -> Server {
         Server {
@@ -84,160 +105,18 @@ impl Server {
     }
 
     pub fn tools(&self) -> Vec<Value> {
-        let name = json!({"type": "string", "description": "Deployment name (default qwen4)."});
-        let text = json!({"type": "string"});
-        let limit = json!({"type": "integer", "minimum": 1, "maximum": 500});
-        let n = || json!({"name": name.clone()});
-        let mut tools = vec![
-            tool(
-                "list_recipes",
-                "List the recipes: pinned checkpoints, runtimes and compute.",
-                json!({}),
-                &[],
-            ),
-            tool(
-                "list_deployments",
-                "List deployments recorded in the ledger.",
-                json!({}),
-                &[],
-            ),
-            tool(
-                "deployment_status",
-                "Ask the provider for a deployment's state and cost, and record it.",
-                n(),
-                &[],
-            ),
-            tool(
-                "list_events",
-                "Recent actions from the ledger, newest first.",
-                json!({"name": name, "limit": limit}),
-                &[],
-            ),
-            tool(
-                "list_benchmarks",
-                "Benchmark summaries, newest first, with cost per million output tokens.",
-                json!({"limit": limit}),
-                &[],
-            ),
-            tool("list_configs", "Saved configurations (content IDs).", json!({}), &[]),
-            tool(
-                "show_config",
-                "A configuration's text, by ID, ID prefix or name.",
-                json!({"config": text}),
-                &["config"],
-            ),
-            tool(
-                "save_config",
-                "Save the configuration a deployment would use with some values changed. Holds no secrets.",
-                json!({"name": name, "label": text, "runtime": text,
-                       "set": {"type": "object", "additionalProperties": {"type": "string"},
-                               "description": "Engine settings (QW_KV, QW_SPEC, ...), compute.KEY or PROVIDER.KEY."}}),
-                &[],
-            ),
-            tool(
-                "plan_experiment",
-                "Parse an experiment file's text and list each variant's configuration without running it.",
-                json!({"text": text}),
-                &["text"],
-            ),
-            tool(
-                "list_experiments",
-                "Experiment runs and their rankings.",
-                json!({"limit": limit}),
-                &[],
-            ),
-            tool(
-                "locations",
-                "Data centers with stock for the recipe's GPU.",
-                json!({}),
-                &[],
-            ),
-            tool("volumes", "Network volumes on the provider.", json!({}), &[]),
-            tool(
-                "diagnose",
-                "GPU, driver, memory and volume space inside the container.",
-                n(),
-                &[],
-            ),
-            tool(
-                "logs",
-                "The last lines of the engine log.",
-                json!({"name": name, "lines": limit}),
-                &[],
-            ),
-            tool(
-                "install_snippet",
-                "How to point a harness or datapnt tool at the deployment (no secrets in it).",
-                json!({"name": name, "target": {"enum": install::TARGETS}}),
-                &["target"],
-            ),
-            tool(
-                "open_tunnel",
-                "Open the SSH tunnel to the endpoint for as long as this server runs.",
-                n(),
-                &[],
-            ),
-            tool("close_tunnel", "Close a tunnel this server opened.", n(), &[]),
-            tool(
-                "wait_ready",
-                "Wait until the endpoint lists the model (tunnel must be open).",
-                json!({"name": name, "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600}}),
-                &[],
-            ),
-            tool(
-                "smoke",
-                "Synthetic checks: auth, discovery, streaming, tool calls; images on vision runtimes.",
-                n(),
-                &[],
-            ),
-        ];
-        if self.powers.lifecycle {
-            for (verb, what) in [
-                ("start", "Start a stopped Pod."),
-                ("stop", "Stop the Pod, keeping its volume."),
-                ("restart", "Restart the container."),
-            ] {
-                tools.push(tool(verb, what, n(), &[]));
-            }
-            tools.push(tool(
-                "switch_runtime",
-                "Replace the container with another runtime of the recipe; interrupts requests.",
-                json!({"name": name, "runtime": text}),
-                &["runtime"],
-            ));
-        }
-        if self.powers.deploy {
-            tools.push(tool("deploy", "Create a Pod for a recipe or a saved configuration. Billed from allocation.",
-                json!({"name": name, "recipe": text, "runtime": text, "config": text, "data_center": text, "volume_id": text}), &[]));
-            tools.push(tool(
-                "terminate",
-                "Delete the Pod (the volume stays). Needs confirm: true.",
-                json!({"name": name, "confirm": {"type": "boolean"}}),
-                &["confirm"],
-            ));
-            tools.push(tool("fanout", "Search locations concurrently for capacity and keep one Pod.",
-                json!({"name": name, "regions": {"type": "array", "items": text}, "runtime": text, "interval_s": {"type": "integer", "minimum": 30}}), &["regions"]));
-        }
-        if self.powers.bench {
-            tools.push(tool("run_benchmark", "Run a load benchmark profile over the open tunnel and record it.",
-                json!({"name": name, "profile": {"enum": ["short", "coding", "document", "concurrency"]},
-                       "seconds": {"type": "integer", "minimum": 1, "maximum": 900}, "input_tokens": {"type": "integer", "minimum": 1}}),
-                &["profile"]));
-            if self.powers.lifecycle {
-                tools.push(tool(
-                    "run_experiment",
-                    "Run an experiment file's variants on its deployment and rank them.",
-                    json!({"text": text}),
-                    &["text"],
-                ));
-            }
-        }
-        tools
+        table::OPS.iter().map(table::Op::manifest).collect()
     }
 
     fn call(&mut self, tool: &str, args: &Value) -> Result<Value> {
-        if !self.tools().iter().any(|t| t["name"] == tool) {
-            bail!("modelpnt has no tool `{tool}` here; the person may not have granted it");
+        let op = table::find(tool).ok_or_else(|| anyhow!("modelpnt has no tool `{tool}`"))?;
+        op.check(args).map_err(|e| anyhow!(e))?;
+        if let Some(missing) = op.powers.iter().find(|p| !self.powers.has(**p)) {
+            bail!(
+                "{tool} needs the {} power, which the person grants by starting `modelpnt mcp {}`",
+                missing.word(),
+                missing.flag()
+            );
         }
         let s = |k: &str| args[k].as_str();
         let name = s("name").unwrap_or(DEFAULT_NAME).to_string();
@@ -320,7 +199,7 @@ impl Server {
             "deploy" => deploy(ops, &name, args),
             "terminate" => {
                 if args["confirm"] != true {
-                    bail!("terminate needs confirm: true");
+                    bail!("terminate deletes the Pod: call it with confirm: true");
                 }
                 ops.act(&name, Action::Terminate)
             }
@@ -353,7 +232,7 @@ impl Server {
                 },
             ),
             "run_experiment" => experiment::run(ops, &experiment::parse(s("text").unwrap_or_default())?),
-            _ => unreachable!("listed tools are handled"),
+            _ => unreachable!("every operation in the table is handled"),
         }
     }
 
@@ -410,7 +289,7 @@ impl Server {
                 let result = match method {
                     "server/discover" => Ok(
                         json!({"supportedVersions": MODERN_VERSIONS, "capabilities": capabilities(),
-                                                  "instructions": INSTRUCTIONS, "ttlMs": LIST_TTL_MS, "cacheScope": "public"}),
+                                                  "instructions": self.powers.instructions(), "ttlMs": LIST_TTL_MS, "cacheScope": "public"}),
                     ),
                     _ => self.common(method, &params),
                 };
@@ -438,7 +317,7 @@ impl Server {
                     success(
                         id,
                         json!({"protocolVersion": version, "capabilities": capabilities(),
-                                       "serverInfo": server_info(), "instructions": INSTRUCTIONS}),
+                                       "serverInfo": server_info(), "instructions": self.powers.instructions()}),
                     )
                 }
                 "ping" => success(id, json!({})),
@@ -462,8 +341,14 @@ impl Server {
                 if !arguments.is_object() {
                     return Err((INVALID_PARAMS, "a tool's arguments are an object".to_string()));
                 }
+                if table::find(name).is_none() {
+                    return Err((
+                        INVALID_PARAMS,
+                        format!("modelpnt has no tool `{name}`; tools/list names them"),
+                    ));
+                }
                 let (text, failed) = match self.call(name, &arguments) {
-                    Ok(value) => (serde_json::to_string_pretty(&value).unwrap_or_default(), false),
+                    Ok(value) => (serde_json::to_string(&as_object(value)).unwrap_or_default(), false),
                     Err(error) => (format!("{error:#}"), true),
                 };
                 Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
@@ -519,6 +404,17 @@ fn deploy(ops: &Ops, name: &str, args: &Value) -> Result<Value> {
     )
 }
 
+/// A result as the convention shapes it: always an object, with nothing
+/// empty or null in it; a bare list becomes `items`. (family convention 7.6)
+fn as_object(value: Value) -> Value {
+    let value = table::compact(value);
+    if value.is_object() {
+        value
+    } else {
+        json!({"items": value})
+    }
+}
+
 fn capabilities() -> Value {
     json!({"tools": {}})
 }
@@ -563,51 +459,85 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn powers_decide_which_tools_exist() {
-        let plain = server(Powers::default());
-        assert!(names(&plain).contains(&"smoke".to_string()));
-        assert!(
-            !names(&plain)
-                .iter()
-                .any(|n| ["deploy", "terminate", "stop", "run_benchmark", "fanout"].contains(&n.as_str()))
-        );
-        let all = server(Powers {
-            lifecycle: true,
-            deploy: true,
-            bench: true,
-        });
-        for name in [
-            "deploy",
-            "terminate",
-            "stop",
-            "switch_runtime",
-            "run_benchmark",
-            "run_experiment",
-        ] {
-            assert!(names(&all).contains(&name.to_string()), "{name}");
-        }
+    fn call(s: &mut Server, name: &str, arguments: Value) -> Value {
+        s.answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": name, "arguments": arguments}}))
+            .unwrap()
     }
 
     #[test]
-    fn ungranted_tools_are_refused_and_recorded_calls_work() {
+    fn every_tool_is_listed_whatever_was_granted() {
+        let plain = names(&server(Powers::default()));
+        for name in [
+            "smoke",
+            "deploy",
+            "terminate",
+            "stop",
+            "run_benchmark",
+            "run_experiment",
+            "logs",
+        ] {
+            assert!(plain.contains(&name.to_string()), "{name}");
+        }
+        assert_eq!(plain.len(), table::OPS.len());
+    }
+
+    #[test]
+    fn an_ungranted_call_is_refused_by_naming_its_power() {
         let mut s = server(Powers::default());
-        let reply = s
-            .answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                     "params": {"name": "terminate", "arguments": {"confirm": true}}}))
-            .unwrap();
+        let reply = call(&mut s, "terminate", json!({"confirm": true}));
         assert_eq!(reply["result"]["isError"], true);
-        let reply = s
-            .answer(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                     "params": {"name": "list_recipes", "arguments": {}}}))
-            .unwrap();
-        assert_eq!(reply["result"]["isError"], false);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("--allow-deploy"), "{text}");
+        let logs = call(&mut s, "logs", json!({}));
         assert!(
-            reply["result"]["content"][0]["text"]
+            logs["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("qwen4-35b-a3b")
+                .contains("--allow-content")
         );
+        let listed = call(&mut s, "list_recipes", json!({}));
+        assert_eq!(listed["result"]["isError"], false);
+        let text = listed["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("{\"items\":") && text.contains("qwen4-35b-a3b"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn unknown_tools_and_bad_arguments_are_told_apart() {
+        let mut s = server(Powers::default());
+        let unknown = call(&mut s, "drop_database", json!({}));
+        assert_eq!(unknown["error"]["code"], INVALID_PARAMS);
+        let bad = call(&mut s, "list_events", json!({"limit": 0}));
+        assert_eq!(bad["result"]["isError"], true);
+        assert!(
+            bad["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("1 to 500")
+        );
+        let extra = call(&mut s, "list_recipes", json!({"all": true}));
+        assert!(
+            extra["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("takes none")
+        );
+    }
+
+    #[test]
+    fn instructions_say_which_powers_are_granted() {
+        let mut s = server(Powers {
+            bench: true,
+            ..Powers::default()
+        });
+        let init = s
+            .answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+            .unwrap();
+        let text = init["result"]["instructions"].as_str().unwrap();
+        assert!(text.ends_with("Granted: bench."), "{text}");
     }
 
     #[test]

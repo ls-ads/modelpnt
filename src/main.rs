@@ -162,7 +162,12 @@ enum Command {
         /// Allow benchmark runs (and experiments with --allow-lifecycle).
         #[arg(long)]
         allow_bench: bool,
+        /// Allow content: engine logs, which can echo prompts.
+        #[arg(long)]
+        allow_content: bool,
     },
+    /// The operations an agent can call, with the powers each needs.
+    Tools,
 }
 
 #[derive(Subcommand)]
@@ -468,16 +473,29 @@ fn run() -> Result<u8> {
             return Ok(install::launch_opencode(&ops, name, runtime.as_deref(), &args)?.clamp(0, 255) as u8);
         }
         Command::Events { limit } => print(&ops.events(None, limit)?),
+        Command::Tools => {
+            for op in modelpnt::table::OPS {
+                let powers: Vec<String> = op.powers.iter().map(|p| p.flag()).collect();
+                let needs = if powers.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", powers.join(" "))
+                };
+                println!("{:<18} {}{needs}", op.name, op.summary);
+            }
+        }
         Command::Secrets(command) => print(&secrets_command(&ops, command, env_file.as_deref())?),
         Command::Mcp {
             allow_lifecycle,
             allow_deploy,
             allow_bench,
+            allow_content,
         } => {
             let powers = Powers {
                 lifecycle: allow_lifecycle,
                 deploy: allow_deploy,
                 bench: allow_bench,
+                content: allow_content,
             };
             let mut server = mcp::Server::new(ops, powers);
             server

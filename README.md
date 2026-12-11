@@ -75,8 +75,14 @@ Every lifecycle action records when it was requested, and `wait` and experiments
 modelpnt mcp                                  # reading, tunnel, wait, smoke, configs, plans
 modelpnt mcp --allow-lifecycle --allow-bench  # + start/stop/switch, benchmarks, experiments
 modelpnt mcp --allow-deploy                   # + deploy, fanout, terminate (spends money)
+modelpnt mcp --allow-content                  # + engine logs, which can echo prompts
 modelpnt install mcp-claude-code              # prints the registration command
+modelpnt tools                                # every operation and the power it needs
 ```
+
+Every tool is always listed. A call without its power is refused with the
+flag that grants it, and arguments outside a tool's schema are refused rather
+than adjusted.
 
 ## Security and privacy
 

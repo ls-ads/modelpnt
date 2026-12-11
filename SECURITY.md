@@ -35,7 +35,8 @@ Only the newest release gets security fixes.
 - **Agents get only what you grant.** `modelpnt mcp` offers reading, the
   tunnel and the checks. Starting, stopping, deploying, terminating and
   benchmarking need `--allow-lifecycle`, `--allow-deploy` and
-  `--allow-bench` when you start it. Every call is recorded with who made it.
+  `--allow-bench` when you start it, and engine logs, which can echo
+  prompts, need `--allow-content`. Every call is recorded with who made it.
 
 What a request contains is readable by the model server while it processes
 it. Use hardware you control for data that must never leave it.

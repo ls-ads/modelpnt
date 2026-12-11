@@ -5,6 +5,8 @@
 //!
 //! - `main` — reads the command line.
 //! - `tui` — the viewer. A face: it reads the ledger and nothing else.
+//! - `table` — every operation an agent can call, defined once: schema,
+//!   powers and hints. MCP and `modelpnt tools` read it.
 //! - `mcp` — `modelpnt mcp`, the face an agent harness talks to. Its powers
 //!   are fixed at launch.
 //! - `ops` — every operation on a deployment, recorded in the ledger with
@@ -41,6 +43,7 @@ pub mod provider;
 pub mod recipe;
 pub mod secrets;
 pub mod settings;
+pub mod table;
 pub mod tui;
 pub mod tunnel;
 

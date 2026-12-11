@@ -1,0 +1,570 @@
+//! The operation table: every operation modelpnt offers an agent, defined
+//! once. (IFACE-001, family convention 1)
+//!
+//! The MCP manifest, the argument checks, the powers a call needs and
+//! `modelpnt tools` all come from here, so they cannot drift apart. Every
+//! operation is always listed; a call without its power is refused by
+//! naming the power (IFACE-009), and arguments are checked against the
+//! schema before anything runs, never clamped (IFACE-008).
+
+use serde_json::{Map, Value, json};
+
+use crate::install;
+
+/// What a call may do beyond reading non-content state, named by
+/// consequence. The person grants each one when starting `modelpnt mcp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    /// Start, stop, restart and switch: interrupts work.
+    Lifecycle,
+    /// Deploy, fanout and terminate: spends money or destroys a Pod.
+    Deploy,
+    /// Benchmarks and experiments: occupies the endpoint.
+    Bench,
+    /// Engine logs: they can echo prompts sent to the endpoint.
+    Content,
+}
+
+impl Power {
+    pub const ALL: [Power; 4] = [Power::Lifecycle, Power::Deploy, Power::Bench, Power::Content];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Power::Lifecycle => "lifecycle",
+            Power::Deploy => "deploy",
+            Power::Bench => "bench",
+            Power::Content => "content",
+        }
+    }
+
+    pub fn flag(self) -> String {
+        format!("--allow-{}", self.word())
+    }
+}
+
+/// A parameter's type, with its limits where it has them.
+#[derive(Clone, Copy, Debug)]
+pub enum Kind {
+    Text,
+    Int {
+        min: i64,
+        max: i64,
+    },
+    Bool,
+    Choice(&'static [&'static str]),
+    TextList,
+    /// Names to text values (engine settings to change).
+    TextMap,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Param {
+    pub name: &'static str,
+    pub kind: Kind,
+    pub required: bool,
+    pub help: &'static str,
+}
+
+/// MCP behaviour hints, kept accurate by tests. (family convention 7.4)
+#[derive(Clone, Copy, Debug)]
+pub struct Hints {
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+    pub open_world: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Op {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub params: &'static [Param],
+    /// Every power listed is needed.
+    pub powers: &'static [Power],
+    pub hints: Hints,
+}
+
+const fn p(name: &'static str, kind: Kind, help: &'static str) -> Param {
+    Param {
+        name,
+        kind,
+        required: false,
+        help,
+    }
+}
+
+const fn must(name: &'static str, kind: Kind, help: &'static str) -> Param {
+    Param {
+        name,
+        kind,
+        required: true,
+        help,
+    }
+}
+
+const NAME: Param = p("name", Kind::Text, "Deployment name (default qwen4).");
+const LIMIT: Param = p("limit", Kind::Int { min: 1, max: 500 }, "How many, newest first.");
+const TEXT: Kind = Kind::Text;
+
+/// Reads the ledger or the recipes only.
+const LOCAL: Hints = Hints {
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    open_world: false,
+};
+/// Reads from the provider or the endpoint.
+const REMOTE: Hints = Hints {
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    open_world: true,
+};
+const fn acts(destructive: bool, idempotent: bool, open_world: bool) -> Hints {
+    Hints {
+        read_only: false,
+        destructive,
+        idempotent,
+        open_world,
+    }
+}
+
+pub const PROFILES: &[&str] = &["short", "coding", "document", "concurrency"];
+
+pub const OPS: &[Op] = &[
+    Op {
+        name: "list_recipes",
+        summary: "List the recipes: pinned checkpoints, runtimes and compute.",
+        params: &[],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "list_deployments",
+        summary: "List deployments recorded in the ledger.",
+        params: &[],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "deployment_status",
+        summary: "Ask the provider for a deployment's state and cost, and record it.",
+        params: &[NAME],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "list_events",
+        summary: "Recent actions from the ledger, newest first.",
+        params: &[NAME, LIMIT],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "list_benchmarks",
+        summary: "Benchmark summaries, newest first, with cost per million output tokens.",
+        params: &[LIMIT],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "list_configs",
+        summary: "Saved configurations (content IDs).",
+        params: &[],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "show_config",
+        summary: "A configuration's text, by ID, ID prefix or name.",
+        params: &[must("config", TEXT, "ID, ID prefix or name.")],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "save_config",
+        summary: "Save the configuration a deployment would use with some values changed. Holds no secrets.",
+        params: &[
+            NAME,
+            p("label", TEXT, "A name to find it by."),
+            p("runtime", TEXT, "A runtime of the recipe."),
+            p(
+                "set",
+                Kind::TextMap,
+                "Engine settings (QW_KV, QW_SPEC, ...), compute.KEY or PROVIDER.KEY.",
+            ),
+        ],
+        powers: &[],
+        hints: acts(false, true, false),
+    },
+    Op {
+        name: "plan_experiment",
+        summary: "Parse an experiment file's text and list each variant's configuration without running it.",
+        params: &[must("text", TEXT, "The experiment file's text.")],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "list_experiments",
+        summary: "Experiment runs and their rankings.",
+        params: &[LIMIT],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "locations",
+        summary: "Data centers with stock for the recipe's GPU.",
+        params: &[],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "volumes",
+        summary: "Network volumes on the provider.",
+        params: &[],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "diagnose",
+        summary: "GPU, driver, memory and volume space inside the container.",
+        params: &[NAME],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "logs",
+        summary: "The last lines of the engine log. They can echo prompts sent to the endpoint.",
+        params: &[
+            NAME,
+            p(
+                "lines",
+                Kind::Int { min: 1, max: 5000 },
+                "How many lines (default 200).",
+            ),
+        ],
+        powers: &[Power::Content],
+        hints: REMOTE,
+    },
+    Op {
+        name: "install_snippet",
+        summary: "How to point a harness or datapnt tool at the deployment (no secrets in it).",
+        params: &[
+            NAME,
+            must("target", Kind::Choice(install::TARGETS), "Where to install."),
+        ],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "open_tunnel",
+        summary: "Open the SSH tunnel to the endpoint for as long as this server runs.",
+        params: &[NAME],
+        powers: &[],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "close_tunnel",
+        summary: "Close a tunnel this server opened.",
+        params: &[NAME],
+        powers: &[],
+        hints: acts(false, true, false),
+    },
+    Op {
+        name: "wait_ready",
+        summary: "Wait until the endpoint lists the model (tunnel must be open).",
+        params: &[
+            NAME,
+            p(
+                "timeout_s",
+                Kind::Int { min: 1, max: 3600 },
+                "Seconds to wait (default 300).",
+            ),
+        ],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "smoke",
+        summary: "Synthetic checks: auth, discovery, streaming, tool calls; images on vision runtimes.",
+        params: &[NAME],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "start",
+        summary: "Start a stopped Pod.",
+        params: &[NAME],
+        powers: &[Power::Lifecycle],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "stop",
+        summary: "Stop the Pod, keeping its volume; interrupts requests.",
+        params: &[NAME],
+        powers: &[Power::Lifecycle],
+        hints: acts(true, true, true),
+    },
+    Op {
+        name: "restart",
+        summary: "Restart the container; interrupts requests.",
+        params: &[NAME],
+        powers: &[Power::Lifecycle],
+        hints: acts(true, false, true),
+    },
+    Op {
+        name: "switch_runtime",
+        summary: "Replace the container with another runtime of the recipe; interrupts requests.",
+        params: &[NAME, must("runtime", TEXT, "A runtime of the recipe.")],
+        powers: &[Power::Lifecycle],
+        hints: acts(true, true, true),
+    },
+    Op {
+        name: "deploy",
+        summary: "Create a Pod for a recipe or a saved configuration. Billed from allocation.",
+        params: &[
+            NAME,
+            p("recipe", TEXT, "Recipe name (default qwen4-35b-a3b)."),
+            p("runtime", TEXT, "A runtime of the recipe."),
+            p("config", TEXT, "A saved configuration's ID, prefix or name."),
+            p("data_center", TEXT, "Where to deploy."),
+            p("volume_id", TEXT, "A network volume to attach."),
+        ],
+        powers: &[Power::Deploy],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "terminate",
+        summary: "Delete the Pod (the volume stays). Needs confirm: true.",
+        params: &[NAME, must("confirm", Kind::Bool, "Must be true.")],
+        powers: &[Power::Deploy],
+        hints: acts(true, true, true),
+    },
+    Op {
+        name: "fanout",
+        summary: "Search locations concurrently for capacity and keep one Pod.",
+        params: &[
+            NAME,
+            must(
+                "regions",
+                Kind::TextList,
+                "Regions or data centers, most preferred first.",
+            ),
+            p("recipe", TEXT, "Recipe name (default qwen4-35b-a3b)."),
+            p("runtime", TEXT, "A runtime of the recipe."),
+            p(
+                "interval_s",
+                Kind::Int { min: 30, max: 3600 },
+                "Seconds between attempts (default 60).",
+            ),
+        ],
+        powers: &[Power::Deploy],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "run_benchmark",
+        summary: "Run a load benchmark profile over the open tunnel and record it.",
+        params: &[
+            NAME,
+            must("profile", Kind::Choice(PROFILES), "The workload."),
+            p(
+                "seconds",
+                Kind::Int { min: 1, max: 900 },
+                "Window per strategy (default 90).",
+            ),
+            p(
+                "input_tokens",
+                Kind::Int { min: 1, max: 262_144 },
+                "Prompt tokens instead of the profile's.",
+            ),
+        ],
+        powers: &[Power::Bench],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "run_experiment",
+        summary: "Run an experiment file's variants on its deployment and rank them; reconfigures the Pod.",
+        params: &[must("text", TEXT, "The experiment file's text.")],
+        powers: &[Power::Bench, Power::Lifecycle],
+        hints: acts(true, false, true),
+    },
+];
+
+pub fn find(name: &str) -> Option<&'static Op> {
+    OPS.iter().find(|op| op.name == name)
+}
+
+impl Op {
+    /// The MCP `tools/list` entry.
+    pub fn manifest(&self) -> Value {
+        let mut properties = Map::new();
+        for param in self.params {
+            let mut schema = match param.kind {
+                Kind::Text => json!({"type": "string"}),
+                Kind::Int { min, max } => json!({"type": "integer", "minimum": min, "maximum": max}),
+                Kind::Bool => json!({"type": "boolean"}),
+                Kind::Choice(values) => json!({"type": "string", "enum": values}),
+                Kind::TextList => json!({"type": "array", "items": {"type": "string"}}),
+                Kind::TextMap => json!({"type": "object", "additionalProperties": {"type": "string"}}),
+            };
+            schema["description"] = json!(param.help);
+            properties.insert(param.name.into(), schema);
+        }
+        let required: Vec<&str> = self.params.iter().filter(|p| p.required).map(|p| p.name).collect();
+        let mut description = self.summary.to_string();
+        if !self.powers.is_empty() {
+            let flags: Vec<String> = self.powers.iter().map(|p| p.flag()).collect();
+            description += &format!(" Needs {}.", flags.join(" and "));
+        }
+        json!({
+            "name": self.name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": properties, "required": required,
+                            "additionalProperties": false},
+            "annotations": {"readOnlyHint": self.hints.read_only, "destructiveHint": self.hints.destructive,
+                            "idempotentHint": self.hints.idempotent, "openWorldHint": self.hints.open_world},
+        })
+    }
+
+    /// Refuse arguments the schema does not allow, saying what would be.
+    pub fn check(&self, args: &Value) -> Result<(), String> {
+        let Some(args) = args.as_object() else {
+            return Err("a tool's arguments are an object".into());
+        };
+        let names = || self.params.iter().map(|p| p.name).collect::<Vec<_>>().join(", ");
+        for (key, value) in args {
+            let Some(param) = self.params.iter().find(|p| p.name == key) else {
+                let valid = if self.params.is_empty() {
+                    "it takes none".to_string()
+                } else {
+                    format!("valid: {}", names())
+                };
+                return Err(format!("{} has no argument `{key}`; {valid}", self.name));
+            };
+            check_value(param, value)?;
+        }
+        if let Some(missing) = self.params.iter().find(|p| p.required && !args.contains_key(p.name)) {
+            return Err(format!("{} needs `{}`: {}", self.name, missing.name, missing.help));
+        }
+        Ok(())
+    }
+}
+
+fn check_value(param: &Param, value: &Value) -> Result<(), String> {
+    let name = param.name;
+    let ok = match param.kind {
+        Kind::Text => value.is_string(),
+        Kind::Bool => value.is_boolean(),
+        Kind::TextList => value.as_array().is_some_and(|items| items.iter().all(Value::is_string)),
+        Kind::TextMap => value.as_object().is_some_and(|map| map.values().all(Value::is_string)),
+        Kind::Int { min, max } => {
+            let Some(n) = value.as_i64() else {
+                return Err(format!("`{name}` is a whole number from {min} to {max}"));
+            };
+            if !(min..=max).contains(&n) {
+                return Err(format!("`{name}` must be from {min} to {max}, not {n}"));
+            }
+            true
+        }
+        Kind::Choice(values) => {
+            if !value.as_str().is_some_and(|v| values.contains(&v)) {
+                return Err(format!("`{name}` is one of: {}", values.join(", ")));
+            }
+            true
+        }
+    };
+    if ok {
+        Ok(())
+    } else {
+        let what = match param.kind {
+            Kind::Text => "text",
+            Kind::Bool => "true or false",
+            Kind::TextList => "a list of text",
+            Kind::TextMap => "an object of text values",
+            Kind::Int { .. } | Kind::Choice(_) => unreachable!("checked above"),
+        };
+        Err(format!("`{name}` is {what}"))
+    }
+}
+
+/// Remove null fields and empty lists and objects, all the way down, so a
+/// result carries only what it says. (family convention 7.6)
+pub fn compact(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, compact(v)))
+                .filter(|(_, v)| !is_empty(v))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(compact).collect()),
+        other => other,
+    }
+}
+
+fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_unique_and_every_schema_closes() {
+        let mut names: Vec<&str> = OPS.iter().map(|op| op.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), OPS.len());
+        for op in OPS {
+            assert_eq!(
+                op.manifest()["inputSchema"]["additionalProperties"],
+                false,
+                "{}",
+                op.name
+            );
+        }
+    }
+
+    #[test]
+    fn hints_agree_with_what_an_operation_does() {
+        for op in OPS {
+            let h = op.hints;
+            // A read-only operation cannot be destructive, and anything
+            // that needs a power other than content changes something.
+            assert!(!(h.read_only && h.destructive), "{}", op.name);
+            let acts = op.powers.iter().any(|p| *p != Power::Content);
+            assert!(!(acts && h.read_only), "{}", op.name);
+        }
+        assert!(find("terminate").unwrap().hints.destructive);
+        assert!(find("logs").unwrap().powers.contains(&Power::Content));
+    }
+
+    #[test]
+    fn arguments_are_checked_not_clamped() {
+        let logs = find("logs").unwrap();
+        assert!(logs.check(&json!({"lines": 200})).is_ok());
+        assert!(logs.check(&json!({"lines": 9000})).unwrap_err().contains("1 to 5000"));
+        assert!(logs.check(&json!({"lines": "many"})).is_err());
+        assert!(
+            logs.check(&json!({"tail": 5}))
+                .unwrap_err()
+                .contains("valid: name, lines")
+        );
+        let bench = find("run_benchmark").unwrap();
+        assert!(bench.check(&json!({})).unwrap_err().contains("needs `profile`"));
+        assert!(bench.check(&json!({"profile": "huge"})).unwrap_err().contains("short"));
+        assert!(find("fanout").unwrap().check(&json!({"regions": [1]})).is_err());
+    }
+
+    #[test]
+    fn compact_drops_nothing_that_says_something() {
+        let v = compact(json!({"a": null, "b": [], "c": {"d": null}, "e": 0, "f": false, "g": ""}));
+        assert_eq!(v, json!({"e": 0, "f": false, "g": ""}));
+    }
+}
