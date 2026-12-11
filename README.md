@@ -98,7 +98,7 @@ than adjusted.
 
 A power takes two halves: the launch flag, and an allowance for the ledger in
 your per-user config. You give the allowance in a terminal, where it asks you
-to type the ledger's name, so no agent or project file can do it for you:
+to type the ledger's full path, so no agent or project file can do it for you:
 
 ```sh
 modelpnt config set ledger --allow lifecycle,bench

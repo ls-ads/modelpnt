@@ -37,7 +37,7 @@ Only the newest release gets security fixes.
   benchmarking need `--allow-lifecycle`, `--allow-deploy` and
   `--allow-bench` when you start it, and engine logs, which can echo
   prompts, need `--allow-content`. Each power also needs an allowance for
-  the ledger in your per-user config, given only by typing the ledger's name
+  the ledger in your per-user config, given only by typing the ledger's full path
   in a terminal (`modelpnt config set ledger --allow ...`). The file's folder
   is asked of the operating system (the registry's Shell Folders on Windows,
   the user database on Linux and macOS), never taken from `APPDATA`, `HOME`,

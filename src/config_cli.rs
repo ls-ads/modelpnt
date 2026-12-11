@@ -2,7 +2,7 @@
 //! Never on MCP. (IFACE-004, family convention 4, 8.7, 9)
 //!
 //! Allowing an agent power on a ledger is trust, so it is only ever done
-//! with the ledger's name typed on a terminal, through `set` or `edit`.
+//! with the ledger's full path typed on a terminal, through `set` or `edit`.
 
 use std::{
     fs,
@@ -191,7 +191,7 @@ pub fn run(command: ConfigCommand, db: &Path, print: impl Fn(&Value)) -> Result<
                           "note": if failed { Value::Null } else { json!("every entry checks out") }}));
             return Ok(u8::from(failed));
         }
-        ConfigCommand::Edit => edit(db, &print)?,
+        ConfigCommand::Edit => edit(&print)?,
     }
     Ok(0)
 }
@@ -234,13 +234,9 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
-/// The typed confirmation that grants trust: the ledger's name, on a
+/// The typed confirmation that grants trust: the ledger's full path, on a
 /// terminal. Never `--yes`, never MCP. (family convention 8.7)
 fn confirm_allowance(db: &Path, powers: &[&str]) -> Result<()> {
-    let name = db
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "modelpnt".into());
     let effects: Vec<&str> = powers
         .iter()
         .map(|p| match *p {
@@ -256,21 +252,35 @@ fn confirm_allowance(db: &Path, powers: &[&str]) -> Result<()> {
         db.display(),
         effects.join("; ")
     );
-    typed(&name, "allow it")
+    typed(&machine::ledger_key(db), "allow it")
 }
 
+/// The typed confirmation for trust. The ledger's name is its full path, as
+/// its section names it: every default ledger's file is `modelpnt`, so the
+/// file name alone would not say which ledger is being trusted. (8.7, A4)
 fn typed(name: &str, what: &str) -> Result<()> {
     if !io::stdin().is_terminal() {
         bail!("allowing agent powers needs a person at a terminal to type the ledger's name");
     }
-    eprint!("Type the ledger's name ({name}) to {what}: ");
+    eprint!("Type the ledger's full path ({name}) to {what}: ");
     io::stderr().flush().ok();
     let mut answer = String::new();
     io::stdin().lock().read_line(&mut answer)?;
-    if answer.trim() != name {
+    if !same_ledger(answer.trim(), name) {
         bail!("left as it was");
     }
     Ok(())
+}
+
+/// A typed ledger path matches its section's key: case and slash direction
+/// aside, as Windows paths are.
+fn same_ledger(typed: &str, key: &str) -> bool {
+    let typed = typed.replace('\\', "/");
+    if cfg!(windows) {
+        typed.eq_ignore_ascii_case(key)
+    } else {
+        typed == key
+    }
 }
 
 fn ask_yes(question: &str) -> Result<()> {
@@ -324,7 +334,7 @@ fn ask_for_settings(name: &str) -> Result<Vec<(String, String)>> {
 
 /// Edit a private copy, check it, and save it only if the file did not
 /// change meanwhile. A wider allowance asks for the typed confirmation.
-fn edit(db: &Path, print: &impl Fn(&Value)) -> Result<()> {
+fn edit(print: &impl Fn(&Value)) -> Result<()> {
     if !io::stdin().is_terminal() {
         bail!("config edit needs a terminal");
     }
@@ -362,7 +372,7 @@ fn edit(db: &Path, print: &impl Fn(&Value)) -> Result<()> {
     if fs::read_to_string(&path).unwrap_or_default() != before {
         bail!("the config changed while you edited it; nothing saved, edit again");
     }
-    let widened: Vec<String> = entries
+    let widened: Vec<(String, String)> = entries
         .iter()
         .filter_map(|e| e.ledger().map(|l| (l, e.allowed())))
         .flat_map(|(ledger, allowed)| {
@@ -374,17 +384,21 @@ fn edit(db: &Path, print: &impl Fn(&Value)) -> Result<()> {
             allowed
                 .into_iter()
                 .filter(move |p| !was.iter().any(|w| w == p))
-                .map(move |p| format!("{p} on {ledger}"))
+                .map(move |p| (ledger.to_string(), p.to_string()))
         })
         .collect();
-    if !widened.is_empty() {
-        eprintln!("This edit allows agent powers: {}.", widened.join(", "));
-        typed(
-            &db.file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            "save it",
-        )?;
+    // One confirmation per ledger being widened, naming that ledger, not
+    // the one this command happens to use.
+    let mut ledgers: Vec<&str> = widened.iter().map(|(ledger, _)| ledger.as_str()).collect();
+    ledgers.dedup();
+    for ledger in ledgers {
+        let powers: Vec<&str> = widened
+            .iter()
+            .filter(|(l, _)| l == ledger)
+            .map(|(_, p)| p.as_str())
+            .collect();
+        eprintln!("This edit allows agents {} on the ledger {ledger}.", powers.join(", "));
+        typed(ledger, "save it")?;
     }
     machine::write(&entries)?;
     print(&json!({"saved": path.display().to_string(), "entries": entries.len()}));
@@ -405,4 +419,26 @@ pub fn missing_allowances(db: &Path, granted: &[Power]) -> Result<(PathBuf, Vec<
         .filter(|p| !allowed.iter().any(|a| a == p.word()))
         .collect();
     Ok((path, missing))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_ledger_path_must_name_that_ledger() {
+        let key = "C:/Users/ann/AppData/Local/modelpnt/modelpnt.sqlite3";
+        assert!(same_ledger(key, key));
+        assert!(
+            !same_ledger("modelpnt", key),
+            "the file name alone does not say which ledger"
+        );
+        assert!(!same_ledger("C:/other/modelpnt.sqlite3", key));
+        if cfg!(windows) {
+            assert!(same_ledger(
+                r"c:\Users\ann\AppData\Local\modelpnt\modelpnt.sqlite3",
+                key
+            ));
+        }
+    }
 }

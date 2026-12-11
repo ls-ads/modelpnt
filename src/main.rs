@@ -615,7 +615,7 @@ fn run() -> Result<u8> {
                 let words: Vec<&str> = missing.iter().map(|p| p.word()).collect();
                 bail!(
                     "{} granted at launch, but {} does not allow {} for this ledger: run `modelpnt config set ledger --allow {}` \
-                     in a terminal (it asks you to type the ledger's name)",
+                     in a terminal (it asks you to type the ledger's full path)",
                     missing.iter().map(|p| p.flag()).collect::<Vec<_>>().join(" "),
                     file.display(),
                     words.join(", "),
