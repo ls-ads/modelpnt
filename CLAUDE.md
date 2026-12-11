@@ -10,6 +10,8 @@ requirements.
 
 ## The spec
 
+- The specpnt MCP is now registered for this repo; use it for all spec
+  changes.
 - Change the spec only through specpnt — the `specpnt` CLI, the specpnt MCP
   server, or the viewer — never by editing files in `spec/`: they are written
   from specpnt's database and hand edits are not read back.
