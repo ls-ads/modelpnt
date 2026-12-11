@@ -18,6 +18,7 @@ use modelpnt::{
     mcp::{self, Powers},
     ops::{DEFAULT_NAME, DEFAULT_RECIPE, DeployOptions, Ops},
     provider::Action,
+    secrets,
     settings::Settings,
     tui, tunnel,
 };
@@ -142,6 +143,9 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Secrets in the OS credential store: list, set, delete, import.
+    #[command(subcommand)]
+    Secrets(SecretsCommand),
     /// Recent actions from the ledger.
     Events {
         #[arg(long, default_value_t = 50)]
@@ -180,6 +184,18 @@ enum BenchCommand {
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
+}
+
+#[derive(Subcommand)]
+enum SecretsCommand {
+    /// Where each secret comes from (never its value).
+    List,
+    /// Store a secret, typed without echo or piped on standard input.
+    Set { name: String },
+    /// Remove a stored secret.
+    Delete { name: String },
+    /// Copy the secrets in the --env-file into the store, without printing them.
+    Import,
 }
 
 #[derive(Subcommand)]
@@ -452,6 +468,7 @@ fn run() -> Result<u8> {
             return Ok(install::launch_opencode(&ops, name, runtime.as_deref(), &args)?.clamp(0, 255) as u8);
         }
         Command::Events { limit } => print(&ops.events(None, limit)?),
+        Command::Secrets(command) => print(&secrets_command(&ops, command, env_file.as_deref())?),
         Command::Mcp {
             allow_lifecycle,
             allow_deploy,
@@ -469,4 +486,72 @@ fn run() -> Result<u8> {
         }
     }
     Ok(0)
+}
+
+/// `modelpnt secrets`: names and where they come from, never values. Each
+/// change is recorded in the ledger by name. (SAFE-004)
+fn secrets_command(ops: &Ops, command: SecretsCommand, env_file: Option<&std::path::Path>) -> Result<Value> {
+    let store_off = || -> Result<()> {
+        if !secrets::enabled() {
+            bail!("MODELPNT_KEYRING=off: the credential store is not used");
+        }
+        Ok(())
+    };
+    let record = |kind: &str, names: &[&str]| ops.ledger.record(ops.actor, None, kind, "ok", json!({"names": names}));
+    Ok(match command {
+        SecretsCommand::List => {
+            let mut rows = Vec::new();
+            for name in secrets::NAMES {
+                // Ask the store directly, so a value set elsewhere still
+                // shows that a stored one is waiting behind it.
+                let stored = if secrets::enabled() {
+                    match secrets::get(name) {
+                        Ok(value) => json!(value.is_some()),
+                        Err(error) => json!(error.to_string()),
+                    }
+                } else {
+                    json!("off")
+                };
+                rows.push(json!({"name": name, "used_from": ops.settings.origin(name), "in_store": stored}));
+            }
+            json!(rows)
+        }
+        SecretsCommand::Set { name } => {
+            store_off()?;
+            if !secrets::NAMES.contains(&name.as_str()) {
+                bail!("modelpnt keeps these secrets: {}", secrets::NAMES.join(", "));
+            }
+            let value = secrets::read_value(&name)?;
+            secrets::set(&name, &value)?;
+            record("secret-set", &[&name])?;
+            let shadowed = matches!(ops.settings.origin(&name), Some("environment" | "env file"));
+            let mut reply = json!({"stored": name});
+            if shadowed {
+                reply["note"] =
+                    json!("the environment or --env-file also sets it, and wins until that copy is removed");
+            }
+            reply
+        }
+        SecretsCommand::Delete { name } => {
+            store_off()?;
+            let removed = secrets::delete(&name)?;
+            record("secret-delete", &[&name])?;
+            json!({"deleted": name, "was_stored": removed})
+        }
+        SecretsCommand::Import => {
+            store_off()?;
+            let path = env_file.context("name the file with --env-file or MODELPNT_ENV_FILE")?;
+            let file = Settings::load_file(path)?;
+            let mut imported = Vec::new();
+            for name in secrets::NAMES {
+                if let Some(value) = file.get(name) {
+                    secrets::set(name, value)?;
+                    imported.push(*name);
+                }
+            }
+            record("secret-import", &imported)?;
+            json!({"imported": imported, "next": "remove these lines from the file (or the file), then check with \
+                   `modelpnt secrets list`"})
+        }
+    })
 }

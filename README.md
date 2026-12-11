@@ -23,7 +23,14 @@ It is a sibling of [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](http
 ```sh
 cargo install --path .
 
-# Settings: an existing .env from the Runpod Qwen4 project works as it is.
+# Secrets go in the OS credential store (Windows Credential Manager, macOS
+# Keychain, Secret Service on Linux). Typed without echo, or piped in:
+modelpnt secrets set RUNPOD_API_KEY
+modelpnt secrets set QW_API_KEY               # a URL-safe token, 32+ characters
+modelpnt secrets list                         # where each comes from; never values
+
+# Other settings: an existing .env from the Runpod Qwen4 project works as it is.
+# `modelpnt secrets import` moves its keys into the store; then delete them there.
 export MODELPNT_ENV_FILE=~/path/to/.env      # PowerShell: $env:MODELPNT_ENV_FILE = "..."
 
 modelpnt recipes

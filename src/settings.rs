@@ -1,4 +1,5 @@
-//! Settings: the process environment, over an optional dotenv file.
+//! Settings: the process environment, over an optional dotenv file, over
+//! the OS credential store for the secrets kept there (SAFE-004).
 //!
 //! The variable names are the ones the Runpod Qwen4 Python CLI used, so an
 //! existing `.env` works as it is: point `--env-file` (or
@@ -14,6 +15,8 @@ use anyhow::{Context, Result, bail};
 #[derive(Clone, Default)]
 pub struct Settings {
     values: BTreeMap<String, String>,
+    /// Where each secret came from, for `modelpnt secrets`.
+    origins: BTreeMap<String, &'static str>,
 }
 
 impl fmt::Debug for Settings {
@@ -31,19 +34,66 @@ pub const PROVIDER_SECRETS: &[&str] = &["RUNPOD_API_KEY", "HF_TOKEN"];
 impl Settings {
     /// The dotenv file, if any, with the process environment on top: a
     /// variable set in the shell wins, as it did in the Python CLI.
+    /// A secret not set either way is read from the credential store.
     pub fn load(env_file: Option<&Path>) -> Result<Settings> {
-        let mut values = BTreeMap::new();
+        let store = |name: &str| {
+            // A store that is missing or locked only means the secret is
+            // unset here; `modelpnt secrets` reports why.
+            crate::secrets::enabled()
+                .then(|| crate::secrets::get(name).ok().flatten())
+                .flatten()
+        };
+        Settings::load_with(env_file, std::env::vars().collect(), store)
+    }
+
+    fn load_with(
+        env_file: Option<&Path>,
+        environment: BTreeMap<String, String>,
+        store: impl Fn(&str) -> Option<String>,
+    ) -> Result<Settings> {
+        let mut settings = Settings::default();
         if let Some(path) = env_file {
             let text = fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-            values = parse_dotenv(&text).with_context(|| format!("in {}", path.display()))?;
+            settings.values = parse_dotenv(&text).with_context(|| format!("in {}", path.display()))?;
+            settings.mark("env file");
         }
-        values.extend(std::env::vars());
-        Ok(Settings { values })
+        settings.values.extend(environment.clone());
+        settings
+            .origins
+            .retain(|name, _| !environment.get(name).is_some_and(|v| !v.is_empty()));
+        for name in crate::secrets::NAMES {
+            if settings.get(name).is_some() {
+                settings.origins.entry(name.to_string()).or_insert("environment");
+            } else if let Some(value) = store(name) {
+                settings.values.insert(name.to_string(), value);
+                settings.origins.insert(name.to_string(), "credential store");
+            }
+        }
+        Ok(settings)
+    }
+
+    /// Only the dotenv file, for importing its secrets.
+    pub fn load_file(path: &Path) -> Result<Settings> {
+        Settings::load_with(Some(path), BTreeMap::new(), |_| None)
+    }
+
+    fn mark(&mut self, origin: &'static str) {
+        for name in crate::secrets::NAMES {
+            if self.get(name).is_some() {
+                self.origins.insert(name.to_string(), origin);
+            }
+        }
+    }
+
+    /// Where a secret came from: environment, env file or credential store.
+    pub fn origin(&self, name: &str) -> Option<&'static str> {
+        self.origins.get(name).copied()
     }
 
     pub fn from_pairs(pairs: &[(&str, &str)]) -> Settings {
         Settings {
             values: pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            origins: BTreeMap::new(),
         }
     }
 
@@ -59,7 +109,7 @@ impl Settings {
     pub fn required(&self, name: &str) -> Result<&str> {
         match self.get(name) {
             Some(value) => Ok(value),
-            None => bail!("set {name} in the environment or the --env-file"),
+            None => bail!("set {name} with `modelpnt secrets set {name}`, in the environment, or in the --env-file"),
         }
     }
 
@@ -138,6 +188,32 @@ pub fn parse_dotenv(text: &str) -> Result<BTreeMap<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_environment_beats_the_file_and_the_file_beats_the_store() {
+        let dir = std::env::temp_dir().join(format!("modelpnt-settings-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("test.env");
+        fs::write(&file, "RUNPOD_API_KEY=from-file\nQW_API_KEY=from-file\n").unwrap();
+        let environment = BTreeMap::from([("QW_API_KEY".to_string(), "from-env".to_string())]);
+        let store = |name: &str| Some(format!("{name}-from-store"));
+        let s = Settings::load_with(Some(&file), environment, store).unwrap();
+        fs::remove_dir_all(&dir).ok();
+        assert_eq!(s.get("QW_API_KEY"), Some("from-env"));
+        assert_eq!(s.origin("QW_API_KEY"), Some("environment"));
+        assert_eq!(s.get("RUNPOD_API_KEY"), Some("from-file"));
+        assert_eq!(s.origin("RUNPOD_API_KEY"), Some("env file"));
+        assert_eq!(s.get("HF_TOKEN"), Some("HF_TOKEN-from-store"));
+        assert_eq!(s.origin("HF_TOKEN"), Some("credential store"));
+    }
+
+    #[test]
+    fn an_empty_value_falls_through_to_the_store() {
+        let environment = BTreeMap::from([("HF_TOKEN".to_string(), String::new())]);
+        let s = Settings::load_with(None, environment, |_| Some("stored".into())).unwrap();
+        assert_eq!(s.get("HF_TOKEN"), Some("stored"));
+        assert_eq!(s.origin("RUNPOD_API_KEY"), Some("credential store"));
+    }
 
     #[test]
     fn dotenv_reads_pairs_quotes_and_comments() {

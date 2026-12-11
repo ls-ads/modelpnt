@@ -11,9 +11,13 @@ Only the newest release gets security fixes.
 
 ## What modelpnt promises
 
-- **Secrets stay where you put them.** Provider keys, the endpoint key and
-  Hugging Face tokens are read from the environment or the dotenv file you
-  name with `--env-file`. modelpnt never prints them, never writes them to its
+- **Secrets live in the OS credential store.** `modelpnt secrets set` keeps
+  the provider key, the endpoint key and the Hugging Face token in Windows
+  Credential Manager, the macOS Keychain or the Secret Service, encrypted with
+  your login, instead of a text file that every tool in a project folder can
+  read. The environment and `--env-file` still override the store, for CI.
+  Agents cannot read or set secrets: the MCP server has no tool for them.
+  modelpnt never prints them, never writes them to its
   ledger, and never puts them in a configuration, an event or an error.
   Provider error bodies, which can echo request values, are reduced to a
   short code.

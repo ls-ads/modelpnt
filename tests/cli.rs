@@ -110,6 +110,7 @@ impl Run {
             .args(["--env-file", self.env_file.to_str().unwrap()])
             .args(args)
             .env("MODELPNT_HOME", &self.home)
+            .env("MODELPNT_KEYRING", "off")
             .env("MODELPNT_RUNPOD_API", &self.api)
             .env_remove("RUNPOD_API_KEY")
             .env_remove("QW_API_KEY")

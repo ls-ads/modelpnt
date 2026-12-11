@@ -22,7 +22,8 @@
 //! - `provider` — the provider interface, and Runpod behind it.
 //! - `recipe` — what to deploy, pinned.
 //! - `ledger` — SQLite: deployments, events, configs, benchmarks, experiments.
-//! - `settings` — environment and dotenv, never printed.
+//! - `settings` — environment, dotenv and credential store, never printed.
+//! - `secrets` — the OS credential store: get, set, delete, read hidden.
 
 pub mod bench;
 pub mod config;
@@ -38,6 +39,7 @@ pub mod mcp;
 pub mod ops;
 pub mod provider;
 pub mod recipe;
+pub mod secrets;
 pub mod settings;
 pub mod tui;
 pub mod tunnel;
