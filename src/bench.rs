@@ -181,7 +181,7 @@ pub fn import(ops: &Ops, dir: &Path, deployment: Option<&str>) -> Result<Vec<Val
         }));
     }
     ops.ledger.record(
-        ops.actor,
+        &ops.actor,
         deployment,
         "benchmark-import",
         "ok",

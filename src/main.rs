@@ -83,10 +83,12 @@ enum Command {
         #[arg(long)]
         allow_content: bool,
     },
-    /// Create a Pod from a recipe or a preset.
+    /// Create a Pod from a recipe or a preset. Billed from allocation: needs --yes.
     Deploy {
         #[command(flatten)]
         target: Target,
+        #[arg(long, required = true)]
+        yes: bool,
         #[arg(long)]
         runtime: Option<String>,
         /// A preset ID, name or file to deploy exactly.
@@ -135,10 +137,12 @@ enum Command {
     },
     /// Synthetic checks: auth, discovery, streaming, tool calls, images.
     Smoke(Target),
-    /// Search locations concurrently for one Pod.
+    /// Search locations concurrently for one Pod. Billed from allocation: needs --yes.
     Fanout {
         #[command(flatten)]
         target: Target,
+        #[arg(long, required = true)]
+        yes: bool,
         #[arg(long, num_args = 1.., default_values_t = ["US".to_string(), "EUROPE".to_string()])]
         regions: Vec<String>,
         #[arg(long)]
@@ -419,10 +423,11 @@ fn run() -> Result<u8> {
         other => other,
     };
     let args = Args { command, ..args };
+    // An MCP server learns its client's name at initialize.
     let actor = if matches!(args.command, Some(Command::Mcp { .. })) {
-        "mcp"
+        "mcp".to_string()
     } else {
-        "cli"
+        "cli".to_string()
     };
     let ops = Ops {
         settings: Settings::load(env_file.as_deref())?,
@@ -495,6 +500,7 @@ fn run() -> Result<u8> {
         }
         Command::Deploy {
             target,
+            yes: _,
             runtime,
             preset,
             data_center,
@@ -530,6 +536,7 @@ fn run() -> Result<u8> {
         Command::Smoke(t) => print(&endpoint::smoke(&ops, &t.name)?),
         Command::Fanout {
             target,
+            yes: _,
             regions,
             runtime,
             interval_s,
@@ -607,7 +614,7 @@ fn run() -> Result<u8> {
             ops.ledger
                 .save_config(&config.id(), label.as_deref(), &config.to_text())?;
             ops.ledger
-                .record(ops.actor, None, "preset-add", "ok", json!({"preset": config.id()}))?;
+                .record(&ops.actor, None, "preset-add", "ok", json!({"preset": config.id()}))?;
             print(&json!({"preset_id": config.id()}));
         }
         Command::Preset(PresetCommand::Add {
@@ -661,7 +668,14 @@ fn run() -> Result<u8> {
             } else if run {
                 bail!("--run works for filepnt; for {target}, follow the printed steps");
             } else {
-                print(&install::snippet(&ops, name, &target, env_file.as_deref())?)
+                print(&install::snippet(
+                    &ops,
+                    name,
+                    &target,
+                    install::For::Person {
+                        env_file: env_file.as_deref(),
+                    },
+                )?)
             }
         }
         Command::Opencode { name, runtime, args } => {
@@ -685,7 +699,7 @@ fn secrets_command(ops: &Ops, command: SecretsCommand, env_file: Option<&std::pa
         }
         Ok(())
     };
-    let record = |kind: &str, names: &[&str]| ops.ledger.record(ops.actor, None, kind, "ok", json!({"names": names}));
+    let record = |kind: &str, names: &[&str]| ops.ledger.record(&ops.actor, None, kind, "ok", json!({"names": names}));
     Ok(match command {
         SecretsCommand::List => {
             let mut rows = Vec::new();

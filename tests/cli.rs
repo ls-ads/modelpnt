@@ -142,7 +142,9 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     let (api, seen) = stand_in();
     let run = Run::new(api, "life");
 
-    let (ok, out, err) = run.modelpnt(&["deploy"]);
+    let (ok, _, err) = run.modelpnt(&["deploy"]);
+    assert!(!ok && err.contains("--yes"), "deploy spends money, so it needs --yes");
+    let (ok, out, err) = run.modelpnt(&["deploy", "--yes"]);
     assert!(ok, "{err}");
     let deployed: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(deployed["deployment"]["resource_id"], "pod123");
@@ -159,7 +161,7 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     assert_eq!(create["gpu"]["id"], "NVIDIA GeForce RTX 5090");
     assert!(!out.contains("abcdefghijklmnopqrstuvwxyz0123456789"));
 
-    let (ok, _, err) = run.modelpnt(&["deploy"]);
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
     assert!(
         !ok && err.contains("already exists"),
         "a second deploy is refused: {err}"

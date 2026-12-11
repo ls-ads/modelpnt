@@ -41,6 +41,11 @@ Only the newest release gets security fixes.
   in a terminal (`modelpnt config set ledger --allow ...`); the file is read
   from the OS's own config folder, never from `MODELPNT_HOME`. Every call is
   recorded with who made it.
+- **Agents get an operation's own products, nothing more.** Over MCP a
+  result never carries the Pod's SSH address, local report folders or the
+  ledger's path, and spending or irreversible calls (deploy, fanout,
+  terminate, experiment runs) need `confirm: true` as the CLI needs `--yes`.
+  The ledger records each MCP call with the client's name.
 - **The config names keys, never holds them.** It says a key is in an
   environment variable, the credential store or a command's output; a value
   that looks like a key is refused.

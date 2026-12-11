@@ -207,7 +207,7 @@ pub fn run(ops: &Ops, plan: &Plan) -> Result<Value> {
     let status = if outcome.is_ok() { "done" } else { "failed" };
     ops.ledger.finish_experiment(run_id, status, &ranking)?;
     ops.ledger.record(
-        ops.actor,
+        &ops.actor,
         Some(&plan.deployment),
         "experiment",
         status,

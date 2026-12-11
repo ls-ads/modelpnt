@@ -40,7 +40,7 @@ export MODELPNT_ENV_FILE=~/path/to/.env      # PowerShell: $env:MODELPNT_ENV_FIL
 
 modelpnt recipe list
 modelpnt volume add --data-center EUR-NO-1    # once; put the id in RUNPOD_VOLUME_ID
-modelpnt deploy                               # or: modelpnt adopt qwen4 --pod-id POD_ID
+modelpnt deploy --yes                         # billed from allocation; or: modelpnt adopt qwen4 --pod-id POD_ID
 modelpnt                                      # the viewer, in another terminal
 modelpnt tunnel open                          # leave open
 modelpnt wait --timeout-s 1800 && modelpnt smoke
@@ -62,7 +62,7 @@ A preset is a saved serving setup: canonical text whose ID is the start of its S
 modelpnt preset add --label kv4 --set QW_KV=k8v4      # prints the content ID
 modelpnt preset show kv4 > kv4.ini                    # share it
 modelpnt preset add --file kv4.ini                    # same text, same ID
-modelpnt deploy --preset kv4                          # deploy it exactly
+modelpnt deploy --preset kv4 --yes                    # deploy it exactly
 
 modelpnt experiment plan examples/qwen4-kv-sweep.ini  # what each variant would run, without spending
 modelpnt experiment run  examples/qwen4-kv-sweep.ini --yes

@@ -70,7 +70,7 @@ pub fn plan(ops: &Ops, name: &str) -> Result<Plan> {
         format!("{}@{}", ssh.user, ssh.host),
     ];
     ops.ledger.record(
-        ops.actor,
+        &ops.actor,
         Some(name),
         "host-key-pinned",
         "ok",
@@ -143,7 +143,7 @@ pub fn run(ops: &Ops, name: &str, plan: &Plan) -> Result<i32> {
     // 255 is ssh's own failure; other codes come from a closed session.
     let outcome = if code == 255 { "error" } else { "ok" };
     ops.ledger.record(
-        ops.actor,
+        &ops.actor,
         Some(name),
         "tunnel",
         outcome,

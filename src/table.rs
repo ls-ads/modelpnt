@@ -103,6 +103,13 @@ const fn must(name: &'static str, kind: Kind, help: &'static str) -> Param {
 }
 
 const NAME: Param = p("name", Kind::Text, "Deployment name (default qwen4).");
+/// Spending money, or what cannot be undone, needs `confirm: true`, as the
+/// CLI needs `--yes`. (IFACE-010)
+const CONFIRM: Param = must(
+    "confirm",
+    Kind::Bool,
+    "Must be true: this spends money or cannot be undone.",
+);
 const LIMIT: Param = p("limit", Kind::Int { min: 1, max: 500 }, "How many, newest first.");
 const TEXT: Kind = Kind::Text;
 
@@ -338,6 +345,7 @@ pub const OPS: &[Op] = &[
             p("preset", TEXT, "A preset's ID, prefix or name."),
             p("data_center", TEXT, "Where to deploy."),
             p("volume_id", TEXT, "A network volume to attach."),
+            CONFIRM,
         ],
         powers: &[Power::Deploy],
         hints: acts(false, false, true),
@@ -345,7 +353,7 @@ pub const OPS: &[Op] = &[
     Op {
         name: "terminate",
         summary: "Delete the Pod (the volume stays). Needs confirm: true.",
-        params: &[NAME, must("confirm", Kind::Bool, "Must be true.")],
+        params: &[NAME, CONFIRM],
         powers: &[Power::Deploy],
         hints: acts(true, true, true),
     },
@@ -366,6 +374,7 @@ pub const OPS: &[Op] = &[
                 Kind::Int { min: 30, max: 3600 },
                 "Seconds between attempts (default 60).",
             ),
+            CONFIRM,
         ],
         powers: &[Power::Deploy],
         hints: acts(false, false, true),
@@ -393,7 +402,7 @@ pub const OPS: &[Op] = &[
     Op {
         name: "run_experiment",
         summary: "Run an experiment file's variants on its deployment and rank them; reconfigures the Pod.",
-        params: &[must("text", TEXT, "The experiment file's text.")],
+        params: &[must("text", TEXT, "The experiment file's text."), CONFIRM],
         powers: &[Power::Bench, Power::Lifecycle],
         hints: acts(true, false, true),
     },
@@ -404,6 +413,11 @@ pub fn find(name: &str) -> Option<&'static Op> {
 }
 
 impl Op {
+    /// Whether a call must say `confirm: true`.
+    pub fn needs_confirm(&self) -> bool {
+        self.params.iter().any(|p| p.name == "confirm")
+    }
+
     /// The MCP `tools/list` entry.
     pub fn manifest(&self) -> Value {
         let mut properties = Map::new();

@@ -22,7 +22,8 @@ pub struct Ops {
     pub settings: Settings,
     pub ledger: Ledger,
     /// `cli` or `mcp`: who is asking, for the ledger.
-    pub actor: &'static str,
+    /// Who asked: `cli`, `tui`, or `mcp` with the client's name. (IFACE-017)
+    pub actor: String,
     /// `--recipe`, when given: a name or a path.
     pub recipe: Option<String>,
     pub db_path: PathBuf,
@@ -50,7 +51,7 @@ impl Ops {
             Ok(_) => ("ok", detail),
             Err(error) => ("error", json!({"input": detail, "error": error.to_string()})),
         };
-        self.ledger.record(self.actor, deployment, kind, outcome, detail)?;
+        self.ledger.record(&self.actor, deployment, kind, outcome, detail)?;
         result
     }
 

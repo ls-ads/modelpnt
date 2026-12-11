@@ -65,7 +65,18 @@ fn opencode_profile(t: &Target) -> Value {
     })
 }
 
-fn modelpnt_command(ops: &Ops, env_file: Option<&Path>) -> Vec<String> {
+/// Who a snippet is for. A person gets the full command, paths included; an
+/// agent gets only the operation's own product, so no file paths. (IFACE-012)
+#[derive(Clone, Copy)]
+pub enum For<'a> {
+    Person { env_file: Option<&'a Path> },
+    Agent,
+}
+
+fn modelpnt_command(ops: &Ops, reader: For) -> Vec<String> {
+    let For::Person { env_file } = reader else {
+        return vec!["modelpnt".into(), "mcp".into()];
+    };
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "modelpnt".into());
@@ -78,7 +89,11 @@ fn modelpnt_command(ops: &Ops, env_file: Option<&Path>) -> Vec<String> {
 }
 
 /// What to add, and where, for one harness or tool.
-pub fn snippet(ops: &Ops, name: &str, what: &str, env_file: Option<&Path>) -> Result<Value> {
+pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For) -> Result<Value> {
+    let env_file = match reader {
+        For::Person { env_file } => env_file,
+        For::Agent => None,
+    };
     let t = target(ops, name, None)?;
     Ok(match what {
         "opencode" => json!({
@@ -116,13 +131,13 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, env_file: Option<&Path>) -> Re
                 "modelpnt".into(),
                 "--".into(),
             ];
-            args.extend(modelpnt_command(ops, env_file));
+            args.extend(modelpnt_command(ops, reader));
             json!({"how": "run this to let Claude Code manage deployments; add --allow-* flags after `mcp` to grant powers",
                    "command": args})
         }
         "mcp-opencode" => json!({
             "how": "merge into opencode.json; add --allow-* flags to grant powers",
-            "config": {"mcp": {"modelpnt": {"type": "local", "command": modelpnt_command(ops, env_file), "enabled": true}}},
+            "config": {"mcp": {"modelpnt": {"type": "local", "command": modelpnt_command(ops, reader), "enabled": true}}},
         }),
         "openai" => json!({
             "how": "any OpenAI-compatible client, while `modelpnt tunnel open` runs",
@@ -135,7 +150,7 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, env_file: Option<&Path>) -> Re
 
 /// Register the deployment with filepnt by running its own command.
 pub fn run_filepnt(ops: &Ops, name: &str, env_file: Option<&Path>) -> Result<Value> {
-    let plan = snippet(ops, name, "filepnt", env_file)?;
+    let plan = snippet(ops, name, "filepnt", For::Person { env_file })?;
     let args: Vec<String> = serde_json::from_value(plan["command"].clone())?;
     ops.logged(Some(name), "install-filepnt", json!({"profile": args[3]}), || {
         let status = Command::new(&args[0])
@@ -168,7 +183,7 @@ pub fn launch_opencode(ops: &Ops, name: &str, runtime: Option<&str>, args: &[Str
         command.env_remove(secret);
     }
     ops.ledger
-        .record(ops.actor, Some(name), "opencode", "ok", json!({"vision": t.vision}))?;
+        .record(&ops.actor, Some(name), "opencode", "ok", json!({"vision": t.vision}))?;
     Ok(command.status().context("cannot run opencode")?.code().unwrap_or(1))
 }
 

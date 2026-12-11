@@ -36,6 +36,7 @@ const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "20
 const MODERN_VERSIONS: &[&str] = &["2026-07-28"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const SERVER_KEY: &str = "io.modelcontextprotocol/serverInfo";
+const CLIENT_KEY: &str = "io.modelcontextprotocol/clientInfo";
 const LIST_TTL_MS: u64 = 3_600_000;
 
 const PARSE_ERROR: i64 = -32700;
@@ -118,6 +119,9 @@ impl Server {
                 missing.flag()
             );
         }
+        if op.needs_confirm() && args["confirm"] != true {
+            bail!("{tool} spends money or cannot be undone: call it with confirm: true once the person agrees");
+        }
         let s = |k: &str| args[k].as_str();
         let name = s("name").unwrap_or(DEFAULT_NAME).to_string();
         let ops = &self.ops;
@@ -148,7 +152,7 @@ impl Server {
             "list_volumes" => ops.volumes(),
             "diagnose" => ops.diagnose(&name),
             "show_log" => Ok(json!({"log": ops.logs(&name, args["lines"].as_u64().unwrap_or(200) as u32)?})),
-            "install" => install::snippet(ops, &name, s("target").unwrap_or_default(), None),
+            "install" => install::snippet(ops, &name, s("target").unwrap_or_default(), install::For::Agent),
             "open_tunnel" => {
                 if self
                     .tunnels
@@ -191,12 +195,7 @@ impl Server {
             "restart" => ops.act(&name, Action::Restart),
             "switch" => ops.switch(&name, s("runtime").unwrap_or_default()),
             "deploy" => deploy(ops, &name, args),
-            "terminate" => {
-                if args["confirm"] != true {
-                    bail!("terminate deletes the Pod: call it with confirm: true");
-                }
-                ops.act(&name, Action::Terminate)
-            }
+            "terminate" => ops.act(&name, Action::Terminate),
             "fanout" => fanout::search(
                 ops,
                 fanout::Request {
@@ -268,6 +267,12 @@ impl Server {
         };
         let id = id?;
         let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+        let client = params
+            .get("clientInfo")
+            .or_else(|| params.get("_meta").and_then(|m| m.get(CLIENT_KEY)));
+        if let Some(name) = client.and_then(|c| c.get("name")).and_then(Value::as_str) {
+            self.ops.actor = client_actor(name);
+        }
         let modern = params
             .get("_meta")
             .and_then(|m| m.get(VERSION_KEY))
@@ -342,7 +347,10 @@ impl Server {
                     ));
                 }
                 let (text, failed) = match self.call(name, &arguments) {
-                    Ok(value) => (serde_json::to_string(&table::shape(value)).unwrap_or_default(), false),
+                    Ok(value) => (
+                        serde_json::to_string(&table::shape(for_agent(value))).unwrap_or_default(),
+                        false,
+                    ),
                     Err(error) => (format!("{error:#}"), true),
                 };
                 Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
@@ -384,7 +392,7 @@ pub fn save_config(
     let id = config.id();
     ops.ledger.save_config(&id, label, &config.to_text())?;
     ops.ledger.record(
-        ops.actor,
+        &ops.actor,
         None,
         "config-save",
         "ok",
@@ -406,6 +414,34 @@ fn deploy(ops: &Ops, name: &str, args: &Value) -> Result<Value> {
             volume_id: s("volume_id"),
         },
     )
+}
+
+/// What an agent may receive: an operation's own products, never machine
+/// setup. The SSH address and local report folders are taken out of every
+/// result. (IFACE-012, family convention 5.2)
+pub fn for_agent(value: Value) -> Value {
+    const WITHHELD: &[&str] = &["ssh", "report", "report_dir", "db_path", "env_file"];
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(k, _)| !WITHHELD.contains(&k.as_str()))
+                .map(|(k, v)| (k, for_agent(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(for_agent).collect()),
+        other => other,
+    }
+}
+
+/// `mcp` and the client's name, as the ledger records the actor: printable,
+/// no spaces, at most 40 characters. (IFACE-017)
+fn client_actor(name: &str) -> String {
+    let clean: String = name.chars().filter(|c| c.is_ascii_graphic()).take(40).collect();
+    if clean.is_empty() {
+        "mcp".into()
+    } else {
+        format!("mcp {clean}")
+    }
 }
 
 fn capabilities() -> Value {
@@ -437,7 +473,7 @@ mod tests {
         let ops = Ops {
             settings: Settings::default(),
             ledger: Ledger::in_memory().unwrap(),
-            actor: "mcp",
+            actor: "mcp".into(),
             recipe: None,
             db_path: std::env::temp_dir().join("modelpnt-test.sqlite3"),
         };
@@ -518,6 +554,41 @@ mod tests {
                 .unwrap()
                 .contains("takes none")
         );
+    }
+
+    #[test]
+    fn spending_needs_confirm_even_with_the_power() {
+        let mut s = server(Powers {
+            deploy: true,
+            ..Powers::default()
+        });
+        for (tool, args) in [
+            ("deploy", json!({})),
+            ("fanout", json!({"regions": ["US"], "confirm": false})),
+            ("terminate", json!({"confirm": false})),
+        ] {
+            let reply = call(&mut s, tool, args);
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("confirm"), "{tool}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_client_is_named_in_the_actor_and_machine_detail_is_withheld() {
+        let mut s = server(Powers::default());
+        s.answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                         "params": {"clientInfo": {"name": "claude code\n", "version": "1"}}}))
+            .unwrap();
+        assert_eq!(s.ops.actor, "mcp claudecode");
+        call(&mut s, "add_preset", json!({"label": "x"}));
+        let events = s.ops.ledger.events(None, 1).unwrap();
+        assert_eq!(events[0]["actor"], "mcp claudecode");
+        let shown = for_agent(json!({"instance": {"id": "p", "ssh": "root@1.2.3.4:22"},
+                                     "rows": [{"report": "C:/x", "profile": "short"}]}));
+        assert_eq!(shown, json!({"instance": {"id": "p"}, "rows": [{"profile": "short"}]}));
+        let snippet = call(&mut s, "install", json!({"target": "mcp-claude-code"}));
+        let text = snippet["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("--db") && !text.contains("sqlite3"), "{text}");
     }
 
     #[test]
