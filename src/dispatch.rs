@@ -204,8 +204,9 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         // The one documented exception to running every operation here: a
         // tunnel is a long-lived ssh child, which the MCP server holds across
         // calls (open_tunnel, close_tunnel) and the CLI holds until Ctrl-C
-        // (`tunnel open`). Both go through the same table check of power and
-        // arguments first; only the holding differs. (convention audit 2)
+        // (`tunnel open`). Over MCP they pass the same table check of power
+        // and arguments as every tool; the CLI is the person and takes only
+        // the deployment name. Only the holding differs. (convention audit 2)
         "open_tunnel" | "close_tunnel" => bail!(
             "{} is held by the MCP server; on the CLI run `modelpnt tunnel open`",
             op.name
