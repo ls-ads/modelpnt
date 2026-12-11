@@ -105,8 +105,20 @@ impl Run {
         Run { home, env_file, api }
     }
 
+    /// Run with `--json`, as an agent's script would.
     fn modelpnt(&self, args: &[&str]) -> (bool, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_modelpnt"))
+        let mut with_json = vec!["--json"];
+        with_json.extend_from_slice(args);
+        let out = self.raw(&with_json);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn raw(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_modelpnt"))
             .args(["--env-file", self.env_file.to_str().unwrap()])
             .args(args)
             .env("MODELPNT_HOME", &self.home)
@@ -115,12 +127,7 @@ impl Run {
             .env_remove("RUNPOD_API_KEY")
             .env_remove("QW_API_KEY")
             .output()
-            .unwrap();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into(),
-            String::from_utf8_lossy(&out.stderr).into(),
-        )
+            .unwrap()
     }
 }
 
@@ -133,7 +140,11 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     assert!(ok, "{err}");
     let deployed: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(deployed["deployment"]["resource_id"], "pod123");
-    assert!(deployed["deployment"]["config"].as_str().is_some_and(|c| c.len() == 12));
+    assert!(
+        deployed["deployment"]["preset_id"]
+            .as_str()
+            .is_some_and(|c| c.len() == 12)
+    );
 
     // The create body carries the engine settings and the key, but the key
     // never reaches our output or the ledger.
@@ -159,11 +170,11 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     let (ok, out, _) = run.modelpnt(&["terminate", "--yes"]);
     assert!(ok && out.contains("volume_kept"));
     let (_, out, _) = run.modelpnt(&["deployment", "list"]);
-    assert_eq!(out.trim(), "[]");
+    assert_eq!(out.trim(), r#"{"items":[]}"#);
 
     let (_, out, _) = run.modelpnt(&["event", "list"]);
     let events: Value = serde_json::from_str(&out).unwrap();
-    let kinds: Vec<&str> = events
+    let kinds: Vec<&str> = events["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -183,21 +194,23 @@ fn presets_are_shown_and_added_by_content() {
     let run = Run::new("http://127.0.0.1:9".into(), "share");
     let (ok, out, err) = run.modelpnt(&["preset", "add", "--label", "kv4", "--set", "QW_KV=k8v4"]);
     assert!(ok, "{err}");
-    let id = serde_json::from_str::<Value>(&out).unwrap()["id"]
+    let id = serde_json::from_str::<Value>(&out).unwrap()["preset_id"]
         .as_str()
         .unwrap()
         .to_string();
     let file = run.home.join("shared.ini");
-    let (ok, text, err) = run.modelpnt(&["preset", "show", "kv4"]);
+    let (ok, out, err) = run.modelpnt(&["preset", "show", "kv4"]);
     assert!(ok, "{err}");
-    std::fs::write(&file, &text).unwrap();
+    let shown: Value = serde_json::from_str(&out).unwrap();
+    let text = shown["text"].as_str().unwrap();
+    std::fs::write(&file, text).unwrap();
     assert!(text.contains("QW_KV = k8v4") && !text.contains("QW_API_KEY") && !text.contains("rpa_test"));
 
     let other = Run::new("http://127.0.0.1:9".into(), "other");
     let (ok, out, _) = other.modelpnt(&["preset", "add", "--file", file.to_str().unwrap()]);
     assert!(ok);
     assert_eq!(
-        serde_json::from_str::<Value>(&out).unwrap()["id"],
+        serde_json::from_str::<Value>(&out).unwrap()["preset_id"],
         id.as_str(),
         "same text, same version"
     );
@@ -211,5 +224,47 @@ fn status_needs_no_provider() {
     let (ok, out, err) = run.modelpnt(&["status"]);
     assert!(ok, "{err}");
     let overview: Value = serde_json::from_str(&out).unwrap();
-    assert!(overview["deployments"].is_array(), "{overview}");
+    // Empty lists are left out of a result; the overview still answers.
+    assert_eq!(overview["presets"], 0, "{overview}");
+    assert!(overview.get("deployments").is_none(), "{overview}");
+}
+
+/// Text for people by default, the MCP result with --json, and exits 0, 1
+/// and 2, with an error on one line. (IFACE-006, IFACE-018)
+#[test]
+fn output_and_exits_follow_the_family() {
+    let run = Run::new("http://127.0.0.1:9".into(), "output");
+    let text = run.raw(&["preset", "add", "--label", "kv4", "--set", "QW_KV=k8v4"]);
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.starts_with("preset_id: ") && !text.contains('{'), "{text}");
+
+    let listed = run.raw(&["preset", "list"]);
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let header = listed.lines().next().unwrap();
+    assert!(header.starts_with("name") && header.contains("preset_id"), "{listed}");
+    // A time in text is UTC with a space; in JSON it is RFC 3339.
+    let row = listed.lines().nth(1).unwrap();
+    let time = &row[row.len() - 19..];
+    assert!(&time[10..11] == " " && !row.ends_with('Z'), "{row}");
+    let (_, json, _) = run.modelpnt(&["preset", "list"]);
+    let created = serde_json::from_str::<Value>(&json).unwrap()["items"][0]["created"].clone();
+    assert!(
+        created
+            .as_str()
+            .is_some_and(|t| t.len() == 20 && t.ends_with('Z') && &t[10..11] == "T"),
+        "{json}"
+    );
+
+    let missing = run.raw(&["preset", "show", "nothing"]);
+    assert_eq!(missing.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        err.starts_with("modelpnt: there is no preset") && err.lines().count() == 1,
+        "{err}"
+    );
+
+    // No command off a terminal is a usage error; so is a bad flag.
+    assert_eq!(run.raw(&[]).status.code(), Some(2));
+    assert_eq!(run.raw(&["status", "--bogus"]).status.code(), Some(2));
 }

@@ -131,14 +131,7 @@ impl Server {
                 ops.ledger.benchmarks(args["limit"].as_u64().unwrap_or(50) as u32)?
             )),
             "list_presets" => Ok(json!(ops.ledger.configs()?)),
-            "show_preset" => {
-                let key = s("preset").unwrap_or_default();
-                let (id, label, text) = ops
-                    .ledger
-                    .config(key)?
-                    .ok_or_else(|| anyhow!("there is no preset `{key}`: list_presets names them"))?;
-                Ok(json!({"id": id, "name": label, "text": text}))
-            }
+            "show_preset" => show_preset(ops, s("preset").unwrap_or_default()),
             "add_preset" => {
                 let changes = args["set"].as_object().map(|m| {
                     m.iter()
@@ -349,7 +342,7 @@ impl Server {
                     ));
                 }
                 let (text, failed) = match self.call(name, &arguments) {
-                    Ok(value) => (serde_json::to_string(&as_object(value)).unwrap_or_default(), false),
+                    Ok(value) => (serde_json::to_string(&table::shape(value)).unwrap_or_default(), false),
                     Err(error) => (format!("{error:#}"), true),
                 };
                 Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
@@ -357,6 +350,16 @@ impl Server {
             _ => Err((NO_SUCH_METHOD, format!("modelpnt does not answer {method}"))),
         }
     }
+}
+
+/// A preset's canonical text, by ID, ID prefix or name. Shared by the CLI
+/// and MCP.
+pub fn show_preset(ops: &Ops, key: &str) -> Result<Value> {
+    let (id, label, text) = ops
+        .ledger
+        .config(key)?
+        .ok_or_else(|| anyhow!("there is no preset `{key}`: `modelpnt preset list` names them"))?;
+    Ok(json!({"preset_id": id, "name": label, "text": text}))
 }
 
 /// Save the configuration a deployment (or the default recipe) would use,
@@ -387,7 +390,7 @@ pub fn save_config(
         "ok",
         json!({"config": id, "label": label}),
     )?;
-    Ok(json!({"id": id, "text": config.to_text()}))
+    Ok(json!({"preset_id": id, "text": config.to_text()}))
 }
 
 fn deploy(ops: &Ops, name: &str, args: &Value) -> Result<Value> {
@@ -403,17 +406,6 @@ fn deploy(ops: &Ops, name: &str, args: &Value) -> Result<Value> {
             volume_id: s("volume_id"),
         },
     )
-}
-
-/// A result as the convention shapes it: always an object, with nothing
-/// empty or null in it; a bare list becomes `items`. (family convention 7.6)
-fn as_object(value: Value) -> Value {
-    let value = table::compact(value);
-    if value.is_object() {
-        value
-    } else {
-        json!({"items": value})
-    }
 }
 
 fn capabilities() -> Value {
@@ -569,7 +561,7 @@ mod tests {
             .call("add_preset", &json!({"label": "kv4", "set": {"QW_KV": "k8v4"}}))
             .unwrap();
         let shown = s.call("show_preset", &json!({"preset": "kv4"})).unwrap();
-        assert_eq!(shown["id"], saved["id"]);
+        assert_eq!(shown["preset_id"], saved["preset_id"]);
         assert!(shown["text"].as_str().unwrap().contains("QW_KV = k8v4"));
     }
 }

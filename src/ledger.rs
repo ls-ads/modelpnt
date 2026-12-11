@@ -163,6 +163,28 @@ pub fn timestamp(seconds: f64) -> String {
     )
 }
 
+/// Seconds since the epoch as RFC 3339 UTC, for JSON and state files.
+/// (IFACE-018)
+pub fn rfc3339(seconds: f64) -> String {
+    timestamp(seconds).replacen(' ', "T", 1) + "Z"
+}
+
+/// An RFC 3339 UTC time as `YYYY-MM-DD HH:MM:SS`, for text; anything else
+/// is returned unchanged.
+pub fn for_people(text: &str) -> String {
+    let b = text.as_bytes();
+    let shaped = b.len() == 20
+        && b[10] == b'T'
+        && b[19] == b'Z'
+        && [4, 7].iter().all(|&i| b[i] == b'-')
+        && [13, 16].iter().all(|&i| b[i] == b':');
+    if shaped {
+        format!("{} {}", &text[..10], &text[11..19])
+    } else {
+        text.to_string()
+    }
+}
+
 impl Ledger {
     pub fn open(path: &Path) -> Result<Ledger> {
         if let Some(parent) = path.parent() {
@@ -263,8 +285,8 @@ impl Ledger {
         let rows = statement.query_map(params![deployment, limit], |row| {
             let detail: String = row.get(6)?;
             Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "time": timestamp(row.get(1)?),
+                "event_id": row.get::<_, i64>(0)?,
+                "time": rfc3339(row.get(1)?),
                 "actor": row.get::<_, String>(2)?,
                 "deployment": row.get::<_, Option<String>>(3)?,
                 "kind": row.get::<_, String>(4)?,
@@ -332,7 +354,7 @@ impl Ledger {
         let rows = statement.query_map([limit], |row| {
             let started: Option<f64> = row.get(17)?;
             Ok(json!({
-                "id": row.get::<_, i64>(0)?,
+                "benchmark_id": row.get::<_, i64>(0)?,
                 "deployment": row.get::<_, Option<String>>(1)?,
                 "recipe": row.get::<_, Option<String>>(2)?,
                 "runtime": row.get::<_, Option<String>>(3)?,
@@ -349,10 +371,10 @@ impl Ledger {
                 "completed": row.get::<_, Option<i64>>(14)?,
                 "errored": row.get::<_, Option<i64>>(15)?,
                 "incomplete": row.get::<_, Option<i64>>(16)?,
-                "started": started.map(timestamp),
+                "started": started.map(rfc3339),
                 "report": row.get::<_, String>(18)?,
-                "config": row.get::<_, Option<String>>(19)?,
-                "experiment_run": row.get::<_, Option<i64>>(20)?,
+                "preset_id": row.get::<_, Option<String>>(19)?,
+                "run_id": row.get::<_, Option<i64>>(20)?,
                 "variant": row.get::<_, Option<String>>(21)?,
                 "cost_per_hr": row.get::<_, Option<f64>>(22)?,
                 "cost_per_million_output_tokens": cost_per_million(row.get(22)?, row.get(13)?),
@@ -398,8 +420,8 @@ impl Ledger {
             .prepare("SELECT id, name, created_at FROM configs ORDER BY created_at DESC")?;
         let rows = statement.query_map([], |r| {
             Ok(
-                json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, Option<String>>(1)?,
-                      "created": timestamp(r.get(2)?)}),
+                json!({"preset_id": r.get::<_, String>(0)?, "name": r.get::<_, Option<String>>(1)?,
+                      "created": rfc3339(r.get(2)?)}),
             )
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -457,10 +479,10 @@ fn experiment_row(row: &Row) -> rusqlite::Result<Value> {
     let ranking: Option<String> = row.get(8)?;
     let finished: Option<f64> = row.get(7)?;
     Ok(json!({
-        "id": row.get::<_, i64>(0)?, "name": row.get::<_, String>(1)?, "version": row.get::<_, String>(2)?,
+        "run_id": row.get::<_, i64>(0)?, "name": row.get::<_, String>(1)?, "version": row.get::<_, String>(2)?,
         "text": row.get::<_, String>(3)?, "deployment": row.get::<_, String>(4)?,
-        "status": row.get::<_, String>(5)?, "started": timestamp(row.get(6)?),
-        "finished": finished.map(timestamp),
+        "status": row.get::<_, String>(5)?, "started": rfc3339(row.get(6)?),
+        "finished": finished.map(rfc3339),
         "ranking": ranking.and_then(|r| serde_json::from_str::<Value>(&r).ok()),
     }))
 }
@@ -497,7 +519,7 @@ impl Deployment {
             "name": self.name, "provider": self.provider, "recipe": self.recipe, "runtime": self.runtime,
             "resource_id": self.resource_id, "data_center": self.data_center, "volume_id": self.volume_id,
             "status": self.status, "image": self.image, "cost_per_hr": self.cost_per_hr,
-            "requested": self.requested_at.map(timestamp), "config": self.config_id,
+            "requested": self.requested_at.map(rfc3339), "preset_id": self.config_id,
         })
     }
 }
@@ -566,5 +588,8 @@ mod tests {
     fn timestamps_are_utc_civil_time() {
         assert_eq!(timestamp(0.0), "1970-01-01 00:00:00");
         assert_eq!(timestamp(1_796_939_025.7), "2026-12-10 21:43:45");
+        assert_eq!(rfc3339(1_796_939_025.7), "2026-12-10T21:43:45Z");
+        assert_eq!(for_people("2026-12-10T21:43:45Z"), "2026-12-10 21:43:45");
+        assert_eq!(for_people("2026-12-10"), "2026-12-10");
     }
 }

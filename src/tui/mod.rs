@@ -110,7 +110,7 @@ fn load(ledger: &Ledger, view: usize) -> Result<Vec<Value>> {
 fn text(value: &Value) -> String {
     match value {
         Value::Null => "–".into(),
-        Value::String(s) => s.clone(),
+        Value::String(s) => crate::ledger::for_people(s),
         Value::Number(n) => n.as_f64().map_or_else(
             || n.to_string(),
             |f| {
@@ -174,7 +174,7 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
                         Cell::from(text(&d["recipe"])),
                         Cell::from(text(&d["data_center"])),
                         Cell::from(text(&d["cost_per_hr"])),
-                        Cell::from(text(&d["config"])),
+                        Cell::from(text(&d["preset_id"])),
                     ])
                 })
                 .collect(),
@@ -282,7 +282,7 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
                         _ => theme.red,
                     };
                     Row::new(vec![
-                        Cell::from(text(&x["id"])),
+                        Cell::from(text(&x["run_id"])),
                         Cell::from(text(&x["name"])).style(Style::new().fg(theme.text)),
                         Cell::from(text(&x["version"])),
                         Cell::from(text(&x["deployment"])),

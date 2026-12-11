@@ -47,6 +47,8 @@ modelpnt deployment show                      # the provider's current state and
 
 Commands name the deployment after the verb (`modelpnt stop qwen4`); it defaults to `qwen4`. `--db` and `MODELPNT_HOME` move the ledger.
 
+Output is plain text with times in UTC. `--json` prints instead exactly what the matching MCP tool returns. Exit codes are 0 on success, 1 on failure and 2 on a usage error; when ssh or OpenCode fails, the error names it and its code.
+
 ## Presets and experiments
 
 A preset is a saved serving setup: canonical text whose ID is the start of its SHA-256, the same on any machine.

@@ -3,7 +3,7 @@
 //!
 //! Layout, from the outside in:
 //!
-//! - `main` — reads the command line.
+//! - `main` — reads the command line; `text` renders a result for people.
 //! - `tui` — the viewer. A face: it reads the ledger and nothing else.
 //! - `table` — every operation an agent can call, defined once: schema,
 //!   powers and hints. MCP and `modelpnt tools` read it.
@@ -44,6 +44,7 @@ pub mod recipe;
 pub mod secrets;
 pub mod settings;
 pub mod table;
+pub mod text;
 pub mod tui;
 pub mod tunnel;
 

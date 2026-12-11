@@ -178,7 +178,7 @@ pub fn configs(ops: &Ops, plan: &Plan) -> Result<Vec<(String, Config)>> {
 pub fn describe(ops: &Ops, plan: &Plan) -> Result<Value> {
     let variants: Vec<Value> = configs(ops, plan)?
         .iter()
-        .map(|(name, c)| json!({"variant": name, "config": c.id(), "runtime": c.runtime, "engine": c.engine}))
+        .map(|(name, c)| json!({"variant": name, "preset_id": c.id(), "runtime": c.runtime, "engine": c.engine}))
         .collect();
     Ok(json!({
         "name": plan.name, "version": plan.version, "deployment": plan.deployment,
@@ -211,10 +211,10 @@ pub fn run(ops: &Ops, plan: &Plan) -> Result<Value> {
         Some(&plan.deployment),
         "experiment",
         status,
-        json!({"run": run_id, "name": plan.name, "version": plan.version, "winner": ranking[0]["variant"]}),
+        json!({"run_id": run_id, "name": plan.name, "version": plan.version, "winner": ranking[0]["variant"]}),
     )?;
     outcome?;
-    Ok(json!({"run": run_id, "version": plan.version, "ranking": ranking}))
+    Ok(json!({"run_id": run_id, "version": plan.version, "ranking": ranking}))
 }
 
 fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Config) -> Result<Value> {
@@ -235,7 +235,7 @@ fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Conf
         ops.logged(
             Some(&plan.deployment),
             "reconfigure",
-            json!({"config": config.id(), "variant": variant}),
+            json!({"preset_id": config.id(), "variant": variant}),
             || provider.reconfigure(&deployment.resource_id, &config.image, &env),
         )?;
     }
@@ -297,8 +297,10 @@ fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Conf
                 },
             )?;
         }
-        Ok(json!({"variant": variant, "config": config.id(), "cold_start_s": ready,
-                  "cost_per_hr": instance.cost_per_hr.or(deployment.cost_per_hr)}))
+        Ok(
+            json!({"variant": variant, "preset_id": config.id(), "cold_start_s": ready,
+                  "cost_per_hr": instance.cost_per_hr.or(deployment.cost_per_hr)}),
+        )
     })();
     if let Some(mut c) = child {
         c.kill().ok();
@@ -349,7 +351,7 @@ pub fn rank(plan: &Plan, measured: &[Value]) -> Value {
                 broken.push(format!("TTFT p95 {seen:.0} ms"));
             }
             json!({
-                "variant": m["variant"], "config": m["config"], "cold_start_s": m["cold_start_s"],
+                "variant": m["variant"], "preset_id": m["preset_id"], "cold_start_s": m["cold_start_s"],
                 "best_output_tps": best_tps, "ttft_p95_ms_one_stream": ttft_p95, "error_rate": error_rate,
                 "cost_per_hr": m["cost_per_hr"], "cost_per_million_output_tokens": cost, "limits_broken": broken,
             })

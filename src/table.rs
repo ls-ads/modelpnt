@@ -496,6 +496,18 @@ fn check_value(param: &Param, value: &Value) -> Result<(), String> {
     }
 }
 
+/// A result as both faces return it: always an object, with nothing empty
+/// or null in it; a bare list becomes `items`. MCP sends it, and CLI
+/// `--json` prints it. (family convention 6.1, 7.6)
+pub fn shape(value: Value) -> Value {
+    let value = compact(value);
+    if value.is_object() {
+        value
+    } else {
+        json!({"items": value})
+    }
+}
+
 /// Remove null fields and empty lists and objects, all the way down, so a
 /// result carries only what it says. (family convention 7.6)
 pub fn compact(value: Value) -> Value {

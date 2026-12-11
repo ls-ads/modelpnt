@@ -4,11 +4,12 @@ use std::{
     io::{self, IsTerminal},
     path::PathBuf,
     process::ExitCode,
+    sync::OnceLock,
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use modelpnt::{
@@ -38,6 +39,9 @@ struct Args {
     /// A recipe by name or path, instead of the one a deployment records.
     #[arg(long, global = true)]
     recipe: Option<String>,
+    /// Print the JSON the MCP tool returns instead of text.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -332,8 +336,28 @@ enum ExperimentCommand {
     },
 }
 
+/// Set once from `--json`.
+static JSON: OnceLock<bool> = OnceLock::new();
+
+/// Print a result: with `--json` exactly what the MCP tool returns, else as
+/// text for people. (IFACE-006)
 fn print(value: &Value) {
-    println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+    print_as(value, None);
+}
+
+/// Like `print`, with the text a person reads given directly.
+fn print_as(value: &Value, text: Option<&str>) {
+    let shaped = modelpnt::table::shape(value.clone());
+    if *JSON.get().unwrap_or(&false) {
+        println!("{}", serde_json::to_string(&shaped).unwrap_or_default());
+    } else if let Some(text) = text {
+        print!("{text}");
+        if !text.ends_with('\n') {
+            println!();
+        }
+    } else {
+        print!("{}", modelpnt::text::render(&shaped));
+    }
 }
 
 fn parse_sets(sets: &[String]) -> Result<BTreeMap<String, String>> {
@@ -346,18 +370,31 @@ fn parse_sets(sets: &[String]) -> Result<BTreeMap<String, String>> {
         .collect()
 }
 
+/// Exits: 0 success, 1 failure, 2 usage (clap exits 2 itself). An error is
+/// one line on stderr. (family convention 6.3, 6.4)
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("modelpnt: {error:#}");
+            let line = format!("{error:#}").split_whitespace().collect::<Vec<_>>().join(" ");
+            eprintln!("modelpnt: {line}");
             ExitCode::FAILURE
         }
     }
 }
 
+/// A child program's failure, named rather than passed through as our exit.
+fn child(program: &str, code: i32) -> Result<u8> {
+    if code == 0 {
+        Ok(0)
+    } else {
+        bail!("{program} exited with code {code}")
+    }
+}
+
 fn run() -> Result<u8> {
     let args = Args::parse();
+    JSON.set(args.json).ok();
     let env_file = args
         .env_file
         .clone()
@@ -383,15 +420,23 @@ fn run() -> Result<u8> {
     let recipe_name = args.recipe.as_deref().unwrap_or(DEFAULT_RECIPE);
     let Some(command) = args.command else {
         if !io::stdout().is_terminal() {
-            bail!("the viewer needs a terminal; see `modelpnt --help` for commands");
+            eprintln!("{}", Args::command().render_usage());
+            eprintln!("modelpnt: with no command modelpnt opens the viewer, which needs a terminal");
+            return Ok(2);
         }
         tui::run(&ops.ledger)?;
         return Ok(0);
     };
     match command {
-        Command::View => tui::run(&ops.ledger)?,
+        Command::View => {
+            if !io::stdout().is_terminal() {
+                bail!("view needs a terminal; `modelpnt status` gives the overview as text");
+            }
+            tui::run(&ops.ledger)?
+        }
         Command::Status => print(&ops.status()?),
         Command::Tools => {
+            let mut text = String::new();
             for op in modelpnt::table::OPS {
                 let powers: Vec<String> = op.powers.iter().map(|p| p.flag()).collect();
                 let needs = if powers.is_empty() {
@@ -399,8 +444,10 @@ fn run() -> Result<u8> {
                 } else {
                     format!("  [{}]", powers.join(" "))
                 };
-                println!("{:<18} {}{needs}", op.name, op.summary);
+                text += &format!("{:<18} {}{needs}\n", op.name, op.summary);
             }
+            let manifest: Vec<Value> = modelpnt::table::OPS.iter().map(modelpnt::table::Op::manifest).collect();
+            print_as(&json!({"tools": manifest}), Some(&text));
         }
         Command::Mcp {
             allow_lifecycle,
@@ -444,9 +491,11 @@ fn run() -> Result<u8> {
         Command::Switch { target, runtime } => print(&ops.switch(&target.name, &runtime)?),
         Command::Diagnose(t) => {
             let d = ops.diagnose(&t.name)?;
-            for key in ["gpu", "memory", "volume"] {
-                println!("{}\n", d[key].as_str().unwrap_or_default());
-            }
+            let text: Vec<&str> = ["gpu", "memory", "volume"]
+                .iter()
+                .map(|k| d[*k].as_str().unwrap_or_default())
+                .collect();
+            print_as(&d, Some(&text.join("\n\n")));
         }
         Command::Wait { target, timeout_s } => {
             print(&endpoint::wait(&ops, &target.name, Duration::from_secs(timeout_s))?)
@@ -473,10 +522,13 @@ fn run() -> Result<u8> {
         Command::Deployment(DeploymentCommand::Show(t)) => print(&ops.show_deployment(&t.name)?),
         Command::Recipe(ListOnly::List) => print(&ops.recipes()?),
         Command::Event(EventCommand::List { name, limit }) => print(&ops.events(name.as_deref(), limit)?),
-        Command::Log(LogCommand::Show { target, lines }) => println!("{}", ops.logs(&target.name, lines)?),
+        Command::Log(LogCommand::Show { target, lines }) => {
+            let log = ops.logs(&target.name, lines)?;
+            print_as(&json!({"log": log}), Some(&log));
+        }
         Command::Tunnel(TunnelCommand::Open(t)) => {
             let plan = tunnel::plan(&ops, &t.name)?;
-            return Ok(tunnel::run(&ops, &t.name, &plan)?.clamp(0, 255) as u8);
+            return child("ssh", tunnel::run(&ops, &t.name, &plan)?);
         }
         Command::Volume(VolumeCommand::List) => print(&ops.volumes()?),
         Command::Volume(VolumeCommand::Add { data_center }) => {
@@ -484,10 +536,8 @@ fn run() -> Result<u8> {
         }
         Command::Location(ListOnly::List) => {
             let sites = ops.locations(recipe_name)?;
-            print!(
-                "{}",
-                fanout::stock_table(sites.as_array().map(Vec::as_slice).unwrap_or_default())
-            );
+            let text = fanout::stock_table(sites.as_array().map(Vec::as_slice).unwrap_or_default());
+            print_as(&sites, Some(&text));
         }
         Command::Benchmark(BenchmarkCommand::Run {
             target,
@@ -516,7 +566,10 @@ fn run() -> Result<u8> {
         }
         Command::Benchmark(BenchmarkCommand::List { limit }) => print(&json!(ops.ledger.benchmarks(limit)?)),
         Command::Preset(PresetCommand::List) => print(&json!(ops.ledger.configs()?)),
-        Command::Preset(PresetCommand::Show { preset }) => print!("{}", load_config(&ops, &preset)?.to_text()),
+        Command::Preset(PresetCommand::Show { preset }) => {
+            let shown = mcp::show_preset(&ops, &preset)?;
+            print_as(&shown, shown["text"].as_str());
+        }
         Command::Preset(PresetCommand::Add {
             file: Some(file),
             label,
@@ -528,7 +581,7 @@ fn run() -> Result<u8> {
                 .save_config(&config.id(), label.as_deref(), &config.to_text())?;
             ops.ledger
                 .record(ops.actor, None, "preset-add", "ok", json!({"preset": config.id()}))?;
-            print(&json!({"id": config.id()}));
+            print(&json!({"preset_id": config.id()}));
         }
         Command::Preset(PresetCommand::Add {
             target,
@@ -585,7 +638,10 @@ fn run() -> Result<u8> {
             }
         }
         Command::Opencode { name, runtime, args } => {
-            return Ok(install::launch_opencode(&ops, &name, runtime.as_deref(), &args)?.clamp(0, 255) as u8);
+            return child(
+                "opencode",
+                install::launch_opencode(&ops, &name, runtime.as_deref(), &args)?,
+            );
         }
         Command::Secrets(command) => print(&secrets_command(&ops, command, env_file.as_deref())?),
     }
