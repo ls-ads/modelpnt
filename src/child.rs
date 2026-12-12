@@ -187,6 +187,9 @@ mod tests {
             .flat_map(|l| l.iter())
             .map(|n| n.to_uppercase())
             .chain(["MODELPNT_CHILD_REPORT".to_string()])
+            // macOS sets this in every process it starts, from an empty
+            // environment too: the system's, not modelpnt's.
+            .chain(["__CF_USER_TEXT_ENCODING".to_string()])
             .collect();
         let extra: Vec<&String> = given.iter().filter(|n| !allowed.contains(n)).collect();
         assert!(
