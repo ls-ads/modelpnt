@@ -139,11 +139,26 @@ impl Ops {
 
     pub fn volumes(&self) -> Result<Value> {
         self.logged(None, "volumes", json!({}), || {
+            let runpod = self.runpod()?;
+            // Each volume bills monthly until deleted, so each shows what it
+            // costs, at its data center's price where the provider gives one.
+            let sites = runpod.locations()?;
             Ok(json!(
-                self.runpod()?
+                runpod
                     .volumes()?
                     .iter()
-                    .map(|v| v.summary())
+                    .map(|v| {
+                        let price = sites
+                            .iter()
+                            .find(|l| Some(&l.id) == v.data_center.as_ref())
+                            .and_then(|l| l.volume_price(v.kind.as_deref().unwrap_or("STANDARD")));
+                        let mut row = v.summary();
+                        if let (Some(price), Some(size)) = (price, v.size_gb) {
+                            row["monthly_usd"] = json!((price * size as f64 * 100.0).round() / 100.0);
+                            row["bills"] = json!("every month until removed");
+                        }
+                        row
+                    })
                     .collect::<Vec<_>>()
             ))
         })

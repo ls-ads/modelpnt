@@ -75,6 +75,11 @@ fn stand_in() -> (String, Seen) {
                 ("GET", "/pods/pod123") => pod(&status),
                 ("PATCH", "/pods/pod123") => pod(&status),
                 ("DELETE", "/network-volumes/vol1") => json!({}),
+                ("GET", "/network-volumes") => json!([{"id": "vol1", "name": "cache", "dataCenterId": "EUR-NO-1",
+                                                       "size": 75, "type": "STANDARD"}]),
+                ("GET", "/catalog/datacenters?include=GPU_AVAILABILITY") => json!({"dataCenters": [
+                    {"id": "EUR-NO-1", "region": "EUROPE", "networkVolumeTypes": ["STANDARD"],
+                     "networkVolumePrice": {"standardPerGbMonth": 0.07}}]}),
                 ("POST", "/pods/pod123/action") => {
                     status = match body["action"].as_str() {
                         Some("stop") => "EXITED".into(),
@@ -273,6 +278,11 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
         !ok && err.contains("terminate it first"),
         "a volume in use is kept: {err}"
     );
+    // Every volume shows what it costs a month, since it bills until removed.
+    let (ok, out, err) = run.modelpnt(&["volume", "list"]);
+    assert!(ok, "{err}");
+    let volumes: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(volumes["items"][0]["monthly_usd"], 5.25, "{out}");
     let (ok, out, _) = run.modelpnt(&["terminate", "--yes"]);
     assert!(ok && out.contains("volume_kept"));
     let (ok, out, err) = run.modelpnt(&["volume", "remove", "vol1", "--yes"]);
