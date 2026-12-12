@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS benchmarks (
     cost_per_hr REAL,
     report TEXT NOT NULL,
     metadata TEXT NOT NULL,
+    quality REAL,
+    task_set TEXT,
     UNIQUE(report, streams, started_at)
 );
 CREATE TABLE IF NOT EXISTS caches (
@@ -171,6 +173,26 @@ pub struct Benchmark {
     pub cost_per_hr: Option<f64>,
     pub report: String,
     pub metadata: Value,
+    /// The share of tool-use tasks passed, 0 to 1, for a tool-use run.
+    pub quality: Option<f64>,
+    /// The task set's version the quality was scored on.
+    pub task_set: Option<String>,
+}
+
+/// Columns added since a ledger may have been made, added in place so an
+/// older ledger keeps its rows.
+fn upgrade(db: &Connection) -> Result<()> {
+    let mut statement = db.prepare("SELECT name FROM pragma_table_info('benchmarks')")?;
+    let columns: Vec<String> = statement
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    // A tool-use score beside throughput, and the task set it was scored on. (BENCH-002)
+    for (column, kind) in [("quality", "REAL"), ("task_set", "TEXT")] {
+        if !columns.iter().any(|c| c == column) {
+            db.execute_batch(&format!("ALTER TABLE benchmarks ADD COLUMN {column} {kind}"))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn now() -> f64 {
@@ -244,12 +266,14 @@ impl Ledger {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.execute_batch(SCHEMA)?;
+        upgrade(&db)?;
         Ok(Ledger { db })
     }
 
     pub fn in_memory() -> Result<Ledger> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(SCHEMA)?;
+        upgrade(&db)?;
         Ok(Ledger { db })
     }
 
@@ -370,9 +394,9 @@ impl Ledger {
             "INSERT OR IGNORE INTO benchmarks (deployment, recipe, runtime, profile, streams, input_tokens,
                  output_budget, seconds, ttft_p50_ms, ttft_p95_ms, itl_p50_ms, latency_p95_s, output_tps,
                  completed, errored, incomplete, started_at, report, metadata, config_id, experiment_run, variant,
-                 cost_per_hr)
+                 cost_per_hr, quality, task_set)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
-                 ?22, ?23)",
+                 ?22, ?23, ?24, ?25)",
             params![
                 b.deployment,
                 b.recipe,
@@ -396,7 +420,9 @@ impl Ledger {
                 b.config_id,
                 b.experiment_run,
                 b.variant,
-                b.cost_per_hr
+                b.cost_per_hr,
+                b.quality,
+                b.task_set
             ],
         )?;
         Ok(changed > 0)
@@ -406,7 +432,7 @@ impl Ledger {
         let mut statement = self.db.prepare(
             "SELECT id, deployment, recipe, runtime, profile, streams, input_tokens, output_budget, seconds,
                  ttft_p50_ms, ttft_p95_ms, itl_p50_ms, latency_p95_s, output_tps, completed, errored, incomplete,
-                 started_at, report, config_id, experiment_run, variant, cost_per_hr
+                 started_at, report, config_id, experiment_run, variant, cost_per_hr, quality, task_set
              FROM benchmarks ORDER BY started_at DESC, streams LIMIT ?1",
         )?;
         let rows = statement.query_map([limit], |row| {
@@ -436,6 +462,8 @@ impl Ledger {
                 "variant": row.get::<_, Option<String>>(21)?,
                 "cost_per_hr": row.get::<_, Option<f64>>(22)?,
                 "cost_per_million_output_tokens": cost_per_million(row.get(22)?, row.get(13)?),
+                "quality": row.get::<_, Option<f64>>(23)?,
+                "task_set": row.get::<_, Option<String>>(24)?,
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

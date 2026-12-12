@@ -223,6 +223,7 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
                 variant: None,
             },
         ),
+        "run_tool_benchmark" => bench::run_tools(ops, &name, &text("reasoning").unwrap_or_default()),
         "run_experiment" => experiment::run(ops, &experiment::parse(&text("text").unwrap_or_default())?),
         "rerun_experiment" => {
             let run_id = int("run_id");

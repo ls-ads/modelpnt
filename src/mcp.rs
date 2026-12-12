@@ -548,6 +548,7 @@ mod tests {
         let mut s = server(Powers {
             deploy: true,
             lifecycle: true,
+            bench: true,
             ..Powers::default()
         });
         for (tool, args) in [
@@ -556,6 +557,8 @@ mod tests {
             ("start", json!({"name": "qwen4"})),
             ("fanout", json!({"regions": ["US"], "confirm": false})),
             ("terminate", json!({"confirm": false})),
+            // A tool-use run keeps the Pod busy. (BENCH-002)
+            ("run_tool_benchmark", json!({})),
         ] {
             let reply = call(&mut s, tool, args);
             let text = reply["result"]["content"][0]["text"].as_str().unwrap();

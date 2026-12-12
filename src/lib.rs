@@ -19,6 +19,8 @@
 //! - `bench` — benchmark profiles, reports, and imports of old GuideLLM
 //!   reports.
 //! - `load` — the built-in load generator `bench` drives.
+//! - `tooluse` — the fixed tool-use task set and its score, recorded
+//!   beside throughput.
 //! - `endpoint` — readiness and smoke checks through the tunnel.
 //! - `tunnel` — SSH forwarding with a host key pinned through the provider.
 //! - `fanout` — concurrent capacity search across locations.
@@ -56,6 +58,7 @@ pub mod secrets;
 pub mod settings;
 pub mod table;
 pub mod text;
+pub mod tooluse;
 pub mod tui;
 pub mod tunnel;
 

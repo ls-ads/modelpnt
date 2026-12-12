@@ -19,6 +19,7 @@ use crate::{
     ledger::{self, Benchmark},
     load::{self, Workload},
     ops::Ops,
+    tooluse,
 };
 
 /// The report format `run` writes.
@@ -67,11 +68,7 @@ pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
     if u64::from(input + output + 512) > context {
         bail!("this workload exceeds the {context}-token context: set a smaller --input-tokens");
     }
-    let sampling = if vllm && options.reasoning == "off" {
-        json!({"temperature": 0, "chat_template_kwargs": {"reasoning_effort": "off", "enable_thinking": false}})
-    } else {
-        json!({"temperature": 0, "reasoning_effort": options.reasoning})
-    };
+    let sampling = sampling(vllm, &options.reasoning);
     let started = ledger::now();
     let mut workload = Workload {
         model: recipe.model_id.clone(),
@@ -123,6 +120,63 @@ pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
         }
         let imported = import(ops, &out, Some(name))?;
         Ok(json!({"report": out, "strategies": imported}))
+    })
+}
+
+/// Greedy sampling at the given reasoning effort, in the form each
+/// runtime reads.
+fn sampling(vllm: bool, reasoning: &str) -> Value {
+    if vllm && reasoning == "off" {
+        json!({"temperature": 0, "chat_template_kwargs": {"reasoning_effort": "off", "enable_thinking": false}})
+    } else {
+        json!({"temperature": 0, "reasoning_effort": reasoning})
+    }
+}
+
+/// Run the tool-use task set once and record its score beside latency
+/// and throughput, in a report like a load run's. (BENCH-002)
+pub fn run_tools(ops: &Ops, name: &str, reasoning: &str) -> Result<Value> {
+    let deployment = ops.ledger.require(name)?;
+    let recipe = ops.recipe_for(&deployment)?;
+    if !["off", "low", "high"].contains(&reasoning) {
+        bail!("--reasoning is off, low or high");
+    }
+    let endpoint = Endpoint::new(ops, &recipe)?;
+    let vllm = endpoint.model_entry()?["owned_by"] == "vllm";
+    let runtime = if vllm { "vllm" } else { "qwengine" };
+    let sampling = sampling(vllm, reasoning);
+    let started = ledger::now();
+    let stamp = ledger::timestamp(started).replace([' ', ':', '-'], "");
+    let out = reports_dir(ops).join(format!("{stamp}-{name}-tools"));
+    fs::create_dir_all(&out)?;
+
+    let detail = json!({"profile": "tools", "task_set": tooluse::TASK_SET, "report": out});
+    ops.logged(Some(name), "benchmark", detail, || {
+        let ask = |body: &Value| endpoint.json("/v1/chat/completions", Some(body), tooluse::TIMEOUT);
+        let outcomes = tooluse::run_tasks(&sampling, &recipe.model_id, &ask);
+        tooluse::check_reachable(&outcomes)?;
+        let seconds = ledger::now() - started;
+        let metadata = json!({
+            "engine": format!("modelpnt {}", env!("CARGO_PKG_VERSION")), "checkpoint": recipe.checkpoint,
+            "model_revision": recipe.revision, "recipe": recipe.name, "deployment": name, "runtime": runtime,
+            "profile": "tools", "reasoning_effort": reasoning, "image": deployment.image,
+            "config": deployment.config_id, "data_center": deployment.data_center,
+            "cost_per_hr": deployment.cost_per_hr, "task_set": tooluse::TASK_SET,
+        });
+        fs::write(
+            out.join("metadata.json"),
+            serde_json::to_string_pretty(&metadata)? + "\n",
+        )?;
+        let report = json!({
+            "format": FORMAT,
+            "workload": {"sampling": sampling},
+            "benchmarks": [{"streams": 1, "start_time": started, "duration": seconds,
+                            "summary": tooluse::summary(&outcomes, seconds)}],
+            "quality": tooluse::quality(&outcomes),
+        });
+        fs::write(out.join("benchmarks.json"), serde_json::to_string(&report)? + "\n")?;
+        let imported = import(ops, &out, Some(name))?;
+        Ok(json!({"report": out, "quality": report["quality"], "strategies": imported}))
     })
 }
 
@@ -194,10 +248,14 @@ pub fn import(ops: &Ops, dir: &Path, deployment: Option<&str>) -> Result<Vec<Val
             cost_per_hr: metadata["cost_per_hr"].as_f64(),
             report: dir.to_string_lossy().into_owned(),
             metadata: metadata.clone(),
+            // A tool-use run's score and the task set it was scored on. (BENCH-002)
+            quality: report_json["quality"]["score"].as_f64(),
+            task_set: report_json["quality"]["task_set"].as_str().map(str::to_string),
             ..strategy
         };
         let added = ops.ledger.add_benchmark(&b)?;
         rows.push(json!({
+            "quality": b.quality, "task_set": b.task_set,
             "streams": b.streams, "ttft_p50_ms": b.ttft_p50_ms, "ttft_p95_ms": b.ttft_p95_ms,
             "latency_p95_s": b.latency_p95_s, "output_tps": b.output_tps,
             "completed": b.completed, "errored": b.errored, "incomplete": b.incomplete, "new": added,
@@ -340,5 +398,81 @@ mod tests {
         assert_eq!(rows[0].output_tps, Some(64.0));
         assert_eq!(rows[0].completed, Some(1));
         assert_eq!(rows[0].input_tokens, Some(256));
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+    use crate::{ledger::Ledger, settings::Settings};
+
+    #[test]
+    fn a_tool_use_report_records_its_score_and_task_set() {
+        let dir = std::env::temp_dir().join(format!("modelpnt-tools-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let outcomes = vec![
+            tooluse::Outcome {
+                id: "a",
+                passed: true,
+                latency_s: Some(1.0),
+                output_tokens: Some(20),
+                error: None,
+            },
+            tooluse::Outcome {
+                id: "b",
+                passed: false,
+                latency_s: Some(2.0),
+                output_tokens: Some(20),
+                error: None,
+            },
+        ];
+        let report = json!({
+            "format": FORMAT, "workload": {},
+            "benchmarks": [{"streams": 1, "start_time": 7.0, "duration": 4.0,
+                            "summary": tooluse::summary(&outcomes, 4.0)}],
+            "quality": tooluse::quality(&outcomes),
+        });
+        fs::write(dir.join("benchmarks.json"), report.to_string()).unwrap();
+        fs::write(dir.join("metadata.json"), json!({"profile": "tools"}).to_string()).unwrap();
+        let ops = Ops {
+            settings: Settings::default(),
+            ledger: Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: dir.join("ledger.sqlite3"),
+        };
+        import(&ops, &dir, Some("qwen4")).unwrap();
+        let rows = ops.ledger.benchmarks(5).unwrap();
+        assert_eq!(rows[0]["quality"], 0.5);
+        assert_eq!(rows[0]["task_set"], tooluse::TASK_SET);
+        assert_eq!(rows[0]["output_tps"], 10.0);
+        assert_eq!(rows[0]["profile"], "tools");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_older_ledger_gains_the_quality_columns() {
+        let path = std::env::temp_dir().join(format!("modelpnt-old-{}.sqlite3", std::process::id()));
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE benchmarks (id INTEGER PRIMARY KEY, deployment TEXT, recipe TEXT, runtime TEXT,
+                 profile TEXT NOT NULL, streams INTEGER, input_tokens INTEGER, output_budget INTEGER,
+                 seconds REAL, ttft_p50_ms REAL, ttft_p95_ms REAL, itl_p50_ms REAL, latency_p95_s REAL,
+                 output_tps REAL, completed INTEGER, errored INTEGER, incomplete INTEGER, started_at REAL,
+                 config_id TEXT, experiment_run INTEGER, variant TEXT, cost_per_hr REAL,
+                 report TEXT NOT NULL, metadata TEXT NOT NULL, UNIQUE(report, streams, started_at));
+                 INSERT INTO benchmarks (profile, report, metadata) VALUES ('short', 'old', '{}');",
+            )
+            .unwrap();
+        }
+        let ledger = Ledger::open(&path).unwrap();
+        let rows = ledger.benchmarks(5).unwrap();
+        assert_eq!(rows.len(), 1, "the old row is kept");
+        assert!(rows[0]["quality"].is_null());
+        drop(ledger);
+        for suffix in ["", "-wal", "-shm"] {
+            fs::remove_file(format!("{}{suffix}", path.display())).ok();
+        }
     }
 }

@@ -563,6 +563,24 @@ pub const OPS: &[Op] = &[
         hints: acts(false, false, true),
     },
     Op {
+        name: "run_tool_benchmark",
+        summary: "Score tool use on modelpnt's fixed task set at temperature 0 and record the score beside \
+                  latency and throughput. The score is modelpnt's own measure, comparable only on the same \
+                  task_set. Spends Pod time: show the person first. (BENCH-002)",
+        params: &[
+            NAME,
+            or(
+                "reasoning",
+                Kind::Choice(REASONING),
+                Default::Text("off"),
+                "Reasoning effort.",
+            ),
+            CONFIRM,
+        ],
+        powers: &[Power::Bench],
+        hints: acts(false, false, true),
+    },
+    Op {
         name: "run_experiment",
         summary: "Run an experiment file's variants on its deployment and rank them; reconfigures the Pod.",
         params: &[EXPERIMENT_TEXT, CONFIRM],

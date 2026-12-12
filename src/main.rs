@@ -101,6 +101,10 @@ fn cli_path(op: &str) -> Vec<String> {
     if op == "plan_deploy" {
         return vec!["deploy".to_string()];
     }
+    // The tool-use run sits beside the load run under `benchmark`. (BENCH-002)
+    if op == "run_tool_benchmark" {
+        return vec!["benchmark".to_string(), "tools".to_string()];
+    }
     // A tool acting on a set takes the plural; the command keeps the
     // singular noun, as `benchmark list` is list_benchmarks. (A13)
     let (verb, noun) = op.split_once('_').unwrap_or((op, ""));
@@ -415,6 +419,15 @@ enum BenchmarkCommand {
         input_tokens: Option<u32>,
         #[arg(long, default_value = "off", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::REASONING))]
         reasoning: String,
+    },
+    /// Score tool use on a fixed task set and record it beside throughput. Needs --yes.
+    Tools {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, default_value = "off", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::REASONING))]
+        reasoning: String,
+        #[arg(long, required = true)]
+        yes: bool,
     },
     /// Read report folders (ours or GuideLLM 0.9) into the ledger.
     Import {
@@ -830,6 +843,10 @@ fn run() -> Result<u8> {
                 &target.name,
                 json!({"profile": profile, "seconds": seconds, "input_tokens": input_tokens, "reasoning": reasoning}),
             ),
+        )?),
+        Command::Benchmark(BenchmarkCommand::Tools { target, reasoning, yes }) => print(&call(
+            "run_tool_benchmark",
+            with_name(&target.name, json!({"reasoning": reasoning, "confirm": yes})),
         )?),
         Command::Benchmark(BenchmarkCommand::Import { dirs }) => print(&call(
             "import_benchmarks",
