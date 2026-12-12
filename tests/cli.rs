@@ -218,11 +218,32 @@ impl Run {
         panic!("the placed program stayed busy");
     }
 
+    /// The folder of stand-in programs, the only one on a test's PATH.
+    fn bin(&self) -> PathBuf {
+        let bin = self.home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        bin
+    }
+
+    /// Every run is contained, so even a mistake cannot reach the person's
+    /// real programs, settings or credential store: PATH holds only the
+    /// test's stand-ins, ssh is the stand-in's path (Windows would otherwise
+    /// use its own OpenSSH), and every home and settings folder points into
+    /// the test's own folder. (family test rule)
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_modelpnt"));
+        let decoy = self.home.join("decoy");
+        let ssh = if cfg!(windows) { "ssh.cmd" } else { "ssh" };
         command
             .args(["--env-file", self.env_file.to_str().unwrap()])
             .args(args)
+            .env("PATH", self.bin())
+            .env("MODELPNT_TEST_SSH", self.bin().join(ssh))
+            .env("USERPROFILE", &decoy)
+            .env("LOCALAPPDATA", &decoy)
+            .env("XDG_DATA_HOME", &decoy)
+            .env("XDG_STATE_HOME", &decoy)
+            .env("XDG_CACHE_HOME", &decoy)
             .env("MODELPNT_HOME", &self.home)
             // The per-user config folder is asked of the OS; only a debug
             // build takes this test folder instead. The variables a decoy
@@ -1781,22 +1802,37 @@ fn config_sets_the_ssh_key_port_and_volume_and_the_environment_wins() {
     assert_eq!(patch.2["env"]["PUBLIC_KEY"], "ssh-ed25519 AAAAconfig me");
 }
 
-/// ssh's failure is named, not passed on as modelpnt's own exit: a real
-/// ssh to a loopback port nothing listens on exits 255. (IFACE-006)
+/// ssh's failure is named, not passed on as modelpnt's own exit: a
+/// stand-in ssh fails as ssh does when nothing listens, with 255. The real
+/// ssh is never run, so no test reaches the person's ssh settings.
+/// (IFACE-006)
 #[test]
 fn a_failed_ssh_is_named_not_passed_on() {
-    let has_ssh = Command::new("ssh").arg("-V").output().is_ok()
-        || std::env::var_os("SystemRoot")
-            .is_some_and(|root| std::path::Path::new(&root).join("System32/OpenSSH/ssh.exe").is_file());
-    if !has_ssh {
-        eprintln!("no ssh on this machine: skipped");
-        return;
-    }
     let (api, _) = stand_in();
     let run = Run::new(api, "ssh-child");
+    #[cfg(windows)]
+    std::fs::write(
+        run.bin().join("ssh.cmd"),
+        "@echo ssh: connect to host 127.0.0.1: Connection refused 1>&2\r\n@exit /b 255\r\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ssh = run.bin().join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\necho 'ssh: connect to host 127.0.0.1: Connection refused' >&2\nexit 255\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let (ok, _, err) = run.modelpnt(&["adopt", "--resource-id", "pod456", "sshy"]);
     assert!(ok, "{err}");
-    let out = run.raw(&["tunnel", "open", "sshy", "--ssh-timeout-s", "5"]);
+    let out = run.output_placed(
+        &["tunnel", "open", "sshy", "--ssh-timeout-s", "5"],
+        run.bin().as_os_str(),
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("modelpnt: ssh exited with code 255"), "{err}");
     assert_eq!(out.status.code(), Some(1), "not ssh's 255: {err}");
@@ -1842,8 +1878,7 @@ fn install_filepnt_run_runs_the_printed_command() {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:/bin:/usr/bin", bin.display());
-        let out = run.output_placed(&["--json", "install", "filepnt", "--run"], std::ffi::OsStr::new(&path));
+        let out = run.output_placed(&["--json", "install", "filepnt", "--run"], bin.as_os_str());
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let args: Vec<String> = std::fs::read_to_string(&seen)
             .unwrap()

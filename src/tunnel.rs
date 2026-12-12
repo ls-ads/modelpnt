@@ -153,6 +153,12 @@ fn known_hosts_option(path: &Path) -> String {
 /// The OpenSSH client: Windows' own when it is there, since a shell's PATH
 /// may put another build first; `ssh` from PATH otherwise.
 fn ssh_program() -> PathBuf {
+    // Tests name a stand-in, so no test can reach the person's real ssh and
+    // its settings. Only a debug build reads this. (family test rule)
+    #[cfg(debug_assertions)]
+    if let Some(stand_in) = std::env::var_os("MODELPNT_TEST_SSH") {
+        return PathBuf::from(stand_in);
+    }
     if cfg!(windows)
         && let Some(root) = std::env::var_os("SystemRoot")
     {
