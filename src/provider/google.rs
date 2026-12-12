@@ -22,7 +22,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use ureq::Agent;
 
-use super::{Action, CpuFlavor, Instance, InstanceSpec, Location, Provider, ProviderError, SshAddress, Volume};
+use super::{
+    Action, CpuFlavor, Instance, InstanceSpec, Location, Provider, ProviderError, SshAddress, Volume, answered_for,
+};
 use crate::{http, recipe::Recipe, settings::Settings};
 
 const API: &str = "https://compute.googleapis.com/compute/v1";
@@ -554,10 +556,13 @@ impl Provider for Google {
 
     fn instance(&self, id: &str) -> Result<Instance> {
         let (zone, name) = split(id)?;
-        instance(
-            &self.call("GET", &format!("/zones/{zone}/instances/{name}"), None)?,
-            &self.ssh_user,
-            self.usd_per_hr,
+        answered_for(
+            id,
+            instance(
+                &self.call("GET", &format!("/zones/{zone}/instances/{name}"), None)?,
+                &self.ssh_user,
+                self.usd_per_hr,
+            )?,
         )
     }
 
@@ -624,7 +629,10 @@ impl Provider for Google {
 
     fn volume(&self, id: &str) -> Result<Volume> {
         let (zone, name) = split(id)?;
-        volume(&self.call("GET", &format!("/zones/{zone}/disks/{name}"), None)?)
+        answered_for(
+            id,
+            volume(&self.call("GET", &format!("/zones/{zone}/disks/{name}"), None)?)?,
+        )
     }
 
     fn create_volume(&self, name: &str, data_center: &str, size_gb: u32, kind: &str) -> Result<Volume> {
@@ -1219,5 +1227,40 @@ mod tests {
             }
         };
         assert!(!absent_twice(&flaky, Duration::ZERO), "the second listing failed");
+    }
+
+    /// A VM or disk read answered for another is refused, as on Runpod.
+    /// (A17, review)
+    #[test]
+    fn an_answer_about_another_vm_or_disk_is_refused() {
+        let (url, _) = stand_in(vec![
+            (
+                "GET",
+                "/zones/us-east1-b/instances/modelpnt-qwen4",
+                json!({"name": "modelpnt-other", "zone": "zones/us-east1-b", "status": "RUNNING"}),
+            ),
+            (
+                "POST",
+                "/zones/us-east1-b/instances/modelpnt-qwen4/start",
+                json!({"name": "op9", "zone": "zones/us-east1-b", "status": "DONE"}),
+            ),
+            (
+                "GET",
+                "/zones/us-east1-b/disks/cache",
+                json!({"name": "other-disk", "zone": "zones/us-east1-b", "sizeGb": "75"}),
+            ),
+        ]);
+        let g = google(&url);
+        for (what, result) in [
+            ("instance", g.instance("us-east1-b/modelpnt-qwen4").map(|_| ())),
+            (
+                "act",
+                g.act("us-east1-b/modelpnt-qwen4", Action::Start, None).map(|_| ()),
+            ),
+            ("volume", g.volume("us-east1-b/cache").map(|_| ())),
+        ] {
+            let error = format!("{:#}", result.expect_err(what));
+            assert!(error.contains("answered for another resource"), "{what}: {error}");
+        }
     }
 }

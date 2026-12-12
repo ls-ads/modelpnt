@@ -895,7 +895,12 @@ mod tests {
                 let reply = match (method.as_str(), path.as_str()) {
                     ("GET", "/pods") => json!([pod]),
                     ("GET", p) if p == format!("/pods/{id}") => pod.clone(),
-                    ("POST", p) if p.ends_with("/action") => pod.clone(),
+                    // The Pod the action names, as Runpod answers.
+                    ("POST", p) if p.ends_with("/action") => {
+                        let mut acted = pod.clone();
+                        acted["id"] = json!(p.trim_start_matches("/pods/").trim_end_matches("/action"));
+                        acted
+                    }
                     ("POST", p) if p == format!("/pods/{id}/exec") => match body["command"][0].as_str() {
                         Some("nvidia-smi") => stdout("NVIDIA H100 80GB HBM3, 550.54.15, 81559 MiB, 0 MiB, 0 %"),
                         Some("free") => stdout("Mem: 257000 12000 245000"),
@@ -1173,7 +1178,7 @@ mod tests {
         let shown = call(&mut s, "show_deployment", json!({}));
         assert_eq!(shown["result"]["isError"], true, "{shown}");
         let text = reply_text(&shown);
-        assert!(text.contains("answered for another Pod"), "{text}");
+        assert!(text.contains("answered for another"), "{text}");
         assert_eq!(s.ops.ledger.require("qwen4").unwrap(), mine, "nothing was written");
     }
 

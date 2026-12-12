@@ -222,6 +222,36 @@ pub fn is_capacity(error: &anyhow::Error) -> bool {
             .is_some_and(|e| e.capacity || e.status == 429)
 }
 
+/// A resource a provider answers about by its id.
+pub trait Named {
+    fn id(&self) -> &str;
+}
+
+impl Named for Instance {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Named for Volume {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// The one check every provider answer about a named resource passes: an
+/// answer about any other resource is refused, so nothing is taken from it.
+/// (A17, datapnt-convention ruling)
+pub fn answered_for<T: Named>(asked: &str, answer: T) -> Result<T> {
+    if answer.id() != asked {
+        bail!(
+            "the provider answered for another resource ({}) when asked about {asked}; nothing was taken from it",
+            answer.id()
+        );
+    }
+    Ok(answer)
+}
+
 pub trait Provider: Sync {
     fn name(&self) -> &'static str;
     /// The name a resource requested as `name` is listed under: a

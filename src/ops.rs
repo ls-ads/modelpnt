@@ -144,14 +144,7 @@ impl Ops {
     /// answer about any other Pod is not about this deployment: nothing
     /// from it is written. (A17, datapnt-convention ruling)
     fn refresh(&self, deployment: &mut Deployment, instance: &Instance) -> Result<()> {
-        if instance.id != deployment.resource_id {
-            bail!(
-                "the provider answered for another Pod ({}) when asked about {} ({}); nothing was recorded from it",
-                instance.id,
-                deployment.name,
-                deployment.resource_id
-            );
-        }
+        provider::answered_for(&deployment.resource_id, instance.clone())?;
         deployment.status = Some(instance.status.clone());
         deployment.image = instance.image.clone().or(deployment.image.take());
         deployment.cost_per_hr = instance.cost_per_hr.or(deployment.cost_per_hr);
@@ -617,6 +610,15 @@ impl Ops {
                 let stop_at = self.settings.get("RUNPOD_STOP_AT");
                 let requested = ledger::now();
                 let provider = self.provider(&deployment.provider)?;
+                let starts = matches!(action, Action::Start | Action::Restart);
+                // What to record when a start or restart may have taken but
+                // cannot be confirmed: the billing state and the time, the
+                // conservative record. (OPS-003, datapnt-convention ruling)
+                let unconfirmed = |deployment: &mut Deployment| -> Result<()> {
+                    deployment.requested_at = Some(requested);
+                    deployment.status = Some(format!("RUNNING ({} asked, unconfirmed)", action.word()));
+                    self.ledger.save_deployment(deployment)
+                };
                 let result = match match action {
                     // Retried, and a Pod already gone counts as done. (OPS-003)
                     Action::Terminate => provider::terminate(provider.as_ref(), &deployment.resource_id).map(|()| None),
@@ -628,6 +630,12 @@ impl Ops {
                     // Already gone, deleted outside modelpnt or by its stop
                     // time: terminating it is done, so the record goes too.
                     Err(error) if action == Action::Terminate && provider::status_of(&error) == Some(404) => None,
+                    // A start that may have reached the provider may be
+                    // billing, whatever came back.
+                    Err(error) if starts && !provider::made_nothing(&error) => {
+                        unconfirmed(&mut deployment)?;
+                        return Err(error);
+                    }
                     other => other?,
                 };
                 if action == Action::Terminate {
@@ -647,14 +655,18 @@ impl Ops {
                     Some(instance) => Some(instance),
                     None => provider.instance(&deployment.resource_id).ok(),
                 };
-                match &result {
-                    Some(instance) => self.refresh(&mut deployment, instance)?,
-                    None => {
-                        let expected = if action == Action::Stop { "EXITED" } else { "RUNNING" };
-                        deployment.status = Some(format!("{expected} ({} asked, unconfirmed)", action.word()));
-                        self.ledger.save_deployment(&deployment)?
+                let confirmed = result
+                    .as_ref()
+                    .is_some_and(|instance| self.refresh(&mut deployment, instance).is_ok());
+                if !confirmed {
+                    if starts {
+                        unconfirmed(&mut deployment)?;
+                    } else {
+                        deployment.status = Some(format!("EXITED ({} asked, unconfirmed)", action.word()));
+                        self.ledger.save_deployment(&deployment)?;
                     }
                 }
+                let result = result.filter(|_| confirmed);
                 Ok(json!({"action": action.word(), "instance": result.map(|i| i.summary())}))
             },
         )
@@ -795,6 +807,26 @@ mod tests {
         assert!(!spec.env.contains_key(&name));
     }
 
+    /// Adopting records the Pod that was asked for or nothing: an answer
+    /// about another Pod is refused before any row is made. (A17, review)
+    #[test]
+    fn adopt_records_nothing_from_another_pods_answer() {
+        let (api, _) = crate::fanout::stand_in::serve(move |method, path, _| match (method, path) {
+            ("GET", "/pods/pod7") => (200, json!({"id": "other", "name": "someone-else", "status": "RUNNING"})),
+            _ => (404, json!({"code": "not_found"})),
+        });
+        let ops = Ops {
+            settings: Settings::from_pairs(&[("RUNPOD_API_KEY", "rpa_test"), ("MODELPNT_RUNPOD_API", api.as_str())]),
+            ledger: Ledger::in_memory().unwrap(),
+            actor: PERSON.into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-ops-adopt.sqlite3"),
+        };
+        let error = ops.adopt("qwen4", "pod7", "qwen4-35b-a3b").unwrap_err();
+        assert!(format!("{error:#}").contains("answered for another"), "{error:#}");
+        assert!(ops.ledger.deployments().unwrap().is_empty(), "no row was made");
+    }
+
     /// A read over MCP may refresh what the provider reported, but never
     /// what modelpnt believes it made or owns: whatever the provider
     /// answers (an empty answer, an error, a gone Pod, another Pod), the
@@ -858,46 +890,85 @@ mod tests {
         }
     }
 
-    /// A stop the provider took without saying how the Pod now stands is
-    /// read back; if the read fails too, the record says the stop was asked
-    /// and is unconfirmed, never the old status. (OPS-003, review 3)
+    /// An action the provider took without confirming how the Pod now
+    /// stands is read back. If that fails or answers for another Pod, the
+    /// record is the conservative one: after a start or restart, which may
+    /// be billing, RUNNING unconfirmed with the time it was asked; after a
+    /// stop, EXITED unconfirmed. A start answered for another Pod is
+    /// refused, and still recorded as maybe billing. (OPS-003, A17, review)
     #[test]
-    fn a_stop_answered_with_no_pod_is_read_back_or_marked_unconfirmed() {
-        for (read, expected) in [
-            (
-                (200, json!({"id": "pod7", "name": "modelpnt-qwen4", "status": "EXITED"})),
-                "EXITED",
-            ),
-            ((500, json!({"code": "internal"})), "EXITED (stop asked, unconfirmed)"),
-        ] {
-            let (api, _) = crate::fanout::stand_in::serve(move |method, path, _| match (method, path) {
-                ("POST", "/pods/pod7/action") => (200, json!({})),
-                ("GET", "/pods/pod7") => read.clone(),
-                _ => (404, json!({"code": "not_found"})),
-            });
-            let ops = Ops {
-                settings: Settings::from_pairs(&[
-                    ("RUNPOD_API_KEY", "rpa_test"),
-                    ("MODELPNT_RUNPOD_API", api.as_str()),
-                ]),
-                ledger: Ledger::in_memory().unwrap(),
-                actor: PERSON.into(),
-                recipe: None,
-                db_path: std::env::temp_dir().join("modelpnt-ops-stop-read.sqlite3"),
-            };
-            ops.ledger
-                .save_deployment(&crate::ledger::Deployment {
-                    name: "qwen4".into(),
-                    provider: "runpod".into(),
-                    recipe: "qwen4-35b-a3b".into(),
-                    runtime: "qwengine".into(),
-                    resource_id: "pod7".into(),
-                    status: Some("RUNNING".into()),
-                    ..Default::default()
-                })
-                .unwrap();
-            ops.act("qwen4", Action::Stop).unwrap();
-            assert_eq!(ops.ledger.require("qwen4").unwrap().status.as_deref(), Some(expected));
+    fn an_action_not_confirmed_records_the_billing_state() {
+        let other = json!({"id": "other", "name": "someone-else", "status": "EXITED"});
+        let mine = |status: &str| json!({"id": "pod7", "name": "modelpnt-qwen4", "status": status});
+        let unconfirmed = |word: &str, state: &str| format!("{state} ({word} asked, unconfirmed)");
+        for action in [Action::Start, Action::Restart, Action::Stop] {
+            let word = action.word();
+            let after = if action == Action::Stop { "EXITED" } else { "RUNNING" };
+            // (what the action answers, what a read answers, the status
+            // recorded, whether the call fails)
+            let cases = [
+                ((200, json!({})), (200, mine(after)), after.to_string(), false),
+                (
+                    (200, json!({})),
+                    (500, json!({"code": "internal"})),
+                    unconfirmed(word, after),
+                    false,
+                ),
+                ((200, json!({})), (200, other.clone()), unconfirmed(word, after), false),
+                (
+                    (200, other.clone()),
+                    (200, mine(after)),
+                    if action == Action::Stop {
+                        "RUNNING".to_string()
+                    } else {
+                        unconfirmed(word, "RUNNING")
+                    },
+                    true,
+                ),
+            ];
+            for (answer, read, recorded, fails) in cases {
+                let (answer2, read2) = (answer.clone(), read.clone());
+                let (api, _) = crate::fanout::stand_in::serve(move |method, path, _| match (method, path) {
+                    ("POST", "/pods/pod7/action") => answer2.clone(),
+                    ("GET", "/pods/pod7") => read2.clone(),
+                    _ => (404, json!({"code": "not_found"})),
+                });
+                let ops = Ops {
+                    settings: Settings::from_pairs(&[
+                        ("RUNPOD_API_KEY", "rpa_test"),
+                        ("MODELPNT_RUNPOD_API", api.as_str()),
+                    ]),
+                    ledger: Ledger::in_memory().unwrap(),
+                    actor: PERSON.into(),
+                    recipe: None,
+                    db_path: std::env::temp_dir().join("modelpnt-ops-unconfirmed.sqlite3"),
+                };
+                let before = if action == Action::Start { "EXITED" } else { "RUNNING" };
+                ops.ledger
+                    .save_deployment(&crate::ledger::Deployment {
+                        name: "qwen4".into(),
+                        provider: "runpod".into(),
+                        recipe: "qwen4-35b-a3b".into(),
+                        runtime: "qwengine".into(),
+                        resource_id: "pod7".into(),
+                        status: Some(if action == Action::Stop {
+                            "RUNNING".into()
+                        } else {
+                            before.into()
+                        }),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let done = ops.act("qwen4", action);
+                let case = format!("{word}: action {answer:?}, read {read:?}");
+                assert_eq!(done.is_err(), fails, "{case}: {done:?}");
+                let kept = ops.ledger.require("qwen4").unwrap();
+                assert_eq!(kept.status.as_deref(), Some(recorded.as_str()), "{case}");
+                assert_eq!(kept.resource_id, "pod7", "{case}");
+                if action != Action::Stop {
+                    assert!(kept.requested_at.is_some(), "{case}: the time it was asked is kept");
+                }
+            }
         }
     }
 

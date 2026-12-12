@@ -8,7 +8,9 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use ureq::Agent;
 
-use super::{Action, CpuFlavor, Instance, InstanceSpec, Location, Provider, ProviderError, SshAddress, Volume};
+use super::{
+    Action, CpuFlavor, Instance, InstanceSpec, Location, Provider, ProviderError, SshAddress, Volume, answered_for,
+};
 use crate::{http, recipe::Recipe, settings::Settings};
 
 const API: &str = "https://api.runpod.io/v2";
@@ -251,7 +253,10 @@ impl Provider for Runpod {
     }
 
     fn instance(&self, id: &str) -> Result<Instance> {
-        instance(&self.call("GET", &format!("/pods/{}", quote(id)?), None)?)
+        answered_for(
+            id,
+            instance(&self.call("GET", &format!("/pods/{}", quote(id)?), None)?)?,
+        )
     }
 
     fn instances(&self) -> Result<Vec<Instance>> {
@@ -265,23 +270,29 @@ impl Provider for Runpod {
         }
         let result = self.call("POST", &format!("/pods/{}/action", quote(id)?), Some(&body))?;
         Ok(if result["id"].is_string() {
-            Some(instance(&result)?)
+            Some(answered_for(id, instance(&result)?)?)
         } else {
             None
         })
     }
 
     fn set_image(&self, id: &str, image: &str) -> Result<Instance> {
-        instance(&self.call(
-            "PATCH",
-            &format!("/pods/{}", quote(id)?),
-            Some(&json!({"image": image})),
-        )?)
+        answered_for(
+            id,
+            instance(&self.call(
+                "PATCH",
+                &format!("/pods/{}", quote(id)?),
+                Some(&json!({"image": image})),
+            )?)?,
+        )
     }
 
     fn reconfigure(&self, id: &str, image: &str, env: &std::collections::BTreeMap<String, String>) -> Result<Instance> {
         let body = reconfigure_body(image, env, self.ssh_public_key.as_deref())?;
-        instance(&self.call("PATCH", &format!("/pods/{}", quote(id)?), Some(&body))?)
+        answered_for(
+            id,
+            instance(&self.call("PATCH", &format!("/pods/{}", quote(id)?), Some(&body))?)?,
+        )
     }
 
     fn exec(&self, id: &str, command: &[&str]) -> Result<String> {
@@ -306,7 +317,10 @@ impl Provider for Runpod {
     }
 
     fn volume(&self, id: &str) -> Result<Volume> {
-        volume(&self.call("GET", &format!("/network-volumes/{}", quote(id)?), None)?)
+        answered_for(
+            id,
+            volume(&self.call("GET", &format!("/network-volumes/{}", quote(id)?), None)?)?,
+        )
     }
 
     fn create_volume(&self, name: &str, data_center: &str, size_gb: u32, kind: &str) -> Result<Volume> {
@@ -582,5 +596,36 @@ mod tests {
         assert_eq!(flavors.len(), 1);
         assert_eq!(flavors[0].data_centers, ["EU-RO-1"]);
         assert_eq!(flavors[0].price_per_vcpu, Some(0.03));
+    }
+
+    /// Every answer about a named Pod or volume passes the one check: an
+    /// answer about another is refused, whichever call it came from.
+    /// (A17, review)
+    #[test]
+    fn an_answer_about_another_resource_is_refused_from_every_call() {
+        let other = json!({"id": "other", "name": "someone-else", "status": "RUNNING"});
+        let other_volume = json!({"id": "vol-other", "name": "x", "dataCenterId": "EU-RO-1", "size": 75});
+        let (api, _) = crate::fanout::stand_in::serve(move |method, path, _| match (method, path) {
+            ("GET" | "PATCH", "/pods/pod7") | ("POST", "/pods/pod7/action") => (200, other.clone()),
+            ("GET", "/network-volumes/vol7") => (200, other_volume.clone()),
+            _ => (404, json!({"code": "not_found"})),
+        });
+        let runpod = Runpod::new(&Settings::from_pairs(&[
+            ("RUNPOD_API_KEY", "rpa_test"),
+            ("MODELPNT_RUNPOD_API", &api),
+        ]))
+        .unwrap();
+        let refused = |what: &str, result: Result<()>| {
+            let error = format!("{:#}", result.expect_err(what));
+            assert!(error.contains("answered for another resource"), "{what}: {error}");
+        };
+        refused("instance", runpod.instance("pod7").map(|_| ()));
+        refused("act", runpod.act("pod7", Action::Start, None).map(|_| ()));
+        refused("set_image", runpod.set_image("pod7", "image").map(|_| ()));
+        refused(
+            "reconfigure",
+            runpod.reconfigure("pod7", "image", &Default::default()).map(|_| ()),
+        );
+        refused("volume", runpod.volume("vol7").map(|_| ()));
     }
 }
