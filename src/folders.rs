@@ -2,8 +2,22 @@
 
 use std::{env, path::PathBuf};
 
+/// In unit tests, which call the library in the test's own process, every
+/// folder, the per-user config and the program search are this process's
+/// own sandbox, so no test reads or writes the person's settings, ledger,
+/// keyring or programs. Compiled into test builds only. (family test rule)
+#[cfg(test)]
+pub fn sandbox() -> PathBuf {
+    let dir = env::temp_dir().join(format!("modelpnt-unit-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).expect("the test sandbox can be made");
+    dir
+}
+
 /// The ledger, fanout state and benchmark reports.
 pub fn data_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(sandbox().join("data"));
+    #[allow(unreachable_code)]
     if let Some(dir) = env::var_os("MODELPNT_HOME") {
         return Some(PathBuf::from(dir));
     }
@@ -21,6 +35,9 @@ pub fn data_dir() -> Option<PathBuf> {
 
 /// `colors.ini`, as for the siblings.
 pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(sandbox().join("config"));
+    #[allow(unreachable_code)]
     if let Some(dir) = env::var_os("MODELPNT_HOME") {
         return Some(PathBuf::from(dir));
     }

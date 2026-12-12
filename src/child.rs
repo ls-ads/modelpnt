@@ -74,9 +74,23 @@ fn only(program: impl AsRef<OsStr>, lists: &[&[&str]]) -> Command {
     command
 }
 
+/// In unit tests a driven or person's program searches only the test's
+/// sandbox, so none finds the person's real programs. System utilities
+/// keep the system's PATH: they are the OS's own and only read.
+#[cfg(test)]
+fn confined(mut command: Command) -> Command {
+    command.env("PATH", crate::folders::sandbox().join("bin"));
+    command
+}
+
+#[cfg(not(test))]
+fn confined(command: Command) -> Command {
+    command
+}
+
 /// The tunnel's ssh: only what ssh needs, by name.
 pub fn ssh(program: impl AsRef<OsStr>) -> Command {
-    only(program, &[SYSTEM_VARIABLES, SSH_VARIABLES])
+    confined(only(program, &[SYSTEM_VARIABLES, SSH_VARIABLES]))
 }
 
 /// A program modelpnt drives in the person's world: their environment less
@@ -86,7 +100,7 @@ pub fn task(program: impl AsRef<OsStr>, secrets: &[OsString]) -> Command {
     for name in secrets {
         command.env_remove(name);
     }
-    command
+    confined(command)
 }
 
 /// An operating-system utility: only what it needs to start.
@@ -96,7 +110,7 @@ pub fn system(program: impl AsRef<OsStr>) -> Command {
 
 /// The person's own program, which they chose: their environment, whole.
 pub fn persons(program: impl AsRef<OsStr>) -> Command {
-    Command::new(program)
+    confined(Command::new(program))
 }
 
 /// The variables to keep from a driven program: every provider secret by
@@ -197,6 +211,24 @@ mod tests {
             "this process holds nothing outside the list, so the test proves nothing"
         );
         assert!(extra.is_empty(), "the child was given {extra:?}");
+    }
+
+    /// Unit tests run the library in the test's own process: every folder,
+    /// the per-user config, the credential store and the program search
+    /// are this process's sandbox, never the person's. (family test rule)
+    #[test]
+    fn in_unit_tests_every_lookup_is_the_sandbox() {
+        let sandbox = crate::folders::sandbox();
+        assert!(sandbox.starts_with(std::env::temp_dir()));
+        assert!(crate::folders::data_dir().unwrap().starts_with(&sandbox));
+        assert!(crate::folders::config_dir().unwrap().starts_with(&sandbox));
+        assert!(crate::machine::dir().unwrap().starts_with(&sandbox));
+        assert!(!crate::secrets::enabled(), "the credential store is off");
+        let bin = sandbox.join("bin");
+        for command in [ssh("x"), task("x", &[]), persons("x")] {
+            let path = command.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v);
+            assert_eq!(path, Some(bin.as_os_str()), "{command:?}");
+        }
     }
 
     #[test]

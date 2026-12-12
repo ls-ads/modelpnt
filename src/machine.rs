@@ -108,8 +108,13 @@ impl Entry {
 /// OS cannot be asked, nothing in it is honoured. (family convention 8.9,
 /// A12)
 pub fn dir() -> Result<PathBuf> {
+    // Unit tests run in the test's own process: its sandbox, never the
+    // person's config.
+    #[cfg(test)]
+    return Ok(crate::folders::sandbox().join("os").join("modelpnt"));
     // Debug builds alone take a test folder, so the tests never touch the
     // person's real config; a release binary compiles this out.
+    #[allow(unreachable_code)]
     #[cfg(debug_assertions)]
     if let Some(home) = std::env::var_os("MODELPNT_TEST_OS_HOME") {
         return Ok(PathBuf::from(home).join("modelpnt"));
@@ -501,10 +506,14 @@ pub fn resolve_key(entry: &Entry) -> Result<Option<String>> {
 /// Run a key command through the shell and take its first line. Neither
 /// its output nor its error text is ever shown: only the exit code.
 pub fn run_key_command(command: &str) -> Result<String> {
+    // The shell by its fixed path, never one found first on PATH.
     let output = if cfg!(windows) {
-        crate::child::persons("cmd").args(["/C", command]).output()
+        let root = std::env::var_os("SystemRoot").context("SystemRoot is not set, so cmd.exe cannot be found")?;
+        crate::child::persons(PathBuf::from(root).join("System32").join("cmd.exe"))
+            .args(["/C", command])
+            .output()
     } else {
-        crate::child::persons("sh").args(["-c", command]).output()
+        crate::child::persons("/bin/sh").args(["-c", command]).output()
     }
     .context("cannot run key-command")?;
     if !output.status.success() {

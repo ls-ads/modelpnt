@@ -235,6 +235,9 @@ fn opencode_program() -> Result<PathBuf> {
     } else {
         &["opencode"]
     };
+    #[cfg(test)]
+    let path = crate::folders::sandbox().join("bin").into_os_string();
+    #[cfg(not(test))]
     let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path) {
         for name in names {
@@ -412,12 +415,12 @@ mod tests {
             envs.contains(&("QW_API_KEY".into(), Some("endpoint-key-for-the-child".into()))),
             "the endpoint key is the child's: {envs:?}"
         );
-        for kept in ["PATH", "EDITOR"] {
-            assert!(
-                !envs.iter().any(|(k, _)| k == kept),
-                "{kept} is inherited untouched: {envs:?}"
-            );
-        }
+        // PATH is the test sandbox's in unit tests (child::confined), so
+        // only EDITOR stands for what is inherited untouched.
+        assert!(
+            !envs.iter().any(|(k, _)| k == "EDITOR"),
+            "EDITOR is inherited untouched: {envs:?}"
+        );
     }
 
     /// Operations over a ledger holding the deployment `qwen4`.
