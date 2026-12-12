@@ -26,6 +26,11 @@ pub struct Instance {
     pub ssh: Option<SshAddress>,
     /// Volume ID and mount path.
     pub mounts: Vec<(String, String)>,
+    /// When the provider will stop it by itself, as the provider reports
+    /// it: `None` where the provider does not say (Google),
+    /// `Some(None)` where it says none is scheduled. A stop time sent with
+    /// a create is shown as it took, never as it was asked for.
+    pub stop_at: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -272,11 +277,15 @@ pub fn by_name(name: &str, settings: &Settings) -> Result<Box<dyn Provider>> {
 
 impl Instance {
     pub fn summary(&self) -> Value {
-        json!({
+        let mut row = json!({
             "resource_id": self.id, "name": self.name, "status": self.status, "data_center": self.data_center,
             "image": self.image, "cost_per_hr": self.cost_per_hr,
             "ssh": self.ssh.as_ref().map(|s| format!("{}@{}:{}", s.user, s.host, s.port)),
-        })
+        });
+        if let Some(stop_at) = &self.stop_at {
+            row["stop_at"] = json!(stop_at);
+        }
+        row
     }
 }
 

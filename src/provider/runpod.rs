@@ -151,6 +151,9 @@ fn instance(value: &Value) -> Result<Instance> {
         cost_per_hr: value["cost"].as_f64(),
         ssh,
         mounts,
+        // Runpod reports the automatic stop it holds, null when none is
+        // scheduled; every stop clears it, a restart keeps it.
+        stop_at: Some(value["stopAt"].as_str().map(str::to_string)),
     })
 }
 

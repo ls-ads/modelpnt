@@ -42,6 +42,19 @@ Only the newest release gets security fixes.
   modelpnt lists the provider account (every page) to check the new name is
   unused, and creates nothing if it cannot list it. That listing reads only
   names and IDs of what the account holds.
+- **An automatic stop time is a backstop you can check.** With
+  `RUNPOD_STOP_AT` set, a Pod is created, started or restarted with that
+  stop time (a cache's fill Pod always has one, and a Google VM gets its
+  `terminationTime`). `instance list` and `deployment show` show the stop
+  time as the provider reports it (`stop_at`, null when none is held), not
+  as it was asked for. `status` is the ledger's own record and does not ask
+  the provider, so it does not show one. On Runpod every stop clears the
+  time and a later `start` sets it again only if `RUNPOD_STOP_AT` is set, so
+  check `instance list` rather than relying on it. A stop time stops a Pod:
+  its volume and container disk still bill, and only `terminate` and
+  `volume remove` end that. The protection modelpnt states is its own:
+  every Pod and volume it makes is in the ledger until removed, and
+  `status` lists them.
 - **Configurations hold no secrets.** A configuration file is safe to commit
   or send: it refuses any value that is not an engine, compute or provider
   setting.

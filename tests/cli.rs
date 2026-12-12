@@ -32,6 +32,7 @@ fn stand_in() -> (String, Seen) {
     let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     thread::spawn(move || {
         let mut status = "RUNNING".to_string();
+        let mut stop_at = Value::Null;
         let mut image = "ghcr.io/ls-ads/runpod-qwen4-35b-a3b-nvfp4-abliterated@sha256:85adbe3ef21117f7f55e6664e0aecc659f9da280a968dedd579309f14bdb79b8".to_string();
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -64,13 +65,18 @@ fn stand_in() -> (String, Seen) {
                 "every call carries the key"
             );
             log.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
+            // The Pod holds the stop time its create asked for, as Runpod
+            // does, and reports it; none means null.
+            if method == "POST" && path == "/pods" {
+                stop_at = body["stopAt"].clone();
+            }
             // switch replaces the image on the same Pod, and the Pod keeps it.
             if method == "PATCH" && path == "/pods/pod123" {
                 image = body["image"].as_str().unwrap_or(&image).to_string();
             }
             let pod = |status: &str| {
                 json!({"id": "pod123", "name": "modelpnt-qwen4", "status": status, "dataCenterId": "EUR-NO-1",
-                       "image": image,
+                       "image": image, "stopAt": stop_at,
                        "cost": 0.89, "mounts": {"network": [{"volumeId": "vol1", "path": "/runpod-volume"}]}})
             };
             let reply = match (method.as_str(), path.as_str()) {
@@ -1034,7 +1040,8 @@ fn google_stand_in() -> String {
             let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
             let body = if path.contains("/aggregated/instances") {
                 json!({"items": {"zones/us-central1-a": {"instances": [
-                    {"name": "modelpnt-qwen4-1a2b3c", "zone": "zones/us-central1-a", "status": "RUNNING"}]}}})
+                    {"name": "modelpnt-qwen4-1a2b3c", "zone": "zones/us-central1-a", "status": "RUNNING",
+                     "scheduling": {"terminationTime": "2026-12-12T14:00:00Z"}}]}}})
             } else if path.contains("/aggregated/disks") {
                 json!({"items": {"zones/us-central1-a": {"disks": [
                     {"name": "modelpnt-cache", "zone": "zones/us-central1-a", "sizeGb": "100", "type": "zones/us-central1-a/diskTypes/pd-balanced"}]}}})
@@ -1085,6 +1092,10 @@ fn google_vms_and_disks_are_listed_with_the_persons_price() {
     assert_eq!(google["resource_id"], "us-central1-a/modelpnt-qwen4-1a2b3c");
     assert_eq!(google["cost_per_hr"], 1.25, "the person's figure: {out}");
     assert_eq!(google["price_source"], "your GOOGLE_USD_PER_HR");
+    assert_eq!(
+        google["stop_at"], "2026-12-12T14:00:00Z",
+        "as Compute Engine reports it: {out}"
+    );
     assert!(
         pods["items"]
             .as_array()
@@ -1412,6 +1423,44 @@ fn at_a_pseudo_terminal_the_actor_is_the_person() {
         .find(|e| e["kind"] == "deploy")
         .expect("deploy is recorded");
     assert_eq!(deploy["actor"], "cli:terminal", "{deploy}");
+}
+
+/// A Pod's automatic stop time is shown as the provider reports it, not
+/// as it was asked for: the time the create sent where the provider holds
+/// it, and null where none is scheduled. (OPS-003)
+#[test]
+fn a_pods_stop_time_is_read_back_from_the_provider() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "stop-at");
+    let (ok, out, err) = run.modelpnt(&["instance", "list"]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["items"][0]["stop_at"],
+        Value::Null,
+        "{out}"
+    );
+
+    run.set("RUNPOD_STOP_AT", "2099-01-01T00:00:00Z");
+    let (ok, out, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    let made: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(made["instance"]["stop_at"], "2099-01-01T00:00:00Z", "{out}");
+    let sent = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/pods")
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(sent["stopAt"], "2099-01-01T00:00:00Z");
+    let (ok, out, err) = run.modelpnt(&["instance", "list"]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["items"][0]["stop_at"],
+        "2099-01-01T00:00:00Z",
+        "{out}"
+    );
 }
 
 /// Each check and benchmark is an event naming who ran it, as each

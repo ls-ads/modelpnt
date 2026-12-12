@@ -481,6 +481,8 @@ fn instance(value: &Value, ssh_user: &str, usd_per_hr: Option<f64>) -> Result<In
         cost_per_hr: usd_per_hr,
         ssh,
         mounts,
+        // The automatic stop the VM holds, as Compute Engine reports it.
+        stop_at: Some(value["scheduling"]["terminationTime"].as_str().map(str::to_string)),
     })
 }
 
