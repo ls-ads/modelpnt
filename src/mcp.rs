@@ -584,6 +584,22 @@ mod tests {
     }
 
     #[test]
+    fn an_experiment_is_planned_without_a_power_or_a_run() {
+        let mut s = server(Powers::default());
+        let text = "[experiment]\nname = kv sweep\nprofiles = short\nobjective = cost\n\n[variant.base]\n\n[variant.kv4]\nQW_KV = k8v4\n";
+        let plan = s.call("plan_experiment", &json!({"text": text})).unwrap();
+        let variants = plan["variants"].as_array().unwrap();
+        assert_eq!(variants.len(), 2);
+        assert_ne!(
+            variants[0]["preset_id"], variants[1]["preset_id"],
+            "each variant shows its own preset"
+        );
+        assert!(plan["estimate"].as_str().unwrap().contains("minutes"));
+        let runs = s.call("list_experiments", &json!({})).unwrap();
+        assert_eq!(runs["items"], json!([]), "planning records no run");
+    }
+
+    #[test]
     fn an_added_preset_is_shown() {
         let mut s = server(Powers::default());
         let saved = s

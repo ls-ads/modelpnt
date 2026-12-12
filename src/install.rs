@@ -201,19 +201,26 @@ pub fn run_filepnt(ops: &Ops, name: &str, env_file: Option<&Path>) -> Result<Val
 pub fn launch_opencode(ops: &Ops, name: &str, runtime: Option<&str>, args: &[String]) -> Result<i32> {
     let t = target(ops, name, runtime)?;
     let key = ops.settings.endpoint_key()?.to_string();
-    let mut command = Command::new(opencode_program()?);
+    let mut command = opencode_command(opencode_program()?, &t, &key, args);
+    ops.ledger
+        .record(&ops.actor, Some(name), "opencode", "ok", json!({"vision": t.vision}))?;
+    Ok(command.status().context("cannot run opencode")?.code().unwrap_or(1))
+}
+
+/// The OpenCode child: the endpoint key and profile in, every provider
+/// secret out, whatever the parent's environment holds. (SAFE-003)
+fn opencode_command(program: PathBuf, t: &Target, key: &str, args: &[String]) -> Command {
+    let mut command = Command::new(program);
     command
         .args(args)
         .env("QW_API_KEY", key)
-        .env("OPENCODE_CONFIG_CONTENT", opencode_profile(&t).to_string())
+        .env("OPENCODE_CONFIG_CONTENT", opencode_profile(t).to_string())
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost");
     for secret in PROVIDER_SECRETS {
         command.env_remove(secret);
     }
-    ops.ledger
-        .record(&ops.actor, Some(name), "opencode", "ok", json!({"vision": t.vision}))?;
-    Ok(command.status().context("cannot run opencode")?.code().unwrap_or(1))
+    command
 }
 
 fn opencode_program() -> Result<PathBuf> {
@@ -251,11 +258,41 @@ mod tests {
         };
         let profile = opencode_profile(&t);
         assert_eq!(profile["provider"]["modelpnt"]["options"]["apiKey"], "{env:QW_API_KEY}");
-        assert_eq!(profile["permission"]["bash"], "deny");
+        for tool in ["bash", "edit", "webfetch", "websearch"] {
+            assert_eq!(profile["permission"][tool], "deny", "{tool}");
+        }
         assert_eq!(profile["share"], "disabled");
         assert_eq!(
             profile["provider"]["modelpnt"]["models"]["m"]["modalities"]["input"],
             json!(["text", "image"])
         );
+    }
+
+    #[test]
+    fn opencode_runs_without_the_provider_secrets() {
+        let t = Target {
+            base_url: "http://127.0.0.1:8004/v1".into(),
+            model: "m".into(),
+            title: "M".into(),
+            context: 8192,
+            vision: false,
+        };
+        let command = opencode_command(PathBuf::from("opencode"), &t, "test-key", &[]);
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for secret in ["RUNPOD_API_KEY", "HF_TOKEN"] {
+            assert!(
+                envs.contains(&(secret.to_string(), None)),
+                "{secret} is removed: {envs:?}"
+            );
+        }
+        assert!(envs.contains(&("QW_API_KEY".to_string(), Some("test-key".to_string()))));
     }
 }

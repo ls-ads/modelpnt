@@ -415,4 +415,33 @@ mod tests {
         let cost = ranking[0]["cost_per_million_output_tokens"].as_f64().unwrap();
         assert!((cost - 1_000_000.0 / (3600.0 * 300.0)).abs() < 1e-9);
     }
+
+    #[test]
+    fn every_objective_ranks_by_its_own_measure() {
+        let mut plan = parse(FILE).unwrap();
+        plan.max_ttft_p95_ms = None;
+        let variant = |name: &str, tps: f64, ttft: f64, cold: f64| {
+            json!({"variant": name, "cost_per_hr": 1.0, "cold_start_s": cold,
+                   "benchmarks": [{"streams": 1, "output_tps": tps, "ttft_p95_ms": ttft, "completed": 100, "errored": 0}]})
+        };
+        // Each variant wins on exactly one measure.
+        let measured = [
+            variant("quick-start", 100.0, 900.0, 30.0),
+            variant("low-latency", 200.0, 100.0, 300.0),
+            variant("high-throughput", 400.0, 600.0, 200.0),
+        ];
+        let mut first = |objective| {
+            plan.objective = objective;
+            rank(&plan, &measured)[0]["variant"].as_str().unwrap().to_string()
+        };
+        assert_eq!(first(Objective::ColdStart), "quick-start");
+        assert_eq!(first(Objective::Latency), "low-latency");
+        assert_eq!(first(Objective::Throughput), "high-throughput");
+        assert_eq!(first(Objective::Cost), "high-throughput", "same price, most tokens");
+        // A variant over the error-rate limit goes last whatever the objective.
+        let mut failing = measured.to_vec();
+        failing[0]["benchmarks"][0]["errored"] = json!(50);
+        plan.objective = Objective::ColdStart;
+        assert_eq!(rank(&plan, &failing)[2]["variant"], "quick-start");
+    }
 }
