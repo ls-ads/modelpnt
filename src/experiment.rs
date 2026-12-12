@@ -115,6 +115,17 @@ pub fn parse(text: &str) -> Result<Plan> {
             .map(|v| v.parse::<f64>().map_err(|_| anyhow!("`{k}` must be a number")))
             .transpose()
     };
+    // The same bounds a benchmark and a wait take on their own, so an
+    // experiment file cannot hold a Pod longer than those can. (BENCH-001)
+    let bounded = |k: &str, default: f64, low: f64, high: f64| -> Result<f64> {
+        let value = number(k)?.unwrap_or(default);
+        if !(low..=high).contains(&value) {
+            bail!("`{k}` must be from {low} to {high}");
+        }
+        Ok(value)
+    };
+    let seconds = bounded("seconds", 60.0, 1.0, 900.0)? as u32;
+    let ready_timeout = Duration::from_secs(bounded("ready_timeout", 1800.0, 1.0, 3600.0)? as u64);
     let digest = Sha256::digest(text.replace("\r\n", "\n").as_bytes());
     Ok(Plan {
         name: get("name")
@@ -126,11 +137,11 @@ pub fn parse(text: &str) -> Result<Plan> {
         base: get("base").map(str::to_string),
         runtime: get("runtime").map(str::to_string),
         profiles,
-        seconds: number("seconds")?.unwrap_or(60.0) as u32,
+        seconds,
         objective,
         max_ttft_p95_ms: number("max_ttft_p95_ms")?,
         max_error_rate: number("max_error_rate")?.unwrap_or(0.02),
-        ready_timeout: Duration::from_secs(number("ready_timeout")?.unwrap_or(1800.0) as u64),
+        ready_timeout,
         variants,
     })
 }
@@ -486,5 +497,20 @@ mod tests {
         failing[0]["benchmarks"][0]["errored"] = json!(50);
         plan.objective = Objective::ColdStart;
         assert_eq!(rank(&plan, &failing)[2]["variant"], "quick-start");
+    }
+
+    #[test]
+    fn an_experiment_cannot_hold_a_pod_past_the_benchmark_limits() {
+        let file = |extra: &str| format!("[experiment]\nname = x\nprofiles = short\n{extra}\n[variant.a]\n");
+        assert!(parse(&file("seconds = 900")).is_ok());
+        assert!(
+            parse(&file("seconds = 901"))
+                .unwrap_err()
+                .to_string()
+                .contains("from 1 to 900")
+        );
+        assert!(parse(&file("seconds = 0")).is_err());
+        assert!(parse(&file("ready_timeout = 3601")).is_err());
+        assert!(parse(&file("ready_timeout = 1e9")).is_err());
     }
 }

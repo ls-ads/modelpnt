@@ -230,8 +230,13 @@ enum Command {
     },
     /// Stop the Pod, keeping its volume.
     Stop(Target),
-    /// Restart the container.
-    Restart(Target),
+    /// Restart the container (interrupts a serving model). Asks at a terminal; --yes elsewhere.
+    Restart {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Delete the Pod; its volume stays. Needs --yes.
     Terminate {
         #[command(flatten)]
@@ -245,6 +250,9 @@ enum Command {
         target: Target,
         #[arg(long)]
         runtime: String,
+        /// Confirm: interrupts a serving model. Asked at a terminal.
+        #[arg(long)]
+        yes: bool,
     },
     /// GPU, driver, memory and volume space inside the container.
     Diagnose(Target),
@@ -784,12 +792,24 @@ fn run() -> Result<u8> {
         )?),
         Command::Start { target, yes } => print(&call("start", with_name(&target.name, json!({"confirm": yes})))?),
         Command::Stop(t) => print(&call("stop", with_name(&t.name, json!({})))?),
-        Command::Restart(t) => print(&call("restart", with_name(&t.name, json!({})))?),
+        Command::Restart { target, yes } => {
+            // It interrupts whoever is using the model: at a terminal, ask.
+            let confirm = yes || ask_yes(&format!("Restart {}? Requests in flight fail.", target.name))?;
+            print(&call("restart", with_name(&target.name, json!({"confirm": confirm})))?)
+        }
         Command::Terminate { target, yes } => {
             print(&call("terminate", with_name(&target.name, json!({"confirm": yes})))?)
         }
-        Command::Switch { target, runtime } => {
-            print(&call("switch", with_name(&target.name, json!({"runtime": runtime})))?)
+        Command::Switch { target, runtime, yes } => {
+            let confirm = yes
+                || ask_yes(&format!(
+                    "Switch {} to {runtime}? Requests in flight fail and the model reloads.",
+                    target.name
+                ))?;
+            print(&call(
+                "switch",
+                with_name(&target.name, json!({"runtime": runtime, "confirm": confirm})),
+            )?)
         }
         Command::Diagnose(t) => {
             let d = call("diagnose", with_name(&t.name, json!({})))?;

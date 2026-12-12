@@ -478,15 +478,16 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "restart",
-        summary: "Restart the container; interrupts requests.",
-        params: &[NAME],
+        summary: "Restart the container; interrupts requests and the model reloads.",
+        params: &[NAME, CONFIRM],
         powers: &[Power::Lifecycle],
         hints: acts(true, false, true),
     },
     Op {
         name: "switch",
-        summary: "Replace the container with another runtime of the recipe; interrupts requests.",
-        params: &[NAME, must("runtime", TEXT, "A runtime of the recipe.")],
+        summary: "Replace the container with another runtime of the recipe; interrupts requests and the model \
+                  reloads.",
+        params: &[NAME, must("runtime", TEXT, "A runtime of the recipe."), CONFIRM],
         powers: &[Power::Lifecycle],
         hints: acts(true, true, true),
     },

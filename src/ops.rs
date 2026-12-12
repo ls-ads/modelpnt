@@ -553,6 +553,10 @@ impl Ops {
                 }
                 deployment.requested_at = Some(requested);
                 deployment.runtime = runtime.to_string();
+                // The Pod no longer runs the recorded preset: forget it, so
+                // an experiment variant matching that preset is applied
+                // rather than skipped as already running.
+                deployment.config_id = None;
                 self.refresh(&mut deployment, &updated)?;
                 Ok(json!({"previous_image": current.image, "instance": updated.summary(),
                       "next": "reopen the tunnel and wait for the new engine"}))

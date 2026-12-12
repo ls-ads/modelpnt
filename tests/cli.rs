@@ -249,11 +249,32 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     assert!(!ok && err.contains("--yes"), "start needs --yes: {err}");
     let (ok, out, err) = run.modelpnt(&["start", "--yes"]);
     assert!(ok && out.contains("RUNNING"), "{err}");
+    // Restarting and switching interrupt a serving model: confirmed too.
     let (ok, _, err) = run.modelpnt(&["restart"]);
+    assert!(
+        !ok && err.contains("--yes"),
+        "restart needs --yes off a terminal: {err}"
+    );
+    let (ok, _, err) = run.modelpnt(&["restart", "--yes"]);
     assert!(ok, "{err}");
+    let (ok, _, err) = run.modelpnt(&["switch", "--runtime", "vllm"]);
+    assert!(!ok && err.contains("--yes"), "{err}");
+    // A preset recorded before the switch no longer describes the Pod.
+    {
+        let ledger = modelpnt::ledger::Ledger::open(&run.home.join("modelpnt.sqlite3")).unwrap();
+        let mut d = ledger.deployment("qwen4").unwrap().unwrap();
+        d.config_id = Some("1ca48878f115".into());
+        ledger.save_deployment(&d).unwrap();
+    }
     // Switching puts the other runtime's pinned image on the same Pod.
-    let (ok, out, err) = run.modelpnt(&["switch", "--runtime", "vllm"]);
+    let (ok, out, err) = run.modelpnt(&["switch", "--runtime", "vllm", "--yes"]);
     assert!(ok, "{err}");
+    let after = modelpnt::ledger::Ledger::open(&run.home.join("modelpnt.sqlite3"))
+        .unwrap()
+        .deployment("qwen4")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.config_id, None, "so an experiment variant matching it is applied");
     let patch = seen
         .lock()
         .unwrap()
