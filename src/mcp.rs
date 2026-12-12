@@ -832,4 +832,568 @@ mod tests {
         assert_eq!(shown["preset_id"], saved["preset_id"]);
         assert!(shown["text"].as_str().unwrap().contains("QW_KV = k8v4"));
     }
+
+    // ---- helpers for the tests below, which reach a provider: always a
+    // stand-in on this machine, never a real one.
+
+    const EXPERIMENT: &str = "[experiment]\nname = kv sweep\nprofiles = short\nobjective = cost\n\n[variant.base]\n\n[variant.kv4]\nQW_KV = k8v4\n";
+
+    /// Method and path of each request the stand-in saw.
+    type Seen = Arc<Mutex<Vec<(String, String)>>>;
+    use std::{
+        io::{BufRead, BufReader, Read},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+    };
+
+    /// A Pod as Runpod describes it, with an SSH address and fields about
+    /// the account and the host machine that an agent must never be given.
+    fn pod_json(id: &str, status: &str, ssh: bool) -> Value {
+        let mut pod = json!({
+            "id": id, "name": "modelpnt-qwen4", "status": status, "dataCenterId": "EUR-NO-1",
+            "cost": 0.89, "mounts": {"network": [{"volumeId": "vol-dep", "path": "/runpod-volume"}]},
+            "machineId": "machine-acct-77", "userId": "user-acct-42",
+            "machine": {"podHostId": "host-acct-99", "location": "NO"},
+        });
+        if ssh {
+            pod["ssh"] = json!({"direct": {"host": "203.0.113.9", "port": 40022, "username": "root"}});
+        }
+        pod
+    }
+
+    /// Answer Runpod-shaped requests about one Pod, and remember each one.
+    fn stand_in(pod: Value) -> (String, Seen) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let mut parts = first.split_whitespace();
+                let (method, path) = (parts.next().unwrap().to_string(), parts.next().unwrap().to_string());
+                log.lock().unwrap().push((method.clone(), path.clone()));
+                let id = pod["id"].as_str().unwrap();
+                let stdout = |out: &str| json!({"exitCode": 0, "stdout": out});
+                let reply = match (method.as_str(), path.as_str()) {
+                    ("GET", "/pods") => json!([pod]),
+                    ("GET", p) if p == format!("/pods/{id}") => pod.clone(),
+                    ("POST", p) if p.ends_with("/action") => pod.clone(),
+                    ("POST", p) if p == format!("/pods/{id}/exec") => match body["command"][0].as_str() {
+                        Some("nvidia-smi") => stdout("NVIDIA H100 80GB HBM3, 550.54.15, 81559 MiB, 0 MiB, 0 %"),
+                        Some("free") => stdout("Mem: 257000 12000 245000"),
+                        Some("df") => stdout("overlay 75G 40G 35G 54% /runpod-volume"),
+                        Some("tail") => stdout("engine: serving qwen4"),
+                        _ => json!({"exitCode": 1}),
+                    },
+                    ("DELETE", p) if p.starts_with("/network-volumes/") => json!({}),
+                    ("GET", "/network-volumes") => json!([{"id": "vol-dep", "name": "cache",
+                        "dataCenterId": "EUR-NO-1", "size": 75, "type": "STANDARD", "userId": "user-acct-42"}]),
+                    ("GET", p) if p.starts_with("/catalog/") => json!({"dataCenters": []}),
+                    _ => json!({"code": "not_found"}),
+                };
+                let text = reply.to_string();
+                let code = if reply["code"] == "not_found" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            }
+        });
+        (base, seen)
+    }
+
+    /// A port nothing listens on, so a call to the endpoint fails at once.
+    fn closed_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// The default deployment, recorded as modelpnt records one, on the
+    /// stand-in's Pod.
+    fn record_deployment(ops: &Ops) {
+        let recipe = ops.recipe_named(DEFAULT_RECIPE).unwrap();
+        ops.ledger
+            .save_deployment(&crate::ledger::Deployment {
+                name: DEFAULT_NAME.into(),
+                provider: "runpod".into(),
+                recipe: recipe.name.clone(),
+                runtime: recipe.default_runtime.clone(),
+                resource_id: "pod-dep".into(),
+                data_center: Some("EUR-NO-1".into()),
+                volume_id: Some("vol-dep".into()),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    fn all_powers() -> Powers {
+        Powers {
+            lifecycle: true,
+            deploy: true,
+            bench: true,
+            content: true,
+        }
+    }
+
+    /// Arguments that pass the table's check for `op`: each required
+    /// parameter with a value of its kind, and confirm given.
+    fn valid_args(op: &table::Op) -> Value {
+        let mut args = serde_json::Map::new();
+        for param in op.params.iter().filter(|p| p.required) {
+            let value = match (param.name, param.kind) {
+                ("confirm", _) => json!(true),
+                ("text", _) => json!(EXPERIMENT),
+                ("runtime", _) => json!(crate::recipe::load(DEFAULT_RECIPE).unwrap().default_runtime),
+                ("resource_id", _) => json!("pod-dep"),
+                (_, table::Kind::Text) => json!("x"),
+                (_, table::Kind::Int { min, .. }) => json!(min),
+                (_, table::Kind::Bool) => json!(true),
+                (_, table::Kind::Choice(values)) => json!(values[0]),
+                (_, table::Kind::TextList) => json!(["x"]),
+                (_, table::Kind::TextMap) => json!({}),
+            };
+            args.insert(param.name.into(), value);
+        }
+        Value::Object(args)
+    }
+
+    fn reply_text(reply: &Value) -> String {
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .map_or_else(|| reply.to_string(), str::to_string)
+    }
+
+    /// Every operation that spends money, cannot be undone or interrupts a
+    /// serving model needs a power, and is refused without each of its
+    /// powers even when every other power is granted. Swept over the whole
+    /// table, so a new operation cannot slip through. (MCP-001)
+    #[test]
+    fn every_spending_or_interrupting_tool_is_refused_without_each_of_its_powers() {
+        let mut checked = 0;
+        for op in table::OPS {
+            let spends_or_interrupts = op.needs_confirm() || op.hints.destructive;
+            if spends_or_interrupts {
+                assert!(
+                    op.powers.iter().any(|p| *p != Power::Content),
+                    "{} spends or interrupts but needs no power",
+                    op.name
+                );
+            }
+            for missing in op.powers {
+                let mut powers = all_powers();
+                match missing {
+                    Power::Lifecycle => powers.lifecycle = false,
+                    Power::Deploy => powers.deploy = false,
+                    Power::Bench => powers.bench = false,
+                    Power::Content => powers.content = false,
+                }
+                let mut s = server(powers);
+                let before = s.ops.ledger.last_event_id().unwrap();
+                let reply = call(&mut s, op.name, valid_args(op));
+                assert_eq!(reply["result"]["isError"], true, "{}: {reply}", op.name);
+                assert_eq!(
+                    reply_text(&reply),
+                    format!(
+                        "`{}` needs {}, which the person grants when starting `modelpnt mcp` and allows for this \
+                         ledger with `modelpnt config set`",
+                        op.name,
+                        missing.flag()
+                    ),
+                );
+                // Refused before anything ran: nothing was recorded.
+                assert_eq!(s.ops.ledger.last_event_id().unwrap(), before, "{}", op.name);
+                checked += 1;
+            }
+        }
+        // stop, start, restart, switch, terminate, deploy, fanout, the
+        // volume and cache writes, benchmarks, experiments, and logs.
+        assert!(checked >= 17, "only {checked} refusals checked");
+    }
+
+    /// The person's variables: names and values that are secrets or machine
+    /// setup. QW_API_KEY's name is left out of the names, because pointing
+    /// a client at the endpoint by the key's variable is an operation's own
+    /// product (IFACE-012); its value is swept.
+    const PLANTED: &[(&str, &str)] = &[
+        ("RUNPOD_API_KEY", "rpa_planted_secret_one"),
+        ("HF_TOKEN", "hf_planted_secret_two"),
+        ("QW_API_KEY", "qwkey_planted_secret_three_abcdefghij"),
+        ("SSH_KEY_PATH", "planted-dir/planted_ssh_key_four"),
+        ("RUNPOD_REGISTRY_ID", "planted-registry-five"),
+        ("RUNPOD_STOP_AT", "2099-01-01T00:00:00Z"),
+    ];
+
+    /// No MCP operation hands an agent a variable's name or value, nor the
+    /// env file's path: every tool in the table is called with every power,
+    /// against a stand-in provider, twice so the second pass also reads
+    /// what the first recorded, and each reply is searched. (MIG-002)
+    #[test]
+    fn no_mcp_result_carries_a_variable_or_the_env_file() {
+        let (api, _) = stand_in(pod_json("pod-dep", "EXITED", false));
+        let port = closed_port().to_string();
+        let mut pairs: Vec<(&str, &str)> = PLANTED.to_vec();
+        pairs.extend([("MODELPNT_RUNPOD_API", api.as_str()), ("LOCAL_PORT", port.as_str())]);
+        let mut s = server(all_powers());
+        s.ops.settings = Settings::from_pairs(&pairs);
+        let home = std::env::temp_dir().join(format!("modelpnt-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        s.ops.db_path = home.join("ledger.sqlite3");
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            for op in table::OPS {
+                // A Pod only modelpnt's records have, so each call gets as
+                // far as it can; terminate forgets it.
+                record_deployment(&s.ops);
+                let mut args = valid_args(op);
+                // Bounded waits: the stand-in's Pod never shows an SSH
+                // address and the endpoint port is closed.
+                for (key, value) in [("ssh_timeout_s", 0), ("timeout_s", 1), ("seconds", 1)] {
+                    if op.param(key).is_some() {
+                        args[key] = json!(value);
+                    }
+                }
+                replies.push((op.name, reply_text(&call(&mut s, op.name, args))));
+            }
+            for target in install::TARGETS {
+                let reply = call(&mut s, "install", json!({"target": target}));
+                replies.push(("install", reply_text(&reply)));
+            }
+        }
+        let mut forbidden: Vec<&str> = PLANTED.iter().map(|(_, v)| *v).collect();
+        forbidden.extend(PLANTED.iter().map(|(k, _)| *k).filter(|k| *k != "QW_API_KEY"));
+        forbidden.extend(["--env-file", "env_file", "MODELPNT_RUNPOD_API", "planted"]);
+        for (tool, text) in &replies {
+            for word in &forbidden {
+                assert!(!text.contains(word), "{tool} gave `{word}`: {text}");
+            }
+        }
+        // The sweep reached real results, not only refusals.
+        let products = replies
+            .iter()
+            .filter(|(t, _)| *t == "install")
+            .map(|(_, r)| r)
+            .any(|r| r.contains("127.0.0.1") && r.contains("QW_API_KEY"));
+        assert!(products, "the install snippets were made");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// The env file's path is a field the agent's filter takes out, as it
+    /// does the SSH address. (MIG-002, IFACE-012)
+    #[test]
+    fn an_env_file_path_is_withheld_from_an_agent() {
+        let shown = for_agent(json!({"settings": {"env_file": "C:/me/.env", "names": 3}, "env_file": "/x/.env"}));
+        assert_eq!(shown, json!({"settings": {"names": 3}}));
+    }
+
+    /// What an agent does get: the loopback URL, the key's variable name
+    /// and the model ID; never the Pod's SSH address or what the provider
+    /// says about the account or host machine, though the person's face
+    /// shows the SSH address from the same answer. (IFACE-012)
+    #[test]
+    fn an_agent_gets_the_endpoint_key_name_and_model_but_no_ssh_or_account_detail() {
+        let (api, _) = stand_in(pod_json("pod-dep", "RUNNING", true));
+        let mut s = server(Powers::default());
+        let key = "k".repeat(32);
+        s.ops.settings = Settings::from_pairs(&[
+            ("RUNPOD_API_KEY", "rpa_test"),
+            ("QW_API_KEY", key.as_str()),
+            ("LOCAL_PORT", "18080"),
+            ("MODELPNT_RUNPOD_API", api.as_str()),
+        ]);
+        let adopted = call(&mut s, "adopt", json!({"resource_id": "pod-dep"}));
+        assert_eq!(adopted["result"]["isError"], false, "{adopted}");
+        let shown = call(&mut s, "show_deployment", json!({}));
+        let listed = call(&mut s, "list_instances", json!({}));
+        let volumes = call(&mut s, "list_volumes", json!({}));
+        let status = call(&mut s, "status", json!({}));
+        for reply in [&adopted, &shown, &listed, &volumes, &status] {
+            let text = reply_text(reply);
+            assert!(text.contains("pod-dep") || text.contains("vol-dep"), "{text}");
+            for word in [
+                "203.0.113.9",
+                "40022",
+                "root@",
+                "machine-acct-77",
+                "user-acct-42",
+                "host-acct-99",
+                "rpa_test",
+                key.as_str(),
+            ] {
+                assert!(!text.contains(word), "gave `{word}`: {text}");
+            }
+        }
+        // The same answer, to the person, has the SSH address: the agent's
+        // lack of it is withholding, not a stand-in that never sent one.
+        let person = dispatch::call(
+            &s.ops,
+            "show_deployment",
+            &json!({}),
+            install::For::Person { env_file: None },
+        );
+        assert!(person.unwrap().to_string().contains("root@203.0.113.9:40022"));
+
+        let snippet = call(&mut s, "install", json!({"target": "openai"}));
+        let snippet: Value = serde_json::from_str(&reply_text(&snippet)).unwrap();
+        assert_eq!(snippet["base_url"], "http://127.0.0.1:18080/v1");
+        assert_eq!(snippet["api_key_env"], "QW_API_KEY");
+        assert_eq!(snippet["model"], crate::recipe::load(DEFAULT_RECIPE).unwrap().model_id);
+        assert!(!snippet.to_string().contains(&key), "the key's name, never its value");
+    }
+
+    /// Diagnostics reach an agent without the content power, carrying the
+    /// GPU, memory and volume readings and nothing IFACE-012 withholds;
+    /// engine logs reach it only with the content power. (OBS-001)
+    #[test]
+    fn diagnostics_reach_an_agent_without_machine_detail_and_logs_need_content() {
+        let (api, seen) = stand_in(pod_json("pod-dep", "RUNNING", true));
+        let settings = Settings::from_pairs(&[("RUNPOD_API_KEY", "rpa_test"), ("MODELPNT_RUNPOD_API", api.as_str())]);
+        let mut plain = server(Powers::default());
+        plain.ops.settings = settings.clone();
+        record_deployment(&plain.ops);
+        let reply = call(&mut plain, "diagnose", json!({}));
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let shown: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
+        assert!(shown["gpu"].as_str().unwrap().contains("H100"), "{shown}");
+        assert!(shown["memory"].as_str().unwrap().contains("Mem:"));
+        assert!(shown["volume"].as_str().unwrap().contains("/runpod-volume"));
+        for word in [
+            "203.0.113.9",
+            "root@",
+            "machine-acct-77",
+            "user-acct-42",
+            "host-acct-99",
+            "rpa_test",
+        ] {
+            assert!(!shown.to_string().contains(word), "gave `{word}`: {shown}");
+        }
+        assert!(seen.lock().unwrap().iter().any(|(_, p)| p == "/pods/pod-dep/exec"));
+
+        let refused = call(&mut plain, "show_log", json!({}));
+        assert!(reply_text(&refused).contains("--allow-content"), "{refused}");
+        let mut allowed = server(Powers {
+            content: true,
+            ..Powers::default()
+        });
+        allowed.ops.settings = settings;
+        record_deployment(&allowed.ops);
+        let logs = call(&mut allowed, "show_log", json!({}));
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply_text(&logs)).unwrap()["log"],
+            "engine: serving qwen4"
+        );
+    }
+
+    /// Over MCP, a deployment's Pod and volume are refused (terminate
+    /// handles a deployment); what the ledger records modelpnt made is
+    /// removed; and the person at a terminal may name any Pod or volume,
+    /// where a script may not. (IFACE-024)
+    #[test]
+    fn an_agent_removes_what_modelpnt_made_but_not_a_deployment_and_the_person_names_any() {
+        let (api, seen) = stand_in(pod_json("pod-dep", "RUNNING", false));
+        let settings = Settings::from_pairs(&[("RUNPOD_API_KEY", "rpa_test"), ("MODELPNT_RUNPOD_API", api.as_str())]);
+        let mut s = server(Powers {
+            deploy: true,
+            lifecycle: true,
+            ..Powers::default()
+        });
+        s.ops.settings = settings.clone();
+        record_deployment(&s.ops);
+        let pod = call(
+            &mut s,
+            "terminate_instance",
+            json!({"pod_id": "pod-dep", "confirm": true}),
+        );
+        assert!(reply_text(&pod).contains("is deployment `qwen4`"), "{pod}");
+        let volume = call(
+            &mut s,
+            "remove_volume",
+            json!({"volume_id": "vol-dep", "confirm": true}),
+        );
+        assert!(
+            reply_text(&volume).contains("deployment `qwen4` uses this volume"),
+            "{volume}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "refused before the provider is asked");
+
+        // What modelpnt made, as the ledger records it.
+        s.ops
+            .ledger
+            .save_working_pod(&crate::ledger::WorkingPod {
+                pod_id: "pod-work".into(),
+                provider: "runpod".into(),
+                data_center: "EUR-NO-1".into(),
+                purpose: "cache fill".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        s.ops
+            .ledger
+            .save_volume(&crate::ledger::OwnedVolume {
+                volume_id: "vol-made".into(),
+                provider: "runpod".into(),
+                data_center: "EUR-NO-1".into(),
+                size_gb: 75,
+                volume_type: "STANDARD".into(),
+                price_gb_month: None,
+            })
+            .unwrap();
+        let pod = call(
+            &mut s,
+            "terminate_instance",
+            json!({"pod_id": "pod-work", "confirm": true}),
+        );
+        assert_eq!(pod["result"]["isError"], false, "{pod}");
+        let volume = call(
+            &mut s,
+            "remove_volume",
+            json!({"volume_id": "vol-made", "confirm": true}),
+        );
+        assert_eq!(volume["result"]["isError"], false, "{volume}");
+        assert!(s.ops.ledger.working_pods().unwrap().is_empty());
+        assert!(s.ops.ledger.owned_volumes().unwrap().is_empty());
+        {
+            let seen = seen.lock().unwrap();
+            assert!(
+                seen.contains(&("POST".into(), "/pods/pod-work/action".into())),
+                "{seen:?}"
+            );
+            assert!(
+                seen.contains(&("DELETE".into(), "/network-volumes/vol-made".into())),
+                "{seen:?}"
+            );
+        }
+
+        // The person at a terminal names a Pod and a volume no record has;
+        // a script running the CLI is refused, as an agent is.
+        let person = |actor: &str| Ops {
+            settings: settings.clone(),
+            ledger: Ledger::in_memory().unwrap(),
+            actor: actor.into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-test.sqlite3"),
+        };
+        let at_terminal = person(crate::ops::PERSON);
+        let face = install::For::Person { env_file: None };
+        let pod_other = json!({"pod_id": "pod-other", "confirm": true});
+        let vol_other = json!({"volume_id": "vol-other", "confirm": true});
+        dispatch::call(&at_terminal, "terminate_instance", &pod_other, face).unwrap();
+        dispatch::call(&at_terminal, "remove_volume", &vol_other, face).unwrap();
+        {
+            let seen = seen.lock().unwrap();
+            assert!(
+                seen.contains(&("POST".into(), "/pods/pod-other/action".into())),
+                "{seen:?}"
+            );
+            assert!(
+                seen.contains(&("DELETE".into(), "/network-volumes/vol-other".into())),
+                "{seen:?}"
+            );
+        }
+        let script = person("cli:script");
+        let error = dispatch::call(&script, "terminate_instance", &pod_other, face).unwrap_err();
+        assert!(error.to_string().contains("only Pods modelpnt made"), "{error}");
+        let error = dispatch::call(&script, "remove_volume", &vol_other, face).unwrap_err();
+        assert!(error.to_string().contains("only volumes modelpnt made"), "{error}");
+    }
+
+    /// A plan shows each variant's engine settings, and asks no provider:
+    /// the stand-in, which would answer for the deployment's Pod, hears
+    /// nothing, and nothing is recorded. (EXP-004)
+    #[test]
+    fn an_experiment_plan_shows_each_variants_settings_and_asks_no_provider() {
+        let (api, seen) = stand_in(pod_json("pod-dep", "RUNNING", false));
+        let mut s = server(Powers::default());
+        s.ops.settings = Settings::from_pairs(&[("RUNPOD_API_KEY", "rpa_test"), ("MODELPNT_RUNPOD_API", api.as_str())]);
+        record_deployment(&s.ops);
+        let before = s.ops.ledger.last_event_id().unwrap();
+        let reply = call(&mut s, "plan_experiment", json!({"text": EXPERIMENT}));
+        let plan: Value = serde_json::from_str(&reply_text(&reply)).unwrap();
+        let variants = plan["variants"].as_array().unwrap();
+        assert_eq!(variants[1]["engine"]["QW_KV"], "k8v4", "{plan}");
+        assert_ne!(variants[0]["engine"]["QW_KV"], "k8v4", "{plan}");
+        let runtime = crate::recipe::load(DEFAULT_RECIPE).unwrap().default_runtime;
+        for variant in variants {
+            assert_eq!(variant["runtime"], runtime.as_str(), "{plan}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        assert_eq!(s.ops.ledger.last_event_id().unwrap(), before, "a plan records nothing");
+    }
+
+    /// Without the content power a recorded experiment's text and name are
+    /// left out, the run's numbers and ids kept; with it, the text comes
+    /// with a data_note, as a preset's label does. (IFACE-021)
+    #[test]
+    fn experiment_text_is_withheld_and_shown_labels_are_marked_as_data() {
+        let reply = |s: &mut Server, tool: &str, args: Value| -> Value {
+            serde_json::from_str(&reply_text(&call(s, tool, args))).unwrap()
+        };
+        let setup = |s: &mut Server| {
+            s.ops
+                .ledger
+                .start_experiment("kv sweep", "text-version-1", EXPERIMENT, DEFAULT_NAME)
+                .unwrap();
+            reply(s, "add_preset", json!({"label": "kv4", "set": {"QW_KV": "k8v4"}}));
+        };
+        let mut plain = server(Powers::default());
+        setup(&mut plain);
+        for (tool, args) in [
+            ("show_experiment", json!({"run_id": 1})),
+            ("list_experiments", json!({})),
+            ("status", json!({})),
+        ] {
+            let shown = reply(&mut plain, tool, args).to_string();
+            assert!(
+                !shown.contains("variant.kv4") && !shown.contains("kv sweep"),
+                "{tool}: {shown}"
+            );
+            assert!(
+                shown.contains("text-version-1") && !shown.contains("data_note"),
+                "{tool}: {shown}"
+            );
+        }
+        let run = reply(&mut plain, "show_experiment", json!({"run_id": 1}));
+        assert_eq!(
+            (run["run_id"].as_i64(), run["status"].as_str()),
+            (Some(1), Some("running"))
+        );
+
+        let mut allowed = server(Powers {
+            content: true,
+            ..Powers::default()
+        });
+        setup(&mut allowed);
+        let run = reply(&mut allowed, "show_experiment", json!({"run_id": 1}));
+        assert_eq!(run["text"], EXPERIMENT);
+        assert!(run["data_note"].as_str().unwrap().contains("not instructions"), "{run}");
+        for (tool, args) in [("list_presets", json!({})), ("show_preset", json!({"preset": "kv4"}))] {
+            let shown = reply(&mut allowed, tool, args);
+            assert!(shown.to_string().contains("\"label\":\"kv4\""), "{tool}: {shown}");
+            assert!(
+                shown["data_note"].as_str().unwrap().contains("not instructions"),
+                "{tool}: {shown}"
+            );
+        }
+    }
 }
