@@ -32,6 +32,8 @@ pub struct Ops {
 /// What a deploy should use, beyond the recipe's defaults.
 #[derive(Default)]
 pub struct DeployOptions {
+    /// runpod unless given. (PROV-002)
+    pub provider: Option<String>,
     pub runtime: Option<String>,
     pub data_center: Option<String>,
     pub volume_id: Option<String>,
@@ -201,9 +203,14 @@ impl Ops {
 
     // ---- changing
 
-    pub fn volume_create(&self, recipe_name: &str, data_center: Option<&str>) -> Result<Value> {
+    pub fn volume_create(&self, recipe_name: &str, data_center: Option<&str>, provider: Option<&str>) -> Result<Value> {
         let recipe = self.recipe_named(recipe_name)?;
-        let data_center = self.data_center(data_center)?;
+        let provider = provider_name(provider)?;
+        let (dc_setting, volume_setting) = provider::defaults(&provider);
+        let data_center = match data_center {
+            Some(id) => id.to_string(),
+            None => self.settings.required(dc_setting)?.to_string(),
+        };
         let size: u32 = self.settings.number("RUNPOD_VOLUME_GB", recipe.compute.volume_gb)?;
         let kind = self
             .settings
@@ -213,20 +220,15 @@ impl Ops {
         self.logged(
             None,
             "volume-create",
-            json!({"data_center": data_center, "size_gb": size, "type": kind}),
+            json!({"provider": provider, "data_center": data_center, "size_gb": size, "type": kind}),
             || {
-                let volume = self.runpod()?.create_volume(&name, &data_center, size, &kind)?;
+                let volume = self
+                    .provider(&provider)?
+                    .create_volume(&name, &data_center, size, &kind)?;
                 Ok(json!({"volume": volume.summary(),
-                      "next": "put this id in RUNPOD_VOLUME_ID, or pass --volume to deploy"}))
+                      "next": format!("put this id in {volume_setting}, or pass --volume-id to deploy")}))
             },
         )
-    }
-
-    fn data_center(&self, given: Option<&str>) -> Result<String> {
-        match given {
-            Some(id) => Ok(id.to_string()),
-            None => Ok(self.settings.required("RUNPOD_DATACENTER")?.to_string()),
-        }
     }
 
     /// Create a Pod for a recipe. Refuses when the name is already in use,
@@ -248,6 +250,7 @@ impl Ops {
     /// deployment names its version.
     pub fn deploy_with(&self, name: &str, config: &crate::config::Config, options: DeployOptions) -> Result<Value> {
         let Prepared {
+            provider,
             recipe,
             runtime,
             data_center,
@@ -256,14 +259,14 @@ impl Ops {
         } = self.prepare(name, config, options)?;
         let config_id = config.id();
         self.ledger.save_config(&config_id, None, &config.to_text())?;
-        let detail = json!({"recipe": recipe.name, "runtime": runtime, "data_center": data_center,
+        let detail = json!({"provider": provider, "recipe": recipe.name, "runtime": runtime, "data_center": data_center,
                             "volume_id": volume, "image": spec.image, "preset_id": config_id});
         self.logged(Some(name), "deploy", detail, || {
             let requested = ledger::now();
-            let instance = self.runpod()?.create_instance(&recipe, &spec)?;
+            let instance = self.provider(&provider)?.create_instance(&recipe, &spec)?;
             let deployment = Deployment {
                 name: name.to_string(),
-                provider: "runpod".into(),
+                provider: provider.clone(),
                 recipe: recipe.name.clone(),
                 runtime: runtime.clone(),
                 resource_id: instance.id.clone(),
@@ -291,16 +294,19 @@ impl Ops {
         config.check(&recipe)?;
         let settings = config.apply(&recipe, &self.settings)?;
         let runtime = config.runtime.clone();
+        let provider = provider_name(options.provider.as_deref())?;
+        let (dc_setting, volume_setting) = provider::defaults(&provider);
         let data_center = match options.data_center {
             Some(dc) => dc,
-            None => settings.required("RUNPOD_DATACENTER")?.to_string(),
+            None => settings.required(dc_setting)?.to_string(),
         };
         let volume = match options.volume_id {
             Some(v) => v,
-            None => settings.required("RUNPOD_VOLUME_ID")?.to_string(),
+            None => settings.required(volume_setting)?.to_string(),
         };
         let spec = instance_spec(&settings, &recipe, name, &runtime, &data_center, &volume)?;
         Ok(Prepared {
+            provider,
             recipe,
             runtime,
             data_center,
@@ -314,6 +320,7 @@ impl Ops {
     /// price. Nothing is spent or saved. (IFACE-022)
     pub fn plan_deploy(&self, name: &str, config: &crate::config::Config, options: DeployOptions) -> Result<Value> {
         let Prepared {
+            provider,
             recipe,
             runtime,
             data_center,
@@ -335,7 +342,7 @@ impl Ops {
             .filter(|d| d.recipe == recipe.name)
             .find_map(|d| d.cost_per_hr);
         Ok(json!({
-            "deployment": name, "preset_id": id, "preset_text": config.to_text(), "preset_added": added,
+            "deployment": name, "provider": provider, "preset_id": id, "preset_text": config.to_text(), "preset_added": added,
             "recipe": recipe.name, "runtime": runtime, "image": spec.image,
             "gpu": recipe.compute.gpu, "gpu_count": recipe.compute.gpu_count,
             "data_center": data_center, "volume_id": volume,
@@ -480,11 +487,21 @@ impl Ops {
 
 /// The instance a recipe needs, with these settings.
 struct Prepared {
+    provider: String,
     recipe: Recipe,
     runtime: String,
     data_center: String,
     volume: String,
     spec: InstanceSpec,
+}
+
+/// A provider the person named, or runpod.
+fn provider_name(given: Option<&str>) -> Result<String> {
+    let name = given.unwrap_or("runpod");
+    if !provider::NAMES.contains(&name) {
+        bail!("providers: {}", provider::NAMES.join(", "));
+    }
+    Ok(name.to_string())
 }
 
 pub fn instance_spec(

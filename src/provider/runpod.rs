@@ -26,7 +26,7 @@ impl Runpod {
             None => (API.to_string(), http::remote(timeout)),
             // A stand-in for tests: the key goes with every request, so only
             // this machine may receive it, and never through a proxy.
-            Some(url) => (loopback_base(url)?, http::loopback(timeout)),
+            Some(url) => (loopback_base(url, "MODELPNT_RUNPOD_API")?, http::loopback(timeout)),
         };
         Ok(Runpod {
             base,
@@ -371,10 +371,12 @@ fn cpu_flavors(catalog: &Value) -> Vec<CpuFlavor> {
 /// The override URL, if it names this machine: `http(s)://` then
 /// `127.0.0.1`, `localhost` or `[::1]`, an optional port and path, and no
 /// user part that could hide another host. (IFACE-013, SAFE-001)
-fn loopback_base(url: &str) -> Result<String> {
+/// A stand-in API's base URL, refused unless it is this machine. `var`
+/// names the setting, for the error.
+pub(super) fn loopback_base(url: &str, var: &str) -> Result<String> {
     let refuse = || {
         anyhow!(
-            "MODELPNT_RUNPOD_API must name this machine (http://127.0.0.1:PORT, localhost or [::1]): \
+            "{var} must name this machine (http://127.0.0.1:PORT, localhost or [::1]): \
              the provider key is sent with every request"
         )
     };
@@ -415,7 +417,7 @@ mod tests {
             "http://localhost:5000/",
             "https://[::1]:8443/v2",
         ] {
-            assert!(loopback_base(good).is_ok(), "{good}");
+            assert!(loopback_base(good, "V").is_ok(), "{good}");
         }
         for bad in [
             "https://api.example.com/v2",
@@ -427,7 +429,7 @@ mod tests {
             "http://127.0.0.1:notaport",
             "http://[::1].example.com",
         ] {
-            assert!(loopback_base(bad).is_err(), "{bad}");
+            assert!(loopback_base(bad, "V").is_err(), "{bad}");
         }
     }
 

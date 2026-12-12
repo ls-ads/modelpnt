@@ -725,6 +725,31 @@ mod tests {
     }
 
     #[test]
+    fn a_google_plan_reads_the_google_zone_and_disk() {
+        let mut s = server(Powers::default());
+        let key = "x".repeat(32);
+        s.ops.settings = Settings::from_pairs(&[
+            ("QW_API_KEY", key.as_str()),
+            ("GOOGLE_ZONE", "us-central1-a"),
+            ("GOOGLE_DISK", "us-central1-a/modelpnt-cache"),
+            ("RUNPOD_DATACENTER", "EU-RO-1"),
+        ]);
+        let plan = s.call("plan_deploy", &json!({"provider": "google"})).unwrap();
+        assert_eq!(plan["provider"], "google");
+        assert_eq!(
+            plan["data_center"], "us-central1-a",
+            "Google's zone, not Runpod's data center"
+        );
+        assert_eq!(plan["volume_id"], "us-central1-a/modelpnt-cache");
+        let runpod = s.call("plan_deploy", &json!({"volume_id": "v"})).unwrap();
+        assert_eq!(
+            (runpod["provider"].as_str(), runpod["data_center"].as_str()),
+            (Some("runpod"), Some("EU-RO-1"))
+        );
+        assert!(s.call("plan_deploy", &json!({"provider": "azure"})).is_err());
+    }
+
+    #[test]
     fn an_added_preset_is_shown() {
         let mut s = server(Powers::default());
         let saved = s

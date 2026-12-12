@@ -1,0 +1,816 @@
+//! Google Cloud Compute Engine, over its REST API. (PROV-002)
+//!
+//! An instance is a GPU VM from a Deep Learning VM image, which brings the
+//! NVIDIA driver and Docker; its startup script mounts a persistent disk
+//! (the volume) and runs the recipe's image with the GPU and the host
+//! network, so the SSH tunnel reaches the engine on the VM's loopback as
+//! it does on a Runpod Pod. The image and its environment live in the
+//! instance's metadata, which a restart re-reads.
+//!
+//! IDs are `ZONE/NAME`, for instances and disks alike: Compute Engine
+//! names are unique only within a zone, and the zone is the data center.
+//!
+//! The access token comes from settings, so `config set google
+//! --key-command "gcloud auth print-access-token"` supplies it fresh on
+//! each run and modelpnt never stores it. Like the Runpod key, it goes
+//! only to Google, or to a stand-in on this machine.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use ureq::Agent;
+
+use super::{Action, CpuFlavor, Instance, InstanceSpec, Location, Provider, ProviderError, SshAddress, Volume};
+use crate::{http, recipe::Recipe, settings::Settings};
+
+const API: &str = "https://compute.googleapis.com/compute/v1";
+/// A Deep Learning VM family with the NVIDIA driver and Docker.
+const IMAGE: &str = "projects/deeplearning-platform-release/global/images/family/common-cu124-debian-11-py310";
+/// The label every resource modelpnt makes carries, so lists show only those.
+const LABEL: &str = "modelpnt";
+/// Where the startup script mounts the persistent disk on the VM.
+const MOUNT: &str = "/mnt/model-cache";
+
+pub struct Google {
+    base: String,
+    token: String,
+    agent: Agent,
+    machine_type: String,
+    accelerator: String,
+    ssh_user: String,
+    ssh_public_key: Option<String>,
+    image: String,
+}
+
+impl Google {
+    pub fn new(settings: &Settings) -> Result<Google> {
+        // Operations are waited on inside the request, up to two minutes.
+        let timeout = Duration::from_secs(150);
+        let project = settings.required("GOOGLE_PROJECT")?;
+        if !project
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            bail!("GOOGLE_PROJECT is a project ID: lower-case letters, digits and hyphens");
+        }
+        let (api, agent) = match settings.get("MODELPNT_GOOGLE_API") {
+            None => (API.to_string(), http::remote(timeout)),
+            // A stand-in for tests, on this machine only, as for Runpod.
+            Some(url) => (
+                super::runpod::loopback_base(url, "MODELPNT_GOOGLE_API")?,
+                http::loopback(timeout),
+            ),
+        };
+        let key_path = crate::tunnel::expand_home(settings.get_or("SSH_KEY_PATH", "~/.ssh/id_ed25519"));
+        let ssh_public_key = std::fs::read_to_string(format!("{}.pub", key_path.display()))
+            .ok()
+            .map(|k| k.trim().to_string());
+        Ok(Google {
+            base: format!("{api}/projects/{project}"),
+            token: settings.required("GOOGLE_ACCESS_TOKEN")?.to_string(),
+            agent,
+            machine_type: settings.get_or("GOOGLE_MACHINE_TYPE", "g2-standard-8").to_string(),
+            accelerator: settings.get_or("GOOGLE_ACCELERATOR", "nvidia-l4").to_string(),
+            ssh_user: settings.get_or("GOOGLE_SSH_USER", "modelpnt").to_string(),
+            ssh_public_key,
+            image: settings.get_or("GOOGLE_IMAGE", IMAGE).to_string(),
+        })
+    }
+
+    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let url = format!("{}{}", self.base, path);
+        let auth = format!("Bearer {}", self.token);
+        let result = match (method, body) {
+            ("GET", _) => self.agent.get(&url).header("Authorization", &auth).call(),
+            ("DELETE", _) => self.agent.delete(&url).header("Authorization", &auth).call(),
+            ("POST", Some(body)) => self.agent.post(&url).header("Authorization", &auth).send_json(body),
+            ("POST", None) => self.agent.post(&url).header("Authorization", &auth).send_empty(),
+            _ => unreachable!("unsupported request shape"),
+        };
+        let mut response = result.with_context(|| format!("cannot reach Google Cloud ({method} {path})"))?;
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(refusal(status, &serde_json::from_str(&text).unwrap_or(Value::Null)).into());
+        }
+        if text.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_str(&text)
+            .map_err(|_| anyhow!("Google Cloud returned something that is not JSON ({method} {path})"))
+    }
+
+    /// Send a request that starts an operation, and wait for it to end.
+    /// A failed operation is refused like a failed request.
+    fn operate(&self, method: &str, path: &str, body: Option<&Value>) -> Result<()> {
+        let mut operation = self.call(method, path, body)?;
+        for _ in 0..10 {
+            if operation["status"] == "DONE" {
+                break;
+            }
+            let zone = last(&operation["zone"]);
+            let name = operation["name"]
+                .as_str()
+                .ok_or_else(|| anyhow!("Google Cloud returned an operation without a name"))?;
+            let at = match zone {
+                Some(zone) => format!("/zones/{}/operations/{}/wait", checked(zone)?, checked(name)?),
+                None => format!("/global/operations/{}/wait", checked(name)?),
+            };
+            operation = self.call("POST", &at, None)?;
+        }
+        if operation["status"] != "DONE" {
+            bail!("a Google Cloud operation did not finish: `status` shows where it stands");
+        }
+        if !operation["error"].is_null() {
+            return Err(failed(&operation["error"]).into());
+        }
+        Ok(())
+    }
+
+    fn metadata(&self, image: &str, env: &BTreeMap<String, String>, volume_path: &str) -> Vec<Value> {
+        let mut items = vec![
+            json!({"key": "modelpnt-image", "value": image}),
+            json!({"key": "modelpnt-env", "value": env_lines(env)}),
+            json!({"key": "startup-script", "value": startup_script(volume_path)}),
+            json!({"key": "install-nvidia-driver", "value": "True"}),
+            // The guest agent publishes the SSH host keys here, so the
+            // tunnel pins them through the provider. (TUN-001)
+            json!({"key": "enable-guest-attributes", "value": "TRUE"}),
+        ];
+        if let Some(key) = &self.ssh_public_key {
+            items.push(json!({"key": "ssh-keys", "value": format!("{}:{key}", self.ssh_user)}));
+        }
+        items
+    }
+
+    /// Replace metadata items by key, keeping the rest, then reset so the
+    /// startup script runs the new image.
+    fn replace_metadata(&self, id: &str, items: &[(&str, String)]) -> Result<Instance> {
+        let (zone, name) = split(id)?;
+        let current = self.call("GET", &format!("/zones/{zone}/instances/{name}"), None)?;
+        let mut kept: Vec<Value> = current["metadata"]["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| !items.iter().any(|(k, _)| item["key"] == *k))
+            .collect();
+        kept.extend(items.iter().map(|(k, v)| json!({"key": k, "value": v})));
+        let body = json!({"fingerprint": current["metadata"]["fingerprint"], "items": kept});
+        self.operate(
+            "POST",
+            &format!("/zones/{zone}/instances/{name}/setMetadata"),
+            Some(&body),
+        )?;
+        self.operate("POST", &format!("/zones/{zone}/instances/{name}/reset"), None)?;
+        self.instance(id)
+    }
+}
+
+/// The instance payload for a new VM. (PROV-002)
+pub fn instance_payload(google: &Google, recipe: &Recipe, spec: &InstanceSpec) -> Result<Value> {
+    let zone = checked(&spec.data_center)?;
+    let (_, disk) = split(&spec.volume_id)?;
+    let mut scheduling = json!({"onHostMaintenance": "TERMINATE", "automaticRestart": false});
+    if let Some(stop_at) = &spec.stop_at {
+        // Google stops the VM at this time even if modelpnt is gone.
+        scheduling["terminationTime"] = json!(stop_at);
+        scheduling["instanceTerminationAction"] = json!("STOP");
+    }
+    Ok(json!({
+        "name": vm_name(&spec.name),
+        "machineType": format!("zones/{zone}/machineTypes/{}", google.machine_type),
+        "guestAccelerators": [{
+            "acceleratorType": format!("zones/{zone}/acceleratorTypes/{}", google.accelerator),
+            "acceleratorCount": recipe.compute.gpu_count.max(1),
+        }],
+        "scheduling": scheduling,
+        "disks": [
+            {"boot": true, "autoDelete": true, "initializeParams": {
+                "sourceImage": google.image, "diskSizeGb": recipe.compute.container_disk_gb.max(50).to_string()}},
+            // The model cache: kept when the VM is deleted, like a volume.
+            {"boot": false, "autoDelete": false, "deviceName": "model-cache",
+             "source": format!("zones/{zone}/disks/{disk}")},
+        ],
+        "networkInterfaces": [{"network": "global/networks/default",
+                               "accessConfigs": [{"type": "ONE_TO_ONE_NAT", "name": "External NAT"}]}],
+        "labels": {LABEL: "yes"},
+        "metadata": {"items": google.metadata(&spec.image, &spec.env, &recipe.compute.volume_path)},
+    }))
+}
+
+/// The script the VM runs on every boot: mount the cache disk, then run
+/// the image from metadata with the GPU and the host network. The
+/// environment is read from metadata into a file only root can read.
+fn startup_script(volume_path: &str) -> String {
+    format!(
+        r#"#!/bin/bash
+set -euo pipefail
+meta() {{ curl -sf -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1"; }}
+dev=/dev/disk/by-id/google-model-cache
+mkdir -p {MOUNT}
+blkid "$dev" >/dev/null || mkfs.ext4 -q -F "$dev"
+mountpoint -q {MOUNT} || mount -o discard,defaults "$dev" {MOUNT}
+umask 077
+meta modelpnt-env > /run/modelpnt.env
+docker rm -f modelpnt >/dev/null 2>&1 || true
+docker run -d --name modelpnt --restart unless-stopped --gpus all --network host \
+  --env-file /run/modelpnt.env -v {MOUNT}:{volume_path} "$(meta modelpnt-image)"
+"#
+    )
+}
+
+/// Docker's env-file form. Values with a newline cannot be carried and are
+/// refused where they are made, by the settings.
+fn env_lines(env: &BTreeMap<String, String>) -> String {
+    env.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+}
+
+/// A VM name from a deployment name: lower case, letters, digits, hyphens.
+fn vm_name(name: &str) -> String {
+    let cleaned: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let cleaned = cleaned.trim_matches('-');
+    if cleaned.starts_with("modelpnt-") {
+        cleaned.to_string()
+    } else {
+        format!("modelpnt-{cleaned}")
+    }
+}
+
+/// A zone or resource name, refused unless it is one, so it is safe in a path.
+fn checked(part: &str) -> Result<&str> {
+    if part.is_empty()
+        || !part
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        bail!("`{part}` is not a Google Cloud zone or name");
+    }
+    Ok(part)
+}
+
+/// `ZONE/NAME`, each part checked.
+fn split(id: &str) -> Result<(&str, &str)> {
+    let (zone, name) = id
+        .split_once('/')
+        .ok_or_else(|| anyhow!("`{id}` is not a Google Cloud ID: they are ZONE/NAME"))?;
+    Ok((checked(zone)?, checked(name)?))
+}
+
+/// The last segment of a resource URL.
+fn last(value: &Value) -> Option<&str> {
+    value.as_str().and_then(|s| s.rsplit('/').next())
+}
+
+/// The safe part of an error: Google's status word or reason, and whether
+/// it was about capacity. Messages are dropped: they can echo the request.
+fn refusal(status: u16, body: &Value) -> ProviderError {
+    let error = &body["error"];
+    let reason = error["errors"][0]["reason"].as_str();
+    let code = error["status"].as_str().or(reason).unwrap_or("request rejected");
+    ProviderError {
+        status,
+        code: safe(code),
+        capacity: reason.is_some_and(is_stockout),
+    }
+}
+
+/// A failed operation's first error, as a refusal.
+fn failed(error: &Value) -> ProviderError {
+    let code = error["errors"][0]["code"].as_str().unwrap_or("operation failed");
+    let capacity = is_stockout(code);
+    ProviderError {
+        status: if capacity { 503 } else { 400 },
+        code: safe(code),
+        capacity,
+    }
+}
+
+fn is_stockout(code: &str) -> bool {
+    [
+        "RESOURCE_POOL_EXHAUSTED",
+        "STOCKOUT",
+        "resourcePoolExhausted",
+        "ZONE_RESOURCE_POOL_EXHAUSTED",
+    ]
+    .iter()
+    .any(|c| code.contains(c))
+}
+
+fn safe(code: &str) -> String {
+    if code.len() <= 100 && code.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        code.to_string()
+    } else {
+        "request rejected".into()
+    }
+}
+
+fn status_word(status: &str) -> String {
+    match status {
+        // The words the rest of modelpnt reads, as Runpod gives them.
+        "RUNNING" => "RUNNING",
+        "TERMINATED" | "STOPPED" | "SUSPENDED" => "EXITED",
+        "PROVISIONING" | "STAGING" | "REPAIRING" => "CREATED",
+        other => other,
+    }
+    .to_string()
+}
+
+fn instance(value: &Value, ssh_user: &str) -> Result<Instance> {
+    let name = value["name"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Google Cloud returned an instance without a name"))?;
+    let zone = last(&value["zone"]).ok_or_else(|| anyhow!("Google Cloud returned an instance without a zone"))?;
+    let item = |key: &str| {
+        value["metadata"]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|i| i["key"] == key)
+            .and_then(|i| i["value"].as_str())
+            .map(str::to_string)
+    };
+    let ssh = value["networkInterfaces"][0]["accessConfigs"][0]["natIP"]
+        .as_str()
+        .map(|ip| SshAddress {
+            host: ip.to_string(),
+            port: 22,
+            user: ssh_user.to_string(),
+        });
+    let mounts = value["disks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| d["boot"] != true)
+        .filter_map(|d| last(&d["source"]).map(|disk| (format!("{zone}/{disk}"), MOUNT.to_string())))
+        .collect();
+    Ok(Instance {
+        id: format!("{zone}/{name}"),
+        name: name.to_string(),
+        status: status_word(value["status"].as_str().unwrap_or("UNKNOWN")),
+        data_center: Some(zone.to_string()),
+        image: item("modelpnt-image"),
+        // Compute Engine's API does not price an instance.
+        cost_per_hr: None,
+        ssh,
+        mounts,
+    })
+}
+
+fn volume(value: &Value) -> Result<Volume> {
+    let name = value["name"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Google Cloud returned a disk without a name"))?;
+    let zone = last(&value["zone"]).ok_or_else(|| anyhow!("Google Cloud returned a disk without a zone"))?;
+    Ok(Volume {
+        id: format!("{zone}/{name}"),
+        name: name.to_string(),
+        data_center: Some(zone.to_string()),
+        size_gb: value["sizeGb"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .or(value["sizeGb"].as_u64()),
+        kind: last(&value["type"]).map(str::to_string),
+    })
+}
+
+/// Every item of an aggregated list, whatever zone it is in.
+fn aggregated<'a>(listing: &'a Value, field: &'a str) -> impl Iterator<Item = &'a Value> {
+    listing["items"]
+        .as_object()
+        .into_iter()
+        .flat_map(|zones| zones.values())
+        .flat_map(move |zone| zone[field].as_array().into_iter().flatten())
+}
+
+impl Provider for Google {
+    fn name(&self) -> &'static str {
+        "google"
+    }
+
+    fn create_instance(&self, recipe: &Recipe, spec: &InstanceSpec) -> Result<Instance> {
+        if spec.cpu.is_some() || spec.command.is_some() {
+            bail!("modelpnt fills caches on Runpod only: Google Cloud instances run the recipe's image");
+        }
+        let payload = instance_payload(self, recipe, spec)?;
+        let zone = checked(&spec.data_center)?;
+        self.operate("POST", &format!("/zones/{zone}/instances"), Some(&payload))?;
+        self.instance(&format!("{zone}/{}", vm_name(&spec.name)))
+    }
+
+    fn instance(&self, id: &str) -> Result<Instance> {
+        let (zone, name) = split(id)?;
+        instance(
+            &self.call("GET", &format!("/zones/{zone}/instances/{name}"), None)?,
+            &self.ssh_user,
+        )
+    }
+
+    fn instances(&self) -> Result<Vec<Instance>> {
+        let listing = self.call(
+            "GET",
+            &format!("/aggregated/instances?filter=labels.{LABEL}%3Dyes"),
+            None,
+        )?;
+        aggregated(&listing, "instances")
+            .map(|v| instance(v, &self.ssh_user))
+            .collect()
+    }
+
+    fn act(&self, id: &str, action: Action, stop_at: Option<&str>) -> Result<Option<Instance>> {
+        let (zone, name) = split(id)?;
+        let at = format!("/zones/{zone}/instances/{name}");
+        if let (Some(stop_at), Action::Start | Action::Restart) = (stop_at, action) {
+            let scheduling = json!({"onHostMaintenance": "TERMINATE", "automaticRestart": false,
+                                    "terminationTime": stop_at, "instanceTerminationAction": "STOP"});
+            self.operate("POST", &format!("{at}/setScheduling"), Some(&scheduling))?;
+        }
+        match action {
+            Action::Start => self.operate("POST", &format!("{at}/start"), None)?,
+            Action::Stop => self.operate("POST", &format!("{at}/stop"), None)?,
+            Action::Restart => self.operate("POST", &format!("{at}/reset"), None)?,
+            Action::Terminate => {
+                self.operate("DELETE", &at, None)?;
+                return Ok(None);
+            }
+        }
+        self.instance(id).map(Some)
+    }
+
+    fn set_image(&self, id: &str, image: &str) -> Result<Instance> {
+        self.replace_metadata(id, &[("modelpnt-image", image.to_string())])
+    }
+
+    fn reconfigure(&self, id: &str, image: &str, env: &BTreeMap<String, String>) -> Result<Instance> {
+        self.replace_metadata(
+            id,
+            &[("modelpnt-image", image.to_string()), ("modelpnt-env", env_lines(env))],
+        )
+    }
+
+    fn exec(&self, _: &str, _: &[&str]) -> Result<String> {
+        bail!("Google Cloud runs no command in a VM for modelpnt: use the tunnel, or SSH to the VM")
+    }
+
+    fn host_key(&self, id: &str) -> Result<String> {
+        let (zone, name) = split(id)?;
+        let attributes = self.call(
+            "GET",
+            &format!("/zones/{zone}/instances/{name}/getGuestAttributes?queryPath=hostkeys%2F"),
+            None,
+        )?;
+        host_key(&attributes)
+    }
+
+    fn volumes(&self) -> Result<Vec<Volume>> {
+        let listing = self.call("GET", &format!("/aggregated/disks?filter=labels.{LABEL}%3Dyes"), None)?;
+        aggregated(&listing, "disks").map(volume).collect()
+    }
+
+    fn volume(&self, id: &str) -> Result<Volume> {
+        let (zone, name) = split(id)?;
+        volume(&self.call("GET", &format!("/zones/{zone}/disks/{name}"), None)?)
+    }
+
+    fn create_volume(&self, name: &str, data_center: &str, size_gb: u32, kind: &str) -> Result<Volume> {
+        let zone = checked(data_center)?;
+        let name = vm_name(name);
+        let disk_type = if kind.eq_ignore_ascii_case("HIGH_PERFORMANCE") {
+            "pd-ssd"
+        } else {
+            "pd-balanced"
+        };
+        let body = json!({"name": name, "sizeGb": size_gb.to_string(),
+                          "type": format!("zones/{zone}/diskTypes/{disk_type}"), "labels": {LABEL: "yes"}});
+        self.operate("POST", &format!("/zones/{zone}/disks"), Some(&body))?;
+        self.volume(&format!("{zone}/{name}"))
+    }
+
+    fn delete_volume(&self, id: &str) -> Result<()> {
+        let (zone, name) = split(id)?;
+        self.operate("DELETE", &format!("/zones/{zone}/disks/{name}"), None)
+    }
+
+    fn locations(&self) -> Result<Vec<Location>> {
+        let listing = self.call("GET", "/aggregated/acceleratorTypes", None)?;
+        let mut zones: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for accelerator in aggregated(&listing, "acceleratorTypes") {
+            if let (Some(zone), Some(name)) = (last(&accelerator["zone"]), accelerator["name"].as_str()) {
+                zones.entry(zone.to_string()).or_default().push(name.to_string());
+            }
+        }
+        Ok(zones
+            .into_iter()
+            .filter(|(_, accelerators)| accelerators.contains(&self.accelerator))
+            .map(|(zone, accelerators)| Location {
+                region: zone.rsplit_once('-').map_or(zone.clone(), |(r, _)| r.to_string()),
+                id: zone,
+                volume_types: vec!["STANDARD".into(), "HIGH_PERFORMANCE".into()],
+                // Google gives no stock signal: an attempt is the only test.
+                gpu_stock: accelerators.into_iter().map(|a| (a, "UNKNOWN".to_string())).collect(),
+                volume_price: Vec::new(),
+            })
+            .collect())
+    }
+
+    fn cpu_flavors(&self) -> Result<Vec<CpuFlavor>> {
+        // Caches are filled on Runpod only. (COLD-003)
+        Ok(Vec::new())
+    }
+}
+
+/// The ed25519 host key from the guest attributes the agent publishes.
+fn host_key(attributes: &Value) -> Result<String> {
+    attributes["queryValue"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|i| i["namespace"] == "hostkeys" && i["key"] == "ssh-ed25519")
+        .and_then(|i| i["value"].as_str())
+        .map(|key| format!("ssh-ed25519 {}", key.trim()))
+        .ok_or_else(|| anyhow!("the VM has not published its SSH host key yet: wait for it to boot"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recipe;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+        thread,
+    };
+
+    /// A stand-in for Compute Engine: answers from a table of routes and
+    /// records each request's method, path, authorization and body.
+    /// Each request seen: `METHOD PATH`, and its body.
+    type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+    fn stand_in(routes: Vec<(&'static str, &'static str, Value)>) -> (String, Seen) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let (mut length, mut auth) = (0, String::new());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    if lower.starts_with("authorization:") {
+                        auth = line.trim().to_string();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let mut parts = first.split_whitespace();
+                let (method, path) = (parts.next().unwrap().to_string(), parts.next().unwrap().to_string());
+                assert_eq!(
+                    auth.to_ascii_lowercase(),
+                    "authorization: bearer token",
+                    "every request is signed"
+                );
+                log.lock()
+                    .unwrap()
+                    .push((format!("{method} {path}"), String::from_utf8(body).unwrap()));
+                let answer = routes
+                    .iter()
+                    .find(|(m, p, _)| *m == method && path.ends_with(p))
+                    .map_or(json!({"error": {"status": "NOT_FOUND"}}), |r| r.2.clone());
+                let status = if answer["error"]["status"] == "NOT_FOUND" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let text = answer.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                )
+                .unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    fn google(url: &str) -> Google {
+        Google::new(&Settings::from_pairs(&[
+            ("GOOGLE_PROJECT", "my-project"),
+            ("GOOGLE_ACCESS_TOKEN", "token"),
+            ("MODELPNT_GOOGLE_API", url),
+            ("SSH_KEY_PATH", "/nonexistent/key"),
+        ]))
+        .unwrap()
+    }
+
+    fn vm() -> Value {
+        json!({"name": "modelpnt-qwen4", "zone": "https://x/zones/us-central1-a", "status": "RUNNING",
+               "networkInterfaces": [{"accessConfigs": [{"natIP": "203.0.113.9"}]}],
+               "disks": [{"boot": true, "source": "zones/us-central1-a/disks/boot"},
+                         {"boot": false, "source": "zones/us-central1-a/disks/modelpnt-cache"}],
+               "metadata": {"fingerprint": "fp1", "items": [{"key": "modelpnt-image", "value": "img:1"},
+                                                            {"key": "ssh-keys", "value": "modelpnt:k"}]}})
+    }
+
+    fn done() -> Value {
+        json!({"name": "op1", "zone": "zones/us-central1-a", "status": "DONE"})
+    }
+
+    #[test]
+    fn a_vm_is_created_with_its_gpu_disk_deadline_and_image() {
+        let (url, seen) = stand_in(vec![
+            ("POST", "/zones/us-central1-a/instances", done()),
+            ("GET", "/zones/us-central1-a/instances/modelpnt-qwen4", vm()),
+        ]);
+        let g = google(&url);
+        let recipe = recipe::load("qwen4-35b-a3b").unwrap();
+        let spec = InstanceSpec {
+            name: "qwen4".into(),
+            image: "img:1".into(),
+            data_center: "us-central1-a".into(),
+            volume_id: "us-central1-a/modelpnt-cache".into(),
+            env: BTreeMap::from([("QW_API_KEY".to_string(), "secret".to_string())]),
+            stop_at: Some("2026-12-12T00:00:00Z".into()),
+            registry: None,
+            cpu: None,
+            command: None,
+        };
+        let created = g.create_instance(&recipe, &spec).unwrap();
+        assert_eq!(created.id, "us-central1-a/modelpnt-qwen4");
+        assert_eq!(created.status, "RUNNING");
+        assert_eq!(created.image.as_deref(), Some("img:1"));
+        assert_eq!(created.ssh.as_ref().unwrap().host, "203.0.113.9");
+        assert_eq!(
+            created.mounts,
+            [("us-central1-a/modelpnt-cache".to_string(), MOUNT.to_string())]
+        );
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests[0].0, "POST /projects/my-project/zones/us-central1-a/instances");
+        let body: Value = serde_json::from_str(&requests[0].1).unwrap();
+        assert_eq!(
+            body["guestAccelerators"][0]["acceleratorType"],
+            "zones/us-central1-a/acceleratorTypes/nvidia-l4"
+        );
+        assert_eq!(body["scheduling"]["terminationTime"], "2026-12-12T00:00:00Z");
+        assert_eq!(body["disks"][1]["source"], "zones/us-central1-a/disks/modelpnt-cache");
+        assert_eq!(body["disks"][1]["autoDelete"], false, "the cache outlives the VM");
+        assert_eq!(body["labels"]["modelpnt"], "yes");
+        let script = body["metadata"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == "startup-script")
+            .unwrap()["value"]
+            .as_str()
+            .unwrap();
+        assert!(script.contains("--gpus all --network host"));
+        assert!(script.contains(&format!("-v {MOUNT}:{}", recipe.compute.volume_path)));
+        assert!(!script.contains("secret"), "the key is not in the script");
+    }
+
+    #[test]
+    fn a_stockout_is_a_capacity_refusal_so_fanout_moves_on() {
+        let (url, _) = stand_in(vec![(
+            "POST",
+            "/zones/us-east1-b/instances",
+            json!({"name": "op2", "zone": "zones/us-east1-b", "status": "DONE",
+                   "error": {"errors": [{"code": "ZONE_RESOURCE_POOL_EXHAUSTED",
+                                         "message": "echoes QW_API_KEY=secret"}]}}),
+        )]);
+        let g = google(&url);
+        let recipe = recipe::load("qwen4-35b-a3b").unwrap();
+        let spec = InstanceSpec {
+            name: "qwen4".into(),
+            image: "img".into(),
+            data_center: "us-east1-b".into(),
+            volume_id: "us-east1-b/cache".into(),
+            env: BTreeMap::new(),
+            stop_at: None,
+            registry: None,
+            cpu: None,
+            command: None,
+        };
+        let error = g.create_instance(&recipe, &spec).unwrap_err();
+        assert!(super::super::is_capacity(&error), "{error:#}");
+        assert!(!format!("{error:#}").contains("secret"), "the message is dropped");
+    }
+
+    #[test]
+    fn lifecycle_disks_locations_and_the_host_key_go_through_the_api() {
+        let (url, seen) = stand_in(vec![
+            ("POST", "/instances/modelpnt-qwen4/stop", done()),
+            ("POST", "/instances/modelpnt-qwen4/setMetadata", done()),
+            ("POST", "/instances/modelpnt-qwen4/reset", done()),
+            ("DELETE", "/zones/us-central1-a/instances/modelpnt-qwen4", done()),
+            ("GET", "/zones/us-central1-a/instances/modelpnt-qwen4", vm()),
+            (
+                "GET",
+                "getGuestAttributes?queryPath=hostkeys%2F",
+                json!({"queryValue": {"items": [
+                    {"namespace": "hostkeys", "key": "ssh-rsa", "value": "AAAArsa"},
+                    {"namespace": "hostkeys", "key": "ssh-ed25519", "value": "AAAAC3Nza"}]}}),
+            ),
+            ("POST", "/zones/us-central1-a/disks", done()),
+            (
+                "GET",
+                "/zones/us-central1-a/disks/modelpnt-qwen4-cache",
+                json!({"name": "modelpnt-qwen4-cache", "zone": "zones/us-central1-a", "sizeGb": "75",
+                       "type": "zones/us-central1-a/diskTypes/pd-balanced"}),
+            ),
+            ("DELETE", "/zones/us-central1-a/disks/modelpnt-qwen4-cache", done()),
+            (
+                "GET",
+                "/aggregated/acceleratorTypes",
+                json!({"items": {
+                    "zones/us-central1-a": {"acceleratorTypes": [{"name": "nvidia-l4", "zone": "x/zones/us-central1-a"}]},
+                    "zones/europe-west4-b": {"acceleratorTypes": [{"name": "nvidia-t4", "zone": "x/zones/europe-west4-b"}]},
+                    "zones/asia-east1-a": {"warning": {"code": "NO_RESULTS_ON_PAGE"}}}}),
+            ),
+        ]);
+        let g = google(&url);
+        let id = "us-central1-a/modelpnt-qwen4";
+        assert_eq!(g.act(id, Action::Stop, None).unwrap().unwrap().id, id);
+        let moved = g.set_image(id, "img:2").unwrap();
+        assert_eq!(moved.id, id);
+        assert_eq!(g.act(id, Action::Terminate, None).unwrap(), None);
+        assert_eq!(g.host_key(id).unwrap(), "ssh-ed25519 AAAAC3Nza");
+
+        let disk = g.create_volume("qwen4-cache", "us-central1-a", 75, "STANDARD").unwrap();
+        assert_eq!(disk.id, "us-central1-a/modelpnt-qwen4-cache");
+        assert_eq!(disk.size_gb, Some(75));
+        g.delete_volume(&disk.id).unwrap();
+
+        let sites = g.locations().unwrap();
+        assert_eq!(sites.len(), 1, "only zones with the configured accelerator");
+        assert_eq!(
+            (sites[0].id.as_str(), sites[0].region.as_str()),
+            ("us-central1-a", "us-central1")
+        );
+
+        let requests = seen.lock().unwrap();
+        let metadata = requests.iter().find(|r| r.0.ends_with("/setMetadata")).unwrap();
+        let body: Value = serde_json::from_str(&metadata.1).unwrap();
+        assert_eq!(
+            body["fingerprint"], "fp1",
+            "metadata is replaced against its fingerprint"
+        );
+        let items = body["items"].as_array().unwrap();
+        assert!(items.contains(&json!({"key": "modelpnt-image", "value": "img:2"})));
+        assert!(
+            items.contains(&json!({"key": "ssh-keys", "value": "modelpnt:k"})),
+            "other items are kept"
+        );
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn ids_are_checked_before_they_reach_a_path() {
+        for bad in ["nozone", "us-central1-a/../x", "US/x", "a/b/c", "/x"] {
+            assert!(split(bad).is_err(), "{bad}");
+        }
+        assert_eq!(vm_name("Qwen4_Big"), "modelpnt-qwen4-big");
+        assert_eq!(
+            vm_name("modelpnt-qwen4"),
+            "modelpnt-qwen4",
+            "the deploy's own prefix is not doubled"
+        );
+        let refused = refusal(
+            403,
+            &json!({"error": {"status": "PERMISSION_DENIED", "message": "token abc"}}),
+        );
+        assert_eq!(refused.code, "PERMISSION_DENIED");
+        assert!(!refused.capacity);
+        assert!(
+            Google::new(&Settings::from_pairs(&[("GOOGLE_PROJECT", "p")])).is_err(),
+            "a token is required"
+        );
+        assert!(
+            Google::new(&Settings::from_pairs(&[
+                ("GOOGLE_PROJECT", "p"),
+                ("GOOGLE_ACCESS_TOKEN", "t"),
+                ("MODELPNT_GOOGLE_API", "http://example.com")
+            ]))
+            .is_err(),
+            "the token goes only to Google or this machine"
+        );
+    }
+}

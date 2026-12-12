@@ -4,6 +4,7 @@
 //! locations so a hyperscaler VM with a managed disk fits it as well as a
 //! Runpod Pod with a network volume does.
 
+pub mod google;
 pub mod runpod;
 
 use std::fmt;
@@ -145,6 +146,11 @@ pub trait Provider: Sync {
     fn reconfigure(&self, id: &str, image: &str, env: &std::collections::BTreeMap<String, String>) -> Result<Instance>;
     /// Run a command in the container and return its standard output.
     fn exec(&self, id: &str, command: &[&str]) -> Result<String>;
+    /// The instance's SSH host key as `TYPE BASE64`, read through the
+    /// provider rather than over the connection it is to verify. (TUN-001)
+    fn host_key(&self, id: &str) -> Result<String> {
+        self.exec(id, &["cat", "/etc/ssh/ssh_host_ed25519_key.pub"])
+    }
     fn volumes(&self) -> Result<Vec<Volume>>;
     fn volume(&self, id: &str) -> Result<Volume>;
     fn create_volume(&self, name: &str, data_center: &str, size_gb: u32, kind: &str) -> Result<Volume>;
@@ -154,11 +160,26 @@ pub trait Provider: Sync {
     fn cpu_flavors(&self) -> Result<Vec<CpuFlavor>>;
 }
 
+/// The providers modelpnt can deploy to.
+pub const NAMES: &[&str] = &["runpod", "google"];
+
+/// The settings naming a provider's default data center and volume.
+pub fn defaults(provider: &str) -> (&'static str, &'static str) {
+    match provider {
+        "google" => ("GOOGLE_ZONE", "GOOGLE_DISK"),
+        _ => ("RUNPOD_DATACENTER", "RUNPOD_VOLUME_ID"),
+    }
+}
+
 /// The provider a deployment lives on.
 pub fn by_name(name: &str, settings: &Settings) -> Result<Box<dyn Provider>> {
     match name {
         "runpod" => Ok(Box::new(runpod::Runpod::new(settings)?)),
-        other => anyhow::bail!("modelpnt does not support the provider `{other}` yet: it supports runpod"),
+        "google" => Ok(Box::new(google::Google::new(settings)?)),
+        other => anyhow::bail!(
+            "modelpnt does not support the provider `{other}`: it supports {}",
+            NAMES.join(" and ")
+        ),
     }
 }
 

@@ -141,7 +141,11 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         }
         "list_locations" => page(items(ops.locations(&text("recipe").unwrap_or_default())?)),
         "list_volumes" => page(items(ops.volumes()?)),
-        "add_volume" => ops.volume_create(&text("recipe").unwrap_or_default(), text("data_center").as_deref()),
+        "add_volume" => ops.volume_create(
+            &text("recipe").unwrap_or_default(),
+            text("data_center").as_deref(),
+            text("provider").as_deref(),
+        ),
         "plan_caches" => crate::cache::plan(ops, &text("recipe").unwrap_or_default(), &list("data_centers")),
         "add_caches" => crate::cache::add(
             ops,
@@ -192,6 +196,7 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
             text("recipe").as_deref(),
             text("preset").as_deref(),
             DeployOptions {
+                provider: text("provider"),
                 runtime: text("runtime"),
                 data_center: text("data_center"),
                 volume_id: text("volume_id"),
@@ -203,6 +208,7 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
             text("recipe").as_deref(),
             text("preset").as_deref(),
             DeployOptions {
+                provider: text("provider"),
                 runtime: text("runtime"),
                 data_center: text("data_center"),
                 volume_id: text("volume_id"),

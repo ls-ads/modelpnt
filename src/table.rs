@@ -152,6 +152,13 @@ const CONFIRM: Param = must(
 /// Paging, the same on every list. (family convention 7.9)
 const LIMIT: Param = or("limit", Kind::Int { min: 1, max: 500 }, Default::Int(50), "Page size.");
 const CURSOR: Param = p("cursor", Kind::Text, "The last page's next_cursor.");
+/// Where to deploy: Runpod, or Google Cloud. (PROV-002)
+const PROVIDER: Param = or(
+    "provider",
+    Kind::Choice(crate::provider::NAMES),
+    Default::Text("runpod"),
+    "The provider: runpod, or google for Google Cloud.",
+);
 const DATA_CENTERS: Param = must("data_centers", Kind::TextList, "Data center IDs, such as EU-RO-1.");
 const RECIPE: Param = or("recipe", Kind::Text, Default::Text("qwen4-35b-a3b"), "Recipe name.");
 const EXPERIMENT_TEXT: Param = must("text", Kind::Text, "The experiment file's text.");
@@ -321,7 +328,7 @@ pub const OPS: &[Op] = &[
     Op {
         name: "add_volume",
         summary: "Create the recipe's model cache volume. Billed while it exists.",
-        params: &[RECIPE, p("data_center", TEXT, "Where to create it."), CONFIRM],
+        params: &[RECIPE, p("data_center", TEXT, "Where to create it."), PROVIDER, CONFIRM],
         powers: &[Power::Deploy],
         hints: acts(false, false, true),
     },
@@ -479,6 +486,7 @@ pub const OPS: &[Op] = &[
             p("preset", TEXT, "A preset's ID, prefix or name."),
             p("data_center", TEXT, "Where to deploy."),
             p("volume_id", TEXT, "A network volume to attach."),
+            PROVIDER,
         ],
         powers: &[],
         hints: LOCAL,
@@ -493,6 +501,7 @@ pub const OPS: &[Op] = &[
             p("preset", TEXT, "A preset's ID, prefix or name."),
             p("data_center", TEXT, "Where to deploy."),
             p("volume_id", TEXT, "A network volume to attach."),
+            PROVIDER,
             CONFIRM,
         ],
         powers: &[Power::Deploy],

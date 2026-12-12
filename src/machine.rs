@@ -38,6 +38,19 @@ use crate::table::Power;
 /// The entries modelpnt knows, and the settings each may hold.
 pub const ENTRIES: &[(&str, &[&str])] = &[
     ("runpod", &["data-center", "volume-id", "ssh-key", "stop-at"]),
+    // The key is an access token, best from `--key-command "gcloud auth
+    // print-access-token"`; the data center is a zone, the volume a disk.
+    (
+        "google",
+        &[
+            "project",
+            "data-center",
+            "volume-id",
+            "ssh-key",
+            "machine-type",
+            "accelerator",
+        ],
+    ),
     ("endpoint", &["local-port"]),
     ("huggingface", &[]),
 ];
@@ -54,6 +67,13 @@ pub fn variable(entry: &str, setting: &str) -> Option<&'static str> {
         ("runpod", "volume-id") => "RUNPOD_VOLUME_ID",
         ("runpod", "ssh-key") => "SSH_KEY_PATH",
         ("runpod", "stop-at") => "RUNPOD_STOP_AT",
+        ("google", "key") => "GOOGLE_ACCESS_TOKEN",
+        ("google", "project") => "GOOGLE_PROJECT",
+        ("google", "data-center") => "GOOGLE_ZONE",
+        ("google", "volume-id") => "GOOGLE_DISK",
+        ("google", "ssh-key") => "SSH_KEY_PATH",
+        ("google", "machine-type") => "GOOGLE_MACHINE_TYPE",
+        ("google", "accelerator") => "GOOGLE_ACCELERATOR",
         ("endpoint", "key") => "QW_API_KEY",
         ("endpoint", "local-port") => "LOCAL_PORT",
         ("huggingface", "key") => "HF_TOKEN",

@@ -210,6 +210,9 @@ enum Command {
         data_center: Option<String>,
         #[arg(long)]
         volume_id: Option<String>,
+        /// runpod, or google for Google Cloud.
+        #[arg(long, default_value = "runpod", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::provider::NAMES))]
+        provider: String,
     },
     /// Record an existing Pod as a deployment.
     Adopt {
@@ -383,6 +386,9 @@ enum VolumeCommand {
     Add {
         #[arg(long)]
         data_center: Option<String>,
+        /// runpod, or google for a Google Cloud persistent disk.
+        #[arg(long, default_value = "runpod", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::provider::NAMES))]
+        provider: String,
         #[arg(long, required = true)]
         yes: bool,
     },
@@ -734,9 +740,10 @@ fn run() -> Result<u8> {
             preset,
             data_center,
             volume_id,
+            provider,
         } => {
             let args = json!({"recipe": recipe_name, "runtime": runtime, "preset": preset,
-                              "data_center": data_center, "volume_id": volume_id});
+                              "data_center": data_center, "volume_id": volume_id, "provider": provider});
             if yes {
                 let mut args = args;
                 args["confirm"] = json!(true);
@@ -805,9 +812,13 @@ fn run() -> Result<u8> {
             return child("ssh", tunnel::run(&ops, &t.name, &plan)?);
         }
         Command::Volume(VolumeCommand::List(page)) => print(&call("list_volumes", page.args())?),
-        Command::Volume(VolumeCommand::Add { data_center, yes }) => print(&call(
+        Command::Volume(VolumeCommand::Add {
+            data_center,
+            provider,
+            yes,
+        }) => print(&call(
             "add_volume",
-            json!({"recipe": recipe_name, "data_center": data_center, "confirm": yes}),
+            json!({"recipe": recipe_name, "data_center": data_center, "provider": provider, "confirm": yes}),
         )?),
         Command::Cache(CacheCommand::Plan { data_centers }) => print(&call(
             "plan_caches",

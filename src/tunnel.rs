@@ -31,9 +31,10 @@ pub fn plan(ops: &Ops, name: &str) -> Result<Plan> {
     let Some(ssh) = instance.ssh else {
         bail!("direct SSH is not available yet: wait for the Pod to start, or check its TCP port mapping");
     };
-    let public_key = provider.exec(&deployment.resource_id, &["cat", "/etc/ssh/ssh_host_ed25519_key.pub"])?;
+    let public_key = provider.host_key(&deployment.resource_id)?;
     let key = pinned_key(&public_key)?;
-    let alias = format!("runpod-{}", instance.id);
+    // A Google ID is ZONE/NAME; the alias names a file, so no slash.
+    let alias = format!("{}-{}", provider.name(), instance.id.replace('/', "-"));
     let dir = ops
         .db_path
         .parent()
@@ -122,7 +123,7 @@ pub fn pinned_key(line: &str) -> Result<String> {
     }
 }
 
-fn expand_home(path: &str) -> PathBuf {
+pub fn expand_home(path: &str) -> PathBuf {
     match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
         Some(rest) => std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))

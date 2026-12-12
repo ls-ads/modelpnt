@@ -26,21 +26,21 @@ pub enum ConfigCommand {
     Path,
     /// Every entry.
     List,
-    /// One entry: runpod, endpoint, huggingface or ledger (this ledger's allowances).
+    /// One entry: runpod, google, endpoint, huggingface or ledger (this ledger's allowances).
     Show {
-        /// runpod, endpoint, huggingface or ledger.
+        /// runpod, google, endpoint, huggingface or ledger.
         name: String,
     },
     /// Merge settings into an entry. With no flags on a terminal it asks for each.
     Set {
-        /// runpod, endpoint, huggingface or ledger.
+        /// runpod, google, endpoint, huggingface or ledger.
         name: String,
         #[command(flatten)]
-        flags: SetFlags,
+        flags: Box<SetFlags>,
     },
     /// Remove an entry. Asks on a terminal, or takes --yes.
     Remove {
-        /// runpod, endpoint, huggingface or ledger.
+        /// runpod, google, endpoint, huggingface or ledger.
         name: String,
         /// Remove it without asking.
         #[arg(long)]
@@ -66,10 +66,19 @@ pub struct SetFlags {
     /// The key is in the OS credential store under this name (`modelpnt secret set`).
     #[arg(long)]
     key_store: Option<String>,
-    /// runpod: the data center for deploy and volume add.
+    /// runpod: the data center for deploy and volume add; google: the zone.
     #[arg(long)]
     data_center: Option<String>,
-    /// runpod: the model cache volume.
+    /// google: the project ID.
+    #[arg(long)]
+    project: Option<String>,
+    /// google: the VM's machine type, such as g2-standard-8.
+    #[arg(long)]
+    machine_type: Option<String>,
+    /// google: the GPU, such as nvidia-l4.
+    #[arg(long)]
+    accelerator: Option<String>,
+    /// runpod: the model cache volume; google: its persistent disk, ZONE/NAME.
     #[arg(long)]
     volume_id: Option<String>,
     /// runpod: the SSH private key whose public half the provider holds.
@@ -98,6 +107,9 @@ impl SetFlags {
         add("key-command", &self.key_command);
         add("key-store", &self.key_store);
         add("data-center", &self.data_center);
+        add("project", &self.project);
+        add("machine-type", &self.machine_type);
+        add("accelerator", &self.accelerator);
         add("volume-id", &self.volume_id);
         add("ssh-key", &self.ssh_key);
         add("stop-at", &self.stop_at);
@@ -114,7 +126,7 @@ fn entry_name(name: &str, db: &Path) -> Result<String> {
     match name {
         "ledger" => Ok(format!("ledger {}", machine::ledger_key(db))),
         n if machine::ENTRIES.iter().any(|(e, _)| *e == n) => Ok(n.to_string()),
-        n => bail!("`{n}` is not an entry: runpod, endpoint, huggingface or ledger"),
+        n => bail!("`{n}` is not an entry: runpod, google, endpoint, huggingface or ledger"),
     }
 }
 

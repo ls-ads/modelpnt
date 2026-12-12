@@ -57,6 +57,20 @@ Commands name the deployment after the verb (`modelpnt stop qwen4`); it defaults
 
 Output is plain text with times in UTC. `--json` prints instead exactly what the matching MCP tool returns. Exit codes are 0 on success, 1 on failure and 2 on a usage error; when ssh or OpenCode fails, the error names it and its code.
 
+## Google Cloud
+
+modelpnt can also deploy to a Compute Engine GPU VM. The VM runs the recipe's image under Docker from a Deep Learning VM image, with a persistent disk as its model cache, and the tunnel and everything after it work as on Runpod.
+
+```sh
+modelpnt config set google --project my-project --data-center us-central1-a \
+  --machine-type g2-standard-8 --accelerator nvidia-l4 \
+  --key-command "gcloud auth print-access-token"
+modelpnt volume add --provider google --yes      # a persistent disk; put its ZONE/NAME in config with --volume-id
+modelpnt deploy --provider google                # the plan; add --yes to create it
+```
+
+The access token is fetched by the command on each run and never stored. The VM's environment, the endpoint key included, is kept in its instance metadata, which anyone who can view instances in the project can read: use a project only you control. Google gives no GPU stock signal, so fanout learns of a stockout only by trying, and modelpnt fills caches in advance on Runpod only. The VM's price is not in Compute Engine's API, so the ledger records none.
+
 ## Warm caches
 
 A Pod downloads the model into its network volume the first time, which takes a while. A cache fills that volume in advance, on a CPU Pod running the recipe's own download, so a Pod in that data center starts warm. Fanout tries data centers with a cache first and reuses their volume.

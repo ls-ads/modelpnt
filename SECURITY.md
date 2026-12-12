@@ -29,6 +29,14 @@ Only the newest release gets security fixes.
   the engine's port. modelpnt pins the Pod's SSH host key, read through the
   provider's authenticated API, before the first connection. Every smoke test
   checks that the endpoint refuses requests without its key.
+- **On Google Cloud the same holds, with two differences.** The tunnel
+  goes through the VM's own sshd, which Google's guest environment manages,
+  rather than the container's restricted one; the host key is still pinned
+  through the provider's API, from the guest attributes. And the container's
+  environment, the endpoint key included, sits in the VM's instance
+  metadata, readable by anyone allowed to view instances in the project, so
+  use a project only you control. The access token comes from a key
+  command on each run and is never stored.
 - **Tools get only what they need.** OpenCode gets the endpoint key and
   never the provider key or HF token. Benchmarks run inside modelpnt, so the
   key is never handed to another program or written to disk.

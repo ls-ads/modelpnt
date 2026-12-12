@@ -27,7 +27,7 @@
 //! - `cache` — model caches filled in advance on a CPU Pod, so a Pod starts
 //!   warm; each volume bills monthly until removed.
 //! - `install` — snippets and launchers for harnesses and datapnt tools.
-//! - `provider` — the provider interface, and Runpod behind it.
+//! - `provider` — the provider interface, and Runpod and Google Cloud behind it.
 //! - `recipe` — what to deploy, pinned.
 //! - `ledger` — SQLite: deployments, events, configs, benchmarks, experiments,
 //!   caches.
