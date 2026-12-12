@@ -232,36 +232,57 @@ impl Run {
     }
 
     /// Every run is contained, so even a mistake cannot reach the person's
-    /// real programs, settings or credential store: PATH holds only the
-    /// test's stand-ins, ssh is the stand-in's path (Windows would otherwise
-    /// use its own OpenSSH), and every home and settings folder points into
-    /// the test's own folder. (family test rule)
-    fn command(&self, args: &[&str]) -> Command {
+    /// real programs, settings or credential store. The binary starts from
+    /// an empty environment, so nothing exported here (a key, a token, an
+    /// editor) reaches it, and gets back only: PATH holding the test's
+    /// stand-ins alone; ssh as the stand-in's path (Windows would otherwise
+    /// use its own OpenSSH); every home, settings and temporary folder
+    /// inside the test's own; the credential store off. On Windows the few
+    /// system variables a program needs to start are kept. This is the only
+    /// place a test starts the binary. (family test rule)
+    fn bare(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_modelpnt"));
         let decoy = self.home.join("decoy");
+        let temp = self.home.join("tmp");
+        std::fs::create_dir_all(&temp).unwrap();
         let ssh = if cfg!(windows) { "ssh.cmd" } else { "ssh" };
+        command.env_clear();
+        for name in ["SystemRoot", "windir", "SystemDrive"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        for name in [
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ] {
+            command.env(name, &decoy);
+        }
         command
-            .args(["--env-file", self.env_file.to_str().unwrap()])
-            .args(args)
+            .env("TEMP", &temp)
+            .env("TMP", &temp)
+            .env("TMPDIR", &temp)
             .env("PATH", self.bin())
             .env("MODELPNT_TEST_SSH", self.bin().join(ssh))
-            .env("USERPROFILE", &decoy)
-            .env("LOCALAPPDATA", &decoy)
-            .env("XDG_DATA_HOME", &decoy)
-            .env("XDG_STATE_HOME", &decoy)
-            .env("XDG_CACHE_HOME", &decoy)
             .env("MODELPNT_HOME", &self.home)
             // The per-user config folder is asked of the OS; only a debug
-            // build takes this test folder instead. The variables a decoy
-            // would use point elsewhere, and must never be honoured. (A12)
+            // build takes this test folder instead. (A12)
             .env("MODELPNT_TEST_OS_HOME", self.home.join("os"))
-            .env("APPDATA", self.home.join("decoy"))
-            .env("XDG_CONFIG_HOME", self.home.join("decoy"))
-            .env("HOME", self.home.join("decoy"))
             .env("MODELPNT_KEYRING", "off")
-            .env("MODELPNT_RUNPOD_API", &self.api)
-            .env_remove("RUNPOD_API_KEY")
-            .env_remove("QW_API_KEY");
+            .env("MODELPNT_RUNPOD_API", &self.api);
+        command
+    }
+
+    /// `bare` with the test's env file and these arguments.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.bare();
+        command.args(["--env-file", self.env_file.to_str().unwrap()]).args(args);
         command
     }
 
@@ -936,14 +957,13 @@ fn the_config_folder_comes_from_the_os_not_the_environment() {
     let (api, _) = stand_in();
     let run = Run::new(api, "os-lookup");
     let decoy = run.home.join("decoy");
-    let out = Command::new(env!("CARGO_BIN_EXE_modelpnt"))
+    // The one test that asks the real OS: it must, to show the lookup is
+    // not moved by the variables. `config path` only prints the folder; it
+    // creates and writes nothing. Everything else is contained as usual.
+    let out = run
+        .bare()
         .args(["config", "path"])
-        .env("MODELPNT_HOME", &run.home)
         .env_remove("MODELPNT_TEST_OS_HOME")
-        .env("APPDATA", &decoy)
-        .env("XDG_CONFIG_HOME", &decoy)
-        .env("HOME", &decoy)
-        .env("USERPROFILE", &decoy)
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -964,13 +984,9 @@ fn the_config_folder_comes_from_the_os_not_the_environment() {
 fn the_env_file_is_not_named_by_the_environment() {
     let (api, _) = stand_in();
     let run = Run::new(api, "env-file-var");
-    let out = Command::new(env!("CARGO_BIN_EXE_modelpnt"))
+    let out = run
+        .bare()
         .args(["volume", "list"])
-        .env("MODELPNT_HOME", &run.home)
-        .env("MODELPNT_TEST_OS_HOME", run.home.join("os"))
-        .env("MODELPNT_KEYRING", "off")
-        .env("MODELPNT_RUNPOD_API", &run.api)
-        .env_remove("RUNPOD_API_KEY")
         .env("MODELPNT_ENV_FILE", &run.env_file)
         .stdin(std::process::Stdio::null())
         .output()
@@ -1461,6 +1477,27 @@ fn a_pods_stop_time_is_read_back_from_the_provider() {
         serde_json::from_str::<Value>(&out).unwrap()["items"][0]["stop_at"],
         "2099-01-01T00:00:00Z",
         "{out}"
+    );
+}
+
+/// No test starts the binary, or any program, outside `Run::bare`: the
+/// only other start is `script`, which runs the binary as `bare` built it.
+/// (family test rule)
+#[test]
+fn every_test_starts_the_binary_through_the_confined_helper() {
+    let source = include_str!("cli.rs").replace("\r\n", "\n");
+    let starts: Vec<&str> = source
+        .lines()
+        // Code, not this test's own quoted lines.
+        .filter(|line| line.contains(&["Command", "::new("].concat()) && !line.trim_start().starts_with('"'))
+        .collect();
+    assert_eq!(
+        starts,
+        [
+            "        let mut command = Command::new(env!(\"CARGO_BIN_EXE_modelpnt\"));",
+            "    let mut script = Command::new(\"/usr/bin/script\");",
+        ],
+        "a program is started outside Run::bare"
     );
 }
 
