@@ -154,9 +154,9 @@ fn known_hosts_option(path: &Path) -> String {
 /// may put another build first; `ssh` from PATH otherwise.
 fn ssh_program() -> PathBuf {
     // Unit tests: the sandbox's (absent) ssh, never the person's.
-    #[cfg(test)]
-    return crate::folders::sandbox().join("bin").join("ssh");
-    #[allow(unreachable_code)]
+    if let Some(sandbox) = crate::folders::sandbox() {
+        return sandbox.join("bin").join("ssh");
+    }
     // Tests name a stand-in, so no test can reach the person's real ssh and
     // its settings. Only a debug build reads this. (family test rule)
     #[cfg(debug_assertions)]

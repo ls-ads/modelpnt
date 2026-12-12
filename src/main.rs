@@ -1202,6 +1202,7 @@ mod tests {
     /// requirement or a choice. (IFACE-001, IFACE-007)
     #[test]
     fn the_cli_and_the_table_agree() {
+        modelpnt::folders::sandbox_this_process();
         let cli = cli();
         assert!(cli.get_arguments().any(|a| a.get_id() == "recipe" && a.is_global_set()));
         for op in OPS.iter().filter(|op| !MCP_ONLY.contains(&op.name)) {
@@ -1278,6 +1279,7 @@ mod tests {
     /// Every command, and every flag of it, says what it is. (IFACE-016)
     #[test]
     fn help_describes_every_command_and_flag() {
+        modelpnt::folders::sandbox_this_process();
         fn walk(cmd: &clap::Command, path: &str, missing: &mut Vec<String>) {
             for arg in cmd.get_arguments().filter(|a| !a.is_hide_set()) {
                 if arg.get_help().is_none() && arg.get_id() != "help" && arg.get_id() != "version" {
@@ -1397,6 +1399,7 @@ mod tests {
     /// MCP does. (IFACE-001, IFACE-007)
     #[test]
     fn every_limit_is_the_same_on_both_faces() {
+        modelpnt::folders::sandbox_this_process();
         // CLI commands that act without the dispatcher, so their own flags
         // must hold the table's limits.
         const OWN_PATH: &[&str] = &["open_tunnel"];
@@ -1450,6 +1453,7 @@ mod tests {
     /// MCP, are refused in the same words. (IFACE-001)
     #[test]
     fn the_same_bad_call_is_refused_alike_on_both_faces() {
+        modelpnt::folders::sandbox_this_process();
         let ops = ops_on(Ledger::in_memory().unwrap());
         let mut server = mcp::Server::new(ops_on(Ledger::in_memory().unwrap()), every_power());
         for (tool, args) in [
@@ -1473,6 +1477,7 @@ mod tests {
     /// things MCP takes out. (IFACE-001)
     #[test]
     fn the_same_call_gives_the_same_result_on_both_faces() {
+        modelpnt::folders::sandbox_this_process();
         let path = std::env::temp_dir().join(format!("modelpnt-faces-{}.sqlite3", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let ops = Ops {
@@ -1531,6 +1536,7 @@ mod tests {
     /// in what an MCP server lists or answers. (IFACE-007)
     #[test]
     fn every_cli_command_has_an_mcp_twin_but_the_human_only_ones() {
+        modelpnt::folders::sandbox_this_process();
         fn leaves(cmd: &clap::Command, path: Vec<String>, out: &mut Vec<Vec<String>>) {
             let subs: Vec<&clap::Command> = cmd.get_subcommands().filter(|s| s.get_name() != "help").collect();
             if subs.is_empty() {
@@ -1596,6 +1602,7 @@ mod tests {
     /// it, as `--timeout-s` and `--interval-s` do. (IFACE-002)
     #[test]
     fn durations_name_their_unit_on_the_cli() {
+        modelpnt::folders::sandbox_this_process();
         fn walk(cmd: &clap::Command, path: &str, flags: &mut Vec<(String, String)>) {
             for arg in cmd.get_arguments() {
                 if let Some(long) = arg.get_long() {
@@ -1634,6 +1641,7 @@ mod tests {
     /// and the answer is no, which the dispatcher then refuses. (IFACE-023)
     #[test]
     fn restart_and_switch_ask_at_a_terminal_and_nowhere_else() {
+        modelpnt::folders::sandbox_this_process();
         let question = "Restart qwen4? Requests in flight fail.";
         let ask = |at_terminal: bool, typed: &str| {
             let mut input = io::Cursor::new(typed.as_bytes().to_vec());
@@ -1671,6 +1679,7 @@ mod tests {
     /// (IFACE-014)
     #[test]
     fn view_needs_a_terminal() {
+        modelpnt::folders::sandbox_this_process();
         let error = view(&Ledger::in_memory().unwrap(), false).unwrap_err().to_string();
         assert!(
             error.contains("needs a terminal") && error.contains("modelpnt status"),
@@ -1742,6 +1751,7 @@ mod tests {
     /// a type it declares. (PROV-001)
     #[test]
     fn the_faces_name_no_provider() {
+        modelpnt::folders::sandbox_this_process();
         let index = include_str!("provider/mod.rs");
         let modules: Vec<String> = index
             .lines()
@@ -1789,5 +1799,35 @@ mod tests {
             let found = provider_names_in(source, &modules, &types);
             assert!(found.is_empty(), "{face} names a provider: {found:?}");
         }
+    }
+
+    /// The binary's unit tests link the library built without its own
+    /// test sandbox: each test here and in config_cli.rs turns it on
+    /// first, so none reads the person's config, keyring or programs.
+    /// (family test rule)
+    #[test]
+    fn every_binary_test_runs_in_the_sandbox() {
+        modelpnt::folders::sandbox_this_process();
+        for (name, source) in [
+            ("main.rs", include_str!("main.rs")),
+            ("config_cli.rs", include_str!("config_cli.rs")),
+        ] {
+            let source = source.replace("\r\n", "\n");
+            let tests = &source[source.find("#[cfg(test)]\nmod tests").expect("a tests module")..];
+            let mut count = 0;
+            for (at, _) in tests.match_indices("    #[test]\n") {
+                let rest = &tests[at..];
+                let body = &rest[rest.find(") {\n").unwrap() + 4..];
+                let first = body.lines().next().unwrap().trim();
+                assert_eq!(
+                    first, "modelpnt::folders::sandbox_this_process();",
+                    "a test in {name} starts outside the sandbox"
+                );
+                count += 1;
+            }
+            assert!(count > 0, "{name}'s tests were found");
+        }
+        assert!(modelpnt::folders::sandbox().is_some());
+        assert!(!modelpnt::secrets::enabled());
     }
 }

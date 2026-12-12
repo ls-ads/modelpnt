@@ -31,7 +31,7 @@ pub const NAMES: &[&str] = &["RUNPOD_API_KEY", "QW_API_KEY", "HF_TOKEN"];
 /// it off.
 pub fn enabled() -> bool {
     // Unit tests never reach the person's credential store.
-    if cfg!(test) {
+    if crate::folders::sandbox().is_some() {
         return false;
     }
     std::env::var("MODELPNT_KEYRING").map_or(true, |v| !v.eq_ignore_ascii_case("off"))

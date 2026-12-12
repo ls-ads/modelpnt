@@ -2094,6 +2094,64 @@ fn an_mcp_snippet_names_the_keys_file_only_when_asked_at_a_terminal() {
     }
 }
 
+/// OpenCode, end to end: a stand-in records the environment it was given.
+/// The provider key under its own name, under a name of the person's
+/// choosing, and inside a longer value, and the HF token, all exported to
+/// modelpnt: none reaches it. The endpoint key does, by name, as the
+/// settings hold it. (SAFE-003, family rule)
+#[test]
+fn opencode_gets_the_endpoint_key_and_no_provider_key() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "opencode-env");
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    let record = run.home.join("opencode-env");
+    let bin = run.bin();
+    let mut args = vec!["opencode".to_string()];
+    #[cfg(windows)]
+    {
+        // cmd.exe, renamed, stands in: `set` writes its environment.
+        let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+        std::fs::copy(cmd, bin.join("opencode.exe")).unwrap();
+        args.extend(["--".into(), "/C".into(), format!("set > {}", record.display())]);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = bin.join("opencode");
+        std::fs::write(&script, format!("#!/bin/sh\n/usr/bin/env > '{}'\n", record.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run.output_placed_with(
+        &args,
+        bin.as_os_str(),
+        &[
+            ("RUNPOD_API_KEY", "rpa_test"),
+            ("HF_TOKEN", "hf_exported_token_value"),
+            ("MY_RUNPOD_KEY", "rpa_test"),
+            ("MY_RUNPOD_URL", "https://api.example/v1?key=rpa_test&x=1"),
+        ],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let given = std::fs::read_to_string(&record).expect("the stand-in recorded its environment");
+    for secret in [
+        "rpa_test",
+        "hf_exported_token_value",
+        "RUNPOD_API_KEY",
+        "HF_TOKEN",
+        "MY_RUNPOD_KEY",
+        "MY_RUNPOD_URL",
+    ] {
+        assert!(!given.contains(secret), "OpenCode was given {secret}");
+    }
+    assert!(
+        given.contains("QW_API_KEY=abcdefghijklmnopqrstuvwxyz0123456789"),
+        "{given}"
+    );
+    assert!(given.contains("OPENCODE_CONFIG_CONTENT="), "{given}");
+}
+
 /// `restart` and `switch` ask at a terminal: a yes goes ahead, anything
 /// else refuses and changes nothing. The debug build's test hook stands in
 /// for the terminal. (IFACE-023)

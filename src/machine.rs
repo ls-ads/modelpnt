@@ -110,11 +110,11 @@ impl Entry {
 pub fn dir() -> Result<PathBuf> {
     // Unit tests run in the test's own process: its sandbox, never the
     // person's config.
-    #[cfg(test)]
-    return Ok(crate::folders::sandbox().join("os").join("modelpnt"));
+    if let Some(sandbox) = crate::folders::sandbox() {
+        return Ok(sandbox.join("os").join("modelpnt"));
+    }
     // Debug builds alone take a test folder, so the tests never touch the
     // person's real config; a release binary compiles this out.
-    #[allow(unreachable_code)]
     #[cfg(debug_assertions)]
     if let Some(home) = std::env::var_os("MODELPNT_TEST_OS_HOME") {
         return Ok(PathBuf::from(home).join("modelpnt"));
@@ -503,19 +503,22 @@ pub fn resolve_key(entry: &Entry) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// The shell a key command runs in, by its literal path as `reg.exe` is,
+/// never one found first on PATH or through a variable such as
+/// SystemRoot, which whoever starts modelpnt can set. (A12)
+pub const KEY_COMMAND_SHELL: (&str, &str) = if cfg!(windows) {
+    (r"C:\Windows\System32\cmd.exe", "/C")
+} else {
+    ("/bin/sh", "-c")
+};
+
 /// Run a key command through the shell and take its first line. Neither
 /// its output nor its error text is ever shown: only the exit code.
 pub fn run_key_command(command: &str) -> Result<String> {
-    // The shell by its fixed path, never one found first on PATH.
-    let output = if cfg!(windows) {
-        let root = std::env::var_os("SystemRoot").context("SystemRoot is not set, so cmd.exe cannot be found")?;
-        crate::child::persons(PathBuf::from(root).join("System32").join("cmd.exe"))
-            .args(["/C", command])
-            .output()
-    } else {
-        crate::child::persons("/bin/sh").args(["-c", command]).output()
-    }
-    .context("cannot run key-command")?;
+    let output = crate::child::persons(KEY_COMMAND_SHELL.0)
+        .args([KEY_COMMAND_SHELL.1, command])
+        .output()
+        .context("cannot run key-command")?;
     if !output.status.success() {
         bail!(
             "key-command exited with code {}",
@@ -620,5 +623,25 @@ mod tests {
         let (values, problems) = settings_values(&failing);
         assert!(!values.contains_key("QW_API_KEY"));
         assert!(problems[0].contains("code 3"), "{problems:?}");
+    }
+
+    /// The key command's shell is pinned, on both platforms: no variable
+    /// or PATH entry chooses it. (A12, review)
+    #[test]
+    fn the_key_command_shell_is_pinned() {
+        assert_eq!(
+            KEY_COMMAND_SHELL.0,
+            if cfg!(windows) {
+                r"C:\Windows\System32\cmd.exe"
+            } else {
+                "/bin/sh"
+            }
+        );
+        let source = include_str!("machine.rs");
+        let body = &source[source.find("pub fn run_key_command").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        for word in ["SystemRoot", "var_os", "env::var", "\"cmd\"", "\"sh\""] {
+            assert!(!body.contains(word), "the shell is chosen by `{word}`");
+        }
     }
 }

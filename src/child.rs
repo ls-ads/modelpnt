@@ -14,15 +14,48 @@
 //! - `persons`: the person's own program, chosen by them (their editor,
 //!   their key command). Their environment, whole, as if they ran it.
 //!
-//! The types other files use come from here too (`child::Command`), and a
-//! test reads every source file whole: it fails on a program started
-//! anywhere else, on `std::process::Command` named anywhere else, and on a
-//! caller that uses a kind other than the one it is listed with.
+//! The compiler holds the rest: `child::Command` has a private field, so
+//! the kinds are the only way any other file gets one. A test reads every
+//! source file whole for the one way around that, std's own
+//! `process::Command`, and pins each call of a kind, by file, kind and
+//! program, so a task program started as the person's fails it.
 //! (SAFE-003, family rule)
 
 use std::ffi::{OsStr, OsString};
+use std::ops::{Deref, DerefMut};
 
-pub use std::process::Command;
+/// A program to start, got only from a kind below: what it inherits is
+/// the kind's. It derefs to std's Command for arguments, pipes and
+/// running, none of which makes another. No other file can make one:
+///
+/// ```compile_fail
+/// let made = modelpnt::child::Command(std::process::Command::new("x"));
+/// ```
+pub struct Command(std::process::Command);
+
+impl Deref for Command {
+    type Target = std::process::Command;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for Command {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The one place a Command is made.
+fn start(program: impl AsRef<OsStr>) -> Command {
+    Command(std::process::Command::new(program))
+}
 
 use crate::settings::{PROVIDER_SECRETS, Settings};
 
@@ -57,6 +90,9 @@ const SSH_VARIABLES: &[&str] = &[
     "ALLUSERSPROFILE",
 ];
 
+/// A secret this long is looked for inside other values too.
+const EMBEDDED_MIN: usize = 8;
+
 /// The endpoint key's variable: a driven program gets it only where its
 /// launcher hands it over by name.
 const ENDPOINT_KEY: &str = "QW_API_KEY";
@@ -64,7 +100,7 @@ const ENDPOINT_KEY: &str = "QW_API_KEY";
 /// A command with an empty environment and these variables back from
 /// modelpnt's own.
 fn only(program: impl AsRef<OsStr>, lists: &[&[&str]]) -> Command {
-    let mut command = Command::new(program);
+    let mut command = start(program);
     command.env_clear();
     for name in lists.iter().flat_map(|list| list.iter()) {
         if let Some(value) = std::env::var_os(name) {
@@ -77,14 +113,10 @@ fn only(program: impl AsRef<OsStr>, lists: &[&[&str]]) -> Command {
 /// In unit tests a driven or person's program searches only the test's
 /// sandbox, so none finds the person's real programs. System utilities
 /// keep the system's PATH: they are the OS's own and only read.
-#[cfg(test)]
 fn confined(mut command: Command) -> Command {
-    command.env("PATH", crate::folders::sandbox().join("bin"));
-    command
-}
-
-#[cfg(not(test))]
-fn confined(command: Command) -> Command {
+    if let Some(sandbox) = crate::folders::sandbox() {
+        command.env("PATH", sandbox.join("bin"));
+    }
     command
 }
 
@@ -96,7 +128,7 @@ pub fn ssh(program: impl AsRef<OsStr>) -> Command {
 /// A program modelpnt drives in the person's world: their environment less
 /// `secrets` (from `secret_variables`).
 pub fn task(program: impl AsRef<OsStr>, secrets: &[OsString]) -> Command {
-    let mut command = Command::new(program);
+    let mut command = start(program);
     for name in secrets {
         command.env_remove(name);
     }
@@ -110,12 +142,14 @@ pub fn system(program: impl AsRef<OsStr>) -> Command {
 
 /// The person's own program, which they chose: their environment, whole.
 pub fn persons(program: impl AsRef<OsStr>) -> Command {
-    confined(Command::new(program))
+    confined(start(program))
 }
 
 /// The variables to keep from a driven program: every provider secret by
 /// its own name, the endpoint key, and any other variable of the parent's
-/// environment holding a provider secret's value. (SAFE-003)
+/// environment holding a provider secret's value, alone or inside a longer
+/// value (a URL, a JSON blob) once the secret is long enough not to match
+/// by chance. (SAFE-003)
 pub fn secret_variables(
     settings: &Settings,
     environment: impl IntoIterator<Item = (OsString, OsString)>,
@@ -131,7 +165,10 @@ pub fn secret_variables(
         .map(OsString::from)
         .collect();
     for (name, value) in environment {
-        let holds_one = value.to_str().is_some_and(|v| values.contains(&v));
+        let value = value.to_string_lossy();
+        let holds_one = values
+            .iter()
+            .any(|secret| *secret == value || (secret.len() >= EMBEDDED_MIN && value.contains(secret)));
         if holds_one && !names.contains(&name) {
             names.push(name);
         }
@@ -218,7 +255,7 @@ mod tests {
     /// are this process's sandbox, never the person's. (family test rule)
     #[test]
     fn in_unit_tests_every_lookup_is_the_sandbox() {
-        let sandbox = crate::folders::sandbox();
+        let sandbox = crate::folders::sandbox().expect("unit tests run in the sandbox");
         assert!(sandbox.starts_with(std::env::temp_dir()));
         assert!(crate::folders::data_dir().unwrap().starts_with(&sandbox));
         assert!(crate::folders::config_dir().unwrap().starts_with(&sandbox));
@@ -283,6 +320,8 @@ mod tests {
         let parent = [
             ("MY_RUNPOD_KEY", "rpa_child_value"),
             ("WORK_TOKEN", "ya29.child-token"),
+            ("WORK_URL", "https://api.example/v1?key=rpa_child_value&x=1"),
+            ("WORK_JSON", "{\"token\":\"ya29.child-token\"}"),
             ("EDITOR", "vi"),
         ]
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
@@ -290,33 +329,40 @@ mod tests {
             .iter()
             .map(|n| n.to_string_lossy().into_owned())
             .collect();
-        for name in PROVIDER_SECRETS
-            .iter()
-            .chain(&[ENDPOINT_KEY, "MY_RUNPOD_KEY", "WORK_TOKEN"])
+        for name in
+            PROVIDER_SECRETS
+                .iter()
+                .chain(&[ENDPOINT_KEY, "MY_RUNPOD_KEY", "WORK_TOKEN", "WORK_URL", "WORK_JSON"])
         {
             assert!(names.iter().any(|n| n == name), "{name} kept from the child: {names:?}");
         }
         assert!(!names.iter().any(|n| n == "EDITOR"));
     }
 
-    /// Which file starts programs of which kind, and how many times. A
-    /// task program started as the person's, or a new start anywhere,
-    /// changes a count here and fails the walk below.
+    /// Every call of a kind, by file, kind and program: a new start, or
+    /// a program started by another kind, fails the walk below.
     ///
     /// Real programs that tests run by design, all read-only: the system
     /// tests here start the test binary itself; interrupt's test starts the
     /// test binary and `kill`, as system utilities; machine's settings test
-    /// runs a key command (`echo`, `exit 3`) through a real shell, as the
-    /// person's; and tests/cli.rs's config-folder test lets the binary run
-    /// the real `reg`, `getent` or `id` to ask the OS for the folder.
-    const STARTS: &[(&str, &str, usize)] = &[
-        ("config_cli.rs", "persons", 1),
-        ("fanout.rs", "system", 2),
-        ("install.rs", "task", 1),
-        ("interrupt.rs", "system", 2),
-        ("machine.rs", "persons", 2),
-        ("machine.rs", "system", 1),
-        ("tunnel.rs", "ssh", 2),
+    /// runs a key command (`echo`, `exit 3`) through the pinned shell, as
+    /// the person's; and tests/cli.rs's config-folder test lets the binary
+    /// run the real `reg`, `getent` or `id` to ask the OS for the folder.
+    const STARTS: &[(&str, &str, &str)] = &[
+        (
+            "config_cli.rs",
+            "persons",
+            "words.next().context(\"$EDITOR is empty\")?",
+        ),
+        ("fanout.rs", "system", "\"kill\""),
+        ("fanout.rs", "system", "\"tasklist\""),
+        ("install.rs", "task", "program, strip"),
+        ("interrupt.rs", "system", "\"kill\""),
+        ("interrupt.rs", "system", "std::env::current_exe().unwrap()"),
+        ("machine.rs", "persons", "KEY_COMMAND_SHELL.0"),
+        ("machine.rs", "system", "program"),
+        ("tunnel.rs", "ssh", "ssh_program()"),
+        ("tunnel.rs", "ssh", "ssh_program()"),
     ];
 
     fn rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
@@ -330,14 +376,27 @@ mod tests {
         }
     }
 
-    /// Whether `source` names std's Command or starts a program other
-    /// than through this module: by path, by import (braced, glob or
-    /// renamed), or by a renamed import of this module's Command.
+    /// Whether `source` reaches std's Command, or a kind other than by
+    /// its full path (an import or a renamed module would hide a call from
+    /// the table). The compiler already refuses any other way to make
+    /// this module's Command.
     fn starts_elsewhere(source: &str) -> Option<String> {
         let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
-        for word in ["process::Command", "process::*", "Command::new(", "child::Commandas"] {
+        for word in [
+            "process::Command",
+            "process::*",
+            "processas",
+            "Command::new(",
+            "childas",
+            "child::{",
+        ] {
             if compact.contains(word) {
                 return Some(word.to_string());
+            }
+        }
+        for kind in ["ssh", "task", "system", "persons"] {
+            if compact.contains(&format!("child::{kind};")) || compact.contains(&format!("child::{kind}as")) {
+                return Some(format!("an import of child::{kind}"));
             }
         }
         // `use std::process::{Child, Command}` and the like.
@@ -356,34 +415,62 @@ mod tests {
         None
     }
 
+    /// Each `child::KIND(PROGRAM ...)` in `source`, with its whole
+    /// argument list, whitespace closed up.
+    fn calls(source: &str) -> Vec<(&'static str, String)> {
+        let mut found = Vec::new();
+        for kind in ["ssh", "task", "system", "persons"] {
+            let needle = format!("child::{kind}(");
+            for (at, _) in source.match_indices(&needle) {
+                let rest = &source[at + needle.len()..];
+                let mut depth = 1;
+                let end = rest
+                    .char_indices()
+                    .find(|(_, c)| {
+                        match c {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(rest.len());
+                let args: Vec<&str> = rest[..end].split_whitespace().collect();
+                found.push((kind, args.join(" ")));
+            }
+        }
+        found
+    }
+
     /// Every program modelpnt starts, its tests' included, is started
-    /// here, and by the kind its caller is listed with.
+    /// here, and each call is the one listed.
     #[test]
     fn every_program_is_started_through_this_module() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         rust_files(&src, &mut files);
         assert!(files.len() > 20, "the sources were found: {files:?}");
-        let mut counted: Vec<(String, &str, usize)> = Vec::new();
+        let mut found: Vec<(String, &str, String)> = Vec::new();
         for file in files.iter().filter(|f| !f.ends_with("child.rs")) {
             let name = file.file_name().unwrap().to_string_lossy().into_owned();
             let source = std::fs::read_to_string(file).unwrap();
             if let Some(word) = starts_elsewhere(&source) {
                 panic!("{} starts a program outside src/child.rs: {word}", file.display());
             }
-            for kind in ["ssh", "task", "system", "persons"] {
-                let n = source.matches(&format!("child::{kind}(")).count();
-                if n > 0 {
-                    counted.push((name.clone(), kind, n));
-                }
+            for (kind, args) in calls(&source) {
+                found.push((name.clone(), kind, args));
             }
         }
-        counted.sort();
-        let mut expected: Vec<(String, &str, usize)> = STARTS.iter().map(|(f, k, n)| (f.to_string(), *k, *n)).collect();
+        found.sort();
+        let mut expected: Vec<(String, &str, String)> = STARTS
+            .iter()
+            .map(|(f, k, a)| (f.to_string(), *k, a.to_string()))
+            .collect();
         expected.sort();
         assert_eq!(
-            counted, expected,
-            "a program is started by another kind or from another place"
+            found, expected,
+            "a program is started by another kind, or from another place"
         );
     }
 
@@ -397,8 +484,12 @@ mod tests {
             "use std::process::{\n    Child,\n    Command as Run,\n};",
             "use std::process::*;",
             "use std::process;\nprocess :: Command::new(\"x\");",
-            "use crate::child::Command as Run;\nRun::new(\"x\");",
             "Command::new (\"x\")",
+            "use std::process as p;\np::Command::new(\"x\");",
+            "use crate::child::persons;\npersons(\"x\");",
+            "use crate::child as c;\nc::task(\"x\", &[]);",
+            "use crate::child::{persons, task};",
+            "use crate::child::ssh as tunnel;",
         ] {
             assert!(starts_elsewhere(source).is_some(), "missed: {source}");
         }

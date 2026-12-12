@@ -271,10 +271,10 @@ fn opencode_program() -> Result<PathBuf> {
     } else {
         &["opencode"]
     };
-    #[cfg(test)]
-    let path = crate::folders::sandbox().join("bin").into_os_string();
-    #[cfg(not(test))]
-    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = match crate::folders::sandbox() {
+        Some(sandbox) => sandbox.join("bin").into_os_string(),
+        None => std::env::var_os("PATH").unwrap_or_default(),
+    };
     for dir in std::env::split_paths(&path) {
         for name in names {
             let candidate = dir.join(name);

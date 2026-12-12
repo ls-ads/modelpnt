@@ -462,6 +462,7 @@ mod tests {
 
     #[test]
     fn a_typed_ledger_path_must_name_that_ledger() {
+        modelpnt::folders::sandbox_this_process();
         let key = "C:/Users/ann/AppData/Local/modelpnt/modelpnt.sqlite3";
         assert!(same_ledger(key, key));
         assert!(
