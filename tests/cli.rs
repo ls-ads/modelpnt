@@ -412,6 +412,9 @@ fn status_needs_no_provider() {
     // Empty lists are left out of a result; the overview still answers.
     assert_eq!(overview["presets"], 0, "{overview}");
     assert!(overview.get("deployments").is_none(), "{overview}");
+    // It says it is the ledger's view, and names what asks the provider. (OPS-003)
+    let note = overview["note"].as_str().unwrap();
+    assert!(note.contains("ledger's view") && note.contains("instance list"), "{note}");
 }
 
 /// Text for people by default, the MCP result with --json, and exits 0, 1

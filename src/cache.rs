@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::{
@@ -342,6 +342,29 @@ pub fn remove_with(ops: &Ops, provider: &dyn Provider, key: &str) -> Result<Valu
     {
         bail!("deployment `{}` uses this volume: terminate it first", d.name);
     }
+    // A fill still running, or a Pod made outside the ledger, would be left
+    // without its volume and billing: ask the provider, and refuse if it
+    // cannot say. (OPS-003)
+    let using: Vec<String> = provider
+        .instances()
+        .context("cannot list the provider's Pods to check none still uses this cache")?
+        .into_iter()
+        .filter(|i| i.mounts.iter().any(|(volume, _)| *volume == cache.volume_id))
+        .map(|i| i.id)
+        .chain(
+            ops.ledger
+                .working_pods()?
+                .into_iter()
+                .filter(|p| p.purpose == "cache fill" && p.data_center == cache.data_center)
+                .map(|p| p.pod_id),
+        )
+        .collect();
+    if !using.is_empty() {
+        bail!(
+            "Pod {} still uses this cache: wait for its fill to end, or `modelpnt instance terminate POD_ID --yes`, then remove it",
+            using.join(", ")
+        );
+    }
     ops.logged(None, "cache-remove", json!({"volume_id": cache.volume_id}), || {
         match provider.delete_volume(&cache.volume_id) {
             Err(error) if provider::status_of(&error) != Some(404) => return Err(error),
@@ -370,6 +393,8 @@ mod tests {
         /// Terminate answers with a server error.
         terminate_fails: bool,
         calls: Mutex<Vec<String>>,
+        /// Pods the provider lists, with their mounted volumes.
+        listed: Mutex<Vec<Instance>>,
     }
 
     impl Fake {
@@ -378,6 +403,7 @@ mod tests {
                 fills,
                 terminate_fails: false,
                 calls: Mutex::new(Vec::new()),
+                listed: Mutex::new(Vec::new()),
             }
         }
         fn calls(&self) -> Vec<String> {
@@ -406,7 +432,7 @@ mod tests {
             unreachable!()
         }
         fn instances(&self) -> Result<Vec<Instance>> {
-            unreachable!()
+            Ok(self.listed.lock().unwrap().clone())
         }
         fn act(&self, id: &str, action: crate::provider::Action, _: Option<&str>) -> Result<Option<Instance>> {
             self.log(format!("{action:?} {id}"));
@@ -524,6 +550,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fake.calls().len(), 3);
+
+        // A Pod the provider lists with this volume mounted, such as a fill
+        // still running, stops the removal, named by its ID.
+        fake.listed.lock().unwrap().push(Instance {
+            id: "stray".into(),
+            mounts: vec![("vol-EU-RO-1".into(), "/workspace".into())],
+            ..Default::default()
+        });
+        let error = remove_with(&ops, &fake, "eu-ro-1").unwrap_err();
+        assert!(
+            error.to_string().contains("Pod stray still uses this cache"),
+            "{error:#}"
+        );
+        assert!(!fake.calls().contains(&"delete volume vol-EU-RO-1".to_string()));
+        fake.listed.lock().unwrap().clear();
 
         let removed = remove_with(&ops, &fake, "eu-ro-1").unwrap();
         assert_eq!(removed["removed"], "vol-EU-RO-1");

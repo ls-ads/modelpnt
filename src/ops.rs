@@ -113,7 +113,9 @@ impl Ops {
             "latest_benchmark": latest(self.ledger.benchmarks(1)?),
             "latest_experiment": latest(self.ledger.experiments(1)?),
             "latest_event": latest(self.ledger.events(None, 1)?),
-            "note": "states are as last recorded; show_deployment asks the provider",
+            // Plain about its limit: a Pod made outside the ledger, or one
+            // whose record was lost, shows only in the provider's listing. (OPS-003)
+            "note": "the ledger's view, as last recorded; to see what is billing now, ask the provider: `modelpnt instance list` and `modelpnt volume list` (MCP: list_instances, list_volumes)",
         }))
     }
 
