@@ -563,6 +563,9 @@ mod tests {
             ("terminate", json!({"confirm": false})),
             // Every benchmark holds the billed Pod busy. (BENCH-002)
             ("run_benchmark", json!({"profile": "tools"})),
+            // These interrupt a serving model.
+            ("restart", json!({"name": "qwen4"})),
+            ("switch", json!({"name": "qwen4", "runtime": "vllm"})),
         ] {
             let reply = call(&mut s, tool, args);
             let text = reply["result"]["content"][0]["text"].as_str().unwrap();
@@ -571,6 +574,31 @@ mod tests {
                 assert!(text.contains("about 5 minutes"), "the refusal says how long: {text}");
             }
         }
+    }
+
+    /// An agent removes only what modelpnt made: never a volume or Pod
+    /// the ledger does not record, which may be someone else's.
+    #[test]
+    fn an_agent_removes_only_what_modelpnt_made() {
+        let mut s = server(Powers {
+            deploy: true,
+            lifecycle: true,
+            ..Powers::default()
+        });
+        let reply = call(
+            &mut s,
+            "remove_volume",
+            json!({"volume_id": "vol-other", "confirm": true}),
+        );
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("only volumes modelpnt made"), "{text}");
+        let reply = call(
+            &mut s,
+            "terminate_instance",
+            json!({"pod_id": "pod-other", "confirm": true}),
+        );
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("only Pods modelpnt made"), "{text}");
     }
 
     /// An agent imports only modelpnt's own benchmark reports, by folder

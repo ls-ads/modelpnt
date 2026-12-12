@@ -147,6 +147,9 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
             text("data_center").as_deref(),
             text("provider").as_deref(),
         ),
+        "terminate_instance" => {
+            ops.instance_terminate(&text("pod_id").unwrap_or_default(), text("provider").as_deref())
+        }
         "remove_volume" => ops.volume_remove(&text("volume_id").unwrap_or_default(), text("provider").as_deref()),
         "plan_caches" => crate::cache::plan(ops, &text("recipe").unwrap_or_default(), &list("data_centers")),
         "add_caches" => crate::cache::add(

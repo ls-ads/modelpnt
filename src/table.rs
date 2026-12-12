@@ -341,6 +341,14 @@ pub const OPS: &[Op] = &[
         hints: acts(false, false, true),
     },
     Op {
+        name: "terminate_instance",
+        summary: "Terminate a Pod a modelpnt command made for its own work (status lists them as working_pods); \
+                  not a deployment, which `terminate` handles. Billing stops.",
+        params: &[must("pod_id", Kind::Text, "The Pod's ID."), PROVIDER, CONFIRM],
+        powers: &[Power::Lifecycle],
+        hints: acts(true, true, true),
+    },
+    Op {
         name: "remove_volume",
         summary: "Delete a network volume and the model cache on it. Refused while a deployment uses it.",
         params: &[must("volume_id", Kind::Text, "The volume's ID."), PROVIDER, CONFIRM],

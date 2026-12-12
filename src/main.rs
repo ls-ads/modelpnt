@@ -307,7 +307,7 @@ enum Command {
     Location(ListOnly),
     /// Every Pod on the provider account: what is billing now.
     #[command(subcommand)]
-    Instance(ListOnly),
+    Instance(InstanceCommand),
     /// Load benchmarks with the built-in generator.
     #[command(subcommand)]
     Benchmark(BenchmarkCommand),
@@ -406,6 +406,21 @@ enum VolumeCommand {
     /// Delete a volume and the model cache on it. Needs --yes.
     Remove {
         volume_id: String,
+        #[arg(long, default_value = "runpod", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::provider::NAMES))]
+        provider: String,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum InstanceCommand {
+    /// Every Pod on the provider account, recorded by modelpnt or not.
+    List(Page),
+    /// Terminate a Pod that is not a deployment, such as one `status` lists
+    /// as a working Pod after an interrupted command. Needs --yes.
+    Terminate {
+        pod_id: String,
         #[arg(long, default_value = "runpod", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::provider::NAMES))]
         provider: String,
         #[arg(long, required = true)]
@@ -857,7 +872,11 @@ fn run() -> Result<u8> {
             return child("ssh", tunnel::run(&ops, &t.name, &plan)?);
         }
         Command::Volume(VolumeCommand::List(page)) => print(&call("list_volumes", page.args())?),
-        Command::Instance(ListOnly::List(page)) => print(&call("list_instances", page.args())?),
+        Command::Instance(InstanceCommand::List(page)) => print(&call("list_instances", page.args())?),
+        Command::Instance(InstanceCommand::Terminate { pod_id, provider, yes }) => print(&call(
+            "terminate_instance",
+            json!({"pod_id": pod_id, "provider": provider, "confirm": yes}),
+        )?),
         Command::Volume(VolumeCommand::Add {
             data_center,
             provider,

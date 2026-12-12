@@ -291,6 +291,11 @@ impl Ops {
         if self.ledger.caches()?.iter().any(|c| c.volume_id == volume_id) {
             bail!("this volume holds a cache: remove it with `cache remove`");
         }
+        // An agent removes only what modelpnt made; a person may name any
+        // volume on the CLI. (OPS-002)
+        if self.actor.starts_with("mcp") && !self.ledger.owned_volumes()?.iter().any(|v| v.volume_id == volume_id) {
+            bail!("over MCP only volumes modelpnt made can be removed; a person can remove others with the CLI");
+        }
         self.logged(None, "volume-remove", json!({"volume_id": volume_id}), || {
             match self.provider(&provider)?.delete_volume(volume_id) {
                 Err(error) if provider::status_of(&error) != Some(404) => return Err(error),
@@ -298,6 +303,29 @@ impl Ops {
             }
             self.ledger.forget_volume(volume_id)?;
             Ok(json!({"removed": volume_id}))
+        })
+    }
+
+    /// Terminate a Pod a command made for its own work, or over the CLI any
+    /// Pod the account has that no deployment records. (OPS-002)
+    pub fn instance_terminate(&self, pod_id: &str, provider: Option<&str>) -> Result<Value> {
+        let provider = provider_name(provider)?;
+        if let Some(d) = self.ledger.deployments()?.into_iter().find(|d| d.resource_id == pod_id) {
+            bail!("this Pod is deployment `{}`: use `terminate {}`", d.name, d.name);
+        }
+        if self.actor.starts_with("mcp") && !self.ledger.working_pods()?.iter().any(|p| p.pod_id == pod_id) {
+            bail!("over MCP only Pods modelpnt made can be terminated; a person can terminate others with the CLI");
+        }
+        self.logged(None, "instance-terminate", json!({"pod_id": pod_id}), || {
+            match self.provider(&provider)?.act(pod_id, provider::Action::Terminate, None) {
+                Err(error) if provider::status_of(&error) != Some(404) => {
+                    self.ledger.teardown_failed(pod_id, "terminate failed")?;
+                    return Err(error.context(format!("terminating Pod {pod_id} failed: it stays in `status`")));
+                }
+                _ => {}
+            }
+            self.ledger.forget_working_pod(pod_id)?;
+            Ok(json!({"terminated": pod_id}))
         })
     }
 
