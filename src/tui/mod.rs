@@ -67,6 +67,8 @@ struct App {
     typing: Option<String>,
     query: Option<String>,
     help: bool,
+    /// Ctrl-l asked for the screen to be cleared and drawn afresh.
+    clear: bool,
 }
 
 impl App {
@@ -87,6 +89,7 @@ impl App {
             typing: None,
             query: None,
             help: false,
+            clear: false,
         }
     }
 }
@@ -116,11 +119,11 @@ pub fn run(ledger: &Ledger) -> Result<()> {
                 .size()
                 .map(|s| usize::from(s.height.saturating_sub(12)).max(2))
                 .unwrap_or(10);
-            if key.code == KeyCode::Char('l') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                terminal.clear()?;
-            }
             if press(&mut app, key.code, key.modifiers, page) == Outcome::Quit {
                 return Ok(());
+            }
+            if std::mem::take(&mut app.clear) {
+                terminal.clear()?;
             }
         }
     })();
@@ -172,6 +175,10 @@ fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers, page: usize) -> 
     let ctrl = modifiers.contains(KeyModifiers::CONTROL);
     if ctrl && code == KeyCode::Char('c') {
         return Outcome::Quit;
+    }
+    // Ctrl-l redraws whatever else is going on; `run` clears the screen.
+    if ctrl && code == KeyCode::Char('l') {
+        app.clear = true;
     }
     if app.help {
         app.help = false;
@@ -683,6 +690,252 @@ mod tests {
             press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE, 10),
             Outcome::Quit
         );
+    }
+
+    /// The backward keys: k, Ctrl-u and N, each the mirror of j, Ctrl-d
+    /// and n. (IFACE-014)
+    #[test]
+    fn k_ctrl_u_and_n_move_back() {
+        let mut app = app_with(20);
+        keys(&mut app, "13gg");
+        assert_eq!(app.table.selected(), Some(12));
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL, 10);
+        assert_eq!(app.table.selected(), Some(7), "half of a ten-row page up");
+        keys(&mut app, "k");
+        assert_eq!(app.table.selected(), Some(6));
+        keys(&mut app, "3k");
+        assert_eq!(app.table.selected(), Some(3));
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL, 10);
+        assert_eq!(app.table.selected(), Some(0), "stops at the first row");
+
+        // row1 and row1x match /row1: N goes back through them, wrapping.
+        let mut app = App::new(None);
+        app.rows = ["row1", "other", "row1x", "other"]
+            .iter()
+            .map(|n| json!({"name": n}))
+            .collect();
+        app.table.select(Some(3));
+        keys(&mut app, "/row1");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, 10);
+        assert_eq!(app.table.selected(), Some(0), "forward from the last row wraps");
+        keys(&mut app, "N");
+        assert_eq!(app.table.selected(), Some(2), "back from the first match wraps");
+        keys(&mut app, "N");
+        assert_eq!(app.table.selected(), Some(0));
+    }
+
+    /// `?` draws every key the viewer has, each beside what it does, and
+    /// the family's keys are all among them. (IFACE-014)
+    #[test]
+    fn help_lists_every_key() {
+        for family in [
+            "gt", "gT", "Ngt", "Tab", "j", "k", "gg", "G", "Ctrl-d", "Ctrl-u", "/", "n", "N", "?", "Ctrl-l", "q",
+            "Ctrl-c",
+        ] {
+            assert!(
+                KEYS.iter()
+                    .any(|(key, _)| key.split([' ', ',']).any(|word| word == family)),
+                "help does not list {family}"
+            );
+        }
+        let theme = Theme::catppuccin_mocha();
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        let mut app = app_with(3);
+        keys(&mut app, "?");
+        terminal.draw(|frame| draw(frame, &mut app, &theme)).unwrap();
+        let screen = lines(&terminal);
+        for (key, what) in KEYS {
+            let line = format!("{key:<18}{what}");
+            assert!(
+                screen.iter().any(|l| l.contains(&line)),
+                "help does not show `{line}`:\n{}",
+                screen.join("\n")
+            );
+        }
+    }
+
+    /// Ctrl-l asks for the screen to be cleared and reads the ledger again
+    /// at once, without waiting for the once-a-second check. (IFACE-014)
+    #[test]
+    fn ctrl_l_redraws_and_rereads_the_ledger() {
+        let path = std::env::temp_dir().join(format!("modelpnt-ctrl-l-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let viewer = Ledger::open(&path).unwrap();
+        let writer = Ledger::open(&path).unwrap();
+        let mut app = App::new(None);
+        app.view = 1;
+        let now = std::time::Instant::now();
+        assert!(follow(&mut app, &viewer, now).unwrap());
+        let before = app.rows.len();
+        writer.record("cli", Some("qwen4"), "stop", "ok", json!({})).unwrap();
+        assert!(
+            !follow(&mut app, &viewer, now).unwrap(),
+            "within the second, not re-read"
+        );
+        assert!(!app.clear);
+        press(&mut app, KeyCode::Char('l'), KeyModifiers::CONTROL, 10);
+        assert!(app.clear, "Ctrl-l asks `run` to clear the screen");
+        assert!(follow(&mut app, &viewer, now).unwrap(), "Ctrl-l re-reads at once");
+        assert_eq!(app.rows.len(), before + 1);
+        drop((viewer, writer));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn lines(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| row.iter().map(|c| c.symbol()).collect())
+            .collect()
+    }
+
+    /// Each view shows its rows, and every column is read from the field
+    /// of the same name in what the CLI and MCP list: a deployment, an
+    /// action, a benchmark and an experiment are recorded, and each value
+    /// is looked for in the table (not the detail pane, which shows the
+    /// whole row). (VIEW-001, IFACE-001)
+    #[test]
+    fn every_view_shows_its_rows_by_the_fields_the_cli_and_mcp_name() {
+        use crate::{
+            install::For,
+            ledger::{Benchmark, Deployment},
+            ops::Ops,
+            settings::Settings,
+        };
+        let ops = Ops {
+            settings: Settings::default(),
+            ledger: Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-view-fields.sqlite3"),
+        };
+        ops.ledger
+            .save_deployment(&Deployment {
+                name: "alpha".into(),
+                provider: "runpod".into(),
+                recipe: "qwen4-35b-a3b".into(),
+                runtime: "qwengine".into(),
+                resource_id: "pod123".into(),
+                data_center: Some("EU-RO-1".into()),
+                status: Some("RUNNING".into()),
+                cost_per_hr: Some(0.89),
+                config_id: Some("p7f3e9".into()),
+                ..Deployment::default()
+            })
+            .unwrap();
+        ops.ledger
+            .record("mcp:claude", Some("alpha"), "deploy", "ok", json!({}))
+            .unwrap();
+        ops.ledger
+            .add_benchmark(&Benchmark {
+                deployment: Some("alpha".into()),
+                runtime: Some("vllm".into()),
+                profile: "coding".into(),
+                streams: Some(64),
+                ttft_p50_ms: Some(123.0),
+                ttft_p95_ms: Some(456.5),
+                output_tps: Some(789.0),
+                completed: Some(11),
+                errored: Some(2),
+                incomplete: Some(3),
+                started_at: Some(1_700_000_000.0),
+                variant: Some("kv4b".into()),
+                cost_per_hr: Some(2.0),
+                report: "r1".into(),
+                metadata: json!({}),
+                ..Benchmark::default()
+            })
+            .unwrap();
+        let run = ops
+            .ledger
+            .start_experiment("kv-sweep", "1", "name = kv-sweep", "alpha")
+            .unwrap();
+        ops.ledger
+            .finish_experiment(run, "done", &json!([{"variant": "kv-best"}]))
+            .unwrap();
+
+        // Per view: the list operation both faces call, and each column's
+        // field with the column's width (a long value is cut to it).
+        let views: [(&str, &[(&str, usize)]); 4] = [
+            (
+                "list_deployments",
+                &[
+                    ("name", 14),
+                    ("status", 10),
+                    ("runtime", 10),
+                    ("recipe", 16),
+                    ("data_center", 12),
+                    ("cost_per_hr", 7),
+                    ("preset_id", 12),
+                ],
+            ),
+            (
+                "list_events",
+                &[
+                    ("time", 20),
+                    ("actor", 16),
+                    ("deployment", 14),
+                    ("kind", 18),
+                    ("outcome", 8),
+                ],
+            ),
+            (
+                "list_benchmarks",
+                &[
+                    ("started", 20),
+                    ("runtime", 9),
+                    ("profile", 12),
+                    ("streams", 7),
+                    ("ttft_p50_ms", 9),
+                    ("ttft_p95_ms", 9),
+                    ("output_tps", 7),
+                    ("cost_per_million_output_tokens", 7),
+                    ("variant", 8),
+                ],
+            ),
+            (
+                "list_experiments",
+                &[
+                    ("run_id", 5),
+                    ("name", 18),
+                    ("text_id", 13),
+                    ("deployment", 14),
+                    ("status", 8),
+                    ("started", 19),
+                ],
+            ),
+        ];
+        let theme = Theme::catppuccin_mocha();
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        for (view, (tool, fields)) in views.iter().enumerate() {
+            let listed = crate::dispatch::call(&ops, tool, &json!({}), For::Person { env_file: None }).unwrap();
+            let item = &listed["items"][0];
+            let mut app = App::new(None);
+            app.view = view;
+            app.rows = load(&ops.ledger, view).unwrap();
+            app.table.select(Some(0));
+            terminal.draw(|frame| draw(frame, &mut app, &theme)).unwrap();
+            // The table: below the tab line, above the 8-line detail pane.
+            let table = lines(&terminal)[1..21].join("\n");
+            for (field, width) in *fields {
+                assert!(!item[*field].is_null(), "{tool} has no `{field}`: {item}");
+                let shown: String = text(&item[*field]).chars().take(*width).collect();
+                assert!(
+                    table.contains(&shown),
+                    "{}: `{field}` ({shown}) is not shown:\n{table}",
+                    VIEWS[view]
+                );
+            }
+            match view {
+                2 => assert!(table.contains("11/2/3"), "completed/errored/incomplete:\n{table}"),
+                3 => {
+                    assert_eq!(item["ranking"][0]["variant"], "kv-best");
+                    assert!(table.contains("kv-best"), "the winner:\n{table}");
+                }
+                _ => {}
+            }
+        }
     }
 
     #[test]

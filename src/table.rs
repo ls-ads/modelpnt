@@ -841,6 +841,108 @@ mod tests {
         assert!(find("fanout").unwrap().check(&json!({"regions": [1]})).is_err());
     }
 
+    /// The verbs every datapnt tool shares, each meaning one thing, and
+    /// modelpnt's own domain verbs. (IFACE-002)
+    const SHARED: &[&str] = &[
+        "list", "show", "add", "remove", "import", "plan", "run", "rerun", "open", "close",
+    ];
+    const DOMAIN: &[&str] = &[
+        "status",
+        "deploy",
+        "adopt",
+        "start",
+        "stop",
+        "restart",
+        "switch",
+        "terminate",
+        "tunnel",
+        "wait",
+        "smoke",
+        "fanout",
+        "diagnose",
+        "install",
+    ];
+    /// Words that would say a shared verb's meaning another way.
+    const SYNONYMS: &[&str] = &[
+        "get", "describe", "view", "read", "fetch", "query", "ls", "find", "search", "create", "new", "make", "put",
+        "insert", "save", "delete", "del", "rm", "destroy", "drop", "erase", "purge", "ingest", "load", "exec",
+        "execute", "launch", "preview", "dry", "bench",
+    ];
+
+    /// Every operation is `verb_noun` with a shared verb, or a domain verb
+    /// alone or with its noun; no domain verb is a synonym of a shared one,
+    /// and each shared verb keeps its meaning. (IFACE-002)
+    #[test]
+    fn operations_are_named_by_shared_and_domain_verbs() {
+        assert!(SHARED.iter().all(|v| !DOMAIN.contains(v) && !SYNONYMS.contains(v)));
+        assert!(DOMAIN.iter().all(|v| !SYNONYMS.contains(v)));
+        for op in OPS {
+            let words: Vec<&str> = op.name.split('_').collect();
+            assert!(words.len() <= 2, "{}: verb_noun at most", op.name);
+            let verb = words[0];
+            assert!(
+                DOMAIN.contains(&verb) || (SHARED.contains(&verb) && words.len() == 2),
+                "{}: `{verb}` is neither a shared verb with a noun nor a domain verb",
+                op.name
+            );
+            for word in &words {
+                assert!(
+                    !SYNONYMS.contains(word),
+                    "{}: `{word}` is a synonym of a shared verb",
+                    op.name
+                );
+            }
+            let has = |name: &str| op.param(name).is_some();
+            match verb {
+                // A list pages, and asks for no power.
+                "list" => assert!(
+                    has("limit") && has("cursor") && op.powers.is_empty() && op.hints.read_only,
+                    "{}",
+                    op.name
+                ),
+                // A plan spends and changes nothing.
+                "plan" => assert!(
+                    !op.needs_confirm() && op.powers.is_empty() && op.hints.read_only,
+                    "{}",
+                    op.name
+                ),
+                // A show reads one thing; a remove destroys one, once confirmed.
+                "show" => assert!(!op.needs_confirm() && !op.hints.destructive, "{}", op.name),
+                "remove" => assert!(op.needs_confirm() && op.hints.destructive, "{}", op.name),
+                "add" | "import" => assert!(!op.hints.destructive && !op.hints.read_only, "{}", op.name),
+                _ => {}
+            }
+        }
+    }
+
+    /// A parameter that is a length of time ends in its unit, as
+    /// `timeout_s` and `interval_s` do. (IFACE-002)
+    #[test]
+    fn durations_name_their_unit() {
+        const TIME: &[&str] = &[
+            "timeout", "interval", "wait", "delay", "duration", "window", "ttl", "age",
+        ];
+        const UNITS: &[&str] = &["s", "ms", "minutes", "hours", "days"];
+        let mut seen = Vec::new();
+        for op in OPS {
+            for param in op.params {
+                let words: Vec<&str> = param.name.split('_').collect();
+                if words.iter().any(|w| TIME.contains(w)) {
+                    assert!(
+                        UNITS.contains(words.last().unwrap()) && matches!(param.kind, Kind::Int { .. }),
+                        "{}.{} is a length of time without its unit",
+                        op.name,
+                        param.name
+                    );
+                    seen.push(param.name);
+                }
+            }
+        }
+        for name in ["timeout_s", "interval_s", "ssh_timeout_s", "timeout_minutes"] {
+            assert!(seen.contains(&name), "{name}");
+        }
+    }
+
     #[test]
     fn compact_drops_nothing_that_says_something() {
         let v = compact(json!({"a": null, "b": [], "c": {"d": null}, "e": 0, "f": false, "g": ""}));
