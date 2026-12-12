@@ -23,6 +23,9 @@ use crate::{
     recipe::{CacheFill, Recipe},
 };
 
+/// Where the fill writes its exit code, inside the CPU Pod.
+const EXIT: &str = "/tmp/modelpnt-fill.exit";
+
 /// How often a fill is checked.
 const POLL: Duration = Duration::from_secs(30);
 
@@ -235,7 +238,12 @@ fn fill_volume(
         command: Some(vec![
             "/bin/bash".into(),
             "-c".into(),
-            format!("{} && touch {marker}; sleep infinity", fill.fill),
+            // The exit code goes to the container's own disk, so a code
+            // from an earlier fill on the volume is never read as this one's.
+            format!(
+                "{}; code=$?; [ $code = 0 ] && touch {marker}; echo $code > {EXIT}; sleep infinity",
+                fill.fill
+            ),
         ]),
     };
     let pod = provider.create_instance(recipe, &spec)?;
@@ -243,8 +251,16 @@ fn fill_volume(
         let end = Instant::now() + timeout;
         while Instant::now() < end {
             thread::sleep(poll);
-            if provider.exec(&pod.id, &["test", "-f", &marker]).is_ok() {
-                return Ok(());
+            // Not there yet while the fill runs; then its exit code.
+            if let Ok(code) = provider.exec(&pod.id, &["cat", EXIT]) {
+                if code.trim() == "0" {
+                    return Ok(());
+                }
+                bail!(
+                    "the fill in {} exited with code {}; the cache is kept as partial: `cache add` again retries it",
+                    cache.data_center,
+                    code.trim()
+                );
             }
         }
         bail!(
@@ -319,12 +335,13 @@ mod tests {
 
     /// A provider whose fill finishes on the first check, or never.
     struct Fake {
-        fills: bool,
+        /// The fill's exit code once it ends, or None while it runs.
+        fills: Option<&'static str>,
         calls: Mutex<Vec<String>>,
     }
 
     impl Fake {
-        fn new(fills: bool) -> Fake {
+        fn new(fills: Option<&'static str>) -> Fake {
             Fake {
                 fills,
                 calls: Mutex::new(Vec::new()),
@@ -369,11 +386,10 @@ mod tests {
             unreachable!()
         }
         fn exec(&self, _: &str, command: &[&str]) -> Result<String> {
-            assert_eq!(command[..2], ["test", "-f"]);
-            if self.fills {
-                Ok(String::new())
-            } else {
-                bail!("not yet")
+            assert_eq!(command, ["cat", EXIT]);
+            match self.fills {
+                Some(code) => Ok(format!("{code}\n")),
+                None => bail!("not yet"),
             }
         }
         fn volumes(&self) -> Result<Vec<Volume>> {
@@ -426,7 +442,7 @@ mod tests {
 
     #[test]
     fn the_plan_says_storage_recurs_and_spends_nothing() {
-        let (ops, fake) = (ops(), Fake::new(true));
+        let (ops, fake) = (ops(), Fake::new(Some("0")));
         let plan = plan_with(&ops, &fake, "qwen4-35b-a3b", &["EU-RO-1".into()]).unwrap();
         // 75 GB at $0.07 a month; four vCPUs at $0.03 an hour for 30 minutes.
         assert_eq!(plan["storage_monthly_usd"], 5.25);
@@ -439,7 +455,7 @@ mod tests {
 
     #[test]
     fn a_cache_is_filled_by_a_cpu_pod_that_is_then_terminated() {
-        let (ops, fake) = (ops(), Fake::new(true));
+        let (ops, fake) = (ops(), Fake::new(Some("0")));
         let added = add_with(
             &ops,
             &fake,
@@ -482,7 +498,7 @@ mod tests {
 
     #[test]
     fn a_fill_that_does_not_finish_still_terminates_its_pod() {
-        let (ops, fake) = (ops(), Fake::new(false));
+        let (ops, fake) = (ops(), Fake::new(None));
         let error = add_with(
             &ops,
             &fake,
@@ -498,8 +514,28 @@ mod tests {
     }
 
     #[test]
+    fn a_fill_that_fails_ends_at_once_with_its_code() {
+        let (ops, fake) = (ops(), Fake::new(Some("1")));
+        let error = add_with(
+            &ops,
+            &fake,
+            "qwen4-35b-a3b",
+            &["EU-RO-1".into()],
+            Duration::from_secs(3600),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("exited with code 1"), "{error:#}");
+        assert!(
+            fake.calls().contains(&"Terminate cpupod".to_string()),
+            "its Pod is terminated"
+        );
+        assert_eq!(ops.ledger.caches().unwrap()[0].state, "partial");
+    }
+
+    #[test]
     fn a_cache_a_deployment_uses_is_not_removed() {
-        let (ops, fake) = (ops(), Fake::new(true));
+        let (ops, fake) = (ops(), Fake::new(Some("0")));
         add_with(
             &ops,
             &fake,

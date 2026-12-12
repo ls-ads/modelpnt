@@ -683,6 +683,13 @@ impl Ledger {
     }
 
     pub fn start_experiment(&self, name: &str, version: &str, text: &str, deployment: &str) -> Result<i64> {
+        // One Pod runs one experiment at a time, so a run on this deployment
+        // still marked running was stopped without finishing.
+        self.db.execute(
+            "UPDATE experiment_runs SET status = 'interrupted', finished_at = ?2
+             WHERE deployment = ?1 AND status = 'running'",
+            params![deployment, now()],
+        )?;
         self.db.execute(
             "INSERT INTO experiment_runs (name, version, text, deployment, status, started_at)
              VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
@@ -889,5 +896,19 @@ mod tests {
         assert_eq!(rfc3339(1_796_939_025.7), "2026-12-10T21:43:45Z");
         assert_eq!(for_people("2026-12-10T21:43:45Z"), "2026-12-10 21:43:45");
         assert_eq!(for_people("2026-12-10"), "2026-12-10");
+    }
+
+    #[test]
+    fn a_new_experiment_closes_one_left_running_on_its_deployment() {
+        let ledger = Ledger::in_memory().unwrap();
+        let first = ledger.start_experiment("a", "v", "t", "qwen4").unwrap();
+        let other = ledger.start_experiment("b", "v", "t", "other").unwrap();
+        ledger.start_experiment("c", "v", "t", "qwen4").unwrap();
+        assert_eq!(ledger.experiment(first).unwrap().unwrap()["status"], "interrupted");
+        assert_eq!(
+            ledger.experiment(other).unwrap().unwrap()["status"],
+            "running",
+            "another Pod's run is left alone"
+        );
     }
 }
