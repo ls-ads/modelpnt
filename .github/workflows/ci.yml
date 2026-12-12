@@ -16,15 +16,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Actions are pinned to commits
+      - name: The pin check refuses what it should
         run: |
-          unpinned=$(grep -nE '^\s*-?\s*uses:' .github/workflows/*.yml | grep -vE 'uses:\s*\./|@[0-9a-f]{40}([^0-9a-f]|$)' || true)
-          if [ -n "$unpinned" ]; then
-            echo "Actions not pinned to a full commit SHA:"
-            echo "$unpinned"
-            exit 1
-          fi
-          echo "Every action is pinned to a commit."
+          sha=d23441a48e516b6c34aea4fa41551a30e30af803
+          for line in "uses: x/y@v6 # @$sha" "uses: x/y@${sha%?}" "uses: x/y@${sha}abc" "uses: x/y@main" "uses: x/y/.github/workflows/w.yml@v1 # $sha"; do
+            printf '      - %s\n' "$line" > "$RUNNER_TEMP/bad.yaml"
+            if sh .github/scripts/check-pins.sh "$RUNNER_TEMP/bad.yaml" > /dev/null; then echo "passed: $line"; exit 1; fi
+          done
+          for line in "uses: x/y@$sha # v6" "uses: 'x/y@$sha'" "uses: \"x/y@$sha\"  # v6" "uses: ./local"; do
+            printf '      - %s\n' "$line" > "$RUNNER_TEMP/good.yaml"
+            sh .github/scripts/check-pins.sh "$RUNNER_TEMP/good.yaml" || { echo "refused: $line"; exit 1; }
+          done
+      - name: Actions are pinned to commits
+        run: sh .github/scripts/check-pins.sh .github/workflows/*.yml .github/workflows/*.yaml
 
   test:
     name: test (${{ matrix.os }})

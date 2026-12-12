@@ -22,11 +22,21 @@ Only the newest release gets security fixes.
   Provider error bodies, which can echo request values, are reduced to a
   short code.
 - **A failed cache fill's output is stripped and kept for you only.** Before
-  it is saved, every key and token value modelpnt knows, every value the fill
-  was given, their base64 forms, and anything shaped like a token (`hf_…`,
-  `rpa_…`, a bearer token, the password in a URL) are replaced with
-  `[removed]`. The file sits in the `cache-fills` folder beside the ledger,
-  readable only by your user, and `cache remove` deletes it. Events and
+  it is saved, every key and token value modelpnt knows and every value the
+  fill was given are replaced with `[removed]`: as written, in base64, hex,
+  URL-encoded and JSON-escaped form, and wrapped across lines. So is
+  anything shaped like a token: `hf_…`, `rpa_…`, GitHub's `ghp_…`,
+  `gho_…`, `ghu_…`, `ghs_…` and `github_pat_…`, `sk-…`, a Bearer token, a
+  Basic authorization, and the password in a URL. A value under six
+  characters is not searched for, since ordinary text would match it, and
+  a secret in any other form (another encoding, split by other characters)
+  is not recognised. The Pod keeps only the output's last 100 whole lines,
+  so no secret arrives cut in half. The file is created new in the
+  `cache-fills` folder beside the ledger, and `cache remove` deletes it. On
+  Linux and macOS it is readable only by your user (mode 0600). On Windows
+  it takes the folder's permissions: in your own data folder that is only
+  you, but with `--db` in a shared folder anyone who can read that folder
+  can read it. Events and
   agents get only a one-word reason, never the text or the file's path.
 - **Creates check the account first.** Before creating a Pod or a volume,
   modelpnt lists the provider account (every page) to check the new name is
@@ -73,11 +83,13 @@ Only the newest release gets security fixes.
   That is the whole of the limit: a script otherwise has every power of the
   CLI, and an agent that can run `modelpnt` in a shell, or can give it a
   terminal, has every power, which modelpnt does not try to stop.
-- **Only the person sets up or upgrades the ledger.** The MCP server opens
-  the ledger without creating it or changing its tables. If it is missing
-  or older than this version, every tool, `status` included, answers with
-  one sentence asking for `modelpnt status` at a terminal, which sets it up
-  or upgrades it.
+- **Only a command-line run sets up or upgrades the ledger.** Any one does,
+  a script's included; the MCP server never does. It opens the ledger
+  without creating it or changing its tables, and opens every further
+  connection the same way. If the ledger is missing, older than this
+  version, corrupt or locked, the server still starts, and every tool,
+  `status` included, answers with one sentence asking for
+  `modelpnt status` at a terminal.
 - **Agents get an operation's own products, nothing more.** Over MCP a
   result never carries the Pod's SSH address or host key alias, local report
   folders, the ledger's path or a preset file it names, and spending or irreversible calls (deploy, fanout,

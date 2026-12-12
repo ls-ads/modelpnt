@@ -520,8 +520,9 @@ fn strip_shapes(text: &str) -> String {
     out
 }
 
-/// Write a file only its owner can read: on Unix mode 0600; on Windows the
-/// per-user data folder's permissions already admit only the user.
+/// Write a new file only its owner can read: on Unix mode 0600. On Windows
+/// it takes the folder's permissions, which admit only the user in the
+/// per-user data folder but not in a shared folder given with `--db`.
 fn write_private(path: &std::path::Path, text: &str) -> Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();

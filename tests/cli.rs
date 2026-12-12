@@ -1354,6 +1354,45 @@ fn a_cache_volume_stays_in_status_with_its_monthly_cost() {
     );
 }
 
+/// Run at a real terminal, modelpnt acts as the person: stdin here is a
+/// pseudo-terminal that `script` gives it, with no test hook. Unix only,
+/// where `script` makes one. (IFACE-024, A16)
+#[cfg(unix)]
+#[test]
+fn at_a_pseudo_terminal_the_actor_is_the_person() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "pty");
+    let inner = run.command(&["--json", "deploy", "--yes"]);
+    let words: Vec<String> = std::iter::once(inner.get_program())
+        .chain(inner.get_args())
+        .map(|w| w.to_string_lossy().into_owned())
+        .collect();
+    let mut script = Command::new("script");
+    if cfg!(target_os = "linux") {
+        let quoted: Vec<String> = words
+            .iter()
+            .map(|w| format!("'{}'", w.replace('\'', "'\\''")))
+            .collect();
+        script.args(["-qec", &quoted.join(" "), "/dev/null"]);
+    } else {
+        script.args(["-q", "/dev/null"]).args(&words);
+    }
+    for (name, value) in inner.get_envs() {
+        match value {
+            Some(value) => script.env(name, value),
+            None => script.env_remove(name),
+        };
+    }
+    let out = script.stdin(std::process::Stdio::null()).output().expect("script runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let events = run.events();
+    let deploy = events
+        .iter()
+        .find(|e| e["kind"] == "deploy")
+        .expect("deploy is recorded");
+    assert_eq!(deploy["actor"], "cli:terminal", "{deploy}");
+}
+
 /// Each check and benchmark is an event naming who ran it, as each
 /// lifecycle action is. (CORE-002)
 #[test]
