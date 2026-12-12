@@ -45,8 +45,8 @@ modelpnt deploy --yes                         # billed from allocation; or: mode
 modelpnt                                      # the viewer, in another terminal
 modelpnt tunnel open                          # leave open
 modelpnt wait --timeout-s 1800 && modelpnt smoke
-modelpnt benchmark run --profile short
-modelpnt benchmark tools --yes                # tool-use score on a fixed task set, beside throughput
+modelpnt benchmark run --profile short --yes
+modelpnt benchmark run --profile tools --yes  # tool-use score on a fixed task set, beside throughput
 modelpnt stop                                 # keeps the volume and its model cache
 modelpnt status                               # what the ledger knows, without asking the provider
 modelpnt check                                # the ledger, config and recipes; exit 1 on any problem
@@ -89,7 +89,7 @@ Provider-specific settings sit in `[provider.NAME]` sections of a preset. The en
 
 ## Tool-use quality
 
-`benchmark tools` sends a small fixed set of tool-calling tasks, each once at temperature 0, and checks each answer the same way every time. The share passed is recorded as `quality` beside latency and throughput, with the task set's version (`modelpnt-tools/1`). The score is modelpnt's own measure, not a published benchmark: compare scores only between rows on the same task set. A change to any task makes a new version.
+`benchmark run --profile tools` sends a small fixed set of tool-calling tasks, each once at temperature 0, and checks each answer the same way every time. The share passed is recorded as `quality` beside latency and throughput, with the task set's version (`modelpnt-tools/1`). The score is modelpnt's own measure, not a published benchmark: compare scores only between rows on the same task set. A change to any task makes a new version.
 
 ## Cold starts
 

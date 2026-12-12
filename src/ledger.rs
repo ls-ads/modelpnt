@@ -437,6 +437,8 @@ impl Ledger {
         )?;
         let rows = statement.query_map([limit], |row| {
             let started: Option<f64> = row.get(17)?;
+            let quality: Option<f64> = row.get(23)?;
+            let task_set: Option<String> = row.get(24)?;
             Ok(json!({
                 "benchmark_id": row.get::<_, i64>(0)?,
                 "deployment": row.get::<_, Option<String>>(1)?,
@@ -462,9 +464,15 @@ impl Ledger {
                 "variant": row.get::<_, Option<String>>(21)?,
                 "cost_per_hr": row.get::<_, Option<f64>>(22)?,
                 "cost_per_million_output_tokens": cost_per_million(row.get(22)?, row.get(13)?),
-                "quality": row.get::<_, Option<f64>>(23)?,
-                "task_set": row.get::<_, Option<String>>(24)?,
             }))
+            .map(|mut row: Value| {
+                // Only a profile that measures quality carries it. (A3)
+                if let (Some(q), Some(set)) = (quality, task_set) {
+                    row["quality"] = json!(q);
+                    row["task_set"] = json!(set);
+                }
+                row
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

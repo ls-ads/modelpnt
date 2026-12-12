@@ -24,12 +24,25 @@ use crate::{
 /// Run one operation. `args` are checked against the table first.
 pub fn call(ops: &Ops, tool: &str, args: &Value, reader: For) -> Result<Value> {
     let op = table::find(tool).ok_or_else(|| anyhow!("modelpnt has no operation `{tool}`"))?;
-    op.check(args).map_err(|e| anyhow!(e))?;
     if op.needs_confirm() && args["confirm"] != true {
+        // A benchmark says how long it would hold the Pod. (BENCH-002)
+        let how_long = match tool {
+            "run_benchmark" => format!(
+                " It would hold the Pod busy for about {} minutes.",
+                bench::estimate_minutes(
+                    args["profile"].as_str().unwrap_or_default(),
+                    args["seconds"].as_u64().unwrap_or(90) as u32
+                )
+            ),
+            _ => String::new(),
+        };
         bail!(
-            "`{tool}` spends money or cannot be undone: confirm it with --yes, or confirm: true over MCP, once the person agrees"
+            "`{tool}` spends money or cannot be undone: confirm it with --yes, or confirm: true over MCP, once the person agrees.{how_long}"
         );
     }
+    // Checked after confirmation, so a missing `confirm` gets the sentence
+    // that says what it would cost.
+    op.check(args).map_err(|e| anyhow!(e))?;
     // A write reports what it changed: the ledger events it recorded.
     // (family convention 7.10)
     let before = (!op.hints.read_only).then(|| ops.ledger.last_event_id()).transpose()?;
@@ -223,7 +236,6 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
                 variant: None,
             },
         ),
-        "run_tool_benchmark" => bench::run_tools(ops, &name, &text("reasoning").unwrap_or_default()),
         "run_experiment" => experiment::run(ops, &experiment::parse(&text("text").unwrap_or_default())?),
         "rerun_experiment" => {
             let run_id = int("run_id");

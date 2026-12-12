@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
     sync::OnceLock,
@@ -78,6 +78,18 @@ fn at(cli: clap::Command, path: &[String], change: &dyn Fn(clap::Command) -> cla
 
 /// MCP `verb_noun` is CLI `noun verb`; a domain verb is the same word on
 /// both faces. (IFACE-002)
+/// Ask a yes-or-no question at a terminal; anywhere else the answer is no.
+fn ask_yes(question: &str) -> Result<bool> {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Ok(false);
+    }
+    eprint!("{question} [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
+}
+
 fn cli_path(op: &str) -> Vec<String> {
     const DOMAIN: &[&str] = &[
         "status",
@@ -100,10 +112,6 @@ fn cli_path(op: &str) -> Vec<String> {
     // A deploy's plan is `deploy` without --yes on the CLI. (IFACE-022)
     if op == "plan_deploy" {
         return vec!["deploy".to_string()];
-    }
-    // The tool-use run sits beside the load run under `benchmark`. (BENCH-002)
-    if op == "run_tool_benchmark" {
-        return vec!["benchmark".to_string(), "tools".to_string()];
     }
     // A tool acting on a set takes the plural; the command keeps the
     // singular noun, as `benchmark list` is list_benchmarks. (A13)
@@ -419,14 +427,8 @@ enum BenchmarkCommand {
         input_tokens: Option<u32>,
         #[arg(long, default_value = "off", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::REASONING))]
         reasoning: String,
-    },
-    /// Score tool use on a fixed task set and record it beside throughput. Needs --yes.
-    Tools {
-        #[command(flatten)]
-        target: Target,
-        #[arg(long, default_value = "off", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::REASONING))]
-        reasoning: String,
-        #[arg(long, required = true)]
+        /// Confirm: the run holds a billed Pod busy. Asked at a terminal when left out.
+        #[arg(long)]
         yes: bool,
     },
     /// Read report folders (ours or GuideLLM 0.9) into the ledger.
@@ -837,17 +839,25 @@ fn run() -> Result<u8> {
             seconds,
             input_tokens,
             reasoning,
-        }) => print(&call(
-            "run_benchmark",
-            with_name(
-                &target.name,
-                json!({"profile": profile, "seconds": seconds, "input_tokens": input_tokens, "reasoning": reasoning}),
-            ),
-        )?),
-        Command::Benchmark(BenchmarkCommand::Tools { target, reasoning, yes }) => print(&call(
-            "run_tool_benchmark",
-            with_name(&target.name, json!({"reasoning": reasoning, "confirm": yes})),
-        )?),
+            yes,
+        }) => {
+            // Every benchmark holds a billed Pod busy: at a terminal, ask;
+            // elsewhere the dispatcher refuses without --yes. (BENCH-002)
+            let confirm = yes
+                || ask_yes(&format!(
+                    "Run the {profile} benchmark on {}? It holds the Pod busy for about {} minutes.",
+                    target.name,
+                    modelpnt::bench::estimate_minutes(&profile, seconds)
+                ))?;
+            print(&call(
+                "run_benchmark",
+                with_name(
+                    &target.name,
+                    json!({"profile": profile, "seconds": seconds, "input_tokens": input_tokens,
+                           "reasoning": reasoning, "confirm": confirm}),
+                ),
+            )?)
+        }
         Command::Benchmark(BenchmarkCommand::Import { dirs }) => print(&call(
             "import_benchmarks",
             json!({"dirs": dirs.iter().map(|d| d.to_string_lossy()).collect::<Vec<_>>()}),

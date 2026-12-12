@@ -44,12 +44,15 @@ pub struct RunOptions {
 }
 
 pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
+    if options.profile == "tools" {
+        return run_tools(ops, name, &options.reasoning);
+    }
     let deployment = ops.ledger.require(name)?;
     let recipe = ops.recipe_for(&deployment)?;
     let (_, input, output, streams) = *PROFILES
         .iter()
         .find(|p| p.0 == options.profile)
-        .ok_or_else(|| anyhow!("profiles: short, coding, document, concurrency"))?;
+        .ok_or_else(|| anyhow!("profiles: short, coding, document, concurrency, tools"))?;
     let input = options.input_tokens.unwrap_or(input);
     if input == 0 || options.seconds == 0 {
         bail!("--input-tokens and --seconds must be positive");
@@ -123,6 +126,16 @@ pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
     })
 }
 
+/// About how many minutes a run holds the Pod: each strategy's window
+/// plus calibration, or the tool-use set's worst case.
+pub fn estimate_minutes(profile: &str, seconds: u32) -> u64 {
+    if profile == "tools" {
+        return 5;
+    }
+    let strategies = PROFILES.iter().find(|p| p.0 == profile).map_or(1, |p| p.3.len()) as u64;
+    (strategies * u64::from(seconds) + 60).div_ceil(60)
+}
+
 /// Greedy sampling at the given reasoning effort, in the form each
 /// runtime reads.
 fn sampling(vllm: bool, reasoning: &str) -> Value {
@@ -135,7 +148,7 @@ fn sampling(vllm: bool, reasoning: &str) -> Value {
 
 /// Run the tool-use task set once and record its score beside latency
 /// and throughput, in a report like a load run's. (BENCH-002)
-pub fn run_tools(ops: &Ops, name: &str, reasoning: &str) -> Result<Value> {
+fn run_tools(ops: &Ops, name: &str, reasoning: &str) -> Result<Value> {
     let deployment = ops.ledger.require(name)?;
     let recipe = ops.recipe_for(&deployment)?;
     if !["off", "low", "high"].contains(&reasoning) {
@@ -469,7 +482,7 @@ mod tool_tests {
         let ledger = Ledger::open(&path).unwrap();
         let rows = ledger.benchmarks(5).unwrap();
         assert_eq!(rows.len(), 1, "the old row is kept");
-        assert!(rows[0]["quality"].is_null());
+        assert!(rows[0].get("quality").is_none(), "a load row carries no quality (A3)");
         drop(ledger);
         for suffix in ["", "-wal", "-shm"] {
             fs::remove_file(format!("{}{suffix}", path.display())).ok();

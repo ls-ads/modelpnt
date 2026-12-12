@@ -110,7 +110,11 @@ impl Server {
 
     fn call(&mut self, tool: &str, args: &Value) -> Result<Value> {
         let op = table::find(tool).ok_or_else(|| anyhow!("there is no tool `{tool}`"))?;
-        op.check(args).map_err(|e| anyhow!(e))?;
+        // An unconfirmed spend is left to the dispatcher, whose refusal says
+        // what it would cost; it checks the arguments after that.
+        if !op.needs_confirm() || args["confirm"] == true {
+            op.check(args).map_err(|e| anyhow!(e))?;
+        }
         if let Some(missing) = op.powers.iter().find(|p| !self.powers.has(**p)) {
             // The family's one refusal sentence. (A6)
             bail!(
@@ -557,12 +561,15 @@ mod tests {
             ("start", json!({"name": "qwen4"})),
             ("fanout", json!({"regions": ["US"], "confirm": false})),
             ("terminate", json!({"confirm": false})),
-            // A tool-use run keeps the Pod busy. (BENCH-002)
-            ("run_tool_benchmark", json!({})),
+            // Every benchmark holds the billed Pod busy. (BENCH-002)
+            ("run_benchmark", json!({"profile": "tools"})),
         ] {
             let reply = call(&mut s, tool, args);
             let text = reply["result"]["content"][0]["text"].as_str().unwrap();
             assert!(text.contains("confirm"), "{tool}: {text}");
+            if tool == "run_benchmark" {
+                assert!(text.contains("about 5 minutes"), "the refusal says how long: {text}");
+            }
         }
     }
 

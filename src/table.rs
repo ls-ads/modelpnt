@@ -181,7 +181,7 @@ const fn acts(destructive: bool, idempotent: bool, open_world: bool) -> Hints {
     }
 }
 
-pub const PROFILES: &[&str] = &["short", "coding", "document", "concurrency"];
+pub const PROFILES: &[&str] = &["short", "coding", "document", "concurrency", "tools"];
 pub const REASONING: &[&str] = &["off", "low", "high"];
 
 /// Operations only the MCP server has, because the server holds them open
@@ -537,7 +537,10 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "run_benchmark",
-        summary: "Run a load benchmark profile over the open tunnel and record it.",
+        summary: "Run a benchmark profile over the open tunnel and record it. The load profiles measure \
+                  speed; `tools` scores tool use on modelpnt's fixed task set at temperature 0, recorded as \
+                  quality with its task_set, comparable only on the same task_set (modelpnt's own measure). \
+                  Holds the billed Pod busy: show the person first.",
         params: &[
             NAME,
             must("profile", Kind::Choice(PROFILES), "The workload."),
@@ -552,23 +555,6 @@ pub const OPS: &[Op] = &[
                 Kind::Int { min: 1, max: 262_144 },
                 "Prompt tokens instead of the profile's.",
             ),
-            or(
-                "reasoning",
-                Kind::Choice(REASONING),
-                Default::Text("off"),
-                "Reasoning effort.",
-            ),
-        ],
-        powers: &[Power::Bench],
-        hints: acts(false, false, true),
-    },
-    Op {
-        name: "run_tool_benchmark",
-        summary: "Score tool use on modelpnt's fixed task set at temperature 0 and record the score beside \
-                  latency and throughput. The score is modelpnt's own measure, comparable only on the same \
-                  task_set. Spends Pod time: show the person first. (BENCH-002)",
-        params: &[
-            NAME,
             or(
                 "reasoning",
                 Kind::Choice(REASONING),
