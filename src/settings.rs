@@ -161,6 +161,22 @@ impl Settings {
         }
     }
 
+    /// Every value that is a key, token or secret, to strip from text
+    /// that came from elsewhere, such as a Pod's output. (SAFE-001)
+    pub fn secret_values(&self) -> Vec<&str> {
+        self.values
+            .iter()
+            .filter(|(name, value)| {
+                !value.is_empty()
+                    && (PROVIDER_SECRETS.contains(&name.as_str())
+                        || ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"]
+                            .iter()
+                            .any(|end| name.ends_with(end)))
+            })
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
     /// A value, treating an empty one as unset.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(String::as_str).filter(|v| !v.is_empty())

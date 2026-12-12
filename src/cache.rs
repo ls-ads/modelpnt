@@ -26,6 +26,10 @@ const READ_WINDOW_S: u64 = 600;
 /// Where the fill writes its exit code, inside the CPU Pod.
 const EXIT: &str = "/tmp/modelpnt-fill.exit";
 
+/// The tail of the fill's output, on the container's own disk beside its
+/// exit code, so a failed fill can say why before its Pod is terminated.
+const LOG: &str = "/tmp/modelpnt-fill.log";
+
 /// How often a fill is checked.
 const POLL: Duration = Duration::from_secs(30);
 
@@ -243,9 +247,15 @@ fn fill_volume(
             // Then wait long enough for modelpnt to read the code, and exit:
             // nothing keeps the Pod busy past that, and `stopAt` ends it
             // even if modelpnt is gone.
+            // First check the volume is really mounted (exit 3 if not) and
+            // show its free space, since the download refuses without room;
+            // keep the output's tail for modelpnt to read.
             format!(
-                "{}; code=$?; [ $code = 0 ] && touch {marker}; echo $code > {EXIT}; sleep {READ_WINDOW_S}; exit $code",
-                fill.fill
+                "( mountpoint -q {path} || {{ echo 'modelpnt: no network volume is mounted at {path}'; exit 3; }}; \
+                 df -h {path}; {fill} ) 2>&1 | tail -c 8000 > {LOG}; code=${{PIPESTATUS[0]}}; \
+                 [ $code = 0 ] && touch {marker}; echo $code > {EXIT}; sleep {READ_WINDOW_S}; exit $code",
+                path = recipe.compute.volume_path,
+                fill = fill.fill
             ),
         ]),
     };
@@ -270,10 +280,12 @@ fn fill_volume(
                 if code.trim() == "0" {
                     return Ok(());
                 }
+                let log = provider.exec(&pod.id, &["tail", "-c", "4000", LOG]).unwrap_or_default();
                 bail!(
-                    "the fill in {} exited with code {}; the cache is kept as partial: `cache add` again retries it",
+                    "the fill in {} exited with code {}; the cache is kept as partial: `cache add` again retries it\n{}",
                     cache.data_center,
-                    code.trim()
+                    code.trim(),
+                    fill_log(ops, &cache.data_center, code.trim(), &log)?
                 );
             }
         }
@@ -305,6 +317,79 @@ fn fill_volume(
             pod.id
         ))),
     }
+}
+
+/// Why a fill failed, as a short category an agent may be told.
+fn fill_category(code: &str, log: &str) -> &'static str {
+    if code == "3" || log.contains("no network volume is mounted") {
+        "volume_not_mounted"
+    } else if log.contains("of free space") {
+        "not_enough_space"
+    } else if log.contains("Download failed") {
+        "download_failed"
+    } else {
+        "fill_failed"
+    }
+}
+
+/// Remove every key and token value from text a Pod produced, and any
+/// word shaped like a Hugging Face token or Runpod key. (SAFE-001)
+pub fn strip_secrets(text: &str, settings: &crate::settings::Settings) -> String {
+    let mut text = text.to_string();
+    for value in settings.secret_values() {
+        if value.len() >= 4 {
+            text = text.replace(value, "[removed]");
+        }
+    }
+    text.split_inclusive(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '=')
+        .map(|word| {
+            let bare = word.trim_end_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '=');
+            if (bare.starts_with("hf_") || bare.starts_with("rpa_")) && bare.len() > 12 {
+                word.replacen(bare, "[removed]", 1)
+            } else {
+                word.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Keep a failed fill's output for the person and say why it failed: the
+/// stripped text is saved beside the ledger and shown on the command line;
+/// an agent is told only the category. (SAFE-001, IFACE-017)
+fn fill_log(ops: &Ops, data_center: &str, code: &str, log: &str) -> Result<String> {
+    let category = fill_category(code, log);
+    let text = strip_secrets(log, &ops.settings);
+    let dir = ops
+        .db_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default()
+        .join("cache-fills");
+    std::fs::create_dir_all(&dir)?;
+    // Unique, so two fills ending in the same second keep both logs.
+    let file = dir.join(format!(
+        "{}.log",
+        provider::unique_name(&format!(
+            "{}-{}",
+            data_center.to_ascii_lowercase(),
+            ledger::timestamp(ledger::now()).replace([' ', ':', '-'], "")
+        ))
+    ));
+    std::fs::write(&file, &text)?;
+    ops.ledger.record(
+        &ops.actor,
+        None,
+        "cache-fill-log",
+        category,
+        json!({"data_center": data_center, "exit_code": code}),
+    )?;
+    Ok(if ops.actor.starts_with("mcp") {
+        format!("why: {category}; the fill's output is saved for the person, who can read it on this machine")
+    } else {
+        let tail: Vec<&str> = text.lines().rev().take(15).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        format!("why: {category}; saved in {}:\n{}", file.display(), tail.join("\n"))
+    })
 }
 
 /// Every cache, with what each costs a month.
@@ -448,6 +533,9 @@ mod tests {
             unreachable!()
         }
         fn exec(&self, _: &str, command: &[&str]) -> Result<String> {
+            if command == ["tail", "-c", "4000", LOG] {
+                return Ok(FAILED_LOG.into());
+            }
             assert_eq!(command, ["cat", EXIT]);
             match self.fills {
                 Some(code) => Ok(format!("{code}\n")),
@@ -491,6 +579,11 @@ mod tests {
             Ok(vec![flavor("dear", 0.10), flavor("cheap", 0.03)])
         }
     }
+
+    /// What a fill without room printed, with a token it should never show.
+    const FAILED_LOG: &str = "Filesystem Size Used Avail\noverlay 15G 1G 14G /runpod-volume\n\
+        token=hf_abcdefghijklmnopqrstuv secret-value-123\n\
+        Download failed: The remaining files need 42.9 GiB of free space in /runpod-volume/qwengine; 14 GiB is free.\n";
 
     fn ops() -> Ops {
         Ops {
@@ -608,6 +701,73 @@ mod tests {
             "its Pod is terminated"
         );
         assert_eq!(ops.ledger.caches().unwrap()[0].state, "partial");
+    }
+
+    #[test]
+    fn a_failed_fill_says_why_without_its_secrets() {
+        // The person on the CLI sees the stripped output and where it is saved.
+        let mut ops = ops();
+        ops.settings = Settings::from_pairs(&[("HF_TOKEN", "secret-value-123")]);
+        let fake = Fake::new(Some("1"));
+        let error = add_with(
+            &ops,
+            &fake,
+            "qwen4-35b-a3b",
+            &["EU-RO-1".into()],
+            Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("why: not_enough_space") && text.contains("42.9 GiB of free space"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("secret-value-123") && !text.contains("hf_abcdefghijklmnop"),
+            "{text}"
+        );
+        let saved = text.split("saved in ").nth(1).unwrap().split(":\n").next().unwrap();
+        let file = std::fs::read_to_string(saved).unwrap();
+        assert!(
+            file.contains("[removed]") && !file.contains("secret-value-123"),
+            "{file}"
+        );
+        let event = &ops
+            .ledger
+            .events(None, 5)
+            .unwrap()
+            .into_iter()
+            .find(|e| e["kind"] == "cache-fill-log")
+            .unwrap();
+        assert_eq!(event["outcome"], "not_enough_space");
+        let _ = std::fs::remove_file(saved);
+
+        // An agent is told the category only: no text, no path.
+        let mut agent = super::tests::ops();
+        agent.actor = "mcp:claudecode".into();
+        let error = add_with(
+            &agent,
+            &Fake::new(Some("1")),
+            "qwen4-35b-a3b",
+            &["EU-RO-1".into()],
+            Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("why: not_enough_space"), "{text}");
+        assert!(!text.contains("GiB") && !text.contains("cache-fills"), "{text}");
+    }
+
+    #[test]
+    fn a_fill_is_told_to_check_its_volume_and_keep_its_output() {
+        assert_eq!(fill_category("3", ""), "volume_not_mounted");
+        assert_eq!(fill_category("1", "Download failed: 401"), "download_failed");
+        assert_eq!(fill_category("1", "Traceback"), "fill_failed");
+        let settings = Settings::from_pairs(&[("QW_API_KEY", "qwkey-0123456789"), ("LOCAL_PORT", "8004")]);
+        let stripped = strip_secrets("key qwkey-0123456789 port 8004 rpa_ABCDEFGHIJKLMNOP\n", &settings);
+        assert_eq!(stripped, "key [removed] port 8004 [removed]\n");
     }
 
     #[test]
