@@ -140,7 +140,18 @@ impl Ops {
         })
     }
 
+    /// Save what the provider reported about the deployment's Pod. An
+    /// answer about any other Pod is not about this deployment: nothing
+    /// from it is written. (A17, datapnt-convention ruling)
     fn refresh(&self, deployment: &mut Deployment, instance: &Instance) -> Result<()> {
+        if instance.id != deployment.resource_id {
+            bail!(
+                "the provider answered for another Pod ({}) when asked about {} ({}); nothing was recorded from it",
+                instance.id,
+                deployment.name,
+                deployment.resource_id
+            );
+        }
         deployment.status = Some(instance.status.clone());
         deployment.image = instance.image.clone().or(deployment.image.take());
         deployment.cost_per_hr = instance.cost_per_hr.or(deployment.cost_per_hr);
@@ -629,9 +640,20 @@ impl Ops {
                 if matches!(action, Action::Start | Action::Restart) {
                     deployment.requested_at = Some(requested);
                 }
+                // An answer without the Pod says nothing of how it stands
+                // now: read it back. If that fails too, record what was
+                // asked as unconfirmed, never the old status. (OPS-003)
+                let result = match result {
+                    Some(instance) => Some(instance),
+                    None => provider.instance(&deployment.resource_id).ok(),
+                };
                 match &result {
                     Some(instance) => self.refresh(&mut deployment, instance)?,
-                    None => self.ledger.save_deployment(&deployment)?,
+                    None => {
+                        let expected = if action == Action::Stop { "EXITED" } else { "RUNNING" };
+                        deployment.status = Some(format!("{expected} ({} asked, unconfirmed)", action.word()));
+                        self.ledger.save_deployment(&deployment)?
+                    }
                 }
                 Ok(json!({"action": action.word(), "instance": result.map(|i| i.summary())}))
             },
@@ -833,6 +855,49 @@ mod tests {
             };
             assert_eq!(identity(&kept), identity(&made), "{code} {body}");
             assert_eq!(ops.ledger.deployments().unwrap().len(), 1, "{code} {body}: no row made");
+        }
+    }
+
+    /// A stop the provider took without saying how the Pod now stands is
+    /// read back; if the read fails too, the record says the stop was asked
+    /// and is unconfirmed, never the old status. (OPS-003, review 3)
+    #[test]
+    fn a_stop_answered_with_no_pod_is_read_back_or_marked_unconfirmed() {
+        for (read, expected) in [
+            (
+                (200, json!({"id": "pod7", "name": "modelpnt-qwen4", "status": "EXITED"})),
+                "EXITED",
+            ),
+            ((500, json!({"code": "internal"})), "EXITED (stop asked, unconfirmed)"),
+        ] {
+            let (api, _) = crate::fanout::stand_in::serve(move |method, path, _| match (method, path) {
+                ("POST", "/pods/pod7/action") => (200, json!({})),
+                ("GET", "/pods/pod7") => read.clone(),
+                _ => (404, json!({"code": "not_found"})),
+            });
+            let ops = Ops {
+                settings: Settings::from_pairs(&[
+                    ("RUNPOD_API_KEY", "rpa_test"),
+                    ("MODELPNT_RUNPOD_API", api.as_str()),
+                ]),
+                ledger: Ledger::in_memory().unwrap(),
+                actor: PERSON.into(),
+                recipe: None,
+                db_path: std::env::temp_dir().join("modelpnt-ops-stop-read.sqlite3"),
+            };
+            ops.ledger
+                .save_deployment(&crate::ledger::Deployment {
+                    name: "qwen4".into(),
+                    provider: "runpod".into(),
+                    recipe: "qwen4-35b-a3b".into(),
+                    runtime: "qwengine".into(),
+                    resource_id: "pod7".into(),
+                    status: Some("RUNNING".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            ops.act("qwen4", Action::Stop).unwrap();
+            assert_eq!(ops.ledger.require("qwen4").unwrap().status.as_deref(), Some(expected));
         }
     }
 

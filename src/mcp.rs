@@ -1146,6 +1146,37 @@ mod tests {
         assert_eq!(shown, json!({"settings": {"names": 3}}));
     }
 
+    /// A read that gets another Pod's answer writes nothing from it and
+    /// says so: no status, data centre, image or cost of a Pod the
+    /// deployment is not. (A17, datapnt-convention ruling)
+    #[test]
+    fn a_read_answered_for_another_pod_writes_nothing() {
+        let other = pod_json("pod-other", "EXITED", false);
+        let (api, _) = crate::fanout::stand_in::serve(move |method, path, _| match (method, path) {
+            ("GET", "/pods/pod-mine") => (200, other.clone()),
+            _ => (404, json!({"code": "not_found"})),
+        });
+        let mut s = server(Powers::default());
+        s.ops.settings = Settings::from_pairs(&[("RUNPOD_API_KEY", "rpa_test"), ("MODELPNT_RUNPOD_API", api.as_str())]);
+        let mine = crate::ledger::Deployment {
+            name: "qwen4".into(),
+            provider: "runpod".into(),
+            recipe: DEFAULT_RECIPE.into(),
+            runtime: "qwengine".into(),
+            resource_id: "pod-mine".into(),
+            data_center: Some("EU-RO-1".into()),
+            status: Some("RUNNING".into()),
+            cost_per_hr: Some(1.39),
+            ..Default::default()
+        };
+        s.ops.ledger.save_deployment(&mine).unwrap();
+        let shown = call(&mut s, "show_deployment", json!({}));
+        assert_eq!(shown["result"]["isError"], true, "{shown}");
+        let text = reply_text(&shown);
+        assert!(text.contains("answered for another Pod"), "{text}");
+        assert_eq!(s.ops.ledger.require("qwen4").unwrap(), mine, "nothing was written");
+    }
+
     /// What an agent does get: the loopback URL, the key's variable name
     /// and the model ID; never the Pod's SSH address or what the provider
     /// says about the account or host machine, though the person's face
