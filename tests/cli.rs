@@ -198,6 +198,26 @@ impl Run {
         self.command(args).stdin(std::process::Stdio::null()).output().unwrap()
     }
 
+    /// Run a command that starts a program a test just placed. On Linux a
+    /// newly written program can be briefly "busy" while another test
+    /// thread's fork still holds it open for writing; that is the tests'
+    /// race, not modelpnt's, so it is tried again.
+    fn output_placed(&self, args: &[&str], path: &std::ffi::OsStr) -> std::process::Output {
+        for _ in 0..20 {
+            let out = self
+                .command(args)
+                .env("PATH", path)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            if !String::from_utf8_lossy(&out.stderr).contains("Text file busy") {
+                return out;
+            }
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("the placed program stayed busy");
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_modelpnt"));
         command
@@ -1458,12 +1478,7 @@ fn a_child_programs_exit_code_is_named_not_passed_on() {
     std::fs::create_dir_all(&bin).unwrap();
     let name = if cfg!(windows) { "opencode.exe" } else { "opencode" };
     std::fs::copy(env!("CARGO_BIN_EXE_modelpnt"), bin.join(name)).unwrap();
-    let out = run
-        .command(&["opencode", "--", "--not-an-opencode-flag"])
-        .env("PATH", &bin)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
+    let out = run.output_placed(&["opencode", "--", "--not-an-opencode-flag"], bin.as_os_str());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("modelpnt: opencode exited with code 2"), "{err}");
     assert_eq!(out.status.code(), Some(1), "not the child's 2: {err}");
@@ -1765,12 +1780,8 @@ fn install_filepnt_run_runs_the_printed_command() {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let out = run
-            .command(&["--json", "install", "filepnt", "--run"])
-            .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
+        let path = format!("{}:/bin:/usr/bin", bin.display());
+        let out = run.output_placed(&["--json", "install", "filepnt", "--run"], std::ffi::OsStr::new(&path));
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let args: Vec<String> = std::fs::read_to_string(&seen)
             .unwrap()
@@ -1783,12 +1794,7 @@ fn install_filepnt_run_runs_the_printed_command() {
     // A filepnt that fails (modelpnt itself, which knows no such flags).
     let name = if cfg!(windows) { "filepnt.exe" } else { "filepnt" };
     std::fs::copy(env!("CARGO_BIN_EXE_modelpnt"), bin.join(name)).unwrap();
-    let out = run
-        .command(&["install", "filepnt", "--run"])
-        .env("PATH", &bin)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
+    let out = run.output_placed(&["install", "filepnt", "--run"], bin.as_os_str());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(err.contains("filepnt config exited with"), "{err}");
