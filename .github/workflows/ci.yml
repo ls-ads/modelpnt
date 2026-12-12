@@ -9,6 +9,23 @@ permissions:
   contents: read
 
 jobs:
+  # A tag can be moved to other code; a commit cannot. Every action is
+  # pinned to a full commit SHA, local ./ actions excepted. This does not
+  # look inside composite actions.
+  pins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Actions are pinned to commits
+        run: |
+          unpinned=$(grep -nE '^\s*-?\s*uses:' .github/workflows/*.yml | grep -vE 'uses:\s*\./|@[0-9a-f]{40}([^0-9a-f]|$)' || true)
+          if [ -n "$unpinned" ]; then
+            echo "Actions not pinned to a full commit SHA:"
+            echo "$unpinned"
+            exit 1
+          fi
+          echo "Every action is pinned to a commit."
+
   test:
     name: test (${{ matrix.os }})
     strategy:
@@ -24,7 +41,7 @@ jobs:
             rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install Rust
         run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
       - name: Format
