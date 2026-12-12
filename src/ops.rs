@@ -356,7 +356,8 @@ impl Ops {
             spec,
         } = self.prepare(name, config, options)?;
         let config_id = config.id();
-        self.ledger.save_config(&config_id, None, &config.to_text())?;
+        self.ledger
+            .add_preset(&self.actor, &config_id, None, &config.to_text())?;
         let detail = json!({"provider": provider, "recipe": recipe.name, "runtime": runtime, "data_center": data_center,
                             "volume_id": volume, "image": spec.image, "preset_id": config_id});
         self.logged(Some(name), "deploy", detail, || {

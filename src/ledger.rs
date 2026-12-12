@@ -560,7 +560,11 @@ impl Ledger {
     /// is a no-op, and a label already given to a preset, or a new label for
     /// a labelled preset, is refused, so a later preset can never take the
     /// place of one someone named. (family convention 8.1, 8.7)
-    pub fn save_config(&self, id: &str, name: Option<&str>, text: &str) -> Result<()> {
+    ///
+    /// Returns whether the preset is new. Its author is whoever added it
+    /// first, recorded once through [`Ledger::add_preset`]; labelling an
+    /// existing preset never makes the labeller its author.
+    pub fn save_config(&self, id: &str, name: Option<&str>, text: &str) -> Result<bool> {
         if let Some(name) = name {
             let holder: Option<String> = self
                 .db
@@ -583,12 +587,41 @@ impl Ledger {
                 bail!("preset {id} is already labelled `{current}`; a saved preset is not relabelled");
             }
         }
+        let existed = self
+            .db
+            .query_row("SELECT 1 FROM configs WHERE id = ?1", [id], |_| Ok(()))
+            .optional()?
+            .is_some();
         self.db.execute(
             "INSERT INTO configs (id, name, text, created_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET name = COALESCE(name, ?2)",
             params![id, name, text, now()],
         )?;
-        Ok(())
+        Ok(!existed)
+    }
+
+    /// Save a preset and record who did what: `preset-add` once, by its
+    /// author, when it is new; `preset-label` when someone only labels it.
+    pub fn add_preset(&self, actor: &str, id: &str, label: Option<&str>, text: &str) -> Result<bool> {
+        let new = self.save_config(id, label, text)?;
+        if new {
+            self.record(
+                actor,
+                None,
+                "preset-add",
+                "ok",
+                json!({"preset_id": id, "label": label}),
+            )?;
+        } else if label.is_some() {
+            self.record(
+                actor,
+                None,
+                "preset-label",
+                "ok",
+                json!({"preset_id": id, "label": label}),
+            )?;
+        }
+        Ok(new)
     }
 
     /// A configuration by ID, unique ID prefix, or name (the newest one).
@@ -1031,5 +1064,18 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0]["report"], "mine");
         assert_eq!(found[0]["output_tps"], 226.0);
+    }
+
+    #[test]
+    fn labelling_a_preset_does_not_make_the_labeller_its_author() {
+        let ledger = Ledger::in_memory().unwrap();
+        assert!(ledger.add_preset("cli", "aaa", None, "one").unwrap());
+        assert!(!ledger.add_preset("mcp:agent", "aaa", Some("fast"), "one").unwrap());
+        assert_eq!(
+            ledger.preset_added("aaa").unwrap().unwrap().0,
+            "cli",
+            "the person who added it"
+        );
+        assert_eq!(ledger.events(None, 1).unwrap()[0]["kind"], "preset-label");
     }
 }

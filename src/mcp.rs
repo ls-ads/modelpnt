@@ -314,9 +314,7 @@ pub fn add_preset_text(ops: &Ops, text: &str, label: Option<&str>) -> Result<Val
     let config = Config::parse(text)?;
     config.check(&ops.recipe_named(&config.recipe)?)?;
     let id = config.id();
-    ops.ledger.save_config(&id, label, &config.to_text())?;
-    ops.ledger
-        .record(&ops.actor, None, "preset-add", "ok", json!({"preset_id": id}))?;
+    ops.ledger.add_preset(&ops.actor, &id, label, &config.to_text())?;
     Ok(json!({"preset_id": id, "text": config.to_text()}))
 }
 
@@ -340,14 +338,7 @@ pub fn save_config(
         .unwrap_or_else(|| recipe.default_runtime.clone());
     let config = Config::from_settings(&recipe, &runtime, &ops.settings)?.with(changes, &recipe, &ops.settings)?;
     let id = config.id();
-    ops.ledger.save_config(&id, label, &config.to_text())?;
-    ops.ledger.record(
-        &ops.actor,
-        None,
-        "preset-add",
-        "ok",
-        json!({"preset_id": id, "label": label}),
-    )?;
+    ops.ledger.add_preset(&ops.actor, &id, label, &config.to_text())?;
     Ok(json!({"preset_id": id, "text": config.to_text()}))
 }
 

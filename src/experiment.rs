@@ -230,7 +230,8 @@ pub fn run(ops: &Ops, plan: &Plan) -> Result<Value> {
 fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Config) -> Result<Value> {
     let mut deployment = ops.ledger.require(&plan.deployment)?;
     let recipe = ops.recipe_for(&deployment)?;
-    ops.ledger.save_config(&config.id(), None, &config.to_text())?;
+    ops.ledger
+        .add_preset(&ops.actor, &config.id(), None, &config.to_text())?;
     let settings = config.apply(&recipe, &ops.settings)?;
     let provider = ops.provider(&deployment.provider)?;
     let env = recipe.pod_env(&settings)?;
