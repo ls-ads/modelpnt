@@ -14,11 +14,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::{
-    ops::Ops,
-    settings::{PROVIDER_SECRETS, Settings},
-    table::Power,
-};
+use crate::{ops::Ops, table::Power};
 
 pub const TARGETS: &[&str] = &[
     "opencode",
@@ -202,7 +198,7 @@ pub fn run_filepnt(ops: &Ops, name: &str, env_file: Option<&Path>) -> Result<Val
     let plan = snippet(ops, name, "filepnt", For::Person { env_file }, &[])?;
     let args: Vec<String> = serde_json::from_value(plan["command"].clone())?;
     ops.logged(Some(name), "install-filepnt", json!({"profile": args[3]}), || {
-        let status = Command::new(&args[0])
+        let status = crate::child::task(&args[0], &ops.settings)
             .args(&args[1..])
             .status()
             .context("cannot run filepnt: is it on PATH?")?;
@@ -221,43 +217,24 @@ pub fn run_filepnt(ops: &Ops, name: &str, env_file: Option<&Path>) -> Result<Val
 pub fn launch_opencode(ops: &Ops, name: &str, runtime: Option<&str>, args: &[String]) -> Result<i32> {
     let t = target(ops, name, runtime)?;
     let key = ops.settings.endpoint_key()?.to_string();
-    let strip = secret_variables(&ops.settings, std::env::vars_os());
+    let strip = crate::child::secret_variables(&ops.settings, std::env::vars_os());
     let mut command = opencode_command(opencode_program()?, &t, &key, args, &strip);
     ops.ledger
         .record(&ops.actor, Some(name), "opencode", "ok", json!({"vision": t.vision}))?;
     Ok(command.status().context("cannot run opencode")?.code().unwrap_or(1))
 }
 
-/// The variables to keep from a child: every provider secret by its own
-/// name, and any other variable of the parent's environment that holds one
-/// of their values, as a key named with `config set runpod --key-env NAME`
-/// does. The endpoint key is the child's to have. (SAFE-003)
-fn secret_variables(settings: &Settings, environment: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<OsString> {
-    let values: Vec<&str> = PROVIDER_SECRETS.iter().filter_map(|name| settings.get(name)).collect();
-    let mut names: Vec<OsString> = PROVIDER_SECRETS.iter().map(OsString::from).collect();
-    for (name, value) in environment {
-        let holds_one = value.to_str().is_some_and(|v| values.contains(&v));
-        if holds_one && name != "QW_API_KEY" && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
-}
-
 /// The OpenCode child: the endpoint key and profile in, every provider
 /// secret in `strip` out, whatever the parent's environment holds.
 /// (SAFE-003)
 fn opencode_command(program: PathBuf, t: &Target, key: &str, args: &[String], strip: &[OsString]) -> Command {
-    let mut command = Command::new(program);
+    let mut command = crate::child::stripped(program, strip);
     command
         .args(args)
         .env("QW_API_KEY", key)
         .env("OPENCODE_CONFIG_CONTENT", opencode_profile(t).to_string())
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost");
-    for secret in strip {
-        command.env_remove(secret);
-    }
     command
 }
 
@@ -284,6 +261,8 @@ fn opencode_program() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::child::secret_variables;
+    use crate::settings::Settings;
 
     #[test]
     fn the_opencode_profile_names_the_key_but_never_holds_it() {
@@ -412,7 +391,7 @@ mod tests {
             ("EDITOR", "vi"),
         ]
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-        let strip = secret_variables(&settings, parent);
+        let strip = crate::child::secret_variables(&settings, parent);
         let t = Target {
             base_url: "http://127.0.0.1:8004/v1".into(),
             model: "m".into(),

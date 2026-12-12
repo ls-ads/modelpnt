@@ -27,6 +27,9 @@
 //! - `cache` — model caches filled in advance on a CPU Pod, so a Pod starts
 //!   warm; each volume bills monthly until removed.
 //! - `install` — snippets and launchers for harnesses and datapnt tools.
+//! - `child` — every program modelpnt starts, and what each inherits:
+//!   a task's program loses every provider secret, a system utility starts
+//!   from an empty environment, the person's own program keeps theirs.
 //! - `interrupt` — Ctrl-C raises a flag the wait loops obey, so a command
 //!   tears down what it made instead of dying with it billing.
 //! - `provider` — the provider interface, and Runpod and Google Cloud behind it.
@@ -41,6 +44,7 @@
 
 pub mod bench;
 pub mod cache;
+pub mod child;
 pub mod config;
 pub mod dispatch;
 pub mod endpoint;

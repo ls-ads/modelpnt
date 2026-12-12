@@ -28,7 +28,6 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, Result, bail};
@@ -136,7 +135,7 @@ fn os_tool(candidates: &[&str], args: &[&str]) -> std::result::Result<String, St
         .iter()
         .find(|p| Path::new(p).is_file())
         .ok_or_else(|| format!("none of {} exists", candidates.join(", ")))?;
-    let out = std::process::Command::new(program)
+    let out = crate::child::system(program)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -503,9 +502,9 @@ pub fn resolve_key(entry: &Entry) -> Result<Option<String>> {
 /// its output nor its error text is ever shown: only the exit code.
 pub fn run_key_command(command: &str) -> Result<String> {
     let output = if cfg!(windows) {
-        Command::new("cmd").args(["/C", command]).output()
+        crate::child::persons("cmd").args(["/C", command]).output()
     } else {
-        Command::new("sh").args(["-c", command]).output()
+        crate::child::persons("sh").args(["-c", command]).output()
     }
     .context("cannot run key-command")?;
     if !output.status.success() {

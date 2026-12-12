@@ -563,13 +563,11 @@ fn alive(pid: u32) -> bool {
         return true;
     }
     #[cfg(windows)]
-    let output = std::process::Command::new("tasklist")
+    let output = crate::child::system("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
         .output();
     #[cfg(not(windows))]
-    let output = std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .output();
+    let output = crate::child::system("kill").args(["-0", &pid.to_string()]).output();
     match output {
         #[cfg(windows)]
         Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\"")),

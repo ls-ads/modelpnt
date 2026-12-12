@@ -1924,12 +1924,47 @@ fn install_filepnt_run_runs_the_printed_command() {
         let script = bin.join("filepnt");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", seen.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\n",
+                seen.display(),
+                run.home.join("filepnt-env").display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let out = run.output_placed(&["--json", "install", "filepnt", "--run"], bin.as_os_str());
+        // Provider keys exported in modelpnt's own environment, one under
+        // a name of the person's choosing: filepnt gets none of them.
+        // (SAFE-003, family rule)
+        let out = {
+            let mut tries = 0;
+            loop {
+                let out = run
+                    .command(&["--json", "install", "filepnt", "--run"])
+                    .env("PATH", &bin)
+                    .env("RUNPOD_API_KEY", "rpa_test")
+                    .env("HF_TOKEN", "hf_exported_token_value")
+                    .env("MY_RUNPOD_KEY", "rpa_test")
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+                tries += 1;
+                if tries >= 20 || !String::from_utf8_lossy(&out.stderr).contains("Text file busy") {
+                    break out;
+                }
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+        };
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let given = std::fs::read_to_string(run.home.join("filepnt-env")).unwrap();
+        for secret in [
+            "rpa_test",
+            "hf_exported_token_value",
+            "RUNPOD_API_KEY",
+            "HF_TOKEN",
+            "MY_RUNPOD_KEY",
+        ] {
+            assert!(!given.contains(secret), "filepnt was given {secret}");
+        }
         let args: Vec<String> = std::fs::read_to_string(&seen)
             .unwrap()
             .lines()

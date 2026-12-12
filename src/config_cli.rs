@@ -8,7 +8,6 @@ use std::{
     fs,
     io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, Result, bail};
@@ -389,7 +388,8 @@ fn edit(print: &impl Fn(&Value)) -> Result<()> {
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| if cfg!(windows) { "notepad".into() } else { "vi".into() });
     let mut words = editor.split_whitespace();
-    let status = Command::new(words.next().context("$EDITOR is empty")?)
+    // The person's own editor, with their environment.
+    let status = modelpnt::child::persons(words.next().context("$EDITOR is empty")?)
         .args(words)
         .arg(&copy)
         .status()
