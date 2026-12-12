@@ -227,6 +227,62 @@ pub fn run(ops: &Ops, plan: &Plan) -> Result<Value> {
     Ok(json!({"run_id": run_id, "text_id": plan.version, "ranking": ranking}))
 }
 
+/// Read back, inside the running container, each engine setting the
+/// variant changes, and record what was seen: without it a ranking cannot
+/// show that its variants ran differently. A setting that did not arrive
+/// stops the experiment. Only the variant's own keys are read; their values
+/// are engine settings, never secrets (CONF-004). (EXP-001)
+fn settings_reached(
+    ops: &Ops,
+    plan: &Plan,
+    variant: &str,
+    pod: &str,
+    provider: &dyn crate::provider::Provider,
+    env: &BTreeMap<String, String>,
+) -> Result<()> {
+    let changed = plan
+        .variants
+        .iter()
+        .find(|(name, _)| name == variant)
+        .map(|(_, values)| {
+            values
+                .keys()
+                .filter(|k| env.contains_key(*k))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let mut seen = serde_json::Map::new();
+    let checked = (|| -> Result<()> {
+        for key in &changed {
+            let value = provider
+                .exec(pod, &["printenv", key])
+                .with_context(|| format!("cannot read {key} inside the container"))?;
+            let value = value.trim().to_string();
+            seen.insert(key.clone(), json!(value));
+            if value != env[key] {
+                bail!(
+                    "variant {variant}: the container has {key}={value:?}, not {:?}",
+                    env[key]
+                );
+            }
+        }
+        Ok(())
+    })();
+    let outcome = if checked.is_ok() { "ok" } else { "error" };
+    ops.ledger.record(
+        &ops.actor,
+        Some(&plan.deployment),
+        "settings-check",
+        outcome,
+        json!({"variant": variant, "seen": seen}),
+    )?;
+    checked
+}
+
 fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Config) -> Result<Value> {
     let mut deployment = ops.ledger.require(&plan.deployment)?;
     let recipe = ops.recipe_for(&deployment)?;
@@ -279,6 +335,7 @@ fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Conf
             }
         };
     let result = (|| -> Result<Value> {
+        settings_reached(ops, plan, variant, &deployment.resource_id, provider.as_ref(), &env)?;
         endpoint::smoke(ops, &plan.deployment).with_context(|| format!("variant {variant} failed its smoke test"))?;
         for profile in &plan.profiles {
             bench::run(
@@ -513,5 +570,92 @@ mod tests {
         assert!(parse(&file("seconds = 0")).is_err());
         assert!(parse(&file("ready_timeout = 3601")).is_err());
         assert!(parse(&file("ready_timeout = 1e9")).is_err());
+    }
+
+    /// A container that answers `printenv` from a fixed environment.
+    struct Container(BTreeMap<String, String>);
+
+    impl crate::provider::Provider for Container {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn create_instance(
+            &self,
+            _: &crate::recipe::Recipe,
+            _: &crate::provider::InstanceSpec,
+        ) -> Result<crate::provider::Instance> {
+            unreachable!()
+        }
+        fn instance(&self, _: &str) -> Result<crate::provider::Instance> {
+            unreachable!()
+        }
+        fn instances(&self) -> Result<Vec<crate::provider::Instance>> {
+            unreachable!()
+        }
+        fn act(
+            &self,
+            _: &str,
+            _: crate::provider::Action,
+            _: Option<&str>,
+        ) -> Result<Option<crate::provider::Instance>> {
+            unreachable!()
+        }
+        fn set_image(&self, _: &str, _: &str) -> Result<crate::provider::Instance> {
+            unreachable!()
+        }
+        fn reconfigure(&self, _: &str, _: &str, _: &BTreeMap<String, String>) -> Result<crate::provider::Instance> {
+            unreachable!()
+        }
+        fn exec(&self, _: &str, command: &[&str]) -> Result<String> {
+            assert_eq!(command[0], "printenv", "only the variant's settings are read");
+            self.0.get(command[1]).cloned().ok_or_else(|| anyhow!("exit code 1"))
+        }
+        fn volumes(&self) -> Result<Vec<crate::provider::Volume>> {
+            unreachable!()
+        }
+        fn volume(&self, _: &str) -> Result<crate::provider::Volume> {
+            unreachable!()
+        }
+        fn create_volume(&self, _: &str, _: &str, _: u32, _: &str) -> Result<crate::provider::Volume> {
+            unreachable!()
+        }
+        fn delete_volume(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn locations(&self) -> Result<Vec<crate::provider::Location>> {
+            unreachable!()
+        }
+        fn cpu_flavors(&self) -> Result<Vec<crate::provider::CpuFlavor>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_variant_is_measured_only_once_its_settings_reached_the_container() {
+        let ops = Ops {
+            settings: crate::settings::Settings::default(),
+            ledger: crate::ledger::Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-experiment-test.sqlite3"),
+        };
+        let plan = parse(FILE).unwrap();
+        let sent = BTreeMap::from([
+            ("QW_KV".to_string(), "k8v4".to_string()),
+            ("QW_API_KEY".to_string(), "never read back".to_string()),
+        ]);
+        let arrived = Container(BTreeMap::from([("QW_KV".to_string(), "k8v4".to_string())]));
+        settings_reached(&ops, &plan, "kv4", "pod1", &arrived, &sent).unwrap();
+        let event = &ops.ledger.events(None, 1).unwrap()[0];
+        assert_eq!(event["kind"], "settings-check");
+        assert_eq!(event["detail"]["seen"], json!({"QW_KV": "k8v4"}), "{event}");
+
+        // The base variant changes nothing, so nothing is read.
+        settings_reached(&ops, &plan, "base", "pod1", &Container(BTreeMap::new()), &sent).unwrap();
+
+        // A setting that did not arrive stops the variant before it is measured.
+        let stale = Container(BTreeMap::from([("QW_KV".to_string(), "k8v8".to_string())]));
+        let error = settings_reached(&ops, &plan, "kv4", "pod1", &stale, &sent).unwrap_err();
+        assert!(format!("{error:#}").contains("QW_KV=\"k8v8\""), "{error:#}");
     }
 }
