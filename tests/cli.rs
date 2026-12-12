@@ -83,6 +83,26 @@ fn stand_in() -> (String, Seen) {
                 ("GET", "/catalog/datacenters?include=GPU_AVAILABILITY") => json!({"dataCenters": [
                     {"id": "EUR-NO-1", "region": "EUROPE", "networkVolumeTypes": ["STANDARD"],
                      "networkVolumePrice": {"standardPerGbMonth": 0.07}}]}),
+                // CPU Pods, which fill a model cache.
+                ("GET", "/catalog/cpus?include=AVAILABILITY&product=POD") => json!({"cpus": [
+                    {"id": "cpu3c", "vcpu": {"min": 2, "max": 32}, "price": {"securePerVcpu": 0.03},
+                     "dataCenters": [{"id": "EUR-NO-1", "availability": "HIGH"}]}]}),
+                // A command in the Pod: a cache fill's exit file reads 0, so
+                // the fill has finished; anything else echoes its command.
+                ("POST", "/pods/pod123/exec") => {
+                    let command: Vec<&str> = body["command"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    let stdout = if command.first() == Some(&"cat") {
+                        "0".to_string()
+                    } else {
+                        format!("ran {}", command.join(" "))
+                    };
+                    json!({"exitCode": 0, "stdout": stdout})
+                }
                 ("POST", "/pods/pod123/action") => {
                     status = match body["action"].as_str() {
                         Some("stop") => "EXITED".into(),
@@ -139,8 +159,15 @@ impl Run {
 
     /// Serve MCP with these lines on stdin; the replies, one per line.
     fn serve(&self, lines: &[Value]) -> Vec<Value> {
+        self.serve_with(&[], lines)
+    }
+
+    /// Serve MCP with launch flags, such as `--allow-bench`.
+    fn serve_with(&self, flags: &[&str], lines: &[Value]) -> Vec<Value> {
+        let mut args = vec!["mcp"];
+        args.extend_from_slice(flags);
         let mut child = self
-            .command(&["mcp"])
+            .command(&args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -181,6 +208,149 @@ impl Run {
             .env_remove("QW_API_KEY");
         command
     }
+
+    /// Allow agent powers for this ledger in the per-user config, as the
+    /// person would at a terminal (off one, `config set ledger` refuses).
+    fn allow(&self, powers: &str) {
+        let key = modelpnt::machine::ledger_key(&self.home.join("modelpnt.sqlite3"));
+        let dir = self.home.join("os").join("modelpnt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.ini");
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        std::fs::write(&file, format!("{text}\n[ledger {key}]\nallow = {powers}\n")).unwrap();
+    }
+
+    /// Drop a setting from the env file, so the config or a default applies.
+    fn unset(&self, name: &str) {
+        let text = std::fs::read_to_string(&self.env_file).unwrap();
+        let kept: String = text
+            .lines()
+            .filter(|l| !l.starts_with(&format!("{name}=")))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&self.env_file, kept).unwrap();
+    }
+
+    /// Add a setting to the env file.
+    fn set(&self, name: &str, value: &str) {
+        let text = std::fs::read_to_string(&self.env_file).unwrap();
+        std::fs::write(&self.env_file, format!("{text}{name}={value}\n")).unwrap();
+    }
+
+    /// Every ledger event, newest first.
+    fn events(&self) -> Vec<Value> {
+        let (ok, out, err) = self.modelpnt(&["event", "list", "--limit", "500"]);
+        assert!(ok, "{err}");
+        serde_json::from_str::<Value>(&out).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+}
+
+/// A tools/call request.
+fn tool_call(id: u32, name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+}
+
+/// The MCP handshake a session starts with, naming the client.
+fn initialize() -> Value {
+    json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+           "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}})
+}
+
+/// Whether the reply to request `id` is an error, and its text.
+fn tool_text(replies: &[Value], id: u32) -> (bool, String) {
+    let reply = replies
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("no reply {id}: {replies:?}"));
+    (
+        reply["result"]["isError"] == true,
+        reply["result"]["content"][0]["text"].as_str().unwrap_or("").to_string(),
+    )
+}
+
+/// A stand-in for the engine behind the tunnel: it lists the model, refuses
+/// a request without a key, streams, and makes the smoke test's tool call.
+/// Anything else gets a plain answer with no tool call. Returns its port.
+fn engine_stand_in() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            // A readiness probe connects and says nothing.
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                continue;
+            }
+            let (mut length, mut keyed) = (0, false);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+                keyed |= lower.starts_with("authorization: bearer abcdefghijklmnopqrstuvwxyz0123456789");
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            let (status, kind, text) = if !keyed {
+                (
+                    "401 Unauthorized",
+                    "application/json",
+                    json!({"error": "no key"}).to_string(),
+                )
+            } else if path == "/v1/models" {
+                (
+                    "200 OK",
+                    "application/json",
+                    json!({"object": "list", "data": [{"id": "qwen4-35b-a3b", "owned_by": "qwengine",
+                                                         "max_model_len": 65536}]})
+                    .to_string(),
+                )
+            } else if body["stream"] == true {
+                let chunk = json!({"choices": [{"delta": {"content": "READY"}}]});
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            } else if body["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|m| m.contains("record_status"))
+            {
+                let call = json!({"type": "function", "function": {"name": "record_status",
+                                                                     "arguments": "{\"status\": \"ready\"}"}});
+                (
+                    "200 OK",
+                    "application/json",
+                    json!({"choices": [{"message": {"role": "assistant", "tool_calls": [call]}}]}).to_string(),
+                )
+            } else {
+                (
+                    "200 OK",
+                    "application/json",
+                    json!({"choices": [{"message": {"role": "assistant", "content": "I would rather not."}}],
+                           "usage": {"completion_tokens": 5}})
+                    .to_string(),
+                )
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    port
 }
 
 #[test]
@@ -953,4 +1123,574 @@ fn over_mcp_the_ledger_is_never_created_or_upgraded() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert!(!columns.iter().any(|c| c == "task_set"), "the server upgraded it");
+}
+
+/// Every command that spends or destroys is refused without --yes, before
+/// anything is asked of the provider or recorded. A missing flag is a usage
+/// error; a benchmark, which asks at a terminal, is refused with the fix.
+/// (LIFE-001, COLD-003, IFACE-010, BENCH-002, IFACE-006)
+#[test]
+fn spending_and_destroying_commands_are_refused_without_yes() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "refused");
+    let experiment = "[experiment]\nname = refused\nprofiles = short\n\n[variant.kv4]\nQW_KV = k8v4\n";
+    let commands: [&[&str]; 8] = [
+        &["volume", "add"],
+        &["volume", "remove", "vol1"],
+        &["cache", "add", "--data-center", "EUR-NO-1"],
+        &["cache", "remove", "EUR-NO-1"],
+        &["fanout", "--regions", "EUR-NO-1"],
+        &["experiment", "run", "--text", experiment],
+        &["experiment", "rerun", "1"],
+        &["instance", "terminate", "pod123"],
+    ];
+    for args in commands {
+        let out = run.raw(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("--yes"), "{args:?} names the flag it needs: {err}");
+    }
+
+    // Off a terminal nobody can be asked, so the run is refused, on one
+    // line that says how to confirm it and what it would hold.
+    let out = run.raw(&["benchmark", "run", "--profile", "short"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(
+        err.starts_with("modelpnt: `run_benchmark` spends money") && err.contains("confirm it with --yes"),
+        "{err}"
+    );
+    assert!(err.contains("hold the Pod busy for about"), "{err}");
+
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "a refusal asks nothing of the provider"
+    );
+    assert!(run.events().is_empty(), "and records nothing");
+}
+
+/// Over MCP, with every power granted, an experiment and the other spends
+/// are still refused until the call carries confirm: true. (IFACE-010)
+#[test]
+fn over_mcp_an_experiment_and_other_spends_need_confirm() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "mcp-confirm");
+    // The person makes the ledger and allows the powers.
+    let (ok, _, err) = run.modelpnt(&["status"]);
+    assert!(ok, "{err}");
+    run.allow("lifecycle deploy bench");
+    let experiment = "[experiment]\nname = refused\nprofiles = short\n\n[variant.kv4]\nQW_KV = k8v4\n";
+    let calls = [
+        ("run_experiment", json!({"text": experiment})),
+        ("run_experiment", json!({"text": experiment, "confirm": false})),
+        ("rerun_experiment", json!({"run_id": 1})),
+        ("fanout", json!({"regions": ["EUR-NO-1"]})),
+        ("add_caches", json!({"data_centers": ["EUR-NO-1"]})),
+        ("add_volume", json!({})),
+        ("remove_volume", json!({"volume_id": "vol1"})),
+        ("remove_cache", json!({"cache": "EUR-NO-1"})),
+        ("run_benchmark", json!({"profile": "short"})),
+    ];
+    let mut session = vec![initialize()];
+    for (n, (tool, args)) in calls.iter().enumerate() {
+        session.push(tool_call(n as u32 + 1, tool, args.clone()));
+    }
+    let replies = run.serve_with(&["--allow-lifecycle", "--allow-deploy", "--allow-bench"], &session);
+    for (n, (tool, _)) in calls.iter().enumerate() {
+        let (failed, text) = tool_text(&replies, n as u32 + 1);
+        assert!(failed, "{tool} ran unconfirmed: {text}");
+        assert!(
+            text.contains("confirm: true") && !text.contains("needs --allow"),
+            "{tool} is refused for confirmation, not power: {text}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty(), "nothing reached the provider");
+    assert!(run.events().is_empty(), "nothing was recorded");
+}
+
+/// `fanout` as a command: it finds capacity, keeps the winner as the
+/// deployment with the rate the provider charges, and the volume it made
+/// stays in `status` with its monthly cost. (MIG-001, OPS-002, COST-001)
+#[test]
+fn a_fanout_keeps_its_winner_with_its_rate_and_its_volume_in_status() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "fanout");
+    // No configured cache volume: the search makes one.
+    run.unset("RUNPOD_VOLUME_ID");
+    let (ok, out, err) = run.modelpnt(&["fanout", "--regions", "EUR-NO-1", "--yes"]);
+    assert!(ok, "{err}");
+    let found: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(found["winner"], "EUR-NO-1", "{out}");
+    {
+        let seen = seen.lock().unwrap();
+        let made = |path: &str| seen.iter().any(|(m, p, _)| m == "POST" && p == path);
+        assert!(made("/network-volumes") && made("/pods"), "{seen:?}");
+    }
+
+    let (_, out, _) = run.modelpnt(&["deployment", "list"]);
+    let kept = &serde_json::from_str::<Value>(&out).unwrap()["items"][0];
+    assert_eq!(kept["resource_id"], "pod123", "{out}");
+    assert_eq!(kept["volume_id"], "vol2", "{out}");
+    assert_eq!(kept["cost_per_hr"], 0.89, "the provider's rate is recorded: {out}");
+
+    let asked = seen.lock().unwrap().len();
+    let (ok, out, err) = run.modelpnt(&["status"]);
+    assert!(ok, "{err}");
+    let status: Value = serde_json::from_str(&out).unwrap();
+    let volume = &status["volumes"][0];
+    assert_eq!(volume["volume_id"], "vol2", "{out}");
+    let size = volume["size_gb"].as_f64().unwrap();
+    assert_eq!(
+        volume["monthly_usd"].as_f64(),
+        Some((0.07 * size * 100.0).round() / 100.0),
+        "at the catalog's $0.07 per GB-month: {out}"
+    );
+    assert_eq!(seen.lock().unwrap().len(), asked, "status asks nothing of the provider");
+
+    let fanout = run.events().into_iter().find(|e| e["kind"] == "fanout").unwrap();
+    assert_eq!(fanout["outcome"], "ok", "{fanout}");
+}
+
+/// `cache add` makes a volume, fills it on a CPU Pod that is then
+/// terminated, and the volume stays in `status` with its monthly cost until
+/// `cache remove`. The fill is checked every 30 s, so this test takes that
+/// long. (OPS-002, COLD-003)
+#[test]
+fn a_cache_volume_stays_in_status_with_its_monthly_cost() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "cache-status");
+    let (ok, out, err) = run.modelpnt(&[
+        "cache",
+        "add",
+        "--data-center",
+        "EUR-NO-1",
+        "--timeout-minutes",
+        "5",
+        "--yes",
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["caches"][0]["state"],
+        "filled",
+        "{out}"
+    );
+    {
+        let seen = seen.lock().unwrap();
+        let cpu_pod = seen
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == "/pods")
+            .map(|(_, _, b)| b.clone())
+            .unwrap();
+        assert!(
+            cpu_pod["cpu"]["id"] == "cpu3c" && cpu_pod.get("gpu").is_none(),
+            "the fill runs on the catalog's CPU Pod, with no GPU: {cpu_pod}"
+        );
+        assert!(
+            seen.iter()
+                .any(|(m, p, b)| m == "POST" && p == "/pods/pod123/action" && b["action"] == "terminate"),
+            "and that Pod is terminated"
+        );
+    }
+
+    let asked = seen.lock().unwrap().len();
+    let (_, out, _) = run.modelpnt(&["status"]);
+    let status: Value = serde_json::from_str(&out).unwrap();
+    let cache = &status["caches"][0];
+    assert_eq!(cache["volume_id"], "vol2", "{out}");
+    let size = cache["size_gb"].as_f64().unwrap();
+    assert_eq!(
+        cache["monthly_usd"].as_f64(),
+        Some((0.07 * size * 100.0).round() / 100.0),
+        "{out}"
+    );
+    assert!(cache["bills"].as_str().unwrap().contains("every month"), "{out}");
+    assert!(status.get("working_pods").is_none(), "no fill Pod is left: {out}");
+    assert_eq!(seen.lock().unwrap().len(), asked, "status asks nothing of the provider");
+
+    let (ok, _, err) = run.modelpnt(&["cache", "remove", "EUR-NO-1", "--yes"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = run.modelpnt(&["status"]);
+    assert!(
+        serde_json::from_str::<Value>(&out).unwrap().get("caches").is_none(),
+        "{out}"
+    );
+}
+
+/// Each check and benchmark is an event naming who ran it, as each
+/// lifecycle action is. (CORE-002)
+#[test]
+fn checks_and_benchmarks_are_recorded_with_their_actor() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "recorded");
+    run.set("LOCAL_PORT", &engine_stand_in().to_string());
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    for args in [
+        &["diagnose"][..],
+        &["wait", "--timeout-s", "20"],
+        &["smoke"],
+        &["benchmark", "run", "--profile", "tools", "--yes"],
+        &["stop"],
+    ] {
+        let (ok, _, err) = run.modelpnt(args);
+        assert!(ok, "{args:?}: {err}");
+    }
+    let events = run.events();
+    for kind in ["deploy", "diagnose", "wait", "smoke", "benchmark", "stop"] {
+        let event = events
+            .iter()
+            .find(|e| e["kind"] == kind)
+            .unwrap_or_else(|| panic!("{kind} is recorded: {events:?}"));
+        assert_eq!(event["actor"], "cli:script", "{event}");
+        assert_eq!(event["deployment"], "qwen4", "{event}");
+        assert_eq!(event["outcome"], "ok", "{event}");
+    }
+    // The benchmark's own row is kept too, with the task set it scored.
+    let (_, out, _) = run.modelpnt(&["benchmark", "list"]);
+    let row = &serde_json::from_str::<Value>(&out).unwrap()["items"][0];
+    assert_eq!(row["deployment"], "qwen4", "{out}");
+    assert_eq!(row["task_set"], "modelpnt-tools/1", "{out}");
+}
+
+/// `status` reads the ledger and records nothing; `deployment show` asks
+/// the provider and records what it says. (IFACE-005)
+#[test]
+fn status_records_nothing_and_deployment_show_asks_the_provider() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "show");
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    let (events, asked) = (run.events().len(), seen.lock().unwrap().len());
+    let (ok, out, err) = run.modelpnt(&["status"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("pod123"), "{out}");
+    assert_eq!(run.events().len(), events, "status records no event");
+    assert_eq!(seen.lock().unwrap().len(), asked, "status asks nothing of the provider");
+
+    // The ledger says EXITED; the provider says RUNNING, and show says so.
+    {
+        let ledger = modelpnt::ledger::Ledger::open(&run.home.join("modelpnt.sqlite3")).unwrap();
+        let mut d = ledger.deployment("qwen4").unwrap().unwrap();
+        d.status = Some("EXITED".into());
+        ledger.save_deployment(&d).unwrap();
+    }
+    let (ok, out, err) = run.modelpnt(&["deployment", "show"]);
+    assert!(ok, "{err}");
+    assert!(
+        seen.lock().unwrap()[asked..]
+            .iter()
+            .any(|(m, p, _)| m == "GET" && p == "/pods/pod123"),
+        "show asks the provider"
+    );
+    assert!(out.contains("RUNNING") && !out.contains("EXITED"), "{out}");
+    let recorded = modelpnt::ledger::Ledger::open(&run.home.join("modelpnt.sqlite3"))
+        .unwrap()
+        .deployment("qwen4")
+        .unwrap()
+        .unwrap();
+    assert_eq!(recorded.status.as_deref(), Some("RUNNING"), "and records it");
+}
+
+/// `--json` prints exactly what the MCP tool returns. (IFACE-006)
+#[test]
+fn json_output_is_the_mcp_result() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "same-json");
+    let (ok, _, err) = run.modelpnt(&["preset", "add", "--label", "kv4", "--set", "QW_KV=k8v4"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    // Reads that record nothing, so the order of the two faces' calls
+    // cannot change an answer.
+    let pairs: [(&[&str], &str, Value); 5] = [
+        (&["status"], "status", json!({})),
+        (&["preset", "list"], "list_presets", json!({})),
+        (&["preset", "show", "kv4"], "show_preset", json!({"preset": "kv4"})),
+        (&["deployment", "list"], "list_deployments", json!({})),
+        (&["recipe", "list"], "list_recipes", json!({})),
+    ];
+    let mut session = vec![initialize()];
+    for (n, (_, tool, args)) in pairs.iter().enumerate() {
+        session.push(tool_call(n as u32 + 1, tool, args.clone()));
+    }
+    // Without --allow-content an agent is not shown what a person wrote,
+    // such as a preset's label (IFACE-021); with it, the agent gets the
+    // same result plus a note that those values are data.
+    run.allow("content");
+    let replies = run.serve_with(&["--allow-content"], &session);
+    for (n, (args, tool, _)) in pairs.iter().enumerate() {
+        let (ok, out, err) = run.modelpnt(args);
+        assert!(ok, "{err}");
+        let (failed, text) = tool_text(&replies, n as u32 + 1);
+        assert!(!failed, "{tool}: {text}");
+        let mut mcp: Value = serde_json::from_str(&text).unwrap();
+        mcp.as_object_mut().unwrap().remove("data_note");
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap(),
+            mcp,
+            "`{}` --json and {tool} differ",
+            args.join(" ")
+        );
+    }
+}
+
+/// A child program's failure is named in our error, and our exit stays 1
+/// rather than becoming the child's. `opencode` runs as a command here,
+/// with a stand-in OpenCode that exits 2. (IFACE-006, MIG-001)
+#[test]
+fn a_child_programs_exit_code_is_named_not_passed_on() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "child");
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    // The stand-in is modelpnt itself, which exits 2 on a flag it does not know.
+    let bin = run.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let name = if cfg!(windows) { "opencode.exe" } else { "opencode" };
+    std::fs::copy(env!("CARGO_BIN_EXE_modelpnt"), bin.join(name)).unwrap();
+    let out = run
+        .command(&["opencode", "--", "--not-an-opencode-flag"])
+        .env("PATH", &bin)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("modelpnt: opencode exited with code 2"), "{err}");
+    assert_eq!(out.status.code(), Some(1), "not the child's 2: {err}");
+    assert!(run.events().iter().any(|e| e["kind"] == "opencode"));
+}
+
+/// `check` finds a problem in the ledger and one in a recipe, names where
+/// each is, and exits 1; a clean setup exits 0. (IFACE-020)
+#[test]
+fn check_reports_ledger_and_recipe_problems() {
+    let run = Run::new("http://127.0.0.1:9".into(), "check");
+    let checked = run.raw(&["--json", "check"]);
+    assert_eq!(
+        checked.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&checked.stdout)
+    );
+
+    // A deployment whose recipe no longer loads.
+    modelpnt::ledger::Ledger::open(&run.home.join("modelpnt.sqlite3"))
+        .unwrap()
+        .save_deployment(&modelpnt::ledger::Deployment {
+            name: "orphan".into(),
+            provider: "runpod".into(),
+            recipe: "no-such-recipe".into(),
+            runtime: "qwengine".into(),
+            resource_id: "podx".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let checked = run.raw(&["--json", "check"]);
+    assert_eq!(checked.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    let problems = report["problems"].to_string();
+    assert!(
+        problems.contains("ledger: deployment orphan names recipe no-such-recipe"),
+        "{problems}"
+    );
+    assert_eq!(report["errors"], 1, "{report}");
+
+    // A recipe given by path that does not load.
+    let broken = run.home.join("broken.ini");
+    std::fs::write(&broken, "[recipe]\nname = broken\n").unwrap();
+    let checked = run.raw(&["--json", "--recipe", broken.to_str().unwrap(), "check"]);
+    assert_eq!(checked.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    let problems = report["problems"].to_string();
+    assert!(
+        problems.contains(&format!("recipe {}", broken.display()).replace('\\', "\\\\")),
+        "{problems}"
+    );
+}
+
+/// A deploy's plan names the recipe, who added the preset and when, the GPU
+/// and the last price the provider charged, the same on both faces.
+/// (IFACE-022, COST-001)
+#[test]
+fn a_deploy_plan_shows_the_same_on_both_faces() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "plan-faces");
+    let (ok, _, err) = run.modelpnt(&["preset", "add", "--label", "kv4", "--set", "QW_KV=k8v4"]);
+    assert!(ok, "{err}");
+    // A deployment records the rate the provider charges for it.
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = run.modelpnt(&["deployment", "list"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["items"][0]["cost_per_hr"],
+        0.89,
+        "{out}"
+    );
+
+    let asked = seen.lock().unwrap().len();
+    let (ok, out, err) = run.modelpnt(&["deploy", "second", "--preset", "kv4"]);
+    assert!(ok, "{err}");
+    let cli: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(cli["recipe"], "qwen4-35b-a3b", "{cli}");
+    assert_eq!(cli["preset_added"]["actor"], "cli:script", "{cli}");
+    let time = cli["preset_added"]["time"].as_str().unwrap_or_default();
+    assert!(time.len() == 20 && time.ends_with('Z') && &time[10..11] == "T", "{cli}");
+    assert_eq!(cli["gpu"], "NVIDIA GeForce RTX 5090");
+    assert_eq!(cli["price_per_hr"], 0.89, "the last price charged: {cli}");
+    assert!(cli["preset_text"].as_str().unwrap().contains("QW_KV = k8v4"));
+
+    let replies = run.serve(&[
+        initialize(),
+        tool_call(1, "plan_deploy", json!({"name": "second", "preset": "kv4"})),
+    ]);
+    let (failed, text) = tool_text(&replies, 1);
+    assert!(!failed, "{text}");
+    let mcp: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(mcp, cli, "plan_deploy and `deploy` without --yes agree");
+    assert_eq!(seen.lock().unwrap().len(), asked, "a plan asks nothing of the provider");
+}
+
+/// `tools` lists what MCP tools/list does, and `--help` lists each flag's
+/// allowed values. (IFACE-016)
+#[test]
+fn tools_lists_the_mcp_operations_and_help_lists_allowed_values() {
+    let run = Run::new("http://127.0.0.1:9".into(), "tools");
+    let (ok, _, err) = run.modelpnt(&["status"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = run.modelpnt(&["tools"]);
+    assert!(ok, "{err}");
+    let cli: Value = serde_json::from_str(&out).unwrap();
+    let replies = run.serve(&[initialize(), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})]);
+    let listed = &replies.iter().find(|r| r["id"] == 1).unwrap()["result"]["tools"];
+    // `tools --json` goes through the result shaping every command's output
+    // does, which leaves out an empty `properties` or `required`; tools/list
+    // sends the manifest as built. An absent and an empty list mean the
+    // same to a JSON Schema reader, so the two are compared shaped alike.
+    assert_eq!(
+        cli["tools"],
+        modelpnt::table::compact(listed.clone()),
+        "`tools --json` and tools/list differ"
+    );
+    assert_eq!(cli["tools"].as_array().unwrap().len(), listed.as_array().unwrap().len());
+    // Text for people names every operation too.
+    let text = String::from_utf8_lossy(&run.raw(&["tools"]).stdout).into_owned();
+    for tool in listed.as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        assert!(
+            text.lines().any(|l| l.starts_with(&format!("{name} "))),
+            "{name}: {text}"
+        );
+    }
+
+    let help = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.push("--help");
+        let out = run.raw(&args);
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let allowed: [(&[&str], &[&str]); 5] = [
+        (&["benchmark", "run"], modelpnt::table::PROFILES),
+        (&["benchmark", "run"], modelpnt::table::REASONING),
+        (&["deploy"], modelpnt::provider::NAMES),
+        (&["install"], modelpnt::install::TARGETS),
+        (&["install"], modelpnt::table::Power::WORDS),
+    ];
+    for (command, values) in allowed {
+        let text = help(command);
+        let listed = text.split("ossible values").skip(1).collect::<Vec<_>>().join(" ");
+        for value in values {
+            assert!(
+                listed.contains(value),
+                "`{} --help` lists {value} as allowed: {text}",
+                command.join(" ")
+            );
+        }
+    }
+}
+
+/// The per-user config sets the SSH key, the local port and the default
+/// volume; a bad port is refused; and the env file and the environment
+/// still override it. (IFACE-004)
+#[test]
+fn config_sets_the_ssh_key_port_and_volume_and_the_environment_wins() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "config-applies");
+    run.unset("RUNPOD_VOLUME_ID");
+    // Run from the test folder and name the key relative to it: the test
+    // folder's own name (long, with digits) reads as a secret to the config's
+    // check, which a key under ~/.ssh does not.
+    let cli = |args: &[&str], env: Option<(&str, &str)>| {
+        let mut command = run.command(&[&["--json"][..], args].concat());
+        command.current_dir(&run.home);
+        if let Some((k, v)) = env {
+            command.env(k, v);
+        }
+        let out = command.stdin(std::process::Stdio::null()).output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    std::fs::create_dir_all(run.home.join("keys")).unwrap();
+    std::fs::write(run.home.join("keys/id_config"), "not a real key\n").unwrap();
+    std::fs::write(run.home.join("keys/id_config.pub"), "ssh-ed25519 AAAAconfig me\n").unwrap();
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (ok, _, err) = cli(
+        &[
+            "config",
+            "set",
+            "runpod",
+            "--volume-id",
+            "volcfg",
+            "--ssh-key",
+            "keys/id_config",
+        ],
+        None,
+    );
+    assert!(ok, "{err}");
+    let (ok, _, err) = cli(&["config", "set", "endpoint", "--local-port", "80"], None);
+    assert!(!ok && err.contains("1024-65535"), "a privileged port is refused: {err}");
+    let (ok, _, err) = cli(&["config", "set", "endpoint", "--local-port", &free.to_string()], None);
+    assert!(ok, "{err}");
+
+    // The default volume comes from the config, unless the environment
+    // names another.
+    let plan = |env| {
+        let (ok, out, err) = cli(&["deploy"], env);
+        assert!(ok, "{err}");
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+    assert_eq!(plan(None)["volume_id"], "volcfg");
+    assert_eq!(plan(Some(("RUNPOD_VOLUME_ID", "volenv")))["volume_id"], "volenv");
+
+    // The port from the config is where the endpoint is looked for...
+    let (ok, _, err) = cli(&["deploy", "--yes"], None);
+    assert!(ok, "{err}");
+    let (ok, _, err) = cli(&["wait", "--timeout-s", "1"], None);
+    assert!(!ok && err.contains(&format!("127.0.0.1:{free},")), "{err}");
+    // ...until the env file names another.
+    let other = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    run.set("LOCAL_PORT", &other.to_string());
+    let (ok, _, err) = cli(&["wait", "--timeout-s", "1"], None);
+    assert!(!ok && err.contains(&format!("127.0.0.1:{other},")), "{err}");
+
+    // The SSH key from the config: a settings change carries its public half.
+    std::fs::write(
+        run.home.join("kv.ini"),
+        "[experiment]\nname = key\nprofiles = short\nseconds = 1\nready_timeout = 1\n\n[variant.kv4]\nQW_KV = k8v4\n",
+    )
+    .unwrap();
+    let (ok, _, _) = cli(&["experiment", "run", "kv.ini", "--yes"], None);
+    assert!(!ok, "the stand-in's Pod never becomes ready");
+    let patch = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(m, _, _)| m == "PATCH")
+        .cloned()
+        .expect("the variant changes the Pod");
+    assert_eq!(patch.2["env"]["PUBLIC_KEY"], "ssh-ed25519 AAAAconfig me");
 }
