@@ -36,16 +36,45 @@ pub fn requested() -> bool {
     INTERRUPTED.load(Ordering::SeqCst) || raised_here()
 }
 
+/// What a command's worker threads check: the interrupt as seen by the
+/// thread that started them. Outside tests that is the process's flag.
+#[derive(Clone)]
+pub struct Watch(#[cfg(test)] std::sync::Arc<AtomicBool>);
+
+/// Watch for an interrupt from other threads, on this thread's behalf.
+pub fn watch() -> Watch {
+    #[cfg(test)]
+    return Watch(RAISED_HERE.with(std::sync::Arc::clone));
+    #[cfg(not(test))]
+    Watch()
+}
+
+impl Watch {
+    pub fn requested(&self) -> bool {
+        #[cfg(test)]
+        if self.0.load(Ordering::SeqCst) {
+            return true;
+        }
+        INTERRUPTED.load(Ordering::SeqCst)
+    }
+
+    /// Raise the interrupt for the watched thread, as Ctrl-C would.
+    #[cfg(test)]
+    pub fn raise(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 // Tests run side by side, so a test raises an interrupt for its own thread
-// only rather than for the whole process.
+// (and the workers it watches for) rather than for the whole process.
 #[cfg(test)]
 thread_local! {
-    static RAISED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RAISED_HERE: std::sync::Arc<AtomicBool> = std::sync::Arc::new(AtomicBool::new(false));
 }
 
 #[cfg(test)]
 fn raised_here() -> bool {
-    RAISED_HERE.with(std::cell::Cell::get)
+    RAISED_HERE.with(|r| r.load(Ordering::SeqCst))
 }
 
 #[cfg(not(test))]
@@ -77,5 +106,5 @@ pub fn sleep(duration: Duration) -> Result<()> {
 /// Raise an interrupt for the calling thread, as Ctrl-C would.
 #[cfg(test)]
 pub fn raise_for_test() {
-    RAISED_HERE.with(|r| r.set(true));
+    watch().raise();
 }

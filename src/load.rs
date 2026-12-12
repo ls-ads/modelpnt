@@ -208,13 +208,14 @@ pub fn run_strategy(endpoint: &Endpoint, workload: &Workload, streams: usize, wi
     let deadline = start + window;
     let next = AtomicU64::new(0);
     let done = Mutex::new(Vec::new());
+    let interrupt = crate::interrupt::watch();
     thread::scope(|scope| {
         for _ in 0..streams {
             scope.spawn(|| {
                 let agent = http::loopback(REQUEST_TIMEOUT);
                 // An interrupt ends the window early, after the requests
                 // already sent. (OPS-004)
-                while Instant::now() < deadline && !crate::interrupt::requested() {
+                while Instant::now() < deadline && !interrupt.requested() {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let request = stream_once(
                         endpoint,
@@ -521,5 +522,24 @@ mod tests {
                 .iter()
                 .all(|r| r.outcome != Outcome::Successful || r.output_tokens == Some(4))
         );
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_window_early() {
+        let (endpoint, server, stop) = stand_in();
+        let w = workload(0);
+        // Raised from another thread a moment in, as Ctrl-C would be.
+        let interrupt = crate::interrupt::watch();
+        let raiser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            interrupt.raise();
+        });
+        let began = Instant::now();
+        run_strategy(&endpoint, &w, 2, Duration::from_secs(60));
+        let took = began.elapsed();
+        raiser.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert!(took < Duration::from_secs(20), "a 60 s window ran {took:?}");
     }
 }
