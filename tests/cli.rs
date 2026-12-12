@@ -74,7 +74,9 @@ fn stand_in() -> (String, Seen) {
                 ("POST", "/pods") => pod("RUNNING"),
                 ("GET", "/pods/pod123") => pod(&status),
                 ("PATCH", "/pods/pod123") => pod(&status),
-                ("DELETE", "/network-volumes/vol1") => json!({}),
+                ("DELETE", "/network-volumes/vol1" | "/network-volumes/vol2") => json!({}),
+                ("POST", "/network-volumes") => json!({"id": "vol2", "name": "cache", "dataCenterId": "EUR-NO-1",
+                                                      "size": 75, "type": "STANDARD"}),
                 ("GET", "/network-volumes") => json!([{"id": "vol1", "name": "cache", "dataCenterId": "EUR-NO-1",
                                                        "size": 75, "type": "STANDARD"}]),
                 ("GET", "/catalog/datacenters?include=GPU_AVAILABILITY") => json!({"dataCenters": [
@@ -584,5 +586,34 @@ fn a_variant_that_never_becomes_ready_stops_the_pod() {
             .iter()
             .any(|(m, p, b)| m == "POST" && p == "/pods/pod123/action" && b["action"] == "stop"),
         "the Pod is stopped so it bills no further"
+    );
+}
+
+#[test]
+fn a_volume_modelpnt_makes_stays_in_status_until_removed() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "volume-status");
+    let (ok, _, err) = run.modelpnt(&["volume", "add", "--yes"]);
+    assert!(ok, "{err}");
+    let asked = seen.lock().unwrap().len();
+
+    // status reads the ledger only, and shows the volume and its cost.
+    let (ok, out, err) = run.modelpnt(&["status"]);
+    assert!(ok, "{err}");
+    let status: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(status["volumes"][0]["volume_id"], "vol2", "{out}");
+    assert_eq!(status["volumes"][0]["monthly_usd"], 5.25, "75 GB at $0.07");
+    assert!(status["volumes"][0]["bills"].as_str().unwrap().contains("every month"));
+    assert_eq!(seen.lock().unwrap().len(), asked, "status asks nothing of the provider");
+
+    let (ok, _, err) = run.modelpnt(&["volume", "remove", "vol2", "--yes"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = run.modelpnt(&["status"]);
+    let status: Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        status
+            .get("volumes")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
+        "{out}"
     );
 }

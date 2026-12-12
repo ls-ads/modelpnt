@@ -105,7 +105,9 @@ impl Ops {
         Ok(json!({
             "deployments": self.deployments()?,
             "presets": self.ledger.configs()?.len(),
-            // Each bills every month until removed, so it is always shown.
+            // Each bills every month until removed, so it is always shown,
+            // from the ledger, without asking the provider.
+            "volumes": self.ledger.owned_volumes()?.iter().map(crate::ledger::OwnedVolume::summary).collect::<Vec<_>>(),
             "caches": self.ledger.caches()?.iter().map(crate::ledger::Cache::summary).collect::<Vec<_>>(),
             "latest_benchmark": latest(self.ledger.benchmarks(1)?),
             "latest_experiment": latest(self.ledger.experiments(1)?),
@@ -237,9 +239,22 @@ impl Ops {
             "volume-create",
             json!({"provider": provider, "data_center": data_center, "size_gb": size, "type": kind}),
             || {
-                let volume = self
-                    .provider(&provider)?
-                    .create_volume(&name, &data_center, size, &kind)?;
+                let provider_api = self.provider(&provider)?;
+                // The price is taken now, so `status` can show it later.
+                let price = provider_api
+                    .locations()
+                    .ok()
+                    .and_then(|sites| sites.into_iter().find(|l| l.id == data_center))
+                    .and_then(|l| l.volume_price(&kind));
+                let volume = provider_api.create_volume(&name, &data_center, size, &kind)?;
+                self.ledger.save_volume(&crate::ledger::OwnedVolume {
+                    volume_id: volume.id.clone(),
+                    provider: provider.clone(),
+                    data_center: data_center.clone(),
+                    size_gb: size,
+                    volume_type: kind.clone(),
+                    price_gb_month: price,
+                })?;
                 Ok(json!({"volume": volume.summary(),
                       "next": format!("put this id in {volume_setting}, or pass --volume-id to deploy")}))
             },
@@ -266,6 +281,7 @@ impl Ops {
                 Err(error) if provider::status_of(&error) != Some(404) => return Err(error),
                 _ => {}
             }
+            self.ledger.forget_volume(volume_id)?;
             Ok(json!({"removed": volume_id}))
         })
     }

@@ -69,6 +69,15 @@ CREATE TABLE IF NOT EXISTS benchmarks (
     task_set TEXT,
     UNIQUE(report, streams, started_at)
 );
+CREATE TABLE IF NOT EXISTS volumes (
+    volume_id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    data_center TEXT NOT NULL,
+    size_gb INTEGER NOT NULL,
+    volume_type TEXT NOT NULL,
+    price_gb_month REAL,
+    created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS caches (
     volume_id TEXT PRIMARY KEY,
     recipe TEXT NOT NULL,
@@ -101,6 +110,29 @@ CREATE TABLE IF NOT EXISTS experiment_runs (
 
 pub struct Ledger {
     db: Connection,
+}
+
+/// A volume modelpnt made for a deployment. It bills every month until
+/// removed, so it stays in the ledger, and in `status`, until then.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnedVolume {
+    pub volume_id: String,
+    pub provider: String,
+    pub data_center: String,
+    pub size_gb: u32,
+    pub volume_type: String,
+    pub price_gb_month: Option<f64>,
+}
+
+impl OwnedVolume {
+    pub fn summary(&self) -> Value {
+        let monthly = self
+            .price_gb_month
+            .map(|p| (p * f64::from(self.size_gb) * 100.0).round() / 100.0);
+        json!({"volume_id": self.volume_id, "provider": self.provider, "data_center": self.data_center,
+               "size_gb": self.size_gb, "type": self.volume_type, "monthly_usd": monthly,
+               "bills": "every month until removed"})
+    }
 }
 
 /// A network volume holding a recipe's model cache. It bills every month
@@ -556,6 +588,51 @@ impl Ledger {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Record a volume modelpnt made, so `status` shows it until it is
+    /// removed: it bills every month meanwhile.
+    pub fn save_volume(&self, v: &OwnedVolume) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO volumes (volume_id, provider, data_center, size_gb, volume_type, price_gb_month,
+                                             created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                v.volume_id,
+                v.provider,
+                v.data_center,
+                v.size_gb,
+                v.volume_type,
+                v.price_gb_month,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn owned_volumes(&self) -> Result<Vec<OwnedVolume>> {
+        let mut statement = self.db.prepare(
+            "SELECT volume_id, provider, data_center, size_gb, volume_type, price_gb_month
+             FROM volumes ORDER BY created_at",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok(OwnedVolume {
+                volume_id: r.get(0)?,
+                provider: r.get(1)?,
+                data_center: r.get(2)?,
+                size_gb: r.get(3)?,
+                volume_type: r.get(4)?,
+                price_gb_month: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn forget_volume(&self, volume_id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .execute("DELETE FROM volumes WHERE volume_id = ?1", [volume_id])?
+            > 0)
     }
 
     pub fn remove_cache(&self, volume_id: &str) -> Result<bool> {

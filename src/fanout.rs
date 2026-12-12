@@ -249,6 +249,27 @@ impl Search<'_> {
             requested_at: Some(ledger::now()),
             config_id: None,
         })?;
+        // A volume the search made outlives it and bills monthly: record it
+        // so `status` shows it until `volume remove`.
+        if let Some(id) = &volume
+            && self.get(&format!("/entries/{dc}/created_volume")) != false
+        {
+            let kind = self.get("/volume_type").as_str().unwrap_or("STANDARD").to_string();
+            let price = self
+                .provider
+                .locations()
+                .ok()
+                .and_then(|sites| sites.into_iter().find(|l| l.id == dc))
+                .and_then(|l| l.volume_price(&kind));
+            ledger.save_volume(&crate::ledger::OwnedVolume {
+                volume_id: id.clone(),
+                provider: self.provider.name().into(),
+                data_center: dc.to_string(),
+                size_gb: self.get("/volume_size").as_u64().unwrap_or(75) as u32,
+                volume_type: kind,
+                price_gb_month: price,
+            })?;
+        }
         eprintln!("Keeping {dc}: Pod {pod} with volume {}.", volume.unwrap_or_default());
         Ok(())
     }
