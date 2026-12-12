@@ -30,6 +30,9 @@ const EXIT: &str = "/tmp/modelpnt-fill.exit";
 /// exit code, so a failed fill can say why before its Pod is terminated.
 const LOG: &str = "/tmp/modelpnt-fill.log";
 
+/// How many of the fill's last lines are kept, whole, for modelpnt to read.
+const LOG_LINES: u32 = 100;
+
 /// How often a fill is checked.
 const POLL: Duration = Duration::from_secs(30);
 
@@ -258,10 +261,14 @@ fn fill_volume(
             // even if modelpnt is gone.
             // First check the volume is really mounted (exit 3 if not) and
             // show its free space, since the download refuses without room;
-            // keep the output's tail for modelpnt to read.
+            // keep the output's last lines for modelpnt to read. The cut is
+            // on whole lines, never mid-line, so no secret is kept as a
+            // tail without its head: stripping, here on the machine, needs
+            // each one whole. Carriage returns (download progress) become
+            // line breaks, so the line count bounds the size. (SAFE-001)
             format!(
                 "( mountpoint -q {path} || {{ echo 'modelpnt: no network volume is mounted at {path}'; exit 3; }}; \
-                 df -h {path}; {fill} ) 2>&1 | tail -c 8000 > {LOG}; code=${{PIPESTATUS[0]}}; \
+                 df -h {path}; {fill} ) 2>&1 | tr '\\r' '\\n' | tail -n {LOG_LINES} > {LOG}; code=${{PIPESTATUS[0]}}; \
                  [ $code = 0 ] && touch {marker}; echo $code > {EXIT}; sleep {READ_WINDOW_S}; exit $code",
                 path = recipe.compute.volume_path,
                 fill = fill.fill
@@ -289,7 +296,7 @@ fn fill_volume(
                 if code.trim() == "0" {
                     return Ok(());
                 }
-                let log = provider.exec(&pod.id, &["tail", "-c", "4000", LOG]).unwrap_or_default();
+                let log = provider.exec(&pod.id, &["cat", LOG]).unwrap_or_default();
                 let (category, for_person) = fill_log(ops, &cache.data_center, code.trim(), &log, &spec.env)?;
                 // The outermost message, which events record and agents may
                 // read, carries the category only; the output is beneath it,
@@ -360,34 +367,120 @@ pub fn strip_secrets(
     let mut values: Vec<String> = settings.secret_values().into_iter().map(str::to_string).collect();
     values.extend(given.values().cloned());
     let mut text = text.to_string();
+    // Under six characters a value is too short to find without removing
+    // ordinary text that happens to match it: a stated limit.
     for value in values.iter().filter(|v| v.len() >= 6) {
         let mut forms = vec![value.clone()];
         for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
             forms.push(engine.encode(value));
         }
+        let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
+        forms.push(hex.to_ascii_uppercase());
+        forms.push(hex);
+        let url = crate::provider::query_value(value);
+        forms.push(url.to_ascii_lowercase());
+        forms.push(url);
+        let json = serde_json::to_string(value).unwrap_or_default();
+        forms.push(json[1..json.len() - 1].to_string());
+        forms.sort();
+        forms.dedup();
         // The longest first, so a padded form goes whole.
         forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
         for form in forms {
-            text = text.replace(&form, "[removed]");
+            text = remove_wrapped(&text, &form);
         }
     }
     strip_shapes(&text)
 }
 
-/// Token-shaped text: `hf_`/`rpa_` tokens anywhere a word can start, a
-/// bearer token, and the password of a URL's `user:password@`.
-fn strip_shapes(text: &str) -> String {
+/// Remove every occurrence of `form`, also one a program or terminal
+/// wrapped across lines: line breaks inside it are passed over.
+fn remove_wrapped(text: &str, form: &str) -> String {
+    let want: Vec<char> = form.chars().collect();
+    let chars: Vec<char> = text.chars().collect();
+    let Some(&first) = want.first() else {
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == first {
+            let (mut j, mut k) = (i, 0);
+            while k < want.len() && j < chars.len() {
+                if chars[j] == want[k] {
+                    (j, k) = (j + 1, k + 1);
+                } else if matches!(chars[j], '\n' | '\r') {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if k == want.len() {
+                out.push_str("[removed]");
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The prefixes of tokens recognised by their shape alone: Hugging Face,
+/// Runpod, GitHub's kinds, and the `sk-` keys many services use.
+const TOKEN_PREFIXES: [&str; 8] = ["hf_", "rpa_", "ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "sk-"];
+
+/// At `i`, a `Bearer` or `Basic` scheme followed, after any run of spaces
+/// or tabs, by a credential: where the scheme's word ends and where the
+/// credential ends. `out` is the text before, already stripped.
+fn authorization(chars: &[char], i: usize, out: &str) -> Option<(usize, usize)> {
     let token_char = |c: char| c.is_ascii_alphanumeric() || "-_.~+/=".contains(c);
+    let word: String = chars[i..chars.len().min(i + 6)]
+        .iter()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let scheme = ["bearer", "basic"].into_iter().find(|s| word.starts_with(s))?;
+    let after = i + scheme.len();
+    let start = (after..chars.len()).find(|&j| !matches!(chars[j], ' ' | '\t'))?;
+    let end = (start..chars.len())
+        .find(|&j| !token_char(chars[j]))
+        .unwrap_or(chars.len());
+    if start == after || end == start {
+        return None;
+    }
+    if scheme == "bearer" {
+        return Some((after, end));
+    }
+    // "basic" is an ordinary word too: only what follows `Authorization`
+    // on its line, or decodes to `user:password`, is a credential.
+    let line = &out[out.rfind('\n').map_or(0, |n| n + 1)..];
+    let token: String = chars[start..end].iter().collect();
+    let decodes = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(&token)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .is_some_and(|text| text.contains(':'))
+    };
+    (line.to_ascii_lowercase().contains("authorization") || decodes).then_some((after, end))
+}
+
+/// Token-shaped text: a token with a known prefix anywhere a word can
+/// start, a bearer token, a Basic authorization's encoded `user:password`,
+/// and the password of a URL's `user:password@`.
+fn strip_shapes(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        let rest: String = chars[i..chars.len().min(i + 8)].iter().collect();
+        let rest: String = chars[i..chars.len().min(i + 12)].iter().collect();
         let starts_word = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
-        // hf_… and rpa_… after any separator, not only a space.
-        if starts_word && (rest.starts_with("hf_") || rest.starts_with("rpa_")) {
+        // A known prefix after any separator, not only a space.
+        if starts_word && TOKEN_PREFIXES.iter().any(|p| rest.starts_with(p)) {
             let end = (i..chars.len())
-                .find(|&j| !(chars[j].is_ascii_alphanumeric() || chars[j] == '_'))
+                .find(|&j| !(chars[j].is_ascii_alphanumeric() || "_-".contains(chars[j])))
                 .unwrap_or(chars.len());
             if end - i > 12 {
                 out.push_str("[removed]");
@@ -395,17 +488,13 @@ fn strip_shapes(text: &str) -> String {
                 continue;
             }
         }
-        // `Bearer TOKEN`, as in an Authorization header.
-        if starts_word && rest.to_ascii_lowercase().starts_with("bearer ") {
-            let start = i + 7;
-            let end = (start..chars.len())
-                .find(|&j| !token_char(chars[j]))
-                .unwrap_or(chars.len());
-            if end > start {
-                out.push_str("Bearer [removed]");
-                i = end;
-                continue;
-            }
+        // `Bearer TOKEN` and `Basic USER:PASSWORD` (base64), as in an
+        // Authorization header.
+        if starts_word && let Some((after, end)) = authorization(&chars, i, &out) {
+            out.extend(&chars[i..after]);
+            out.push_str(" [removed]");
+            i = end;
+            continue;
         }
         // `scheme://user:password@host`: the password goes.
         if rest.starts_with("://") {
@@ -635,6 +724,10 @@ mod tests {
             assert!(spec.cpu.is_some(), "a cache is filled by a CPU Pod");
             assert!(spec.stop_at.is_some(), "with a deadline the provider enforces");
             assert!(!spec.env.contains_key("QW_API_KEY"), "the fill needs no endpoint key");
+            // Its output is cut on whole lines, never mid-line. (SAFE-001)
+            let command = spec.command.as_ref().unwrap().join(" ");
+            assert!(command.contains("| tail -n 100 >"), "{command}");
+            assert!(!command.contains("tail -c"), "never a byte cut: {command}");
             self.log(format!("create cpu pod {} on {}", spec.data_center, spec.volume_id));
             Ok(Instance {
                 id: "cpupod".into(),
@@ -661,7 +754,7 @@ mod tests {
             unreachable!()
         }
         fn exec(&self, _: &str, command: &[&str]) -> Result<String> {
-            if command == ["tail", "-c", "4000", LOG] {
+            if command == ["cat", LOG] {
                 return Ok(FAILED_LOG.into());
             }
             assert_eq!(command, ["cat", EXIT]);
@@ -1073,5 +1166,98 @@ mod tests {
             stripped.contains("huggingface.co/x"),
             "only the secret goes: {stripped}"
         );
+    }
+
+    /// The forms review item 6 named: a value as Basic authorization, in
+    /// hex, URL-encoded, JSON-escaped and wrapped across lines; GitHub and
+    /// `sk-` tokens; Bearer after a tab or two spaces. (SAFE-001)
+    #[test]
+    fn every_form_of_a_secret_is_stripped() {
+        use base64::Engine;
+        let settings = Settings::from_pairs(&[("QW_API_KEY", "qw\"key/0123+4567")]);
+        let given = std::collections::BTreeMap::from([("MIRROR_TOKEN".to_string(), "mirror-s3cret-value".to_string())]);
+        let basic = base64::engine::general_purpose::STANDARD.encode("alice:mirror-s3cret-value");
+        let other = base64::engine::general_purpose::STANDARD.encode("bob:an-unknown-pass");
+        let hex: String = "mirror-s3cret-value".bytes().map(|b| format!("{b:02x}")).collect();
+        let log = format!(
+            "header Authorization: Basic {basic}\n\
+             curl -u bob: sent Basic {other}\n\
+             hex {hex} HEX {}\n\
+             url key=qw%22key%2F0123%2B4567 lower qw%22key%2f0123%2b4567\n\
+             json {{\"key\": \"qw\\\"key/0123+4567\"}}\n\
+             wrapped mirror-s3cr\n\
+             et-value done\n\
+             github ghp_ABCDEFGHIJKLMNOPQRSTUV and github_pat_11ABCDEFG_abcdefghijklmnop\n\
+             openai sk-proj-ABCDEFGHIJKLMNOP\n\
+             tab Bearer\teyJtabtokenvalue\n\
+             two Bearer  eyJtwospacetoken\n\
+             kept: basic setup, disk-usage, ask-me, sk-short\n",
+            hex.to_ascii_uppercase()
+        );
+        let stripped = strip_secrets(&log, &settings, &given);
+        for secret in [
+            basic.as_str(),
+            other.as_str(),
+            hex.as_str(),
+            hex.to_ascii_uppercase().as_str(),
+            "qw%22key",
+            "0123",
+            "s3cr",
+            "et-value",
+            "ghp_ABCDEFGHIJ",
+            "github_pat_11",
+            "sk-proj",
+            "eyJtabtoken",
+            "eyJtwospace",
+        ] {
+            assert!(!stripped.contains(secret), "{secret} left in:\n{stripped}");
+        }
+        assert!(
+            stripped.contains("kept: basic setup, disk-usage, ask-me, sk-short"),
+            "ordinary words stay: {stripped}"
+        );
+        assert!(stripped.contains("Authorization: Basic [removed]"), "{stripped}");
+    }
+
+    /// The fill's output is cut on whole lines in the Pod, and stripped
+    /// here before the last lines are cut for the person: a secret that
+    /// spans the cut is removed whole, never shown as a tail without its
+    /// head. (SAFE-001)
+    #[test]
+    fn the_fill_log_is_cut_on_lines_and_stripped_before_its_tail_is_cut() {
+        // The Pod's command is checked by the fake's create_instance.
+        let ops = ops();
+        let given = std::collections::BTreeMap::from([("MIRROR_TOKEN".to_string(), "mirror-s3cret-value".to_string())]);
+        let mut log = String::from("line\n").repeat(20);
+        log.push_str("token mirror-s3c\nret-value\n");
+        log.push_str(&"after\n".repeat(14));
+        let (_, shown) = fill_log(&ops, "EU-RO-1", "1", &log, &given).unwrap();
+        let shown = shown.unwrap();
+        assert!(!shown.contains("ret-value"), "{shown}");
+        assert!(!shown.contains("s3c"), "{shown}");
+    }
+
+    /// A fill's log is created new, never written into a file already
+    /// there, and on Unix only its owner can read it. (SAFE-001)
+    #[test]
+    fn a_fill_log_is_created_new_and_private() {
+        let dir = std::env::temp_dir().join(format!("modelpnt-private-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fill.log");
+        std::fs::remove_file(&file).ok();
+        write_private(&file, "text").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "text");
+        assert!(
+            write_private(&file, "again").is_err(),
+            "an existing file is never written into"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "text");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
