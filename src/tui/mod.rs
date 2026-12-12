@@ -98,20 +98,7 @@ pub fn run(ledger: &Ledger) -> Result<()> {
     let mut app = App::new(problem);
     let result = (|| -> Result<()> {
         loop {
-            // The ledger is local: a cheap check each tick follows what
-            // the CLI and agents record, with no remote call. (11.5)
-            let last = ledger.last_event_id()?;
-            if last != app.last_event || !app.loaded {
-                app.rows = load(ledger, app.view)?;
-                app.last_event = last;
-                app.loaded = true;
-                let len = app.rows.len();
-                app.table.select(if len == 0 {
-                    None
-                } else {
-                    Some(app.table.selected().unwrap_or(0).min(len - 1))
-                });
-            }
+            follow(&mut app, ledger)?;
             terminal.draw(|frame| draw(frame, &mut app, &theme))?;
             if !event::poll(Duration::from_millis(500))? {
                 continue;
@@ -134,6 +121,26 @@ pub fn run(ledger: &Ledger) -> Result<()> {
     })();
     ratatui::restore();
     result
+}
+
+/// Reload the view when the ledger has a new event. The ledger is local:
+/// a cheap check each tick follows what the CLI and agents record, with
+/// no remote call. (VIEW-001, 11.5) Says whether it reloaded.
+fn follow(app: &mut App, ledger: &Ledger) -> Result<bool> {
+    let last = ledger.last_event_id()?;
+    if last == app.last_event && app.loaded {
+        return Ok(false);
+    }
+    app.rows = load(ledger, app.view)?;
+    app.last_event = last;
+    app.loaded = true;
+    let len = app.rows.len();
+    app.table.select(if len == 0 {
+        None
+    } else {
+        Some(app.table.selected().unwrap_or(0).min(len - 1))
+    });
+    Ok(true)
 }
 
 /// One key press. Pure, so the keys are tested without a terminal.
@@ -652,6 +659,28 @@ mod tests {
             press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE, 10),
             Outcome::Quit
         );
+    }
+
+    #[test]
+    fn the_viewer_follows_what_another_process_records() {
+        let path = std::env::temp_dir().join(format!("modelpnt-follow-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let viewer = Ledger::open(&path).unwrap();
+        // Another connection to the same file, as the CLI or an agent is.
+        let writer = Ledger::open(&path).unwrap();
+        let mut app = App::new(None);
+        app.view = VIEWS
+            .iter()
+            .position(|v| v.to_lowercase().contains("activ"))
+            .unwrap_or(1);
+        assert!(follow(&mut app, &viewer).unwrap(), "the first tick loads");
+        let before = app.rows.len();
+        assert!(!follow(&mut app, &viewer).unwrap(), "nothing new, nothing reloaded");
+        writer.record("cli", Some("qwen4"), "stop", "ok", json!({})).unwrap();
+        assert!(follow(&mut app, &viewer).unwrap(), "a new event reloads the view");
+        assert_eq!(app.rows.len(), before + 1);
+        drop((viewer, writer));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
