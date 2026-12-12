@@ -140,6 +140,7 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
             Ok(recorded)
         }
         "list_locations" => page(items(ops.locations(&text("recipe").unwrap_or_default())?)),
+        "list_instances" => page(items(ops.instances()?)),
         "list_volumes" => page(items(ops.volumes()?)),
         "add_volume" => ops.volume_create(
             &text("recipe").unwrap_or_default(),

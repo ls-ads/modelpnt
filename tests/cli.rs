@@ -73,6 +73,7 @@ fn stand_in() -> (String, Seen) {
             let reply = match (method.as_str(), path.as_str()) {
                 ("POST", "/pods") => pod("RUNNING"),
                 ("GET", "/pods/pod123") => pod(&status),
+                ("GET", "/pods") => json!([pod(&status)]),
                 ("PATCH", "/pods/pod123") => pod(&status),
                 ("DELETE", "/network-volumes/vol1" | "/network-volumes/vol2") => json!({}),
                 ("POST", "/network-volumes") => json!({"id": "vol2", "name": "cache", "dataCenterId": "EUR-NO-1",
@@ -296,6 +297,12 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
             .any(|(m, p, _)| m == "DELETE" && p == "/network-volumes/vol1"),
         "the volume is deleted at the provider"
     );
+    // The account's Pods come from the provider, not the ledger, so a
+    // teardown can be checked against what is really billing.
+    let (ok, out, err) = run.modelpnt(&["instance", "list"]);
+    assert!(ok, "{err}");
+    let pods: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(pods["items"][0]["resource_id"], "pod123", "{out}");
     let (_, out, _) = run.modelpnt(&["deployment", "list"]);
     assert_eq!(
         out.trim(),

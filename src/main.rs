@@ -297,6 +297,9 @@ enum Command {
     /// Data centers and their stock for the recipe's GPU.
     #[command(subcommand)]
     Location(ListOnly),
+    /// Every Pod on the provider account: what is billing now.
+    #[command(subcommand)]
+    Instance(ListOnly),
     /// Load benchmarks with the built-in generator.
     #[command(subcommand)]
     Benchmark(BenchmarkCommand),
@@ -820,6 +823,7 @@ fn run() -> Result<u8> {
             return child("ssh", tunnel::run(&ops, &t.name, &plan)?);
         }
         Command::Volume(VolumeCommand::List(page)) => print(&call("list_volumes", page.args())?),
+        Command::Instance(ListOnly::List(page)) => print(&call("list_instances", page.args())?),
         Command::Volume(VolumeCommand::Add {
             data_center,
             provider,

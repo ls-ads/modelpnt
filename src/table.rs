@@ -319,6 +319,14 @@ pub const OPS: &[Op] = &[
         hints: REMOTE,
     },
     Op {
+        name: "list_instances",
+        summary: "Every Pod on the provider account, recorded by modelpnt or not, with its status and price: \
+                  what is billing now.",
+        params: &[LIMIT, CURSOR],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
         name: "list_volumes",
         summary: "Network volumes on the provider.",
         params: &[LIMIT, CURSOR],

@@ -139,6 +139,20 @@ impl Ops {
         self.ledger.save_deployment(deployment)
     }
 
+    /// Every Pod the account has, so a teardown can be checked against the
+    /// provider rather than the ledger alone.
+    pub fn instances(&self) -> Result<Value> {
+        self.logged(None, "instances", json!({}), || {
+            Ok(json!(
+                self.runpod()?
+                    .instances()?
+                    .iter()
+                    .map(|i| i.summary())
+                    .collect::<Vec<_>>()
+            ))
+        })
+    }
+
     pub fn volumes(&self) -> Result<Value> {
         self.logged(None, "volumes", json!({}), || {
             let runpod = self.runpod()?;
