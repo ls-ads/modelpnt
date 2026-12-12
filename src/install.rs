@@ -6,6 +6,7 @@
 //! committed without leaking it. (SAFE-001)
 
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -13,7 +14,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::{ops::Ops, settings::PROVIDER_SECRETS, table::Power};
+use crate::{
+    ops::Ops,
+    settings::{PROVIDER_SECRETS, Settings},
+    table::Power,
+};
 
 pub const TARGETS: &[&str] = &[
     "opencode",
@@ -216,15 +221,33 @@ pub fn run_filepnt(ops: &Ops, name: &str, env_file: Option<&Path>) -> Result<Val
 pub fn launch_opencode(ops: &Ops, name: &str, runtime: Option<&str>, args: &[String]) -> Result<i32> {
     let t = target(ops, name, runtime)?;
     let key = ops.settings.endpoint_key()?.to_string();
-    let mut command = opencode_command(opencode_program()?, &t, &key, args);
+    let strip = secret_variables(&ops.settings, std::env::vars_os());
+    let mut command = opencode_command(opencode_program()?, &t, &key, args, &strip);
     ops.ledger
         .record(&ops.actor, Some(name), "opencode", "ok", json!({"vision": t.vision}))?;
     Ok(command.status().context("cannot run opencode")?.code().unwrap_or(1))
 }
 
+/// The variables to keep from a child: every provider secret by its own
+/// name, and any other variable of the parent's environment that holds one
+/// of their values, as a key named with `config set runpod --key-env NAME`
+/// does. The endpoint key is the child's to have. (SAFE-003)
+fn secret_variables(settings: &Settings, environment: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<OsString> {
+    let values: Vec<&str> = PROVIDER_SECRETS.iter().filter_map(|name| settings.get(name)).collect();
+    let mut names: Vec<OsString> = PROVIDER_SECRETS.iter().map(OsString::from).collect();
+    for (name, value) in environment {
+        let holds_one = value.to_str().is_some_and(|v| values.contains(&v));
+        if holds_one && name != "QW_API_KEY" && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// The OpenCode child: the endpoint key and profile in, every provider
-/// secret out, whatever the parent's environment holds. (SAFE-003)
-fn opencode_command(program: PathBuf, t: &Target, key: &str, args: &[String]) -> Command {
+/// secret in `strip` out, whatever the parent's environment holds.
+/// (SAFE-003)
+fn opencode_command(program: PathBuf, t: &Target, key: &str, args: &[String], strip: &[OsString]) -> Command {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -232,7 +255,7 @@ fn opencode_command(program: PathBuf, t: &Target, key: &str, args: &[String]) ->
         .env("OPENCODE_CONFIG_CONTENT", opencode_profile(t).to_string())
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost");
-    for secret in PROVIDER_SECRETS {
+    for secret in strip {
         command.env_remove(secret);
     }
     command
@@ -292,7 +315,8 @@ mod tests {
             context: 8192,
             vision: false,
         };
-        let command = opencode_command(PathBuf::from("opencode"), &t, "test-key", &[]);
+        let strip = secret_variables(&Settings::default(), []);
+        let command = opencode_command(PathBuf::from("opencode"), &t, "test-key", &[], &strip);
         let envs: Vec<(String, Option<String>)> = command
             .get_envs()
             .map(|(k, v)| {
@@ -352,5 +376,235 @@ mod tests {
         );
         assert_eq!(flag("--key-env"), "QW_API_KEY", "the variable's name, never its value");
         assert!(!flag("--model").is_empty());
+    }
+
+    /// The child's environment as the command will set it: a name with
+    /// `None` is removed.
+    fn child_env(command: &Command) -> Vec<(String, Option<String>)> {
+        command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_provider_key_under_a_custom_variable_is_kept_from_opencode() {
+        // `config set runpod --key-env MY_RUNPOD_KEY` reads the provider key
+        // from that variable, so it sits in modelpnt's own environment under
+        // a name the fixed list does not know; the child would inherit it.
+        let settings = Settings::from_pairs(&[
+            ("RUNPOD_API_KEY", "rpa_custom_variable_value"),
+            ("GOOGLE_ACCESS_TOKEN", "ya29.custom-token"),
+            ("HF_TOKEN", "hf_custom_variable_value"),
+            ("QW_API_KEY", "endpoint-key-for-the-child"),
+        ]);
+        let parent = [
+            ("MY_RUNPOD_KEY", "rpa_custom_variable_value"),
+            ("WORK_GCLOUD_TOKEN", "ya29.custom-token"),
+            ("MY_HF", "hf_custom_variable_value"),
+            ("QW_API_KEY", "endpoint-key-for-the-child"),
+            ("PATH", "/usr/bin"),
+            ("EDITOR", "vi"),
+        ]
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let strip = secret_variables(&settings, parent);
+        let t = Target {
+            base_url: "http://127.0.0.1:8004/v1".into(),
+            model: "m".into(),
+            title: "M".into(),
+            context: 8192,
+            vision: false,
+        };
+        let envs = child_env(&opencode_command(
+            PathBuf::from("opencode"),
+            &t,
+            "endpoint-key-for-the-child",
+            &[],
+            &strip,
+        ));
+        for secret in [
+            "MY_RUNPOD_KEY",
+            "WORK_GCLOUD_TOKEN",
+            "MY_HF",
+            "RUNPOD_API_KEY",
+            "GOOGLE_ACCESS_TOKEN",
+            "HF_TOKEN",
+        ] {
+            assert!(
+                envs.contains(&(secret.to_string(), None)),
+                "{secret} is removed: {envs:?}"
+            );
+        }
+        assert!(
+            envs.contains(&("QW_API_KEY".into(), Some("endpoint-key-for-the-child".into()))),
+            "the endpoint key is the child's: {envs:?}"
+        );
+        for kept in ["PATH", "EDITOR"] {
+            assert!(
+                !envs.iter().any(|(k, _)| k == kept),
+                "{kept} is inherited untouched: {envs:?}"
+            );
+        }
+    }
+
+    /// Operations over a ledger holding the deployment `qwen4`.
+    fn ops_with(settings: Settings) -> Ops {
+        let ops = Ops {
+            settings,
+            ledger: crate::ledger::Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-install-test.sqlite3"),
+        };
+        ops.ledger
+            .save_deployment(&crate::ledger::Deployment {
+                name: "qwen4".into(),
+                provider: "runpod".into(),
+                recipe: "qwen4-35b-a3b".into(),
+                runtime: "qwengine".into(),
+                resource_id: "pod1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        ops
+    }
+
+    /// A key that would show if any snippet held it.
+    const KEY: &str = "abcdefghijklmnopqrstuvwxyz0123456789-KEYVALUE";
+
+    #[test]
+    fn the_opencode_profile_points_at_the_tunnels_loopback_address() {
+        // The tunnel forwards LOCAL_PORT on this machine; the profile must
+        // reach the endpoint there and nowhere else.
+        for (settings, url) in [
+            (Settings::from_pairs(&[("QW_API_KEY", KEY)]), "http://127.0.0.1:8004/v1"),
+            (
+                Settings::from_pairs(&[("QW_API_KEY", KEY), ("LOCAL_PORT", "9123")]),
+                "http://127.0.0.1:9123/v1",
+            ),
+        ] {
+            let ops = ops_with(settings);
+            let plan = snippet(&ops, "qwen4", "opencode", For::Agent, &[]).unwrap();
+            let options = &plan["config"]["provider"]["modelpnt"]["options"];
+            assert_eq!(options["baseURL"], url);
+            assert_eq!(options["apiKey"], "{env:QW_API_KEY}");
+            assert_eq!(
+                plan["config"]["enabled_providers"],
+                json!(["modelpnt"]),
+                "this provider only"
+            );
+            assert!(!plan.to_string().contains(KEY), "never the key's value");
+
+            // `modelpnt opencode` hands the child the same profile.
+            let t = target(&ops, "qwen4", None).unwrap();
+            let envs = child_env(&opencode_command(PathBuf::from("opencode"), &t, KEY, &[], &[]));
+            let profile = envs
+                .iter()
+                .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+                .and_then(|(_, v)| v.clone())
+                .unwrap();
+            let profile: Value = serde_json::from_str(&profile).unwrap();
+            assert_eq!(profile["provider"]["modelpnt"]["options"]["baseURL"], url);
+            assert!(!profile.to_string().contains(KEY));
+        }
+    }
+
+    #[test]
+    fn the_openai_snippet_names_the_loopback_url_model_and_key_variable() {
+        let ops = ops_with(Settings::from_pairs(&[("QW_API_KEY", KEY), ("LOCAL_PORT", "9124")]));
+        let plan = snippet(&ops, "qwen4", "openai", For::Agent, &[]).unwrap();
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let runtime = recipe.runtime("qwengine").unwrap();
+        assert_eq!(plan["base_url"], "http://127.0.0.1:9124/v1");
+        assert_eq!(plan["model"], recipe.model_id.as_str());
+        assert_eq!(plan["api_key_env"], "QW_API_KEY");
+        assert_eq!(plan["context"], runtime.context);
+        assert_eq!(plan["vision"], runtime.vision);
+        assert!(plan["how"].as_str().unwrap().contains("tunnel open"));
+        assert!(!plan.to_string().contains(KEY), "never the key's value: {plan}");
+        // A target that does not exist is named with the ones that do.
+        let error = snippet(&ops, "qwen4", "emacs", For::Agent, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("openai") && error.contains("opencode"), "{error}");
+    }
+
+    #[test]
+    fn filepnt_is_registered_with_the_loopback_endpoint_and_the_key_variable() {
+        let ops = ops_with(Settings::from_pairs(&[("QW_API_KEY", KEY)]));
+        let env_file = std::env::temp_dir().join("modelpnt-install-filepnt.env");
+        for reader in [
+            For::Agent,
+            For::Person { env_file: None },
+            For::Person {
+                env_file: Some(&env_file),
+            },
+        ] {
+            let plan = snippet(&ops, "qwen4", "filepnt", reader, &[]).unwrap();
+            let command: Vec<&str> = plan["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(command[..4], ["filepnt", "config", "set", "modelpnt-qwen4"]);
+            let flag = |f: &str| command.iter().position(|c| *c == f).map(|i| command[i + 1]);
+            assert_eq!(flag("--endpoint"), Some("http://127.0.0.1:8004/v1"));
+            assert_eq!(flag("--model"), Some("qwen4-35b-a3b"));
+            assert_eq!(flag("--key-env"), Some("QW_API_KEY"), "the variable's name");
+            assert!(!command.contains(&"--private"), "modelpnt never grants it");
+            assert!(!plan.to_string().contains(KEY), "never the key's value");
+            match reader {
+                For::Person { env_file: Some(file) } => {
+                    assert_eq!(flag("--env-file"), Some(file.to_str().unwrap()));
+                }
+                _ => assert_eq!(flag("--env-file"), None),
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_opencode_gives_the_launch_flags_and_the_ledger_allowance_together() {
+        let ops = ops_with(Settings::from_pairs(&[("QW_API_KEY", KEY)]));
+        let server = |plan: &Value| -> Vec<String> {
+            serde_json::from_value(plan["config"]["mcp"]["modelpnt"]["command"].clone()).unwrap()
+        };
+
+        // Without powers: the server starts with none, and no allowance is asked.
+        let plain = snippet(&ops, "qwen4", "mcp-opencode", For::Agent, &[]).unwrap();
+        assert_eq!(server(&plain), ["modelpnt", "mcp"]);
+        assert_eq!(plain["config"]["mcp"]["modelpnt"]["type"], "local");
+        assert!(plain["allowance"].is_null());
+
+        // With powers: both halves, the launch flags and the allowance.
+        let allow = [Power::Lifecycle, Power::Bench];
+        let granted = snippet(&ops, "qwen4", "mcp-opencode", For::Agent, &allow).unwrap();
+        assert_eq!(
+            server(&granted),
+            ["modelpnt", "mcp", "--allow-lifecycle", "--allow-bench"]
+        );
+        assert_eq!(
+            granted["allowance"]["command"],
+            json!(["modelpnt", "config", "set", "ledger", "--allow", "lifecycle,bench"])
+        );
+
+        // A person's snippet starts this binary on this ledger, flags last.
+        let person = snippet(&ops, "qwen4", "mcp-opencode", For::Person { env_file: None }, &allow).unwrap();
+        let command = server(&person);
+        let db = ops.db_path.to_string_lossy().into_owned();
+        assert_eq!(
+            command[command.len() - 5..],
+            ["--db", db.as_str(), "mcp", "--allow-lifecycle", "--allow-bench"]
+        );
+        assert_eq!(person["allowance"], granted["allowance"]);
+
+        // Powers go only to a target that starts the MCP server.
+        assert!(snippet(&ops, "qwen4", "opencode", For::Agent, &allow).is_err());
+        assert!(!granted.to_string().contains(KEY));
     }
 }

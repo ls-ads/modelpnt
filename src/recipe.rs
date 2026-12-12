@@ -338,6 +338,91 @@ mod tests {
     }
 
     #[test]
+    fn every_built_in_recipe_pins_its_checkpoint_images_and_storage() {
+        for name in built_in_names() {
+            let recipe = load(name).unwrap();
+            // The checkpoint is a Hugging Face repository, pinned to one
+            // full commit, so a deployment always serves the same weights.
+            assert!(
+                recipe
+                    .checkpoint
+                    .split_once('/')
+                    .is_some_and(|(o, r)| !o.is_empty() && !r.is_empty()),
+                "{name}: {}",
+                recipe.checkpoint
+            );
+            assert_eq!(recipe.revision.len(), 40, "{name}: a full commit");
+            assert!(
+                recipe
+                    .revision
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "{name}: {}",
+                recipe.revision
+            );
+            // Every runtime's own image is pinned by digest, not only the
+            // overrides a setting may give.
+            for runtime in &recipe.runtimes {
+                check_digest(&runtime.image).unwrap_or_else(|e| panic!("{name}/{}: {e}", runtime.name));
+                assert_eq!(
+                    runtime.image_for(&Settings::default()).unwrap(),
+                    runtime.image,
+                    "with no override the recipe's own image is used"
+                );
+            }
+            // The GPU and the storage the model needs are stated.
+            let c = &recipe.compute;
+            assert!(!c.gpu.is_empty() && c.gpu_count >= 1, "{name}");
+            assert!(c.volume_gb > 0 && c.container_disk_gb > 0, "{name}");
+            assert!(!c.volume_type.is_empty(), "{name}");
+            assert!(c.volume_path.starts_with('/'), "{name}: {}", c.volume_path);
+        }
+        // The built-in recipe's own values, as the summary shows them.
+        let recipe = load("qwen4-35b-a3b").unwrap();
+        assert_eq!(recipe.checkpoint, "satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated");
+        assert_eq!(recipe.revision, "e0eb70d36f6607602cb8c8c709c8edb9ef282dc3");
+        let summary = recipe.summary();
+        assert_eq!(summary["checkpoint"], recipe.checkpoint.as_str());
+        assert_eq!(summary["revision"], recipe.revision.as_str());
+        assert_eq!(summary["volume_gb"], 75);
+        assert_eq!(summary["volume_type"], "STANDARD");
+        assert_eq!(recipe.compute.container_disk_gb, 15);
+        assert_eq!(recipe.compute.volume_path, "/runpod-volume");
+    }
+
+    #[test]
+    fn a_recipe_without_its_checkpoint_revision_storage_or_a_pinned_image_is_refused() {
+        let text = include_str!("../recipes/qwen4-35b-a3b/recipe.ini");
+        assert!(parse(text).is_ok());
+        let without = |line_start: &str| -> String {
+            text.lines()
+                .filter(|l| !l.starts_with(line_start))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for key in [
+            "checkpoint =",
+            "revision =",
+            "volume_gb =",
+            "volume_type =",
+            "volume_path =",
+            "gpu =",
+        ] {
+            let error = parse(&without(key)).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("`{}`", key.trim_end_matches(" ="))),
+                "{key}: {error}"
+            );
+        }
+        // A runtime image by tag, even one the recipe ships, is refused.
+        let tagged = text.replace(
+            "@sha256:73bf5e873bea1e50f6cef2199c8963c6cc284c978325b0128478d7f1010fa02d",
+            ":latest",
+        );
+        assert!(parse(&tagged).unwrap_err().to_string().contains("sha256"));
+    }
+
+    #[test]
     fn images_must_be_pinned() {
         assert!(check_digest("ghcr.io/a/b:latest").is_err());
         assert!(check_digest(&format!("ghcr.io/a/b@sha256:{}", "a".repeat(64))).is_ok());

@@ -489,4 +489,159 @@ mod tests {
         let startup = recorded["detail"]["startup_s"].as_f64().unwrap();
         assert!((90.0..120.0).contains(&startup), "{startup}");
     }
+
+    /// How a stand-in endpoint answers.
+    #[derive(Clone, Copy)]
+    enum Serving {
+        /// Checks the key, and answers like a working engine.
+        Guarded,
+        /// Answers everything, key or not.
+        Open,
+        /// Still starting: the gateway answers 503.
+        Starting,
+    }
+
+    /// Each request's path, whether it carried the key, and its status.
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<(String, bool, u16)>>>;
+
+    /// A chat endpoint on a loopback port, keeping for each request its
+    /// path, whether it carried the key, and the status it got.
+    fn endpoint_stand_in(serving: Serving, model: String) -> (u16, Asked) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut first, mut length, mut keyed) = (String::new(), 0, false);
+                reader.read_line(&mut first).unwrap_or(0);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(n) = lower.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap_or(0);
+                    }
+                    keyed |= lower.starts_with("authorization: bearer ");
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).ok();
+                let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let path = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+                let (status, kind, text) = match serving {
+                    Serving::Starting => (503, "application/json", "{}".to_string()),
+                    Serving::Guarded if !keyed => (401, "application/json", "{}".to_string()),
+                    _ if path == "/v1/models" => {
+                        (200, "application/json", json!({"data": [{"id": model}]}).to_string())
+                    }
+                    _ if body["stream"] == true => {
+                        let chunk = json!({"choices": [{"delta": {"content": "READY"}}]});
+                        (200, "text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                    }
+                    _ => {
+                        let call =
+                            json!({"function": {"name": "record_status", "arguments": "{\"status\": \"ready\"}"}});
+                        let answer = json!({"choices": [{"message": {"content": "", "tool_calls": [call]}}]});
+                        (200, "application/json", answer.to_string())
+                    }
+                };
+                log.lock().unwrap().push((path, keyed, status));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                    text.len()
+                )
+                .ok();
+            }
+        });
+        (port, seen)
+    }
+
+    /// Operations whose tunnel's local end is `port`, with the deployment
+    /// `qwen4` on the text runtime.
+    fn ops_at(port: u16) -> Ops {
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let ops = Ops {
+            settings: crate::settings::Settings::from_pairs(&[
+                ("QW_API_KEY", &"x".repeat(32)),
+                ("LOCAL_PORT", &port.to_string()),
+            ]),
+            ledger: crate::ledger::Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-endpoint-test.sqlite3"),
+        };
+        ops.ledger
+            .save_deployment(&crate::ledger::Deployment {
+                name: "qwen4".into(),
+                provider: "runpod".into(),
+                recipe: recipe.name.clone(),
+                runtime: "qwengine".into(),
+                resource_id: "pod1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        ops
+    }
+
+    #[test]
+    fn smoke_fails_an_endpoint_that_answers_without_its_key() {
+        let model = crate::recipe::load("qwen4-35b-a3b").unwrap().model_id;
+
+        // An endpoint that checks the key passes, and was asked without it.
+        let (port, seen) = endpoint_stand_in(Serving::Guarded, model.clone());
+        let ops = ops_at(port);
+        let passed = smoke(&ops, "qwen4").unwrap();
+        assert_eq!(passed["passed"][0], "auth");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(path, keyed, status)| path == "/v1/chat/completions" && !keyed && *status == 401),
+            "a keyless request was sent and refused"
+        );
+
+        // One that answers without the key fails the smoke test, before any
+        // other check could pass it.
+        let (port, _) = endpoint_stand_in(Serving::Open, model);
+        let ops = ops_at(port);
+        let error = smoke(&ops, "qwen4").unwrap_err().to_string();
+        assert!(
+            error.contains("accepted a request without its key (HTTP 200)"),
+            "{error}"
+        );
+        let event = &ops.ledger.events(Some("qwen4"), 1).unwrap()[0];
+        assert_eq!(
+            (event["kind"].as_str(), event["outcome"].as_str()),
+            (Some("smoke"), Some("error"))
+        );
+    }
+
+    #[test]
+    fn an_interrupt_ends_a_wait_at_once() {
+        // The endpoint is still starting: without an interrupt this would
+        // wait out the whole minute.
+        let (port, seen) = endpoint_stand_in(Serving::Starting, String::new());
+        let ops = ops_at(port);
+        crate::interrupt::raise_for_test();
+        let began = Instant::now();
+        let error = wait(&ops, "qwen4", Duration::from_secs(60)).unwrap_err();
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "waited {:?}",
+            began.elapsed()
+        );
+        assert!(format!("{error:#}").contains("interrupted"), "{error:#}");
+        assert!(!seen.lock().unwrap().is_empty(), "it was waiting on the endpoint");
+        let event = &ops.ledger.events(Some("qwen4"), 1).unwrap()[0];
+        assert_eq!(
+            (event["kind"].as_str(), event["outcome"].as_str()),
+            (Some("wait"), Some("error"))
+        );
+    }
 }
