@@ -76,20 +76,37 @@ fn at(cli: clap::Command, path: &[String], change: &dyn Fn(clap::Command) -> cla
     }
 }
 
-/// MCP `verb_noun` is CLI `noun verb`; a domain verb is the same word on
-/// both faces. (IFACE-002)
 /// Ask a yes-or-no question at a terminal; anywhere else the answer is no.
 fn ask_yes(question: &str) -> Result<bool> {
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+    let at_terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
+    ask_yes_at(at_terminal, &mut io::stdin().lock(), &mut io::stderr(), question)
+}
+
+/// `ask_yes` with its terminal check, input and output given, so the
+/// question is tested without a terminal. Off a terminal nothing is asked
+/// or read. (IFACE-023)
+fn ask_yes_at(at_terminal: bool, input: &mut dyn io::BufRead, output: &mut dyn Write, question: &str) -> Result<bool> {
+    if !at_terminal {
         return Ok(false);
     }
-    eprint!("{question} [y/N] ");
-    io::stderr().flush()?;
+    write!(output, "{question} [y/N] ")?;
+    output.flush()?;
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    input.read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
+/// Open the viewer, which needs a terminal: off one it says so and points
+/// at the text overview. (IFACE-014)
+fn view(ledger: &Ledger, on_terminal: bool) -> Result<()> {
+    if !on_terminal {
+        bail!("view needs a terminal; `modelpnt status` gives the overview as text");
+    }
+    tui::run(ledger)
+}
+
+/// MCP `verb_noun` is CLI `noun verb`; a domain verb is the same word on
+/// both faces. (IFACE-002)
 fn cli_path(op: &str) -> Vec<String> {
     const DOMAIN: &[&str] = &[
         "status",
@@ -741,12 +758,7 @@ fn run() -> Result<u8> {
         extra
     };
     match command {
-        Command::View => {
-            if !io::stdout().is_terminal() {
-                bail!("view needs a terminal; `modelpnt status` gives the overview as text");
-            }
-            tui::run(&ops.ledger)?
-        }
+        Command::View => view(&ops.ledger, io::stdout().is_terminal())?,
         Command::Status => print(&call("status", json!({}))?),
         Command::Check => {
             let problems = check(&ops)?;
@@ -1124,7 +1136,12 @@ fn secret_command(ops: &Ops, command: SecretCommand, env_file: Option<&std::path
 #[cfg(test)]
 mod tests {
     use super::*;
-    use modelpnt::table::{Default, Kind, MCP_ONLY, OPS};
+    use modelpnt::{
+        install::For,
+        ledger::Deployment,
+        table::{Default, Kind, MCP_ONLY, OPS, Param},
+    };
+    use serde_json::Map;
     use std::collections::BTreeSet;
 
     fn sub<'a>(cli: &'a clap::Command, path: &[String]) -> Option<&'a clap::Command> {
@@ -1239,5 +1256,497 @@ mod tests {
         let mut missing = Vec::new();
         walk(&cli, "modelpnt", &mut missing);
         assert!(missing.is_empty(), "no help for: {missing:#?}");
+    }
+
+    /// Commands that are not operations an agent calls: the viewer, machine
+    /// setup and the launcher are the person's (reasons at their
+    /// definitions), and `tools` and `mcp` are MCP's own tools/list and the
+    /// server itself. (IFACE-007)
+    const HUMAN_ONLY: &[&str] = &["view", "check", "opencode", "secret", "config"];
+    const FACES: &[&str] = &["tools", "mcp"];
+
+    fn ops_on(ledger: Ledger) -> Ops {
+        Ops {
+            settings: Settings::default(),
+            ledger,
+            actor: "cli:script".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-main-test.sqlite3"),
+        }
+    }
+
+    fn every_power() -> Powers {
+        Powers {
+            lifecycle: true,
+            deploy: true,
+            bench: true,
+            content: true,
+        }
+    }
+
+    /// What MCP answers a tool call with: its text, and whether it failed.
+    fn over_mcp(server: &mut mcp::Server, tool: &str, args: &Value) -> (String, bool) {
+        let reply = server
+            .answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": tool, "arguments": args}}))
+            .unwrap();
+        let result = &reply["result"];
+        (
+            result["content"][0]["text"].as_str().unwrap_or_default().to_string(),
+            result["isError"] == true,
+        )
+    }
+
+    /// What the CLI prints for the same call: `--json`, or the one-line
+    /// error `main` prints.
+    fn on_cli(ops: &Ops, tool: &str, args: &Value) -> Result<Value, String> {
+        dispatch::call(ops, tool, args, For::Person { env_file: None })
+            .map(modelpnt::table::shape)
+            .map_err(|e| format!("{e:#}").split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
+    /// A value the table accepts for a parameter.
+    fn valid(param: &Param) -> Value {
+        match param.kind {
+            Kind::Text => json!("x"),
+            Kind::TextList => json!(["x"]),
+            Kind::Int { min, .. } => json!(min),
+            Kind::Bool => json!(true),
+            Kind::Choice(choices) => json!(choices[0]),
+            Kind::TextMap => json!({}),
+        }
+    }
+
+    /// The command line for arguments given as an MCP call would give them.
+    fn words(sub: &clap::Command, path: &[String], args: &Map<String, Value>) -> Vec<String> {
+        // A list is its items, one word each.
+        let text = |v: &Value| -> Vec<String> {
+            match v {
+                Value::Array(items) => items.iter().flat_map(|i| i.as_str().map(str::to_string)).collect(),
+                Value::String(s) => vec![s.clone()],
+                other => vec![other.to_string()],
+            }
+        };
+        let mut words: Vec<String> = std::iter::once("modelpnt".to_string())
+            .chain(path.iter().cloned())
+            .collect();
+        for arg in sub.get_positionals() {
+            if let Some(value) = args.get(arg.get_id().as_str()) {
+                words.extend(text(value));
+            }
+        }
+        for arg in sub.get_arguments() {
+            let (Some(long), Some(value)) = (arg.get_long(), args.get(arg.get_id().as_str())) else {
+                continue;
+            };
+            words.push(format!("--{long}"));
+            if !value.is_boolean() {
+                words.extend(text(value));
+            }
+        }
+        if args.get("confirm") == Some(&json!(true)) {
+            words.push("--yes".into());
+        }
+        words
+    }
+
+    /// Every limit holds on both faces: the CLI takes the table's least and
+    /// greatest value, and a value outside them is refused by the CLI
+    /// itself or reaches the dispatcher, which refuses it in the very words
+    /// MCP does. (IFACE-001, IFACE-007)
+    #[test]
+    fn every_limit_is_the_same_on_both_faces() {
+        // CLI commands that act without the dispatcher, so their own flags
+        // must hold the table's limits.
+        const OWN_PATH: &[&str] = &["open_tunnel"];
+        let cli = cli();
+        let ops = ops_on(Ledger::in_memory().unwrap());
+        let mut server = mcp::Server::new(ops_on(Ledger::in_memory().unwrap()), every_power());
+        let mut checked = 0;
+        for op in OPS.iter().filter(|op| !MCP_ONLY.contains(&op.name)) {
+            let path = cli_path(op.name);
+            let sub = sub(&cli, &path).unwrap();
+            let mut required: Map<String, Value> = op
+                .params
+                .iter()
+                .filter(|p| p.required && p.name != "confirm")
+                .map(|p| (p.name.to_string(), valid(p)))
+                .collect();
+            if op.needs_confirm() {
+                required.insert("confirm".into(), json!(true));
+            }
+            for param in op.params {
+                let Kind::Int { min, max } = param.kind else { continue };
+                let with = |n: i64| {
+                    let mut args = required.clone();
+                    args.insert(param.name.into(), json!(n));
+                    args
+                };
+                let parses = |n: i64| cli.clone().try_get_matches_from(words(sub, &path, &with(n))).is_ok();
+                let what = format!("{}.{}", op.name, param.name);
+                assert!(parses(min), "{what}: the CLI refuses {min}, which the table allows");
+                assert!(parses(max), "{what}: the CLI refuses {max}, which the table allows");
+                for outside in [min.checked_sub(1), max.checked_add(1)].into_iter().flatten() {
+                    checked += 1;
+                    if !parses(outside) {
+                        continue;
+                    }
+                    assert!(
+                        !OWN_PATH.contains(&op.name),
+                        "{what}: the CLI takes {outside}, outside {min} to {max}, and does not check it"
+                    );
+                    let args = Value::Object(with(outside));
+                    let cli_says = on_cli(&ops, op.name, &args).unwrap_err();
+                    assert!(cli_says.contains(&format!("from {min} to {max}")), "{what}: {cli_says}");
+                    assert_eq!(over_mcp(&mut server, op.name, &args), (cli_says, true), "{what}");
+                }
+            }
+        }
+        assert!(checked > 10, "only {checked} limits were tried");
+    }
+
+    /// The same arguments, refused through the CLI's dispatcher and over
+    /// MCP, are refused in the same words. (IFACE-001)
+    #[test]
+    fn the_same_bad_call_is_refused_alike_on_both_faces() {
+        let ops = ops_on(Ledger::in_memory().unwrap());
+        let mut server = mcp::Server::new(ops_on(Ledger::in_memory().unwrap()), every_power());
+        for (tool, args) in [
+            ("show_log", json!({"tail": 5})),
+            ("show_log", json!({"lines": "many"})),
+            ("run_benchmark", json!({"confirm": true})),
+            ("run_benchmark", json!({"profile": "huge", "confirm": true})),
+            ("restart", json!({})),
+            ("switch", json!({"runtime": "vllm", "confirm": false})),
+            ("list_events", json!({"cursor": "made-up"})),
+            ("show_experiment", json!({"run_id": 7})),
+        ] {
+            let cli_says = on_cli(&ops, tool, &args).unwrap_err();
+            assert_eq!(over_mcp(&mut server, tool, &args), (cli_says, true), "{tool} {args}");
+        }
+    }
+
+    /// The same call on the same ledger gives the same result on both
+    /// faces, paging included: CLI `--json` is what MCP returns. These
+    /// results hold no machine setup or person-written text, the only
+    /// things MCP takes out. (IFACE-001)
+    #[test]
+    fn the_same_call_gives_the_same_result_on_both_faces() {
+        let path = std::env::temp_dir().join(format!("modelpnt-faces-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let ops = Ops {
+            db_path: path.clone(),
+            ..ops_on(Ledger::open(&path).unwrap())
+        };
+        ops.ledger
+            .save_deployment(&Deployment {
+                name: "alpha".into(),
+                provider: "runpod".into(),
+                recipe: DEFAULT_RECIPE.into(),
+                runtime: "qwengine".into(),
+                resource_id: "pod123".into(),
+                status: Some("RUNNING".into()),
+                ..Deployment::default()
+            })
+            .unwrap();
+        for kind in ["deploy", "stop", "start"] {
+            ops.ledger.record("cli", Some("alpha"), kind, "ok", json!({})).unwrap();
+        }
+        let mut server = mcp::Server::new(
+            Ops {
+                db_path: path.clone(),
+                ..ops_on(Ledger::open(&path).unwrap())
+            },
+            every_power(),
+        );
+        let mut calls = vec![
+            ("status", json!({})),
+            ("list_deployments", json!({})),
+            ("list_recipes", json!({"limit": 1})),
+            ("list_events", json!({"name": "alpha", "limit": 2})),
+            ("list_benchmarks", json!({})),
+        ];
+        let mut seen_cursor = false;
+        while let Some((tool, args)) = calls.pop() {
+            let cli_says = on_cli(&ops, tool, &args).unwrap();
+            let (text, failed) = over_mcp(&mut server, tool, &args);
+            assert!(!failed, "{tool}: {text}");
+            assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), cli_says, "{tool} {args}");
+            // Follow a page's cursor on both faces too.
+            if let Some(cursor) = cli_says["next_cursor"].as_str() {
+                seen_cursor = true;
+                let mut next = args.clone();
+                next["cursor"] = json!(cursor);
+                calls.push((tool, next));
+            }
+        }
+        assert!(seen_cursor, "no call paged");
+        drop((ops, server));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Every CLI command is an operation in the table, so it has an MCP
+    /// twin, unless it is the person's own; and the person's own are not
+    /// in what an MCP server lists or answers. (IFACE-007)
+    #[test]
+    fn every_cli_command_has_an_mcp_twin_but_the_human_only_ones() {
+        fn leaves(cmd: &clap::Command, path: Vec<String>, out: &mut Vec<Vec<String>>) {
+            let subs: Vec<&clap::Command> = cmd.get_subcommands().filter(|s| s.get_name() != "help").collect();
+            if subs.is_empty() {
+                out.push(path.clone());
+            }
+            for sub in subs {
+                let mut here = path.clone();
+                here.push(sub.get_name().to_string());
+                leaves(sub, here, out);
+            }
+        }
+        let cli = cli();
+        let mut commands = Vec::new();
+        leaves(&cli, Vec::new(), &mut commands);
+        let twins: Vec<Vec<String>> = OPS
+            .iter()
+            .filter(|op| !MCP_ONLY.contains(&op.name))
+            .map(|op| cli_path(op.name))
+            .collect();
+        for word in HUMAN_ONLY.iter().chain(FACES) {
+            assert!(
+                cli.find_subcommand(word).is_some(),
+                "`{word}` is listed here but is no command"
+            );
+        }
+        for command in &commands {
+            if HUMAN_ONLY.contains(&command[0].as_str()) || FACES.contains(&command[0].as_str()) {
+                continue;
+            }
+            assert!(twins.contains(command), "`{}` has no MCP twin", command.join(" "));
+        }
+
+        let mut server = mcp::Server::new(ops_on(Ledger::in_memory().unwrap()), every_power());
+        let listed = server
+            .answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .unwrap();
+        let tools: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools.len(), OPS.len());
+        for tool in &tools {
+            let words: Vec<&str> = tool.split('_').collect();
+            assert!(
+                !HUMAN_ONLY
+                    .iter()
+                    .any(|h| words.contains(h) || words.contains(&h.trim_end_matches('s'))),
+                "`{tool}` is a human-only command over MCP"
+            );
+        }
+        for word in HUMAN_ONLY {
+            let reply = server
+                .answer(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                "params": {"name": word, "arguments": {}}}))
+                .unwrap();
+            assert_eq!(reply["error"]["code"], -32602, "{word}: {reply}");
+        }
+    }
+
+    /// Flags carry their unit: anything that is a length of time ends in
+    /// it, as `--timeout-s` and `--interval-s` do. (IFACE-002)
+    #[test]
+    fn durations_name_their_unit_on_the_cli() {
+        fn walk(cmd: &clap::Command, path: &str, flags: &mut Vec<(String, String)>) {
+            for arg in cmd.get_arguments() {
+                if let Some(long) = arg.get_long() {
+                    flags.push((path.to_string(), long.to_string()));
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                walk(sub, &format!("{path} {}", sub.get_name()), flags);
+            }
+        }
+        let mut flags = Vec::new();
+        walk(&cli(), "modelpnt", &mut flags);
+        const TIME: &[&str] = &[
+            "timeout", "interval", "wait", "delay", "duration", "window", "ttl", "age",
+        ];
+        const UNITS: &[&str] = &["s", "ms", "minutes", "hours", "days"];
+        for (path, flag) in &flags {
+            let words: Vec<&str> = flag.split('-').collect();
+            if words.iter().any(|w| TIME.contains(w)) {
+                assert!(
+                    UNITS.contains(words.last().unwrap()),
+                    "{path} --{flag} is a length of time without its unit"
+                );
+            }
+        }
+        for (command, flag) in [("modelpnt wait", "timeout-s"), ("modelpnt fanout", "interval-s")] {
+            assert!(
+                flags.contains(&(command.to_string(), flag.to_string())),
+                "{command} --{flag}"
+            );
+        }
+    }
+
+    /// A yes-or-no question, as restart and switch ask it: at a terminal
+    /// the person's answer decides; anywhere else nothing is asked or read
+    /// and the answer is no, which the dispatcher then refuses. (IFACE-023)
+    #[test]
+    fn restart_and_switch_ask_at_a_terminal_and_nowhere_else() {
+        let question = "Restart qwen4? Requests in flight fail.";
+        let ask = |at_terminal: bool, typed: &str| {
+            let mut input = io::Cursor::new(typed.as_bytes().to_vec());
+            let mut shown = Vec::new();
+            let yes = ask_yes_at(at_terminal, &mut input, &mut shown, question).unwrap();
+            (yes, String::from_utf8(shown).unwrap(), input.position())
+        };
+        assert_eq!(
+            ask(false, "y\n"),
+            (false, String::new(), 0),
+            "off a terminal, nothing is asked"
+        );
+        let prompt = format!("{question} [y/N] ");
+        for typed in ["y\n", "Y\n", "yes\n", "Yes\n", " y \r\n"] {
+            let (yes, shown, _) = ask(true, typed);
+            assert!(yes, "{typed:?}");
+            assert_eq!(shown, prompt);
+        }
+        for typed in ["\n", "n\n", "no\n", "yess\n", ""] {
+            let (yes, shown, _) = ask(true, typed);
+            assert!(!yes, "{typed:?} is not yes");
+            assert_eq!(shown, prompt);
+        }
+        // An answer of no is a call without confirm, which is refused.
+        let ops = ops_on(Ledger::in_memory().unwrap());
+        for (tool, args) in [
+            ("restart", json!({"confirm": false})),
+            ("switch", json!({"runtime": "vllm", "confirm": false})),
+        ] {
+            assert!(on_cli(&ops, tool, &args).unwrap_err().contains("--yes"), "{tool}");
+        }
+    }
+
+    /// `view` off a terminal is refused, pointing at the text overview.
+    /// (IFACE-014)
+    #[test]
+    fn view_needs_a_terminal() {
+        let error = view(&Ledger::in_memory().unwrap(), false).unwrap_err().to_string();
+        assert!(
+            error.contains("needs a terminal") && error.contains("modelpnt status"),
+            "{error}"
+        );
+    }
+
+    /// Source text with comments and string and character literals taken
+    /// out, so only code is left to search.
+    fn code_only(source: &str) -> String {
+        let chars: Vec<char> = source.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '/' if chars.get(i + 1) == Some(&'/') => {
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                }
+                '"' => {
+                    i += 1;
+                    while i < chars.len() && chars[i] != '"' {
+                        i += if chars[i] == '\\' { 2 } else { 1 };
+                    }
+                    i += 1;
+                    out.push_str("\"\"");
+                }
+                '\'' if chars.get(i + 2) == Some(&'\'') => i += 3,
+                '\'' if chars.get(i + 1) == Some(&'\\') => {
+                    i += 2;
+                    while i < chars.len() && chars[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                c => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// What in `code` names a provider: a path into one provider's module,
+    /// or one of the types that module declares.
+    fn provider_names_in(code: &str, modules: &[String], types: &[String]) -> Vec<String> {
+        let code = code_only(code);
+        let words: Vec<&str> = code
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let mut found = Vec::new();
+        for word in words {
+            let parts: Vec<&str> = word.split("::").collect();
+            for (at, part) in parts.iter().enumerate() {
+                let is_module = modules.iter().any(|m| m == part) && at + 1 < parts.len();
+                if is_module || types.iter().any(|t| t == part) {
+                    found.push(word.to_string());
+                }
+            }
+        }
+        found
+    }
+
+    /// The CLI, MCP and the viewer reach providers only through the
+    /// Provider interface: none of their code names a provider's module or
+    /// a type it declares. (PROV-001)
+    #[test]
+    fn the_faces_name_no_provider() {
+        let index = include_str!("provider/mod.rs");
+        let modules: Vec<String> = index
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("pub mod ")?.strip_suffix(';'))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            modules,
+            ["google", "runpod"],
+            "a provider was added: list its source below"
+        );
+        let mut types = Vec::new();
+        for source in [include_str!("provider/google.rs"), include_str!("provider/runpod.rs")] {
+            for line in source.lines() {
+                for kind in ["pub struct ", "pub enum ", "pub trait ", "pub type "] {
+                    if let Some(rest) = line.trim().strip_prefix(kind) {
+                        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                        types.push(name);
+                    }
+                }
+            }
+        }
+        assert!(types.contains(&"Runpod".to_string()) && types.contains(&"Google".to_string()));
+        // The check itself finds a provider named in code, and not in text.
+        assert!(!provider_names_in("let p = provider::runpod::Runpod::new(&s)?;", &modules, &types).is_empty());
+        assert!(!provider_names_in("fn f(g: &Google) {}", &modules, &types).is_empty());
+        assert!(
+            provider_names_in(
+                "// Runpod's API\nlet n = \"google\"; let p = provider::by_name(n, s);",
+                &modules,
+                &types
+            )
+            .is_empty()
+        );
+        for (face, source) in [
+            ("main.rs", include_str!("main.rs")),
+            ("config_cli.rs", include_str!("config_cli.rs")),
+            ("text.rs", include_str!("text.rs")),
+            ("mcp.rs", include_str!("mcp.rs")),
+            ("dispatch.rs", include_str!("dispatch.rs")),
+            ("table.rs", include_str!("table.rs")),
+            ("tui/mod.rs", include_str!("tui/mod.rs")),
+            ("tui/theme.rs", include_str!("tui/theme.rs")),
+        ] {
+            let found = provider_names_in(source, &modules, &types);
+            assert!(found.is_empty(), "{face} names a provider: {found:?}");
+        }
     }
 }

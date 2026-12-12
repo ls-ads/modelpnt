@@ -277,8 +277,14 @@ impl Theme {
 /// person is told why rather than kept from their work.
 pub fn load() -> (Theme, Option<String>) {
     let var = |name: &str| std::env::var(name).ok();
-    let depth = detect_depth(&var);
-    let Some(path) = folders::config_dir().map(|dir| dir.join("colors.ini")) else {
+    load_from(folders::config_dir().as_deref(), &var)
+}
+
+/// `load` with the config folder and the environment given, so it is
+/// tested without touching the person's own.
+fn load_from(config_dir: Option<&Path>, var: &dyn Fn(&str) -> Option<String>) -> (Theme, Option<String>) {
+    let depth = detect_depth(var);
+    let Some(path) = config_dir.map(|dir| dir.join("colors.ini")) else {
         return (Theme::catppuccin_mocha().for_depth(depth), None);
     };
     let (theme, problem) = match read_colors(&path) {
@@ -485,6 +491,39 @@ mod tests {
                 .contains("there is no colour `bogus`")
         );
         assert!(parse_colors("just words").is_err());
+    }
+
+    /// colors.ini is read from modelpnt's config folder; with no file, or no
+    /// folder, the theme is Catppuccin Mocha; NO_COLOR turns colour off
+    /// whatever the file says. (LOOK-001)
+    #[test]
+    fn colors_ini_in_the_config_folder_sets_the_theme_and_mocha_is_the_default() {
+        let dir = std::env::temp_dir().join(format!("modelpnt-colors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let truecolor = env(&[("COLORTERM", "truecolor")]);
+
+        // No file in the folder, and no folder at all: Mocha, and nothing to say.
+        assert_eq!(load_from(Some(&dir), &truecolor), (Theme::catppuccin_mocha(), None));
+        assert_eq!(load_from(None, &truecolor), (Theme::catppuccin_mocha(), None));
+
+        // The file in the folder is what sets the theme and its slots.
+        std::fs::write(dir.join("colors.ini"), "theme = nord\nred = #010203\n").unwrap();
+        let (theme, problem) = load_from(Some(&dir), &truecolor);
+        assert_eq!(problem, None);
+        assert_eq!((theme.text, theme.red), (Theme::nord().text, Color::Rgb(1, 2, 3)));
+
+        // NO_COLOR wins over the file.
+        let (plain, _) = load_from(Some(&dir), &env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")]));
+        assert!(plain.no_color);
+        assert_eq!(plain.red, Color::Reset);
+
+        // A file that cannot be used falls back to Mocha and says where.
+        std::fs::write(dir.join("colors.ini"), "theme = nope\n").unwrap();
+        let (theme, problem) = load_from(Some(&dir), &truecolor);
+        assert_eq!(theme, Theme::catppuccin_mocha());
+        assert!(problem.is_some_and(|p| p.contains("colors.ini")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
