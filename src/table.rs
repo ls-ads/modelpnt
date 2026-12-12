@@ -333,6 +333,13 @@ pub const OPS: &[Op] = &[
         hints: acts(false, false, true),
     },
     Op {
+        name: "remove_volume",
+        summary: "Delete a network volume and the model cache on it. Refused while a deployment uses it.",
+        params: &[must("volume_id", Kind::Text, "The volume's ID."), PROVIDER, CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(true, true, true),
+    },
+    Op {
         name: "plan_caches",
         summary: "What cache add would make and cost: each data center's volume, billed every month until \
                   removed, and the one-off CPU Pod that fills it. Spends nothing. (COLD-003)",

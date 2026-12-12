@@ -40,6 +40,7 @@ export MODELPNT_ENV_FILE=~/path/to/.env      # PowerShell: $env:MODELPNT_ENV_FIL
 
 modelpnt recipe list
 modelpnt volume add --data-center EUR-NO-1 --yes  # once; then `config set runpod --volume-id ID`
+modelpnt volume remove VOLUME_ID --yes           # when done: a volume bills monthly until deleted
 modelpnt deploy                               # what it would create: preset and who made it, GPU, price
 modelpnt deploy --yes                         # billed from allocation; or: modelpnt adopt qwen4 --resource-id POD_ID
 modelpnt                                      # the viewer, in another terminal

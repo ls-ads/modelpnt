@@ -392,6 +392,14 @@ enum VolumeCommand {
         #[arg(long, required = true)]
         yes: bool,
     },
+    /// Delete a volume and the model cache on it. Needs --yes.
+    Remove {
+        volume_id: String,
+        #[arg(long, default_value = "runpod", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::provider::NAMES))]
+        provider: String,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -837,6 +845,14 @@ fn run() -> Result<u8> {
         Command::Cache(CacheCommand::Remove { cache, yes }) => {
             print(&call("remove_cache", json!({"cache": cache, "confirm": yes}))?)
         }
+        Command::Volume(VolumeCommand::Remove {
+            volume_id,
+            provider,
+            yes,
+        }) => print(&call(
+            "remove_volume",
+            json!({"volume_id": volume_id, "provider": provider, "confirm": yes}),
+        )?),
         Command::Location(ListOnly::List(page)) => {
             let mut args = page.args();
             args["recipe"] = json!(recipe_name);

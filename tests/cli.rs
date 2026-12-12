@@ -74,6 +74,7 @@ fn stand_in() -> (String, Seen) {
                 ("POST", "/pods") => pod("RUNNING"),
                 ("GET", "/pods/pod123") => pod(&status),
                 ("PATCH", "/pods/pod123") => pod(&status),
+                ("DELETE", "/network-volumes/vol1") => json!({}),
                 ("POST", "/pods/pod123/action") => {
                     status = match body["action"].as_str() {
                         Some("stop") => "EXITED".into(),
@@ -267,8 +268,22 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
 
     let (ok, _, err) = run.modelpnt(&["terminate"]);
     assert!(!ok && err.contains("--yes"), "terminate needs --yes");
+    let (ok, _, err) = run.modelpnt(&["volume", "remove", "vol1", "--yes"]);
+    assert!(
+        !ok && err.contains("terminate it first"),
+        "a volume in use is kept: {err}"
+    );
     let (ok, out, _) = run.modelpnt(&["terminate", "--yes"]);
     assert!(ok && out.contains("volume_kept"));
+    let (ok, out, err) = run.modelpnt(&["volume", "remove", "vol1", "--yes"]);
+    assert!(ok && out.contains("vol1"), "{err}");
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p, _)| m == "DELETE" && p == "/network-volumes/vol1"),
+        "the volume is deleted at the provider"
+    );
     let (_, out, _) = run.modelpnt(&["deployment", "list"]);
     assert_eq!(
         out.trim(),

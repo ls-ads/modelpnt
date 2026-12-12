@@ -231,6 +231,30 @@ impl Ops {
         )
     }
 
+    /// Delete a volume, which stops its monthly bill. Refused while a
+    /// deployment uses it; a cache volume is removed with `cache remove`.
+    pub fn volume_remove(&self, volume_id: &str, provider: Option<&str>) -> Result<Value> {
+        let provider = provider_name(provider)?;
+        if let Some(d) = self
+            .ledger
+            .deployments()?
+            .into_iter()
+            .find(|d| d.volume_id.as_deref() == Some(volume_id))
+        {
+            bail!("deployment `{}` uses this volume: terminate it first", d.name);
+        }
+        if self.ledger.caches()?.iter().any(|c| c.volume_id == volume_id) {
+            bail!("this volume holds a cache: remove it with `cache remove`");
+        }
+        self.logged(None, "volume-remove", json!({"volume_id": volume_id}), || {
+            match self.provider(&provider)?.delete_volume(volume_id) {
+                Err(error) if provider::status_of(&error) != Some(404) => return Err(error),
+                _ => {}
+            }
+            Ok(json!({"removed": volume_id}))
+        })
+    }
+
     /// Create a Pod for a recipe. Refuses when the name is already in use,
     /// so a second deploy cannot double the bill. (LIFE-001)
     pub fn deploy(&self, name: &str, recipe_name: &str, options: DeployOptions) -> Result<Value> {
