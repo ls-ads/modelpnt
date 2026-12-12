@@ -105,6 +105,7 @@ pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
         )?;
         let mut strategies = Vec::new();
         for &n in streams {
+            crate::interrupt::check()?;
             let start_time = ledger::now();
             let requests = load::run_strategy(&endpoint, &workload, n, window);
             strategies.push(json!({
@@ -120,6 +121,8 @@ pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
                 "benchmarks": strategies,
             });
             fs::write(out.join("benchmarks.json"), serde_json::to_string(&report)? + "\n")?;
+            // Kept on disk above; an interrupted window is not a measurement.
+            crate::interrupt::check()?;
         }
         let imported = import(ops, &out, Some(name))?;
         Ok(json!({"report": out, "strategies": imported}))

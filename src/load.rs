@@ -212,7 +212,9 @@ pub fn run_strategy(endpoint: &Endpoint, workload: &Workload, streams: usize, wi
         for _ in 0..streams {
             scope.spawn(|| {
                 let agent = http::loopback(REQUEST_TIMEOUT);
-                while Instant::now() < deadline {
+                // An interrupt ends the window early, after the requests
+                // already sent. (OPS-004)
+                while Instant::now() < deadline && !crate::interrupt::requested() {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let request = stream_once(
                         endpoint,

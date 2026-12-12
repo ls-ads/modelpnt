@@ -214,6 +214,14 @@ pub fn run(ops: &Ops, plan: &Plan) -> Result<Value> {
         Ok(())
     })();
     let ranking = rank(plan, &measured);
+    // Every exit says what the Pod is doing, from the provider. (OPS-004)
+    let pod = match ops.ledger.require(&plan.deployment) {
+        Ok(deployment) => match ops.provider(&deployment.provider) {
+            Ok(provider) => pod_after(ops, plan, provider.as_ref(), &deployment.resource_id, outcome.is_err()),
+            Err(error) => json!({"state": "unknown", "error": format!("{error:#}")}),
+        },
+        Err(error) => json!({"state": "unknown", "error": format!("{error:#}")}),
+    };
     let status = if outcome.is_ok() { "done" } else { "failed" };
     ops.ledger.finish_experiment(run_id, status, &ranking)?;
     ops.ledger.record(
@@ -223,8 +231,57 @@ pub fn run(ops: &Ops, plan: &Plan) -> Result<Value> {
         status,
         json!({"run_id": run_id, "name": plan.name, "text_id": plan.version, "winner": ranking[0]["variant"]}),
     )?;
-    outcome?;
-    Ok(json!({"run_id": run_id, "text_id": plan.version, "ranking": ranking}))
+    if let Err(error) = outcome {
+        return Err(error.context(pod_sentence(&pod)));
+    }
+    Ok(json!({"run_id": run_id, "text_id": plan.version, "ranking": ranking, "pod": pod}))
+}
+
+/// After an experiment: a finished one leaves its Pod serving the last
+/// variant, since the deployment was serving before it began; a failed or
+/// interrupted one stops a Pod still running, so it bills nothing more,
+/// keeping its volume. Either way the Pod's state is read back from the
+/// provider and returned. (OPS-004)
+fn pod_after(ops: &Ops, plan: &Plan, provider: &dyn crate::provider::Provider, pod: &str, failed: bool) -> Value {
+    let read = |stop: Option<String>| match provider.instance(pod) {
+        Ok(now) => json!({"resource_id": pod, "state": now.status, "stop_error": stop}),
+        Err(error) => {
+            json!({"resource_id": pod, "state": "unknown", "error": format!("{error:#}"), "stop_error": stop})
+        }
+    };
+    let running = provider.instance(pod).map(|now| now.status == "RUNNING");
+    if !failed || matches!(running, Ok(false)) {
+        return read(None);
+    }
+    let reason = if crate::interrupt::requested() {
+        "interrupted"
+    } else {
+        "experiment failed"
+    };
+    let stopped = ops.logged(
+        Some(&plan.deployment),
+        "stop",
+        json!({"resource_id": pod, "reason": reason}),
+        || {
+            provider
+                .act(pod, crate::provider::Action::Stop, None)
+                .map(|_| json!({}))
+        },
+    );
+    read(stopped.err().map(|e| format!("{e:#}")))
+}
+
+/// One line for the person on what the Pod is doing now.
+fn pod_sentence(pod: &Value) -> String {
+    let id = pod["resource_id"].as_str().unwrap_or("the deployment's Pod");
+    match (pod["state"].as_str(), pod["stop_error"].as_str()) {
+        (_, Some(error)) => {
+            format!("Pod {id} could not be stopped ({error}): it is billing; stop it with `modelpnt stop` now")
+        }
+        (Some("RUNNING"), None) => format!("Pod {id} is running and billing; stop it with `modelpnt stop` when done"),
+        (Some("unknown") | None, None) => format!("Pod {id}'s state is unknown: check `modelpnt instance list` now"),
+        (Some(state), None) => format!("Pod {id} is {state}: it bills no compute; its volume stays"),
+    }
 }
 
 /// Read back, inside the running container, each engine setting the
@@ -316,8 +373,10 @@ fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Conf
         ready_or_stop(ops, plan, variant, &deployment, provider.as_ref(), changed, requested)?;
     let result = (|| -> Result<Value> {
         settings_reached(ops, plan, variant, &deployment.resource_id, provider.as_ref(), &env)?;
+        crate::interrupt::check()?;
         endpoint::smoke(ops, &plan.deployment).with_context(|| format!("variant {variant} failed its smoke test"))?;
         for profile in &plan.profiles {
+            crate::interrupt::check()?;
             bench::run(
                 ops,
                 &plan.deployment,
@@ -616,9 +675,10 @@ mod tests {
             unreachable!()
         }
         fn instance(&self, id: &str) -> Result<crate::provider::Instance> {
+            let stopped = self.1.lock().unwrap().iter().any(|a| a.starts_with("Stop"));
             Ok(crate::provider::Instance {
                 id: id.into(),
-                status: "RUNNING".into(),
+                status: if stopped { "EXITED" } else { "RUNNING" }.into(),
                 ..Default::default()
             })
         }
@@ -718,5 +778,53 @@ mod tests {
             ops.ledger.events(None, 1).unwrap()[0]["detail"]["reason"],
             "interrupted"
         );
+    }
+
+    #[test]
+    fn every_experiment_exit_says_what_the_pod_is_doing() {
+        let ops = Ops {
+            settings: crate::settings::Settings::default(),
+            ledger: crate::ledger::Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-experiment-exit.sqlite3"),
+        };
+        let plan = parse(FILE).unwrap();
+
+        // Finished: the Pod keeps serving the last variant, and says so.
+        let pod = container(&[]);
+        let after = pod_after(&ops, &plan, &pod, "pod1", false);
+        assert_eq!(after["state"], "RUNNING");
+        assert!(pod.1.lock().unwrap().is_empty(), "a finished experiment stops nothing");
+        assert!(pod_sentence(&after).contains("running and billing"), "{after}");
+
+        // Failed: a running Pod is stopped, and the state is read back.
+        let pod = container(&[]);
+        let after = pod_after(&ops, &plan, &pod, "pod1", true);
+        assert_eq!(*pod.1.lock().unwrap(), ["Stop pod1"]);
+        assert_eq!(after["state"], "EXITED");
+        assert!(pod_sentence(&after).contains("bills no compute"), "{after}");
+        assert_eq!(
+            ops.ledger.events(None, 1).unwrap()[0]["detail"]["reason"],
+            "experiment failed"
+        );
+
+        // Already stopped (a variant that never became ready): not stopped twice.
+        let after = pod_after(&ops, &plan, &pod, "pod1", true);
+        assert_eq!(pod.1.lock().unwrap().len(), 1);
+        assert_eq!(after["state"], "EXITED");
+
+        // Interrupted: stopped, with the reason recorded.
+        let pod = container(&[]);
+        crate::interrupt::raise_for_test();
+        pod_after(&ops, &plan, &pod, "pod1", true);
+        assert_eq!(*pod.1.lock().unwrap(), ["Stop pod1"]);
+        assert_eq!(
+            ops.ledger.events(None, 1).unwrap()[0]["detail"]["reason"],
+            "interrupted"
+        );
+
+        // A state nobody could read is said to be unknown.
+        assert!(pod_sentence(&json!({"resource_id": "pod1", "state": "unknown"})).contains("instance list"));
     }
 }
