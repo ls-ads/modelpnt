@@ -149,21 +149,33 @@ impl Search<'_> {
                 continue;
             };
             let name = self.resource_name(dc);
-            let found: Vec<String> = if pending == "volume" {
-                self.provider
-                    .volumes()?
-                    .into_iter()
-                    .filter(|v| v.name == name)
-                    .map(|v| v.id)
-                    .collect()
-            } else {
-                self.provider
-                    .instances()?
-                    .into_iter()
-                    .filter(|i| i.name == name)
-                    .map(|i| i.id)
-                    .collect()
+            let look = || -> Result<Vec<String>> {
+                Ok(if pending == "volume" {
+                    self.provider
+                        .volumes()?
+                        .into_iter()
+                        .filter(|v| v.name == name)
+                        .map(|v| v.id)
+                        .collect()
+                } else {
+                    self.provider
+                        .instances()?
+                        .into_iter()
+                        .filter(|i| i.name == name)
+                        .map(|i| i.id)
+                        .collect()
+                })
             };
+            // A provider may list a new resource a little after making it:
+            // look again before deciding the request made nothing.
+            let mut found = look()?;
+            for _ in 1..3 {
+                if !found.is_empty() {
+                    break;
+                }
+                thread::sleep(provider::retry_pause());
+                found = look()?;
+            }
             // Nothing by that name: the request made nothing, so the search
             // and its cleanup go on rather than stopping here for good.
             let Some((first, extra)) = found.split_first() else {
@@ -264,6 +276,8 @@ impl Search<'_> {
 
     fn try_site(&self, deployment: &str, runtime: &str, site: &Location) -> Result<Option<String>> {
         let dc = site.id.as_str();
+        // Nothing new once an interrupt has come. (OPS-004)
+        crate::interrupt::check()?;
         let volume = match self.get(&format!("/entries/{dc}/volume")).as_str() {
             Some(id) => id.to_string(),
             None => {
@@ -287,6 +301,8 @@ impl Search<'_> {
                 }
             }
         };
+        // Nor a Pod, if the interrupt came while the volume was made.
+        crate::interrupt::check()?;
         let mut spec = crate::ops::instance_spec(self.settings, self.recipe, deployment, runtime, dc, &volume)?;
         spec.name = self.resource_name(dc);
         eprintln!(
@@ -298,6 +314,31 @@ impl Search<'_> {
             self.owned(dc, "pod", &made.id, made.cost_per_hr)?;
             Ok(made.id)
         })
+    }
+
+    /// Keep the winner as the deployment, then release the rest. If the
+    /// winner cannot be kept, it is released with the rest, so nothing the
+    /// search made is left out of both the deployments and the cleanup.
+    fn keep(&self, ledger: &crate::ledger::Ledger, name: &str, dc: &str) -> Result<()> {
+        if let Err(error) = self.select_winner(ledger, name, dc) {
+            let pod = self.get(&format!("/entries/{dc}/pod"));
+            if let Some(kept) = ledger.deployment(name).ok().flatten()
+                && pod.as_str() == Some(kept.resource_id.as_str())
+            {
+                ledger.forget_deployment(name).ok();
+            }
+            {
+                let mut data = self.data.lock().expect("search state");
+                data["winner"] = Value::Null;
+                self.persist(&data)?;
+            }
+            let mut error = error.context(format!("the winner at {dc} could not be kept, so it is released too"));
+            if let Err(left) = self.cleanup() {
+                error = error.context(format!("{left:#}"));
+            }
+            return Err(error);
+        }
+        self.cleanup()
     }
 
     fn select_winner(&self, ledger: &crate::ledger::Ledger, name: &str, dc: &str) -> Result<()> {
@@ -312,7 +353,16 @@ impl Search<'_> {
             .unwrap_or_default()
             .to_string();
         let volume = self.get(&format!("/entries/{dc}/volume")).as_str().map(str::to_string);
-        let instance = self.provider.instance(&pod)?;
+        // One failed read should not lose the winner: try it a few times.
+        let mut read = self.provider.instance(&pod);
+        for _ in 1..3 {
+            if read.is_ok() {
+                break;
+            }
+            thread::sleep(provider::retry_pause());
+            read = self.provider.instance(&pod);
+        }
+        let instance = read.with_context(|| format!("cannot read the winning Pod {pod}"))?;
         ledger.save_deployment(&Deployment {
             name: name.to_string(),
             provider: self.provider.name().into(),
@@ -347,9 +397,14 @@ impl Search<'_> {
     ) -> Result<Option<String>> {
         let mut winner = None;
         let mut errors = Vec::new();
+        // Interrupted during the round: keep nothing, release all. (OPS-004)
+        let interrupted = crate::interrupt::requested();
+        if interrupted {
+            errors.push("interrupted".to_string());
+        }
         for (site, result) in sites.iter().zip(results) {
             match result {
-                Ok(Some(_)) if winner.is_none() => winner = Some(site.id.clone()),
+                Ok(Some(_)) if winner.is_none() && !interrupted => winner = Some(site.id.clone()),
                 Ok(_) => {}
                 Err(error) => errors.push(format!("{}: {error:#}", site.id)),
             }
@@ -358,8 +413,7 @@ impl Search<'_> {
             for error in &errors {
                 eprintln!("{error}");
             }
-            self.select_winner(deployments, name, &dc)?;
-            self.cleanup()?;
+            self.keep(deployments, name, &dc)?;
             return Ok(Some(dc));
         }
         if errors.is_empty() {
@@ -376,12 +430,15 @@ impl Search<'_> {
     /// Wait between rounds. An interrupt releases everything the search
     /// made before the error goes up. (OPS-004)
     fn pause(&self, interval: Duration) -> Result<()> {
-        let Err(stop) = crate::interrupt::sleep(interval) else {
-            return Ok(());
-        };
-        Err(match self.cleanup() {
-            Ok(()) => stop.context("released everything the search made"),
-            Err(left) => stop.context(format!("{left:#}")),
+        self.or_release(crate::interrupt::sleep(interval))
+    }
+
+    /// Pass a result on, but on an error release everything the search
+    /// made first, so no failure strands a Pod. (OPS-003)
+    fn or_release<T>(&self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| match self.cleanup() {
+            Ok(()) => error.context("everything the search made was released"),
+            Err(left) => error.context(format!("{left:#}")),
         })
     }
 
@@ -422,7 +479,9 @@ impl Search<'_> {
     }
 }
 
-/// Removes the lock file when the search ends, however it ends.
+/// Removes the lock file when the search ends, however it ends. The file
+/// holds its owner's process ID, so a lock left by a search that died is
+/// taken over rather than blocking resume and `--cleanup` for good.
 struct Lock(PathBuf);
 
 impl Lock {
@@ -430,17 +489,50 @@ impl Lock {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "a fanout is already running or was interrupted: check before removing {}",
-                    path.display()
-                )
-            })?;
-        Ok(Lock(path.to_path_buf()))
+        for _ in 0..2 {
+            if let Ok(mut file) = fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                use std::io::Write;
+                write!(file, "{}", std::process::id())?;
+                return Ok(Lock(path.to_path_buf()));
+            }
+            // A PID reused by another program reads as alive: that refuses,
+            // which is the safe way to be wrong.
+            let owner = fs::read_to_string(path).ok().and_then(|t| t.trim().parse::<u32>().ok());
+            match owner {
+                Some(pid) if !alive(pid) => {
+                    eprintln!("Taking over the lock left by search process {pid}, which is gone.");
+                    fs::remove_file(path).ok();
+                }
+                _ => break,
+            }
+        }
+        bail!(
+            "a fanout is already running (or its lock names no process): check `modelpnt instance list` before removing {}",
+            path.display()
+        )
+    }
+}
+
+/// Whether a process is running, asked of the operating system.
+fn alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(windows)]
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output();
+    #[cfg(not(windows))]
+    let output = std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output();
+    match output {
+        #[cfg(windows)]
+        Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\"")),
+        #[cfg(not(windows))]
+        Ok(out) => out.status.success(),
+        // Cannot ask: assume it lives, and refuse.
+        Err(_) => true,
     }
 }
 
@@ -512,9 +604,10 @@ pub fn search(ops: &Ops, request: Request) -> Result<Value> {
     ops.logged(Some(request.name), "fanout", detail, || {
         if let Some(dc) = search.get("/winner").as_str().map(str::to_string) {
             if ops.ledger.deployment(request.name)?.is_none() {
-                search.select_winner(&ops.ledger, request.name, &dc)?;
+                search.keep(&ops.ledger, request.name, &dc)?;
+            } else {
+                search.cleanup()?;
             }
-            search.cleanup()?;
             return Ok(json!({"winner": dc, "resumed": true}));
         }
         if request.cleanup {
@@ -544,80 +637,84 @@ pub fn search(ops: &Ops, request: Request) -> Result<Value> {
             .into_iter()
             .filter(|c| c.recipe == recipe.name && c.state == "filled" && c.volume_type == volume_type)
             .collect();
-        loop {
-            let mut groups = candidate_groups(
-                &provider.locations()?,
-                &request.selectors,
-                &volume_type,
-                &recipe.compute.gpu,
-            )?;
-            prefer_cached(&mut groups, &caches);
-            if groups.is_empty() {
-                bail!("no matching data centers support {volume_type} network volumes");
-            }
-            // Reuse the configured cache volume where it fits.
-            if let (Some(configured), Some(dc), true) = (
-                ops.settings.get("RUNPOD_VOLUME_ID"),
-                ops.settings.get("RUNPOD_DATACENTER"),
-                search.get("/entries").as_object().is_some_and(|e| e.is_empty()),
-            ) && groups.iter().flatten().any(|s| s.id == dc)
-            {
-                let volume = provider.volume(configured)?;
-                if volume.data_center.as_deref() == Some(dc)
-                    && volume.kind.as_deref() == Some(volume_type.as_str())
-                    && volume.size_gb.unwrap_or(0) >= u64::from(volume_size)
+        // Any error from here on releases what the search made first: a
+        // failed listing in a later round must not strand earlier Pods.
+        let searched = (|| -> Result<Value> {
+            loop {
+                let mut groups = candidate_groups(
+                    &provider.locations()?,
+                    &request.selectors,
+                    &volume_type,
+                    &recipe.compute.gpu,
+                )?;
+                prefer_cached(&mut groups, &caches);
+                if groups.is_empty() {
+                    bail!("no matching data centers support {volume_type} network volumes");
+                }
+                // Reuse the configured cache volume where it fits.
+                if let (Some(configured), Some(dc), true) = (
+                    ops.settings.get("RUNPOD_VOLUME_ID"),
+                    ops.settings.get("RUNPOD_DATACENTER"),
+                    search.get("/entries").as_object().is_some_and(|e| e.is_empty()),
+                ) && groups.iter().flatten().any(|s| s.id == dc)
                 {
-                    search.record(dc, json!({"volume": configured, "created_volume": false}))?;
+                    let volume = provider.volume(configured)?;
+                    if volume.data_center.as_deref() == Some(dc)
+                        && volume.kind.as_deref() == Some(volume_type.as_str())
+                        && volume.size_gb.unwrap_or(0) >= u64::from(volume_size)
+                    {
+                        search.record(dc, json!({"volume": configured, "created_volume": false}))?;
+                    }
                 }
-            }
-            for cache in &caches {
-                let tried = search.get(&format!("/entries/{}", cache.data_center));
-                if tried.is_null() && groups.iter().flatten().any(|s| s.id == cache.data_center) {
-                    search.record(
-                        &cache.data_center,
-                        json!({"volume": cache.volume_id, "created_volume": false}),
-                    )?;
+                for cache in &caches {
+                    let tried = search.get(&format!("/entries/{}", cache.data_center));
+                    if tried.is_null() && groups.iter().flatten().any(|s| s.id == cache.data_center) {
+                        search.record(
+                            &cache.data_center,
+                            json!({"volume": cache.volume_id, "created_volume": false}),
+                        )?;
+                    }
                 }
-            }
-            let longest = groups.iter().map(Vec::len).max().unwrap_or(0);
-            for round in 0..longest {
-                let sites: Vec<&Location> = groups
-                    .iter()
-                    .filter_map(|g| g.get(round))
-                    .filter(|s| s.stock(&recipe.compute.gpu) != "NONE")
-                    .collect();
-                let recovered = groups
-                    .iter()
-                    .flatten()
-                    .find(|s| search.get(&format!("/entries/{}/pod", s.id)).is_string());
-                if let Some(site) = recovered {
-                    search.select_winner(&ops.ledger, request.name, &site.id)?;
-                    search.cleanup()?;
-                    return Ok(json!({"winner": site.id}));
-                }
-                if sites.is_empty() {
-                    continue;
-                }
-                let results: Vec<Result<Option<String>>> = thread::scope(|scope| {
-                    let handles: Vec<_> = sites
+                let longest = groups.iter().map(Vec::len).max().unwrap_or(0);
+                for round in 0..longest {
+                    let sites: Vec<&Location> = groups
                         .iter()
-                        .map(|site| scope.spawn(|| search.try_site(request.name, &runtime, site)))
+                        .filter_map(|g| g.get(round))
+                        .filter(|s| s.stock(&recipe.compute.gpu) != "NONE")
                         .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a worker panicked"))))
-                        .collect()
-                });
-                if let Some(dc) = search.settle(&ops.ledger, request.name, &sites, results)? {
-                    return Ok(json!({"winner": dc}));
+                    let recovered = groups
+                        .iter()
+                        .flatten()
+                        .find(|s| search.get(&format!("/entries/{}/pod", s.id)).is_string());
+                    if let Some(site) = recovered {
+                        search.keep(&ops.ledger, request.name, &site.id)?;
+                        return Ok(json!({"winner": site.id}));
+                    }
+                    if sites.is_empty() {
+                        continue;
+                    }
+                    let results: Vec<Result<Option<String>>> = thread::scope(|scope| {
+                        let handles: Vec<_> = sites
+                            .iter()
+                            .map(|site| scope.spawn(|| search.try_site(request.name, &runtime, site)))
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a worker panicked"))))
+                            .collect()
+                    });
+                    if let Some(dc) = search.settle(&ops.ledger, request.name, &sites, results)? {
+                        return Ok(json!({"winner": dc}));
+                    }
                 }
+                eprintln!(
+                    "No allocation this round. Retrying in {} seconds.",
+                    request.interval.as_secs()
+                );
+                search.pause(request.interval)?;
             }
-            eprintln!(
-                "No allocation this round. Retrying in {} seconds.",
-                request.interval.as_secs()
-            );
-            search.pause(request.interval)?;
-        }
+        })();
+        search.or_release(searched)
     })
 }
 
@@ -712,6 +809,11 @@ mod tests {
         full: Vec<&'static str>,
         calls: Mutex<Vec<String>>,
         instances: Mutex<Vec<provider::Instance>>,
+        /// Reading one Pod fails, as a dropped connection would.
+        instance_fails: bool,
+        /// The listing leaves out new Pods this many times, as a provider
+        /// slow to list them would.
+        listed_late: std::sync::atomic::AtomicU32,
     }
 
     impl Fake {
@@ -748,6 +850,9 @@ mod tests {
             Ok(made)
         }
         fn instance(&self, id: &str) -> Result<provider::Instance> {
+            if self.instance_fails {
+                anyhow::bail!("connection reset");
+            }
             Ok(provider::Instance {
                 id: id.into(),
                 status: "RUNNING".into(),
@@ -755,6 +860,11 @@ mod tests {
             })
         }
         fn instances(&self) -> Result<Vec<provider::Instance>> {
+            use std::sync::atomic::Ordering;
+            if self.listed_late.load(Ordering::SeqCst) > 0 {
+                self.listed_late.fetch_sub(1, Ordering::SeqCst);
+                return Ok(Vec::new());
+            }
             Ok(self.instances.lock().unwrap().clone())
         }
         fn act(&self, id: &str, action: provider::Action, _: Option<&str>) -> Result<Option<provider::Instance>> {
@@ -1050,6 +1160,172 @@ mod tests {
         assert!(calls.contains(&"delete volume vol-US-KS-2".to_string()), "{calls:?}");
         let books = s.ledger.lock().unwrap();
         assert!(books.working_pods().unwrap().is_empty() && books.owned_volumes().unwrap().is_empty());
+        let _ = fs::remove_file(&file);
+    }
+
+    fn eu(id: &str) -> Location {
+        Location {
+            id: id.into(),
+            region: "EUROPE".into(),
+            volume_types: vec!["STANDARD".into()],
+            gpu_stock: Vec::new(),
+            volume_price: Vec::new(),
+        }
+    }
+
+    fn settings() -> crate::settings::Settings {
+        crate::settings::Settings::from_pairs(&[("QW_API_KEY", &"x".repeat(32))])
+    }
+
+    #[test]
+    fn a_winner_that_cannot_be_read_is_released_with_the_rest() {
+        let fake = Fake {
+            instance_fails: true,
+            ..Default::default()
+        };
+        let (settings, recipe, file) = (
+            settings(),
+            crate::recipe::load("qwen4-35b-a3b").unwrap(),
+            state_file("unread"),
+        );
+        let s = search(
+            &fake,
+            crate::ledger::Ledger::in_memory().unwrap(),
+            &settings,
+            &recipe,
+            &file,
+            json!({}),
+        );
+        s.try_site("qwen4", "qwengine", &eu("EU-RO-1")).unwrap();
+        let deployments = crate::ledger::Ledger::in_memory().unwrap();
+        let site = eu("EU-RO-1");
+        let error = s
+            .settle(&deployments, "qwen4", &[&site], vec![Ok(Some("pod-EU-RO-1".into()))])
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("could not be kept, so it is released too"),
+            "{error:#}"
+        );
+        assert!(
+            fake.calls().contains(&"Terminate pod-EU-RO-1".to_string()),
+            "{:?}",
+            fake.calls()
+        );
+        assert!(deployments.deployment("qwen4").unwrap().is_none());
+        assert!(s.ledger.lock().unwrap().working_pods().unwrap().is_empty());
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_pod_listed_late_is_still_found() {
+        let fake = Fake {
+            listed_late: 1.into(),
+            ..Default::default()
+        };
+        let (settings, recipe, file) = (
+            settings(),
+            crate::recipe::load("qwen4-35b-a3b").unwrap(),
+            state_file("late"),
+        );
+        let s = search(
+            &fake,
+            crate::ledger::Ledger::in_memory().unwrap(),
+            &settings,
+            &recipe,
+            &file,
+            json!({"EU-RO-1": {"volume": "vol-EU-RO-1", "pending": "pod"}}),
+        );
+        // The Pod exists, but the first listing does not show it yet.
+        fake.instances.lock().unwrap().push(provider::Instance {
+            id: "pod-late".into(),
+            name: s.resource_name("EU-RO-1"),
+            status: "RUNNING".into(),
+            ..Default::default()
+        });
+        s.reconcile().unwrap();
+        assert_eq!(s.get("/entries/EU-RO-1/pod"), "pod-late", "not cleared as never made");
+        assert_eq!(s.ledger.lock().unwrap().working_pods().unwrap()[0].pod_id, "pod-late");
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_lock_left_by_a_dead_search_is_taken_over() {
+        let path = std::env::temp_dir().join(format!("modelpnt-lock-{}.lock", std::process::id()));
+        let _ = fs::remove_file(&path);
+        // A lock held by a live process (this one) refuses.
+        let held = Lock::take(&path).unwrap();
+        assert!(Lock::take(&path).is_err());
+        drop(held);
+        assert!(!path.exists());
+        // A lock naming a process that is gone is taken over.
+        fs::write(&path, "4294967000").unwrap();
+        let taken = Lock::take(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), std::process::id().to_string());
+        drop(taken);
+        // A lock naming nobody refuses: it may be an older modelpnt's.
+        fs::write(&path, "").unwrap();
+        assert!(Lock::take(&path).is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_later_failure_releases_what_earlier_rounds_made() {
+        let fake = Fake::default();
+        let (settings, recipe, file) = (
+            settings(),
+            crate::recipe::load("qwen4-35b-a3b").unwrap(),
+            state_file("later"),
+        );
+        let s = search(
+            &fake,
+            crate::ledger::Ledger::in_memory().unwrap(),
+            &settings,
+            &recipe,
+            &file,
+            json!({}),
+        );
+        s.try_site("qwen4", "qwengine", &eu("EU-RO-1")).unwrap();
+        let error = s
+            .or_release::<()>(Err(anyhow::anyhow!("locations: HTTP 503")))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("everything the search made was released"),
+            "{error:#}"
+        );
+        assert!(fake.calls().contains(&"Terminate pod-EU-RO-1".to_string()));
+        assert!(fake.calls().contains(&"delete volume vol-EU-RO-1".to_string()));
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn an_interrupt_during_a_round_keeps_no_winner() {
+        let fake = Fake::default();
+        let (settings, recipe, file) = (
+            settings(),
+            crate::recipe::load("qwen4-35b-a3b").unwrap(),
+            state_file("midround"),
+        );
+        let s = search(
+            &fake,
+            crate::ledger::Ledger::in_memory().unwrap(),
+            &settings,
+            &recipe,
+            &file,
+            json!({}),
+        );
+        s.try_site("qwen4", "qwengine", &eu("EU-RO-1")).unwrap();
+        crate::interrupt::raise_for_test();
+        // No new Pod once interrupted.
+        assert!(s.try_site("qwen4", "qwengine", &eu("EU-SE-1")).is_err());
+        assert!(fake.calls().iter().all(|c| !c.ends_with("EU-SE-1")), "{:?}", fake.calls());
+        let deployments = crate::ledger::Ledger::in_memory().unwrap();
+        let site = eu("EU-RO-1");
+        let error = s
+            .settle(&deployments, "qwen4", &[&site], vec![Ok(Some("pod-EU-RO-1".into()))])
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("interrupted"), "{error:#}");
+        assert!(deployments.deployment("qwen4").unwrap().is_none(), "nothing kept");
+        assert!(fake.calls().contains(&"Terminate pod-EU-RO-1".to_string()));
         let _ = fs::remove_file(&file);
     }
 }

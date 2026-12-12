@@ -257,7 +257,8 @@ pub fn terminate(provider: &dyn Provider, id: &str) -> Result<()> {
         .context(format!("terminating Pod {id} failed three times")))
 }
 
-fn retry_pause() -> std::time::Duration {
+/// The pause between tries of a request worth repeating.
+pub fn retry_pause() -> std::time::Duration {
     std::time::Duration::from_secs(if cfg!(test) { 0 } else { 5 })
 }
 
