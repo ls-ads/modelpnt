@@ -435,6 +435,10 @@ impl Provider for Google {
         "google"
     }
 
+    fn listed_name(&self, name: &str) -> String {
+        vm_name(name)
+    }
+
     fn create_instance(&self, recipe: &Recipe, spec: &InstanceSpec) -> Result<Instance> {
         if spec.cpu.is_some() || spec.command.is_some() {
             bail!("modelpnt fills caches on Runpod only: Google Cloud instances run the recipe's image");
@@ -444,23 +448,18 @@ impl Provider for Google {
         let id = format!("{zone}/{}", vm_name(&spec.name));
         // A refused request or a finished operation that failed made
         // nothing. A request whose answer was lost, or an operation that
-        // did not finish, may have made the VM: delete it rather than leave
-        // it billing, and if that fails too, name it.
-        let unknown = match self.call("POST", &format!("/zones/{zone}/instances"), Some(&payload)) {
-            Err(error) if super::status_of(&error).is_some_and(|s| s < 500 && s != 408) => return Err(error),
-            Err(error) => error,
+        // did not finish, may have made the VM: the caller looks for it by
+        // name and records or ends it (`create_recorded`, fanout's pending
+        // entries), so it is not deleted here behind their back. (OPS-003)
+        match self.call("POST", &format!("/zones/{zone}/instances"), Some(&payload)) {
+            Err(error) if super::made_nothing(&error) => Err(error),
+            Err(error) => Err(error.context(format!("VM {id} may have been made"))),
             Ok(operation) => match self.finish(operation) {
-                Ok(Ok(())) => return self.instance(&id),
-                Ok(Err(failed)) => return Err(failed.into()),
-                Err(error) => error,
+                Ok(Ok(())) => self.instance(&id),
+                Ok(Err(failed)) => Err(failed.into()),
+                Err(error) => Err(error.context(format!("VM {id} may have been made"))),
             },
-        };
-        Err(match self.act(&id, Action::Terminate, None) {
-            Err(left) if super::status_of(&left) != Some(404) => unknown.context(format!(
-                "VM {id} may exist and deleting it failed too ({left:#}): delete it in the Google Cloud console"
-            )),
-            _ => unknown.context(format!("VM {id} was deleted, in case the request had made it")),
-        })
+        }
     }
 
     fn instance(&self, id: &str) -> Result<Instance> {
@@ -775,7 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vm_whose_creation_never_finishes_is_deleted() {
+    fn a_vm_whose_creation_never_finishes_is_left_for_its_caller_to_find() {
         let running = json!({"name": "op3", "zone": "zones/us-east1-b", "status": "RUNNING"});
         let (url, seen) = stand_in(vec![
             ("POST", "/zones/us-east1-b/instances", running.clone()),
@@ -800,15 +799,18 @@ mod tests {
             command: None,
         };
         let error = g.create_instance(&recipe, &spec).unwrap_err();
-        assert!(format!("{error:#}").contains("was deleted"), "{error:#}");
         assert!(
-            seen.lock()
-                .unwrap()
-                .iter()
-                .any(|(r, _)| r == "DELETE /projects/my-project/zones/us-east1-b/instances/modelpnt-qwen4"),
-            "{:?}",
+            format!("{error:#}").contains("VM us-east1-b/modelpnt-qwen4 may have been made"),
+            "{error:#}"
+        );
+        assert!(!super::super::made_nothing(&error), "so the caller looks for it");
+        assert!(
+            !seen.lock().unwrap().iter().any(|(r, _)| r.starts_with("DELETE")),
+            "not deleted behind create_recorded's back: {:?}",
             seen.lock().unwrap()
         );
+        // The name it is looked for under is the one Google lists.
+        assert_eq!(g.listed_name("modelpnt-My_Qwen-1a2b3c"), "modelpnt-my-qwen-1a2b3c");
     }
 
     #[test]

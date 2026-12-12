@@ -136,6 +136,11 @@ pub fn is_capacity(error: &anyhow::Error) -> bool {
 
 pub trait Provider: Sync {
     fn name(&self) -> &'static str;
+    /// The name a resource requested as `name` is listed under: a
+    /// provider may clean names up, and a lost resource is found by it.
+    fn listed_name(&self, name: &str) -> String {
+        name.to_string()
+    }
     fn create_instance(&self, recipe: &Recipe, spec: &InstanceSpec) -> Result<Instance>;
     fn instance(&self, id: &str) -> Result<Instance>;
     fn instances(&self) -> Result<Vec<Instance>>;
@@ -233,7 +238,9 @@ pub fn unique_name(base: &str) -> String {
 /// below 500 other than a timeout. A 5xx, a timeout or a lost connection
 /// may have made the resource anyway.
 pub fn made_nothing(error: &anyhow::Error) -> bool {
-    status_of(error).is_some_and(|s| s < 500 && s != 408)
+    // A refusal for capacity made nothing, whatever its status: Google
+    // reports a finished, failed stockout as 503.
+    status_of(error).is_some_and(|s| s < 500 && s != 408) || is_capacity(error)
 }
 
 /// Terminate a Pod, trying a few times: one failed request should not
@@ -296,7 +303,7 @@ pub fn create_recorded(
         .instances()
         .context("cannot list the provider's Pods to check the new Pod's name is unused")?
         .into_iter()
-        .any(|i| i.name == spec.name);
+        .any(|i| i.name == provider.listed_name(&spec.name));
     if taken {
         bail!(
             "a Pod named {} already exists: nothing was created; try again",
@@ -384,7 +391,8 @@ fn find_lost(provider: &dyn Provider, name: &str) -> Result<Vec<Instance>> {
         match provider.instances() {
             Ok(all) => {
                 listed = true;
-                let found: Vec<Instance> = all.into_iter().filter(|i| i.name == name).collect();
+                let listed = provider.listed_name(name);
+                let found: Vec<Instance> = all.into_iter().filter(|i| i.name == listed).collect();
                 if !found.is_empty() {
                     return Ok(found);
                 }
@@ -413,6 +421,8 @@ mod tests {
         /// What the create answers: Ok, a 502 after making the Pod, a
         /// 502 having made nothing, or a 400 refusal.
         answer: &'static str,
+        /// Lists names in capitals, as a provider that cleans names may.
+        shouting: bool,
         /// After the create, every listing fails.
         listing_fails: bool,
         /// After the create, this many listings fail, then they work.
@@ -441,10 +451,17 @@ mod tests {
         fn name(&self) -> &'static str {
             "fake"
         }
+        fn listed_name(&self, name: &str) -> String {
+            if self.shouting {
+                name.to_uppercase()
+            } else {
+                name.to_string()
+            }
+        }
         fn create_instance(&self, _: &Recipe, spec: &InstanceSpec) -> Result<Instance> {
             let made = Instance {
                 id: "pod1".into(),
-                name: spec.name.clone(),
+                name: self.listed_name(&spec.name),
                 status: "RUNNING".into(),
                 ..Default::default()
             };
@@ -696,5 +713,41 @@ mod tests {
         );
         assert!(!taken.created.load(std::sync::atomic::Ordering::SeqCst));
         assert!(taken.terminated.lock().unwrap().is_empty(), "never theirs");
+    }
+
+    #[test]
+    fn a_lost_pod_is_found_under_the_name_the_provider_lists() {
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let shouting = Lossy {
+            answer: "lost",
+            shouting: true,
+            ..Default::default()
+        };
+        let spec = spec();
+        assert_eq!(
+            create_recorded(&shouting, &recipe, &spec, |_| Ok(())).unwrap().id,
+            "pod1"
+        );
+        // And a name taken under its listed form is refused.
+        let error = create_recorded(&shouting, &recipe, &spec, |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error:#}");
+    }
+
+    #[test]
+    fn a_refusal_for_capacity_made_nothing_whatever_its_status() {
+        let stockout: anyhow::Error = ProviderError {
+            status: 503,
+            code: "ZONE_RESOURCE_POOL_EXHAUSTED".into(),
+            capacity: true,
+        }
+        .into();
+        assert!(made_nothing(&stockout));
+        let outage: anyhow::Error = ProviderError {
+            status: 503,
+            code: "unavailable".into(),
+            capacity: false,
+        }
+        .into();
+        assert!(!made_nothing(&outage));
     }
 }

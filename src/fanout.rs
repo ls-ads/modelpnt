@@ -149,7 +149,7 @@ impl Search<'_> {
             let Some(pending) = entry["pending"].as_str() else {
                 continue;
             };
-            let name = self.resource_name(dc);
+            let name = self.provider.listed_name(&self.resource_name(dc));
             // One site that cannot be settled does not stop the others, and
             // is named so its resource can be found by hand. (OPS-003)
             if let Err(error) = self.settle_pending(dc, pending, &name) {
@@ -291,9 +291,8 @@ impl Search<'_> {
                 Ok(Some(id))
             }
             Err(error) => {
-                let status = provider::status_of(&error);
                 // A clear refusal means nothing was made; a 5xx or timeout may have.
-                if status.is_some_and(|s| s < 500 && s != 408) {
+                if provider::made_nothing(&error) {
                     self.record(dc, json!({"pending": null}))?;
                 }
                 if provider::is_capacity(&error) {
