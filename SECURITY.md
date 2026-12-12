@@ -21,6 +21,17 @@ Only the newest release gets security fixes.
   ledger, and never puts them in a configuration, an event or an error.
   Provider error bodies, which can echo request values, are reduced to a
   short code.
+- **A failed cache fill's output is stripped and kept for you only.** Before
+  it is saved, every key and token value modelpnt knows, every value the fill
+  was given, their base64 forms, and anything shaped like a token (`hf_…`,
+  `rpa_…`, a bearer token, the password in a URL) are replaced with
+  `[removed]`. The file sits in the `cache-fills` folder beside the ledger,
+  readable only by your user, and `cache remove` deletes it. Events and
+  agents get only a one-word reason, never the text or the file's path.
+- **Creates check the account first.** Before creating a Pod or a volume,
+  modelpnt lists the provider account (every page) to check the new name is
+  unused, and creates nothing if it cannot list it. That listing reads only
+  names and IDs of what the account holds.
 - **Configurations hold no secrets.** A configuration file is safe to commit
   or send: it refuses any value that is not an engine, compute or provider
   setting.

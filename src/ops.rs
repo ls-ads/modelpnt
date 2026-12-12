@@ -275,7 +275,9 @@ impl Ops {
             .settings
             .get_or("RUNPOD_VOLUME_TYPE", &recipe.compute.volume_type)
             .to_string();
-        let name = format!("{}-model-cache", recipe.name);
+        // A name used nowhere else, so a volume found by it after a lost
+        // answer is this one. (OPS-003)
+        let name = crate::provider::unique_name(&format!("{}-model-cache", recipe.name));
         self.logged(
             None,
             "volume-create",
@@ -288,15 +290,23 @@ impl Ops {
                     .ok()
                     .and_then(|sites| sites.into_iter().find(|l| l.id == data_center))
                     .and_then(|l| l.volume_price(&kind));
-                let volume = provider_api.create_volume(&name, &data_center, size, &kind)?;
-                self.ledger.save_volume(&crate::ledger::OwnedVolume {
-                    volume_id: volume.id.clone(),
-                    provider: provider.clone(),
-                    data_center: data_center.clone(),
-                    size_gb: size,
-                    volume_type: kind.clone(),
-                    price_gb_month: price,
-                })?;
+                let volume = crate::provider::create_volume_recorded(
+                    provider_api.as_ref(),
+                    &name,
+                    &data_center,
+                    size,
+                    &kind,
+                    |volume| {
+                        self.ledger.save_volume(&crate::ledger::OwnedVolume {
+                            volume_id: volume.id.clone(),
+                            provider: provider.clone(),
+                            data_center: data_center.clone(),
+                            size_gb: size,
+                            volume_type: kind.clone(),
+                            price_gb_month: price,
+                        })
+                    },
+                )?;
                 Ok(json!({"volume": volume.summary(),
                       "next": format!("put this id in {volume_setting}, or pass --volume-id to deploy")}))
             },

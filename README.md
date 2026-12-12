@@ -70,7 +70,7 @@ modelpnt volume add --provider google --yes      # a persistent disk; put its ZO
 modelpnt deploy --provider google                # the plan; add --yes to create it
 ```
 
-The access token comes only from that command, never from the environment or an env file: it is fetched at the start of a run and again before it expires, and never stored. The VM's environment, the endpoint key included, is kept in its instance metadata, which anyone who can view instances in the project can read: use a project only you control. Google gives no GPU stock signal, so fanout learns of a stockout only by trying, and modelpnt fills caches in advance on Runpod only. The VM's price is not in Compute Engine's API, so the ledger records none.
+The access token comes only from that command, never from the environment or an env file: it is fetched at the start of a run and again before it expires, and never stored. The VM's environment, the endpoint key included, is kept in its instance metadata, which anyone who can view instances in the project can read: use a project only you control. Google gives no GPU stock signal, so fanout learns of a stockout only by trying, and modelpnt fills caches in advance on Runpod only. The VM's price is not in Compute Engine's API: set your own hourly figure with `GOOGLE_USD_PER_HR` in your settings, and the ledger records it, the plan shows it, and `instance list` marks it as yours. Once `GOOGLE_PROJECT` is set, `instance list` and `volume list` show Google's VMs and disks beside Runpod's.
 
 ## Warm caches
 
@@ -84,6 +84,10 @@ modelpnt cache remove EU-RO-1 --yes              # delete the volume
 ```
 
 A cache volume bills every month until you remove it; `status` lists them so they are not forgotten.
+
+If a fill fails, modelpnt reads the end of its output before ending the CPU Pod, removes every key and token from it, and saves it in the `cache-fills` folder beside the ledger, readable only by you. The command line shows the reason, the last lines and the file's path; an agent and the ledger's events get only a one-word reason. `cache remove` deletes that data center's saved output.
+
+Before it creates a Pod or a volume, modelpnt lists the account to check the new name is unused, so one found by that name later, after an answer was lost, is known to be its own. If the provider cannot be listed, nothing is created.
 
 ## Presets and experiments
 

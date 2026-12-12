@@ -146,6 +146,17 @@ impl Google {
         Ok(held.0.clone())
     }
 
+    /// Every page of an aggregated list, by its page token.
+    fn every(&self, path: &str) -> Result<Vec<Value>> {
+        super::every_page(
+            |token| match token {
+                None => self.call("GET", path, None),
+                Some(t) => self.call("GET", &format!("{path}&pageToken={}", super::query_value(t)), None),
+            },
+            |page| page["nextPageToken"].as_str().map(str::to_string),
+        )
+    }
+
     fn operate(&self, method: &str, path: &str, body: Option<&Value>) -> Result<()> {
         let operation = self.call(method, path, body)?;
         self.finish(operation)?.map_err(Into::into)
@@ -470,13 +481,17 @@ impl Provider for Google {
         // did not finish, may have made the VM: the caller looks for it by
         // name and records or ends it (`create_recorded`, fanout's pending
         // entries), so it is not deleted here behind their back. (OPS-003)
+        // Once the insert is accepted, no later answer (the operation's
+        // wait, the read back) can show that nothing was made; only the
+        // operation's own finished failure can.
+        let may_exist = || super::MayExist(format!("VM {id}"));
         match self.call("POST", &format!("/zones/{zone}/instances"), Some(&payload)) {
             Err(error) if super::made_nothing(&error) => Err(error),
-            Err(error) => Err(error.context(format!("VM {id} may have been made"))),
+            Err(error) => Err(error.context(may_exist())),
             Ok(operation) => match self.finish(operation) {
-                Ok(Ok(())) => self.instance(&id),
+                Ok(Ok(())) => self.instance(&id).map_err(|e| e.context(may_exist())),
                 Ok(Err(failed)) => Err(failed.into()),
-                Err(error) => Err(error.context(format!("VM {id} may have been made"))),
+                Err(error) => Err(error.context(may_exist())),
             },
         }
     }
@@ -491,12 +506,9 @@ impl Provider for Google {
     }
 
     fn instances(&self) -> Result<Vec<Instance>> {
-        let listing = self.call(
-            "GET",
-            &format!("/aggregated/instances?filter=labels.{LABEL}%3Dyes"),
-            None,
-        )?;
-        aggregated(&listing, "instances")
+        self.every(&format!("/aggregated/instances?filter=labels.{LABEL}%3Dyes"))?
+            .iter()
+            .flat_map(|page| aggregated(page, "instances"))
             .map(|v| instance(v, &self.ssh_user, self.usd_per_hr))
             .collect()
     }
@@ -547,8 +559,11 @@ impl Provider for Google {
     }
 
     fn volumes(&self) -> Result<Vec<Volume>> {
-        let listing = self.call("GET", &format!("/aggregated/disks?filter=labels.{LABEL}%3Dyes"), None)?;
-        aggregated(&listing, "disks").map(volume).collect()
+        self.every(&format!("/aggregated/disks?filter=labels.{LABEL}%3Dyes"))?
+            .iter()
+            .flat_map(|page| aggregated(page, "disks"))
+            .map(volume)
+            .collect()
     }
 
     fn volume(&self, id: &str) -> Result<Volume> {
@@ -945,5 +960,35 @@ mod tests {
             .is_err(),
             "the token goes only to Google or this machine"
         );
+    }
+
+    #[test]
+    fn a_failure_after_the_insert_was_accepted_never_means_nothing_was_made() {
+        let recipe = recipe::load("qwen4-35b-a3b").unwrap();
+        let spec = InstanceSpec {
+            name: "modelpnt-qwen4".into(),
+            image: "img".into(),
+            data_center: "us-east1-b".into(),
+            volume_id: "us-east1-b/cache".into(),
+            env: BTreeMap::new(),
+            stop_at: None,
+            registry: None,
+            cpu: None,
+            command: None,
+        };
+        // The insert is accepted; waiting on its operation answers 404.
+        let running = json!({"name": "op5", "zone": "zones/us-east1-b", "status": "RUNNING"});
+        let (url, _) = stand_in(vec![("POST", "/zones/us-east1-b/instances", running)]);
+        let error = google(&url).create_instance(&recipe, &spec).unwrap_err();
+        assert!(
+            !super::super::made_nothing(&error),
+            "the wait failed, not the insert: {error:#}"
+        );
+        // The operation finished; reading the new VM back answers 404.
+        let done = json!({"name": "op6", "zone": "zones/us-east1-b", "status": "DONE"});
+        let (url, _) = stand_in(vec![("POST", "/zones/us-east1-b/instances", done)]);
+        let error = google(&url).create_instance(&recipe, &spec).unwrap_err();
+        assert!(!super::super::made_nothing(&error), "the VM was made: {error:#}");
+        assert!(!super::super::is_capacity(&error));
     }
 }

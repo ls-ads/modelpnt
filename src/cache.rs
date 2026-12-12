@@ -180,18 +180,27 @@ pub fn add_with(
             let mut cache = match held {
                 Some(cache) => cache,
                 None => {
-                    let volume = provider.create_volume(&format!("modelpnt-cache-{}", recipe.name), dc, size, &kind)?;
-                    let cache = Cache {
-                        volume_id: volume.id,
+                    // Recorded as made, even if the create's answer was
+                    // lost, so the volume never bills unseen. (OPS-003)
+                    let price_gb_month = site["volume"]["monthly_usd"].as_f64().map(|m| m / f64::from(size));
+                    let cache_of = |volume_id: String| Cache {
+                        volume_id,
                         recipe: recipe.name.clone(),
                         data_center: dc.to_string(),
                         size_gb: size,
                         volume_type: kind.clone(),
-                        price_gb_month: site["volume"]["monthly_usd"].as_f64().map(|m| m / f64::from(size)),
+                        price_gb_month,
                         state: "filling".into(),
                     };
-                    ops.ledger.save_cache(&cache)?;
-                    cache
+                    let volume = provider::create_volume_recorded(
+                        provider,
+                        &provider::unique_name(&format!("modelpnt-cache-{}", recipe.name)),
+                        dc,
+                        size,
+                        &kind,
+                        |volume| ops.ledger.save_cache(&cache_of(volume.id.clone())),
+                    )?;
+                    cache_of(volume.id)
                 }
             };
             let filled = fill_volume(ops, provider, &recipe, fill, &cache, &flavor, timeout, poll);
@@ -281,12 +290,16 @@ fn fill_volume(
                     return Ok(());
                 }
                 let log = provider.exec(&pod.id, &["tail", "-c", "4000", LOG]).unwrap_or_default();
-                bail!(
-                    "the fill in {} exited with code {}; the cache is kept as partial: `cache add` again retries it\n{}",
+                let (category, for_person) = fill_log(ops, &cache.data_center, code.trim(), &log, &spec.env)?;
+                // The outermost message, which events record and agents may
+                // read, carries the category only; the output is beneath it,
+                // shown to the person on the CLI. (SAFE-001)
+                let below = anyhow::Error::msg(for_person.unwrap_or_default());
+                return Err(below.context(format!(
+                    "the fill in {} exited with code {}; why: {category}; the cache is kept as partial: `cache add` again retries it",
                     cache.data_center,
                     code.trim(),
-                    fill_log(ops, &cache.data_center, code.trim(), &log)?
-                );
+                )));
             }
         }
         bail!(
@@ -332,25 +345,105 @@ fn fill_category(code: &str, log: &str) -> &'static str {
     }
 }
 
-/// Remove every key and token value from text a Pod produced, and any
-/// word shaped like a Hugging Face token or Runpod key. (SAFE-001)
-pub fn strip_secrets(text: &str, settings: &crate::settings::Settings) -> String {
+/// Remove secrets from text a Pod produced, before anyone sees it: every
+/// key and token setting's value, every value the fill was given, each of
+/// those as base64 too, and anything shaped like a token wherever it
+/// stands (after `:`, `/`, `@`, in a URL's user part, after `Bearer`).
+/// (SAFE-001)
+pub fn strip_secrets(
+    text: &str,
+    settings: &crate::settings::Settings,
+    given: &std::collections::BTreeMap<String, String>,
+) -> String {
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    let mut values: Vec<String> = settings.secret_values().into_iter().map(str::to_string).collect();
+    values.extend(given.values().cloned());
     let mut text = text.to_string();
-    for value in settings.secret_values() {
-        if value.len() >= 4 {
-            text = text.replace(value, "[removed]");
+    for value in values.iter().filter(|v| v.len() >= 6) {
+        let mut forms = vec![value.clone()];
+        for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+            forms.push(engine.encode(value));
+        }
+        // The longest first, so a padded form goes whole.
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        for form in forms {
+            text = text.replace(&form, "[removed]");
         }
     }
-    text.split_inclusive(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '=')
-        .map(|word| {
-            let bare = word.trim_end_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '=');
-            if (bare.starts_with("hf_") || bare.starts_with("rpa_")) && bare.len() > 12 {
-                word.replacen(bare, "[removed]", 1)
-            } else {
-                word.to_string()
+    strip_shapes(&text)
+}
+
+/// Token-shaped text: `hf_`/`rpa_` tokens anywhere a word can start, a
+/// bearer token, and the password of a URL's `user:password@`.
+fn strip_shapes(text: &str) -> String {
+    let token_char = |c: char| c.is_ascii_alphanumeric() || "-_.~+/=".contains(c);
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..chars.len().min(i + 8)].iter().collect();
+        let starts_word = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        // hf_… and rpa_… after any separator, not only a space.
+        if starts_word && (rest.starts_with("hf_") || rest.starts_with("rpa_")) {
+            let end = (i..chars.len())
+                .find(|&j| !(chars[j].is_ascii_alphanumeric() || chars[j] == '_'))
+                .unwrap_or(chars.len());
+            if end - i > 12 {
+                out.push_str("[removed]");
+                i = end;
+                continue;
             }
-        })
-        .collect()
+        }
+        // `Bearer TOKEN`, as in an Authorization header.
+        if starts_word && rest.to_ascii_lowercase().starts_with("bearer ") {
+            let start = i + 7;
+            let end = (start..chars.len())
+                .find(|&j| !token_char(chars[j]))
+                .unwrap_or(chars.len());
+            if end > start {
+                out.push_str("Bearer [removed]");
+                i = end;
+                continue;
+            }
+        }
+        // `scheme://user:password@host`: the password goes.
+        if rest.starts_with("://") {
+            let start = i + 3;
+            let stop = (start..chars.len())
+                .find(|&j| chars[j].is_whitespace() || chars[j] == '/')
+                .unwrap_or(chars.len());
+            let part: String = chars[start..stop].iter().collect();
+            if let Some(at) = part.rfind(['@', '＠'])
+                && let Some(colon) = part[..at].find(':')
+            {
+                out.push_str("://");
+                out.push_str(&part[..=colon]);
+                out.push_str("[removed]");
+                out.push_str(&part[at..]);
+                i = stop;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Write a file only its owner can read: on Unix mode 0600; on Windows the
+/// per-user data folder's permissions already admit only the user.
+fn write_private(path: &std::path::Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .with_context(|| format!("cannot write {}", path.display()))?
+        .write_all(text.as_bytes())?;
+    Ok(())
 }
 
 /// The folder where failed fills' stripped output is kept.
@@ -377,9 +470,18 @@ fn clear_fill_logs(ops: &Ops, data_center: &str) -> usize {
 /// Keep a failed fill's output for the person and say why it failed: the
 /// stripped text is saved beside the ledger and shown on the command line;
 /// an agent is told only the category. (SAFE-001, IFACE-017)
-fn fill_log(ops: &Ops, data_center: &str, code: &str, log: &str) -> Result<String> {
+/// Save a failed fill's stripped output and record its category. Returns
+/// the category, and for the person on the CLI where the output is saved
+/// with its last lines; an agent gets no text.
+fn fill_log(
+    ops: &Ops,
+    data_center: &str,
+    code: &str,
+    log: &str,
+    given: &std::collections::BTreeMap<String, String>,
+) -> Result<(&'static str, Option<String>)> {
     let category = fill_category(code, log);
-    let text = strip_secrets(log, &ops.settings);
+    let text = strip_secrets(log, &ops.settings, given);
     let dir = fill_logs(ops);
     std::fs::create_dir_all(&dir)?;
     // Unique, so two fills ending in the same second keep both logs.
@@ -391,7 +493,7 @@ fn fill_log(ops: &Ops, data_center: &str, code: &str, log: &str) -> Result<Strin
             ledger::timestamp(ledger::now()).replace([' ', ':', '-'], "")
         ))
     ));
-    std::fs::write(&file, &text)?;
+    write_private(&file, &text)?;
     ops.ledger.record(
         &ops.actor,
         None,
@@ -400,11 +502,17 @@ fn fill_log(ops: &Ops, data_center: &str, code: &str, log: &str) -> Result<Strin
         json!({"data_center": data_center, "exit_code": code}),
     )?;
     Ok(if ops.actor.starts_with("mcp") {
-        format!("why: {category}; the fill's output is saved for the person, who can read it on this machine")
+        (
+            category,
+            Some("the fill's output is saved for the person, who can read it on this machine".into()),
+        )
     } else {
         let tail: Vec<&str> = text.lines().rev().take(15).collect();
         let tail: Vec<&str> = tail.into_iter().rev().collect();
-        format!("why: {category}; saved in {}:\n{}", file.display(), tail.join("\n"))
+        (
+            category,
+            Some(format!("saved in {}:\n{}", file.display(), tail.join("\n"))),
+        )
     })
 }
 
@@ -563,7 +671,8 @@ mod tests {
             }
         }
         fn volumes(&self) -> Result<Vec<Volume>> {
-            unreachable!()
+            // Checked for the new volume's name before it is made.
+            Ok(Vec::new())
         }
         fn volume(&self, _: &str) -> Result<Volume> {
             unreachable!()
@@ -761,6 +870,15 @@ mod tests {
             .find(|e| e["kind"] == "cache-fill-log")
             .unwrap();
         assert_eq!(event["outcome"], "not_enough_space");
+        // Every event, cache-add's included, carries the category only:
+        // never the output or where it is saved, since agents read events.
+        for event in ops.ledger.events(None, 50).unwrap() {
+            let recorded = event.to_string();
+            assert!(
+                !recorded.contains("GiB") && !recorded.contains("cache-fills") && !recorded.contains("[removed]"),
+                "{recorded}"
+            );
+        }
         // Removing the cache clears its saved logs; the category event stays.
         let removed = remove_with(&ops, &fake, "EU-RO-1").unwrap();
         assert!(removed["fill_logs_cleared"].as_u64().unwrap() >= 1, "{removed}");
@@ -796,7 +914,11 @@ mod tests {
         assert_eq!(fill_category("1", "Download failed: 401"), "download_failed");
         assert_eq!(fill_category("1", "Traceback"), "fill_failed");
         let settings = Settings::from_pairs(&[("QW_API_KEY", "qwkey-0123456789"), ("LOCAL_PORT", "8004")]);
-        let stripped = strip_secrets("key qwkey-0123456789 port 8004 rpa_ABCDEFGHIJKLMNOP\n", &settings);
+        let stripped = strip_secrets(
+            "key qwkey-0123456789 port 8004 rpa_ABCDEFGHIJKLMNOP\n",
+            &settings,
+            &Default::default(),
+        );
         assert_eq!(stripped, "key [removed] port 8004 [removed]\n");
     }
 
@@ -898,6 +1020,43 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("terminate it first")
+        );
+    }
+
+    #[test]
+    fn every_value_the_fill_was_given_and_every_token_shape_is_stripped() {
+        use base64::Engine;
+        let settings = Settings::from_pairs(&[("DB_PASS", "hunter2-long"), ("QW_API_KEY", "qwkey-0123456789")]);
+        let given = std::collections::BTreeMap::from([("MIRROR_URL".to_string(), "s3cr3t-mirror-value".to_string())]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode("qwkey-0123456789");
+        let log = format!(
+            "pass hunter2-long\n\
+             mirror s3cr3t-mirror-value\n\
+             url https://user:hf_ABCDEFGHIJKLMNOP@huggingface.co/x\n\
+             path /token/rpa_ABCDEFGHIJKLMNOP/x\n\
+             wide user＠hf_ZYXWVUTSRQPONMLK\n\
+             auth Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\n\
+             basic https://alice:pa55word@mirror.example/x\n\
+             encoded {b64}\n\
+             kept hf_short port 8004\n"
+        );
+        let stripped = strip_secrets(&log, &settings, &given);
+        for secret in [
+            "hunter2-long",
+            "s3cr3t-mirror-value",
+            "hf_ABCDEFGHIJKLMNOP",
+            "rpa_ABCDEFGHIJKLMNOP",
+            "hf_ZYXWVUTSRQPONMLK",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "pa55word",
+            b64.as_str(),
+        ] {
+            assert!(!stripped.contains(secret), "{secret} left in:\n{stripped}");
+        }
+        assert!(stripped.contains("kept hf_short port 8004"), "{stripped}");
+        assert!(
+            stripped.contains("huggingface.co/x"),
+            "only the secret goes: {stripped}"
         );
     }
 }

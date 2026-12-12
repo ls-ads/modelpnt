@@ -123,15 +123,67 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
+/// Read every page of a listing. `fetch` gets the previous page's cursor
+/// (None for the first) and returns the page; `cursor_of` reads the next
+/// cursor from it. A name check or a lost-resource lookup must see the
+/// whole account, not its first page. (OPS-003)
+pub fn every_page(
+    mut fetch: impl FnMut(Option<&str>) -> Result<serde_json::Value>,
+    cursor_of: impl Fn(&serde_json::Value) -> Option<String>,
+) -> Result<Vec<serde_json::Value>> {
+    // A bound, so a provider that repeats its cursor cannot loop forever.
+    const MOST_PAGES: usize = 200;
+    let mut pages = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MOST_PAGES {
+        let page = fetch(cursor.as_deref())?;
+        let next = cursor_of(&page).filter(|c| !c.is_empty());
+        pages.push(page);
+        match next {
+            Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
+            Some(_) => bail!("the provider's listing repeated its page cursor"),
+            None => return Ok(pages),
+        }
+    }
+    bail!("the provider's listing ran past {MOST_PAGES} pages")
+}
+
+/// A cursor or token for a query string: unreserved characters as they
+/// are, every other byte percent-encoded.
+pub fn query_value(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// Context saying the create was accepted, so the resource may exist
+/// whatever a later call answered: "nothing was made" is concluded only
+/// from the create's own refusal. (OPS-003)
+#[derive(Debug)]
+pub struct MayExist(pub String);
+
+impl std::fmt::Display for MayExist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} may have been made", self.0)
+    }
+}
+
 /// The status of a provider error, if that is what `error` is.
 pub fn status_of(error: &anyhow::Error) -> Option<u16> {
     error.downcast_ref::<ProviderError>().map(|e| e.status)
 }
 
 pub fn is_capacity(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<ProviderError>()
-        .is_some_and(|e| e.capacity || e.status == 429)
+    error.downcast_ref::<MayExist>().is_none()
+        && error
+            .downcast_ref::<ProviderError>()
+            .is_some_and(|e| e.capacity || e.status == 429)
 }
 
 pub trait Provider: Sync {
@@ -240,6 +292,9 @@ pub fn unique_name(base: &str) -> String {
 pub fn made_nothing(error: &anyhow::Error) -> bool {
     // A refusal for capacity made nothing, whatever its status: Google
     // reports a finished, failed stockout as 503.
+    if error.downcast_ref::<MayExist>().is_some() {
+        return false;
+    }
     status_of(error).is_some_and(|s| s < 500 && s != 408) || is_capacity(error)
 }
 
@@ -299,9 +354,8 @@ pub fn create_recorded(
     record: impl FnOnce(&Instance) -> Result<()>,
 ) -> Result<Instance> {
     // The name must be unused, so a Pod found by it later is this one.
-    let taken = provider
-        .instances()
-        .context("cannot list the provider's Pods to check the new Pod's name is unused")?
+    let taken = listed(|| provider.instances())
+        .context("cannot list the provider's Pods to check the new Pod's name is unused: nothing was created")?
         .into_iter()
         .any(|i| i.name == provider.listed_name(&spec.name));
     if taken {
@@ -328,8 +382,15 @@ pub fn create_recorded(
                     .filter_map(|extra| terminate(provider, &extra.id).err().map(|e| format!("{e:#}")))
                     .collect();
                 if !left.is_empty() {
+                    // The caller stops at this error, so the kept Pod is
+                    // not used either: both bill until stopped.
+                    let until = spec
+                        .stop_at
+                        .as_deref()
+                        .map_or("until terminated".to_string(), |at| format!("until its stop time {at}"));
                     bail!(
-                        "Pod {} was kept and recorded, but extra Pods by the same name could not be ended: {}",
+                        "Pod {} was kept and recorded but is not used, and bills {until}: terminate it with `modelpnt instance terminate {} --yes`; extra Pods by the same name could not be ended and bill too: {}",
+                        made.id,
                         made.id,
                         left.join("; ")
                     );
@@ -380,19 +441,40 @@ pub fn lookup_pause() -> std::time::Duration {
     std::time::Duration::from_secs(if cfg!(test) { 0 } else { 10 })
 }
 
-/// Look for Pods by name after a lost answer, for about a minute. A failed
-/// listing is tried again; it is an error only if every one failed.
+/// A listing, tried three times like a terminate: one failed request
+/// should not refuse a create or end a lookup. (OPS-003)
+fn listed<T>(list: impl Fn() -> Result<Vec<T>>) -> Result<Vec<T>> {
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(retry_pause());
+        }
+        match list() {
+            Ok(all) => return Ok(all),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.expect("three attempts"))
+}
+
+/// Look for Pods by name after a lost answer, for about a minute.
 fn find_lost(provider: &dyn Provider, name: &str) -> Result<Vec<Instance>> {
+    let listed = provider.listed_name(name);
+    find_named(|| provider.instances(), |i: &Instance| i.name == listed)
+}
+
+/// Look for resources after a lost answer, for about a minute. A failed
+/// listing is tried again; it is an error only if every one failed.
+fn find_named<T>(list: impl Fn() -> Result<Vec<T>>, wanted: impl Fn(&T) -> bool) -> Result<Vec<T>> {
     let (mut listed, mut last) = (false, None);
     for attempt in 0..LOOKUPS {
         if attempt > 0 {
             std::thread::sleep(lookup_pause());
         }
-        match provider.instances() {
+        match list() {
             Ok(all) => {
                 listed = true;
-                let listed = provider.listed_name(name);
-                let found: Vec<Instance> = all.into_iter().filter(|i| i.name == listed).collect();
+                let found: Vec<T> = all.into_iter().filter(|r| wanted(r)).collect();
                 if !found.is_empty() {
                     return Ok(found);
                 }
@@ -404,6 +486,84 @@ fn find_lost(provider: &dyn Provider, name: &str) -> Result<Vec<Instance>> {
         (false, Some(error)) => Err(error),
         _ => Ok(Vec::new()),
     }
+}
+
+/// Create a volume under a name used nowhere else, and record it. As for
+/// Pods: if the answer is lost, the volume is looked for by name and
+/// recorded, extras are deleted, and one that cannot be recorded is
+/// deleted, so no volume bills unseen. (OPS-003)
+pub fn create_volume_recorded(
+    provider: &dyn Provider,
+    name: &str,
+    data_center: &str,
+    size_gb: u32,
+    kind: &str,
+    record: impl FnOnce(&Volume) -> Result<()>,
+) -> Result<Volume> {
+    let wanted = provider.listed_name(name);
+    let taken = listed(|| provider.volumes())
+        .context("cannot list the provider's volumes to check the new volume's name is unused: nothing was created")?
+        .iter()
+        .any(|v| v.name == wanted);
+    if taken {
+        bail!("a volume named {name} already exists: nothing was created; try again");
+    }
+    let made = match provider.create_volume(name, data_center, size_gb, kind) {
+        Ok(made) => made,
+        Err(error) if made_nothing(&error) => return Err(error),
+        Err(error) => match find_named(|| provider.volumes(), |v: &Volume| v.name == wanted) {
+            Ok(mut found) if !found.is_empty() => {
+                let first = found.remove(0);
+                eprintln!(
+                    "The create's answer was lost, but volume {} named {name} exists: it is kept and recorded.",
+                    first.id
+                );
+                let made = keep_volume(provider, first, record)?;
+                let left: Vec<String> = found
+                    .iter()
+                    .filter_map(|extra| {
+                        provider
+                            .delete_volume(&extra.id)
+                            .err()
+                            .map(|e| format!("volume {} ({e:#})", extra.id))
+                    })
+                    .collect();
+                if !left.is_empty() {
+                    bail!(
+                        "volume {} was kept and recorded, but extra volumes by the same name could not be deleted and bill every month until removed: {}",
+                        made.id,
+                        left.join("; ")
+                    );
+                }
+                return Ok(made);
+            }
+            Ok(_) => {
+                return Err(error.context(format!(
+                    "no volume named {name} was listed within a minute of the failed create; it may still appear: check `modelpnt volume list` in a few minutes before creating again"
+                )));
+            }
+            Err(lookup) => {
+                return Err(error.context(format!(
+                    "the create's answer was lost and the provider could not be listed for a minute ({lookup:#}): a volume named {name} may be billing; check `modelpnt volume list`"
+                )));
+            }
+        },
+    };
+    keep_volume(provider, made, record)
+}
+
+/// Record a volume, or delete it if it cannot be recorded, naming it.
+fn keep_volume(provider: &dyn Provider, made: Volume, record: impl FnOnce(&Volume) -> Result<()>) -> Result<Volume> {
+    if let Err(error) = record(&made) {
+        return Err(match provider.delete_volume(&made.id) {
+            Ok(()) => error.context(format!("volume {} could not be recorded, so it was deleted", made.id)),
+            Err(left) => error.context(format!(
+                "volume {} could not be recorded and deleting it failed ({left:#}): it bills every month; delete it with `modelpnt volume remove {} --yes`",
+                made.id, made.id
+            )),
+        });
+    }
+    Ok(made)
 }
 
 #[cfg(test)]
@@ -423,6 +583,12 @@ mod tests {
         answer: &'static str,
         /// Lists names in capitals, as a provider that cleans names may.
         shouting: bool,
+        /// Before the create, this many listings fail, then they work.
+        checks_failing: Mutex<u32>,
+        /// Volumes the account holds.
+        volumes: Mutex<Vec<Volume>>,
+        /// Volume deletes asked for.
+        deleted: Mutex<Vec<String>>,
         /// After the create, every listing fails.
         listing_fails: bool,
         /// After the create, this many listings fail, then they work.
@@ -509,6 +675,8 @@ mod tests {
                 if take(&self.listed_late) {
                     return Ok(Vec::new());
                 }
+            } else if take(&self.checks_failing) {
+                bail!("HTTP 503");
             }
             Ok(self.pods.lock().unwrap().clone())
         }
@@ -530,16 +698,47 @@ mod tests {
             unreachable!()
         }
         fn volumes(&self) -> Result<Vec<Volume>> {
-            unreachable!()
+            let mut failing = self.checks_failing.lock().unwrap();
+            if !self.created.load(std::sync::atomic::Ordering::SeqCst) && *failing > 0 {
+                *failing -= 1;
+                bail!("HTTP 503");
+            }
+            Ok(self.volumes.lock().unwrap().clone())
         }
         fn volume(&self, _: &str) -> Result<Volume> {
             unreachable!()
         }
-        fn create_volume(&self, _: &str, _: &str, _: u32, _: &str) -> Result<Volume> {
-            unreachable!()
+        fn create_volume(&self, name: &str, _: &str, _: u32, _: &str) -> Result<Volume> {
+            let made = Volume {
+                id: "vol1".into(),
+                name: name.into(),
+                ..Default::default()
+            };
+            self.created.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.volumes.lock().unwrap().push(made.clone());
+            if self.twin {
+                self.volumes.lock().unwrap().push(Volume {
+                    id: "vol2".into(),
+                    ..made.clone()
+                });
+            }
+            match self.answer {
+                "ok" => Ok(made),
+                // Made, then the answer lost.
+                _ => Err(ProviderError {
+                    status: 502,
+                    code: "bad_gateway".into(),
+                    capacity: false,
+                }
+                .into()),
+            }
         }
-        fn delete_volume(&self, _: &str) -> Result<()> {
-            unreachable!()
+        fn delete_volume(&self, id: &str) -> Result<()> {
+            if self.stuck == Some(id) {
+                bail!("HTTP 500");
+            }
+            self.deleted.lock().unwrap().push(id.into());
+            Ok(())
         }
         fn locations(&self) -> Result<Vec<Location>> {
             unreachable!()
@@ -749,5 +948,138 @@ mod tests {
         }
         .into();
         assert!(!made_nothing(&outage));
+    }
+
+    #[test]
+    fn a_listing_is_read_to_its_last_page() {
+        let pages = [
+            serde_json::json!({"pods": [1, 2], "pagination": {"nextCursor": "a b/c"}}),
+            serde_json::json!({"pods": [3], "pagination": {"nextCursor": "d"}}),
+            serde_json::json!({"pods": [4], "pagination": {"nextCursor": null}}),
+        ];
+        let mut asked = Vec::new();
+        let read = every_page(
+            |cursor| {
+                asked.push(cursor.map(str::to_string));
+                Ok(pages[asked.len() - 1].clone())
+            },
+            |page| page["pagination"]["nextCursor"].as_str().map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(read.len(), 3);
+        assert_eq!(asked, [None, Some("a b/c".into()), Some("d".into())]);
+        assert_eq!(query_value("a b/c"), "a%20b%2Fc");
+        // A cursor that repeats is an error, never an endless loop.
+        let stuck = every_page(
+            |_| Ok(serde_json::json!({"pagination": {"nextCursor": "same"}})),
+            |page| page["pagination"]["nextCursor"].as_str().map(str::to_string),
+        );
+        assert!(stuck.is_err());
+    }
+
+    #[test]
+    fn a_volume_whose_answer_was_lost_is_found_and_recorded() {
+        let lost = Lossy {
+            answer: "lost",
+            ..Default::default()
+        };
+        let mut recorded = Vec::new();
+        let volume = create_volume_recorded(
+            &lost,
+            &unique_name("modelpnt-cache-q"),
+            "EU-RO-1",
+            75,
+            "STANDARD",
+            |v| {
+                recorded.push(v.id.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((volume.id.as_str(), recorded), ("vol1", vec!["vol1".to_string()]));
+        // Two made by a retried request: the first kept, the extra deleted.
+        let twins = Lossy {
+            answer: "lost",
+            twin: true,
+            ..Default::default()
+        };
+        create_volume_recorded(
+            &twins,
+            &unique_name("modelpnt-cache-q"),
+            "EU-RO-1",
+            75,
+            "STANDARD",
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(*twins.deleted.lock().unwrap(), ["vol2"]);
+        // One that cannot be recorded is deleted, not left billing.
+        let unrecorded = Lossy {
+            answer: "ok",
+            ..Default::default()
+        };
+        let error = create_volume_recorded(
+            &unrecorded,
+            &unique_name("modelpnt-cache-q"),
+            "EU-RO-1",
+            75,
+            "STANDARD",
+            |_| bail!("ledger locked"),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("so it was deleted"), "{error:#}");
+        assert_eq!(*unrecorded.deleted.lock().unwrap(), ["vol1"]);
+    }
+
+    #[test]
+    fn the_name_check_tries_its_listing_again_and_refuses_only_when_it_cannot_list() {
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        // Two failed listings, then one that works: the Pod is made.
+        let flaky = Lossy {
+            answer: "ok",
+            checks_failing: Mutex::new(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            create_recorded(&flaky, &recipe, &spec(), |_| Ok(())).unwrap().id,
+            "pod1"
+        );
+        // Three failed listings: refused, and nothing was created.
+        let down = Lossy {
+            answer: "ok",
+            checks_failing: Mutex::new(3),
+            ..Default::default()
+        };
+        let error = create_recorded(&down, &recipe, &spec(), |_| Ok(())).unwrap_err();
+        assert!(format!("{error:#}").contains("nothing was created"), "{error:#}");
+        assert!(!down.created.load(std::sync::atomic::Ordering::SeqCst));
+        let volumes_down = Lossy {
+            answer: "ok",
+            checks_failing: Mutex::new(3),
+            ..Default::default()
+        };
+        assert!(create_volume_recorded(&volumes_down, "modelpnt-v-1", "EU-RO-1", 75, "STANDARD", |_| Ok(())).is_err());
+        assert!(!volumes_down.created.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn an_extra_that_will_not_end_says_both_pods_bill_and_until_when() {
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let twins = Lossy {
+            answer: "lost",
+            twin: true,
+            stuck: Some("pod1"),
+            ..Default::default()
+        };
+        let mut spec = spec();
+        spec.stop_at = Some("2026-12-12T07:00:00Z".into());
+        let text = format!("{:#}", create_recorded(&twins, &recipe, &spec, |_| Ok(())).unwrap_err());
+        assert!(
+            text.contains("Pod pod2 was kept and recorded but is not used")
+                && text.contains("until its stop time 2026-12-12T07:00:00Z")
+                && text.contains("instance terminate pod2")
+                && text.contains("Pod pod1"),
+            "{text}"
+        );
     }
 }

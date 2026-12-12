@@ -106,6 +106,14 @@ fn refusal(status: u16, body: &str) -> ProviderError {
     }
 }
 
+/// The items of every page of a Runpod listing, by its cursor.
+fn items_of(pages: Vec<Value>, field: &str) -> Vec<Value> {
+    pages
+        .iter()
+        .flat_map(|page| page[field].as_array().or(page.as_array()).cloned().unwrap_or_default())
+        .collect()
+}
+
 fn quote(id: &str) -> Result<&str> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(anyhow!("`{id}` is not a valid Runpod ID"));
@@ -216,6 +224,20 @@ pub fn pod_payload(recipe: &Recipe, spec: &InstanceSpec) -> Value {
     payload
 }
 
+impl Runpod {
+    /// Every item of a listing, across its pages.
+    fn every(&self, path: &str, field: &str) -> Result<Vec<Value>> {
+        let pages = super::every_page(
+            |cursor| match cursor {
+                None => self.call("GET", path, None),
+                Some(c) => self.call("GET", &format!("{path}?cursor={}", super::query_value(c)), None),
+            },
+            |page| page["pagination"]["nextCursor"].as_str().map(str::to_string),
+        )?;
+        Ok(items_of(pages, field))
+    }
+}
+
 impl Provider for Runpod {
     fn name(&self) -> &'static str {
         "runpod"
@@ -230,13 +252,7 @@ impl Provider for Runpod {
     }
 
     fn instances(&self) -> Result<Vec<Instance>> {
-        let listing = self.call("GET", "/pods", None)?;
-        let list = listing["pods"]
-            .as_array()
-            .or(listing.as_array())
-            .cloned()
-            .unwrap_or_default();
-        list.iter().map(instance).collect()
+        self.every("/pods", "pods")?.iter().map(instance).collect()
     }
 
     fn act(&self, id: &str, action: Action, stop_at: Option<&str>) -> Result<Option<Instance>> {
@@ -280,13 +296,10 @@ impl Provider for Runpod {
     }
 
     fn volumes(&self) -> Result<Vec<Volume>> {
-        let listing = self.call("GET", "/network-volumes", None)?;
-        let list = listing["networkVolumes"]
-            .as_array()
-            .or(listing.as_array())
-            .cloned()
-            .unwrap_or_default();
-        list.iter().map(volume).collect()
+        self.every("/network-volumes", "networkVolumes")?
+            .iter()
+            .map(volume)
+            .collect()
     }
 
     fn volume(&self, id: &str) -> Result<Volume> {

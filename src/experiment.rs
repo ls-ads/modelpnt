@@ -201,10 +201,18 @@ pub fn describe(ops: &Ops, plan: &Plan) -> Result<Value> {
 
 /// Run every variant and rank them.
 pub fn run(ops: &Ops, plan: &Plan) -> Result<Value> {
-    let variants = configs(ops, plan)?;
-    let run_id = ops
-        .ledger
-        .start_experiment(&plan.name, &plan.version, &plan.text, &plan.deployment)?;
+    // Even a run that cannot begin says what the Pod is doing; it changed
+    // nothing, so the Pod is only read. (OPS-004)
+    let begun = configs(ops, plan).and_then(|variants| {
+        let run_id = ops
+            .ledger
+            .start_experiment(&plan.name, &plan.version, &plan.text, &plan.deployment)?;
+        Ok((variants, run_id))
+    });
+    let (variants, run_id) = match begun {
+        Ok(begun) => begun,
+        Err(error) => return Err(error.context(pod_sentence(&pod_now(ops, plan, false)))),
+    };
     let mut measured = Vec::new();
     let outcome = (|| -> Result<()> {
         for (name, config) in &variants {
@@ -215,13 +223,7 @@ pub fn run(ops: &Ops, plan: &Plan) -> Result<Value> {
     })();
     let ranking = rank(plan, &measured);
     // Every exit says what the Pod is doing, from the provider. (OPS-004)
-    let pod = match ops.ledger.require(&plan.deployment) {
-        Ok(deployment) => match ops.provider(&deployment.provider) {
-            Ok(provider) => pod_after(ops, plan, provider.as_ref(), &deployment.resource_id, outcome.is_err()),
-            Err(error) => json!({"state": "unknown", "error": format!("{error:#}")}),
-        },
-        Err(error) => json!({"state": "unknown", "error": format!("{error:#}")}),
-    };
+    let pod = pod_now(ops, plan, outcome.is_err());
     let status = if outcome.is_ok() { "done" } else { "failed" };
     let booked = (|| -> Result<()> {
         ops.ledger.finish_experiment(run_id, status, &ranking)?;
@@ -282,6 +284,18 @@ fn pod_after(ops: &Ops, plan: &Plan, provider: &dyn crate::provider::Provider, p
         || crate::provider::stop(provider, pod).map(|()| json!({})),
     );
     read(stopped.err().map(|e| format!("{e:#}")))
+}
+
+/// The deployment's Pod after a run, read from the provider: stopped
+/// first if the run `failed` (see `pod_after`).
+fn pod_now(ops: &Ops, plan: &Plan, failed: bool) -> Value {
+    match ops.ledger.require(&plan.deployment) {
+        Ok(deployment) => match ops.provider(&deployment.provider) {
+            Ok(provider) => pod_after(ops, plan, provider.as_ref(), &deployment.resource_id, failed),
+            Err(error) => json!({"state": "unknown", "error": format!("{error:#}")}),
+        },
+        Err(error) => json!({"state": "unknown", "error": format!("{error:#}")}),
+    }
 }
 
 /// One line for the person on what the Pod is doing now.
@@ -879,5 +893,22 @@ mod tests {
         assert!(said(finish(Ok(()), books(), &state)).contains("Pod pod1 is running"));
         assert!(said(finish(Err(anyhow!("smoke failed")), books(), &state)).contains("Pod pod1 is running"));
         assert!(finish(Ok(()), Ok(()), &state).is_ok());
+    }
+
+    #[test]
+    fn an_experiment_that_cannot_begin_still_says_what_the_pod_is_doing() {
+        let ops = Ops {
+            settings: crate::settings::Settings::default(),
+            ledger: crate::ledger::Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-experiment-early.sqlite3"),
+        };
+        let mut plan = parse(FILE).unwrap();
+        // Its base configuration is missing, so no variant can be made.
+        plan.base = Some("no-such-config".into());
+        let text = format!("{:#}", run(&ops, &plan).unwrap_err());
+        assert!(text.contains("no configuration `no-such-config`"), "{text}");
+        assert!(text.contains("instance list"), "the Pod's state, here unknown: {text}");
     }
 }

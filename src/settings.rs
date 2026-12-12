@@ -169,9 +169,18 @@ impl Settings {
             .filter(|(name, value)| {
                 !value.is_empty()
                     && (PROVIDER_SECRETS.contains(&name.as_str())
-                        || ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"]
-                            .iter()
-                            .any(|end| name.ends_with(end)))
+                        || [
+                            "_KEY",
+                            "_TOKEN",
+                            "_SECRET",
+                            "_PASSWORD",
+                            "_PASS",
+                            "_PASSWD",
+                            "_CREDENTIALS",
+                            "_AUTH",
+                        ]
+                        .iter()
+                        .any(|end| name.ends_with(end)))
             })
             .map(|(_, value)| value.as_str())
             .collect()
