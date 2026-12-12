@@ -418,6 +418,183 @@ mod tests {
 }
 
 #[cfg(test)]
+mod profile_tests {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    use super::*;
+    use crate::{ledger::Ledger, settings::Settings};
+
+    /// A chat endpoint on a loopback port that counts each prompt word and
+    /// digit as a token, plus a template of 7, and streams four tokens.
+    fn endpoint(model: String) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let model = model.clone();
+                thread::spawn(move || serve(stream, &model));
+            }
+        });
+        port
+    }
+
+    fn serve(mut stream: std::net::TcpStream, model: &str) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        // A load worker keeps its connection, so answer request after request.
+        loop {
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                return;
+            }
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            if reader.read_exact(&mut body).is_err() {
+                return;
+            }
+            let reply = if first.starts_with("GET /v1/models") {
+                json!({"data": [{"id": model}]}).to_string()
+            } else {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let prompt = request["messages"][0]["content"].as_str().unwrap();
+                let tokens =
+                    prompt.split_whitespace().count() + prompt.chars().filter(char::is_ascii_digit).count() + 7;
+                let mut events = String::new();
+                for word in ["a", "b", "c", "d"] {
+                    events += &format!("data: {}\n\n", json!({"choices": [{"delta": {"content": word}}]}));
+                }
+                events
+                    + &format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices": [], "usage": {"prompt_tokens": tokens, "completion_tokens": 4}})
+                    )
+            };
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", reply.len());
+            if stream.write_all((head + &reply).as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn every_load_profile_runs_calibrated_and_stores_a_summary_per_strategy() {
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let port = endpoint(recipe.model_id.clone());
+        let dir = std::env::temp_dir().join(format!("modelpnt-profiles-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ops = Ops {
+            settings: Settings::from_pairs(&[("QW_API_KEY", &"x".repeat(32)), ("LOCAL_PORT", &port.to_string())]),
+            ledger: Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: dir.join("ledger.sqlite3"),
+        };
+        // The deployment names the preset it serves, so every benchmark
+        // row names the preset it measured. (CONF-002)
+        let preset = crate::config::Config::from_settings(&recipe, "qwengine", &ops.settings).unwrap();
+        ops.ledger
+            .add_preset("cli", &preset.id(), None, &preset.to_text())
+            .unwrap();
+        ops.ledger
+            .save_deployment(&ledger::Deployment {
+                name: "qwen4".into(),
+                provider: "runpod".into(),
+                recipe: recipe.name.clone(),
+                runtime: "qwengine".into(),
+                resource_id: "pod1".into(),
+                config_id: Some(preset.id()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            PROFILES.iter().map(|p| p.0).collect::<Vec<_>>(),
+            ["short", "coding", "document", "concurrency"]
+        );
+        for &(profile, prompt_tokens, output_tokens, streams) in PROFILES {
+            let ran = run(
+                &ops,
+                "qwen4",
+                &RunOptions {
+                    profile: profile.into(),
+                    seconds: 3,
+                    input_tokens: None,
+                    reasoning: "off".into(),
+                    experiment_run: None,
+                    variant: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("{profile}: {e:#}"));
+            let report = PathBuf::from(ran["report"].as_str().unwrap());
+
+            // The prompt length was calibrated against the endpoint's count.
+            let metadata: Value =
+                serde_json::from_str(&fs::read_to_string(report.join("metadata.json")).unwrap()).unwrap();
+            assert_eq!(metadata["profile"], profile);
+            assert_eq!(
+                metadata["calibration"]["measured_prompt_tokens"],
+                f64::from(prompt_tokens),
+                "{profile}"
+            );
+            let written: Value =
+                serde_json::from_str(&fs::read_to_string(report.join("benchmarks.json")).unwrap()).unwrap();
+            assert_eq!(written["workload"]["prompt_tokens"], prompt_tokens, "{profile}");
+            assert_eq!(written["workload"]["output_tokens"], output_tokens, "{profile}");
+
+            // One stored summary per strategy, each naming the preset.
+            let rows: Vec<Value> = ops
+                .ledger
+                .benchmarks(100)
+                .unwrap()
+                .into_iter()
+                .filter(|b| b["profile"] == profile)
+                .collect();
+            let mut counts: Vec<i64> = rows.iter().map(|b| b["streams"].as_i64().unwrap()).collect();
+            counts.sort_unstable();
+            let expected: Vec<i64> = streams.iter().map(|&n| n as i64).collect();
+            assert_eq!(counts, expected, "{profile}");
+            for row in &rows {
+                assert_eq!(row["input_tokens"], prompt_tokens, "{profile}");
+                assert_eq!(row["output_budget"], output_tokens, "{profile}");
+                assert_eq!(row["errored"], 0, "{profile}: {row}");
+                assert_eq!(row["preset_id"], preset.id().as_str(), "{profile}");
+                assert_eq!(row["runtime"], "qwengine");
+            }
+            // Each strategy ran its streams side by side: every worker sent
+            // at least one request. How many finished in the window depends
+            // on how busy this machine is, so only the profile as a whole
+            // must have finished some.
+            for (strategy, &n) in written["benchmarks"].as_array().unwrap().iter().zip(streams) {
+                assert_eq!(strategy["streams"], n, "{profile}");
+                assert!(
+                    strategy["requests"].as_array().unwrap().len() >= n,
+                    "{profile}: {n} streams"
+                );
+            }
+            let finished: i64 = rows.iter().map(|b| b["completed"].as_i64().unwrap()).sum();
+            assert!(finished > 0, "{profile}: {rows:?}");
+        }
+        // The preset a row names is the configuration that ran.
+        let (_, _, text) = ops.ledger.config(&preset.id()).unwrap().unwrap();
+        assert_eq!(text, preset.to_text());
+        fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
 mod tool_tests {
     use super::*;
     use crate::{ledger::Ledger, settings::Settings};

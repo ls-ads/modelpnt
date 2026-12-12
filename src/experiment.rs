@@ -374,7 +374,14 @@ fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Conf
         .add_preset(&ops.actor, &config.id(), None, &config.to_text())?;
     let settings = config.apply(&recipe, &ops.settings)?;
     let provider = ops.provider(&deployment.provider)?;
-    let env = recipe.pod_env(&settings)?;
+    let mut env = recipe.pod_env(&settings)?;
+    // The runtime's own context setting: `pod_env` sends only the engine's,
+    // and the vLLM image reads its context from VLLM_CONTEXT, so without
+    // this a variant's context never reaches its container.
+    let runtime = recipe.runtime(&config.runtime)?;
+    if let Some(name) = &runtime.context_env {
+        env.insert(name.clone(), runtime.context_for(&settings)?.to_string());
+    }
 
     let requested = ledger::now();
     let current = provider.instance(&deployment.resource_id)?;
@@ -910,5 +917,145 @@ mod tests {
         let text = format!("{:#}", run(&ops, &plan).unwrap_err());
         assert!(text.contains("no configuration `no-such-config`"), "{text}");
         assert!(text.contains("instance list"), "the Pod's state, here unknown: {text}");
+    }
+
+    #[test]
+    fn an_experiments_limits_are_the_benchmarks_and_the_waits_own() {
+        // The limits a benchmark and a wait take on their own, from the
+        // operation table both faces check.
+        let limits = |op: &str, param: &str| match crate::table::find(op).unwrap().param(param).unwrap().kind {
+            crate::table::Kind::Int { min, max } => (min, max),
+            other => panic!("{op}.{param} is {other:?}"),
+        };
+        let file = |extra: &str| format!("[experiment]\nname = x\nprofiles = short\n{extra}\n[variant.a]\n");
+        for (key, (op, param)) in [
+            ("seconds", ("run_benchmark", "seconds")),
+            ("ready_timeout", ("wait", "timeout_s")),
+        ] {
+            let (min, max) = limits(op, param);
+            assert!(parse(&file(&format!("{key} = {min}"))).is_ok(), "{key} = {min}");
+            assert!(parse(&file(&format!("{key} = {max}"))).is_ok(), "{key} = {max}");
+            for outside in [min - 1, max + 1] {
+                let error = parse(&file(&format!("{key} = {outside}"))).unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!("from {min} to {max}")),
+                    "{key} = {outside}: {error}"
+                );
+            }
+        }
+        // The bounds reach the plan as given, at both edges.
+        let plan = parse(&file("ready_timeout = 3600\nseconds = 1")).unwrap();
+        assert_eq!(plan.ready_timeout, Duration::from_secs(3600));
+        assert_eq!(plan.seconds, 1);
+        assert_eq!(
+            parse(&file("ready_timeout = 1")).unwrap().ready_timeout,
+            Duration::from_secs(1)
+        );
+        assert!(parse(&file("ready_timeout = -5")).is_err());
+    }
+
+    #[test]
+    fn an_experiment_moves_the_pod_between_runtimes() {
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        // The Pod as the provider sees it: running until a stop.
+        let status = std::sync::Arc::new(std::sync::Mutex::new("RUNNING".to_string()));
+        let seen_status = status.clone();
+        let (api, seen) = crate::fanout::stand_in::serve(move |method, path, body| {
+            let pod = |status: &str| json!({"id": "pod1", "name": "modelpnt-qwen4", "status": status, "cost": 0.89});
+            match (method, path) {
+                ("GET", "/pods/pod1") => (200, pod(&seen_status.lock().unwrap())),
+                ("PATCH", "/pods/pod1") => (200, pod("RUNNING")),
+                ("POST", "/pods/pod1/action") => {
+                    if body["action"] == "stop" {
+                        *seen_status.lock().unwrap() = "EXITED".into();
+                    }
+                    (200, json!({}))
+                }
+                _ => (404, json!({"code": "not_found"})),
+            }
+        });
+        // Changing a Pod's settings resends the SSH public key; a throwaway.
+        let dir = std::env::temp_dir().join(format!("modelpnt-experiment-runtimes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("id_test.pub"), "ssh-ed25519 AAAAtest modelpnt-test\n").unwrap();
+        let key_path = dir.join("id_test").to_string_lossy().into_owned();
+        let ops = Ops {
+            settings: crate::settings::Settings::from_pairs(&[
+                ("QW_API_KEY", &"x".repeat(32)),
+                ("RUNPOD_API_KEY", "rpa_test"),
+                ("MODELPNT_RUNPOD_API", &api),
+                ("SSH_KEY_PATH", &key_path),
+            ]),
+            ledger: crate::ledger::Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: dir.join("ledger.sqlite3"),
+        };
+        let base = Config::from_settings(&recipe, "qwengine", &ops.settings).unwrap();
+        ops.ledger
+            .save_deployment(&crate::ledger::Deployment {
+                name: "qwen4".into(),
+                provider: "runpod".into(),
+                recipe: recipe.name.clone(),
+                runtime: "qwengine".into(),
+                resource_id: "pod1".into(),
+                config_id: Some(base.id()),
+                ..Default::default()
+            })
+            .unwrap();
+        let plan = parse(
+            "[experiment]\nname = runtimes\nready_timeout = 1\nseconds = 1\n\n[variant.vllm]\nruntime = vllm\nVLLM_CONTEXT = 4096\n\n[variant.qwengine]\n",
+        )
+        .unwrap();
+
+        // Each variant runs its own runtime, image and engine settings.
+        let planned = describe(&ops, &plan).unwrap();
+        let runtimes: Vec<&str> = planned["variants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["runtime"].as_str().unwrap())
+            .collect();
+        assert_eq!(runtimes, ["vllm", "qwengine"]);
+        let variants = configs(&ops, &plan).unwrap();
+        let vllm = &variants[0].1;
+        assert_eq!(vllm.image, recipe.runtime("vllm").unwrap().image);
+        assert_eq!(variants[1].1.image, recipe.runtime("qwengine").unwrap().image);
+        assert_eq!(variants[1].1.id(), base.id(), "the base variant is what is deployed");
+
+        // Run: the Pod is reconfigured to the other runtime's image. This
+        // stand-in never shows an SSH address, so the variant never becomes
+        // ready, and the Pod is stopped rather than left billing.
+        let error = format!("{:#}", run(&ops, &plan).unwrap_err());
+        assert!(
+            error.contains("never became ready") || error.contains("did not come back"),
+            "{error}"
+        );
+        let patches: Vec<Value> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "PATCH" && p == "/pods/pod1")
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        assert_eq!(patches.len(), 1, "{patches:?}");
+        assert_eq!(patches[0]["image"], vllm.image.as_str());
+        assert_eq!(
+            patches[0]["env"]["VLLM_CONTEXT"], "4096",
+            "the variant's context reaches its container"
+        );
+        let deployment = ops.ledger.require("qwen4").unwrap();
+        assert_eq!(deployment.runtime, "vllm");
+        assert_eq!(deployment.image.as_deref(), Some(vllm.image.as_str()));
+        assert_eq!(deployment.config_id, Some(vllm.id()));
+        let events = ops.ledger.events(Some("qwen4"), 50).unwrap();
+        let reconfigured = events.iter().find(|e| e["kind"] == "reconfigure").unwrap();
+        assert_eq!(reconfigured["detail"]["variant"], "vllm");
+        assert_eq!(reconfigured["detail"]["preset_id"], vllm.id().as_str());
+        assert!(
+            crate::fanout::stand_in::saw(&seen, "POST", "/pods/pod1/action") && *status.lock().unwrap() == "EXITED",
+            "stopped"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -108,3 +108,129 @@ pub fn sleep(duration: Duration) -> Result<()> {
 pub fn raise_for_test() {
     watch().raise();
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        path::Path,
+        process::{Command, Stdio},
+        sync::mpsc,
+    };
+
+    use super::*;
+
+    /// Run only as a child of the test below, which signals it: the
+    /// handler is process-wide, so it must not be installed in the test
+    /// process itself.
+    #[test]
+    #[ignore = "run as a child by a_real_signal_tears_down_and_a_second_exits_at_once"]
+    fn signalled_child() {
+        let Some(ledger) = std::env::var_os("MODELPNT_SIGNAL_CHILD") else {
+            return;
+        };
+        install();
+        // What the command made before the signal, recorded at creation as
+        // every command records what bills.
+        let ledger = crate::ledger::Ledger::open(Path::new(&ledger)).unwrap();
+        ledger
+            .save_working_pod(&crate::ledger::WorkingPod {
+                pod_id: "pod-left".into(),
+                provider: "runpod".into(),
+                data_center: "EU-RO-1".into(),
+                purpose: "capacity search".into(),
+                cost_per_hr: Some(0.89),
+                teardown_error: None,
+            })
+            .unwrap();
+        println!("CHILD-READY");
+        // The first signal ends the wait, as it ends a command's wait loops.
+        let first = sleep(Duration::from_secs(30));
+        println!("CHILD-WAIT-ENDED {}", first.is_err());
+        // A teardown that hangs: only a second signal ends the process.
+        thread::sleep(Duration::from_secs(30));
+        println!("CHILD-OUTLIVED");
+    }
+
+    // Sending a console control event on Windows needs the Win32 API,
+    // which this crate reaches only through unsafe code; a Unix signal is
+    // sent with `kill`.
+    #[test]
+    #[cfg_attr(not(unix), ignore = "a real signal is sent on Unix only")]
+    fn a_real_signal_tears_down_and_a_second_exits_at_once() {
+        let dir = std::env::temp_dir().join(format!("modelpnt-signal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ledger.sqlite3");
+        crate::ledger::Ledger::open(&path).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "interrupt::tests::signalled_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("MODELPNT_SIGNAL_CHILD", &path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id().to_string();
+        let (lines, said) = mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if lines.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let until = |token: &str| loop {
+            match said.recv_timeout(Duration::from_secs(30)) {
+                Ok(line) if line.contains(token) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        };
+        let signal = || {
+            Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        assert!(until("CHILD-READY"), "the child started");
+
+        // SIGTERM once: the wait ends with an error, so teardown can run.
+        assert!(signal());
+        assert!(until("CHILD-WAIT-ENDED true"), "the first signal ended the wait");
+
+        // Again, while teardown hangs: the process exits at once.
+        let began = Instant::now();
+        assert!(signal());
+        let status = child.wait().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        assert_eq!(status.code(), Some(130));
+        assert!(!until("CHILD-OUTLIVED"));
+        let mut stderr = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+        assert!(stderr.contains("tearing down what this command made"), "{stderr}");
+        assert!(
+            stderr.contains("interrupted again: exiting; `modelpnt status`"),
+            "{stderr}"
+        );
+
+        // What was left is in `status`, read from the ledger alone.
+        let ops = crate::ops::Ops {
+            settings: crate::settings::Settings::default(),
+            ledger: crate::ledger::Ledger::open(&path).unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: path.clone(),
+        };
+        let status = ops.status().unwrap();
+        assert_eq!(status["working_pods"][0]["pod_id"], "pod-left", "{status}");
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

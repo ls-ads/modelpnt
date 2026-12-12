@@ -51,7 +51,7 @@ impl fmt::Debug for Settings {
 
 /// Names whose values are never handed to child processes other than the
 /// one that needs them. (SAFE-003)
-pub const PROVIDER_SECRETS: &[&str] = &["RUNPOD_API_KEY", "HF_TOKEN"];
+pub const PROVIDER_SECRETS: &[&str] = &["RUNPOD_API_KEY", "GOOGLE_ACCESS_TOKEN", "HF_TOKEN"];
 
 impl Settings {
     /// What kept a setting the config names from being read, by entry.
@@ -332,6 +332,77 @@ mod tests {
         assert_eq!(s.get("RUNPOD_API_KEY"), Some("from-config"));
         assert_eq!(s.origin("RUNPOD_API_KEY"), Some("config"));
         assert_eq!(s.origin("QW_API_KEY"), Some("credential store"));
+    }
+
+    #[test]
+    fn every_kept_secret_round_trips_through_the_store_and_yields_to_overrides() {
+        // A stand-in for the OS store: what is set is what is read back,
+        // without touching the person's real credential store.
+        let store = std::cell::RefCell::new(BTreeMap::<String, String>::new());
+        let values = [
+            ("RUNPOD_API_KEY", "rpa_stored_provider_key"),
+            ("QW_API_KEY", "stored-endpoint-key-abcdefghijklmnopqrstuvwxyz"),
+            ("HF_TOKEN", "hf_stored_token"),
+        ];
+        for (name, value) in values {
+            store.borrow_mut().insert(name.to_string(), value.to_string());
+        }
+        let read = |name: &str| store.borrow().get(name).cloned();
+        let s = Settings::load_with(None, BTreeMap::new(), BTreeMap::new(), read).unwrap();
+        assert_eq!(
+            crate::secrets::NAMES,
+            ["RUNPOD_API_KEY", "QW_API_KEY", "HF_TOKEN"],
+            "the store keeps these three"
+        );
+        for (name, value) in values {
+            assert_eq!(s.get(name), Some(value), "{name}");
+            assert_eq!(s.origin(name), Some("credential store"), "{name}");
+        }
+        assert_eq!(
+            s.endpoint_key().unwrap(),
+            values[1].1,
+            "a stored endpoint key is used as one"
+        );
+
+        // The environment and the --env-file each override every one of them.
+        let dir = std::env::temp_dir().join(format!("modelpnt-settings-store-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("test.env");
+        fs::write(
+            &file,
+            "RUNPOD_API_KEY=rpa_from_file\nQW_API_KEY=file-endpoint-key-abcdefghijklmnopqrstuvwxyz\n",
+        )
+        .unwrap();
+        let environment = BTreeMap::from([("HF_TOKEN".to_string(), "hf_from_env".to_string())]);
+        let s = Settings::load_with(Some(&file), BTreeMap::new(), environment, read).unwrap();
+        assert_eq!(s.get("RUNPOD_API_KEY"), Some("rpa_from_file"));
+        assert_eq!(s.origin("RUNPOD_API_KEY"), Some("env file"));
+        assert_eq!(
+            s.get("QW_API_KEY"),
+            Some("file-endpoint-key-abcdefghijklmnopqrstuvwxyz")
+        );
+        assert_eq!(s.origin("QW_API_KEY"), Some("env file"));
+        assert_eq!(s.get("HF_TOKEN"), Some("hf_from_env"));
+        assert_eq!(s.origin("HF_TOKEN"), Some("environment"));
+        let environment = BTreeMap::from([
+            ("RUNPOD_API_KEY".to_string(), "rpa_from_env".to_string()),
+            (
+                "QW_API_KEY".to_string(),
+                "env-endpoint-key-abcdefghijklmnopqrstuvwxyz".to_string(),
+            ),
+        ]);
+        let s = Settings::load_with(Some(&file), BTreeMap::new(), environment, read).unwrap();
+        fs::remove_dir_all(&dir).ok();
+        assert_eq!(s.get("RUNPOD_API_KEY"), Some("rpa_from_env"));
+        assert_eq!(s.get("QW_API_KEY"), Some("env-endpoint-key-abcdefghijklmnopqrstuvwxyz"));
+        assert_eq!(s.origin("QW_API_KEY"), Some("environment"));
+
+        // Deleted from the store, a secret is unset again.
+        store.borrow_mut().remove("RUNPOD_API_KEY");
+        let s = Settings::load_with(None, BTreeMap::new(), BTreeMap::new(), read).unwrap();
+        assert_eq!(s.get("RUNPOD_API_KEY"), None);
+        assert_eq!(s.origin("RUNPOD_API_KEY"), None);
+        assert!(s.required("RUNPOD_API_KEY").is_err());
     }
 
     #[test]

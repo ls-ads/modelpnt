@@ -1150,4 +1150,110 @@ mod tests {
         );
         assert_eq!(ledger.events(None, 1).unwrap()[0]["kind"], "preset-label");
     }
+
+    #[test]
+    fn a_preset_first_added_by_deploy_experiment_or_file_keeps_that_author() {
+        use crate::{config::Config, ops::Ops, settings::Settings};
+        // A Runpod stand-in that makes one Pod per request.
+        let (api, _) = crate::fanout::stand_in::serve(|method, path, body| match (method, path) {
+            ("GET", "/pods") => (200, json!([])),
+            ("POST", "/pods") => (
+                200,
+                json!({"id": format!("pod-{}", body["name"].as_str().unwrap_or_default()),
+                       "name": body["name"], "status": "RUNNING", "dataCenterId": "EU-RO-1"}),
+            ),
+            _ => (404, json!({"code": "not_found"})),
+        });
+        let as_actor = |actor: &str, ledger: Ledger, settings: Settings| Ops {
+            settings,
+            ledger,
+            actor: actor.into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-ledger-author.sqlite3"),
+        };
+        let key = "k".repeat(40);
+        let with_api = Settings::from_pairs(&[
+            ("QW_API_KEY", key.as_str()),
+            ("RUNPOD_API_KEY", "rpa_test"),
+            ("MODELPNT_RUNPOD_API", api.as_str()),
+        ]);
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let options = || crate::ops::DeployOptions {
+            provider: None,
+            runtime: None,
+            data_center: Some("EU-RO-1".into()),
+            volume_id: Some("vol1".into()),
+        };
+        // Whoever first adds a preset is its author; a later label, or a
+        // later deploy of the same preset, by anyone else changes nothing.
+        let check = |ledger: &Ledger, id: &str, author: &str| {
+            assert_eq!(ledger.preset_added(id).unwrap().unwrap().0, author, "preset {id}");
+            ledger
+                .add_preset("cli:terminal", id, Some(&format!("label-{id}")), "ignored")
+                .unwrap();
+            assert_eq!(ledger.preset_added(id).unwrap().unwrap().0, author, "labelled {id}");
+            let adds = ledger
+                .events(None, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e["kind"] == "preset-add" && e["detail"]["preset_id"] == id)
+                .count();
+            assert_eq!(adds, 1, "added once: {id}");
+        };
+
+        // By deploy. A second deploy of the same preset, by someone else
+        // on the same ledger, is not a second author.
+        let path = std::env::temp_dir().join(format!("modelpnt-ledger-author-{}.sqlite3", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+        }
+        let agent = as_actor("mcp:agent", Ledger::open(&path).unwrap(), with_api.clone());
+        let config = Config::from_settings(&recipe, "qwengine", &agent.settings).unwrap();
+        agent.deploy_with("qwen4", &config, options()).unwrap();
+        assert_eq!(agent.ledger.require("qwen4").unwrap().config_id, Some(config.id()));
+        let person = as_actor("cli:terminal", agent.ledger.reopen().unwrap(), with_api.clone());
+        person.deploy_with("qwen5", &config, options()).unwrap();
+        check(&person.ledger, &config.id(), "mcp:agent");
+        drop((agent, person));
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+        }
+
+        // By `preset add --file`, which hands the file's text to the same
+        // operation an agent's add_preset uses.
+        let script = as_actor("cli:script", Ledger::in_memory().unwrap(), Settings::default());
+        let shared = config
+            .with(
+                &std::collections::BTreeMap::from([("QW_KV".into(), "k8v4".into())]),
+                &recipe,
+                &Settings::default(),
+            )
+            .unwrap();
+        let added = crate::mcp::add_preset_text(&script, &shared.to_text(), None).unwrap();
+        assert_eq!(added["preset_id"], shared.id().as_str());
+        check(&script.ledger, &shared.id(), "cli:script");
+
+        // By an experiment, which saves each variant's preset before it
+        // touches the Pod (here it can go no further: no provider key).
+        let runner = as_actor(
+            "mcp:runner",
+            Ledger::in_memory().unwrap(),
+            Settings::from_pairs(&[("QW_API_KEY", key.as_str())]),
+        );
+        runner
+            .ledger
+            .save_deployment(&Deployment {
+                name: "qwen4".into(),
+                provider: "runpod".into(),
+                recipe: recipe.name.clone(),
+                runtime: "qwengine".into(),
+                resource_id: "pod1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let plan = crate::experiment::parse("[experiment]\nname = kv\n\n[variant.kv4]\nQW_KV = k4v4\n").unwrap();
+        let variant = crate::experiment::configs(&runner, &plan).unwrap().remove(0).1;
+        assert!(crate::experiment::run(&runner, &plan).is_err());
+        check(&runner.ledger, &variant.id(), "mcp:runner");
+    }
 }

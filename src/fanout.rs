@@ -781,6 +781,77 @@ pub fn stock_table(sites: &[Value]) -> String {
     out
 }
 
+/// A local stand-in for a provider's HTTP API, for tests that run a whole
+/// command through the real Runpod client (`MODELPNT_RUNPOD_API`). Each
+/// request is answered on its own thread, so concurrent requests stay
+/// concurrent, and every request is kept in the order it arrived. Nothing
+/// leaves this machine.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+        thread,
+    };
+
+    use serde_json::Value;
+
+    /// Method, path and body of each request, in arrival order.
+    pub type Seen = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+    /// Serve `answer(method, path, body)` as `(status, body)` on a loopback
+    /// port; the base URL and the requests seen.
+    pub fn serve(answer: impl Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync + 'static) -> (String, Seen) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let (log, answer) = (seen.clone(), Arc::new(answer));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (log, answer) = (log.clone(), answer.clone());
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut first = String::new();
+                    reader.read_line(&mut first).unwrap_or(0);
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = n.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).ok();
+                    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let path = parts.next().unwrap_or_default().to_string();
+                    log.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
+                    let (status, reply) = answer(&method, &path, &body);
+                    let text = reply.to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    )
+                    .ok();
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// Whether a request with this method and path was seen.
+    pub fn saw(seen: &Seen, method: &str, path: &str) -> bool {
+        seen.lock().unwrap().iter().any(|(m, p, _)| m == method && p == path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1411,5 +1482,177 @@ mod tests {
         assert!(!calls.contains(&"delete volume vol-EU-SE-1".to_string()), "{calls:?}");
         assert!(file.exists(), "kept, so --cleanup can settle it later");
         let _ = fs::remove_file(&file);
+    }
+
+    /// Operations whose Runpod client talks to `api`, over a ledger file
+    /// in a folder of its own, where the search keeps its state.
+    fn ops_on(api: &str, label: &str) -> Ops {
+        let dir = std::env::temp_dir().join(format!("modelpnt-fanout-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ledger.sqlite3");
+        Ops {
+            settings: crate::settings::Settings::from_pairs(&[
+                ("QW_API_KEY", &"x".repeat(32)),
+                ("RUNPOD_API_KEY", "rpa_test"),
+                ("MODELPNT_RUNPOD_API", api),
+            ]),
+            ledger: crate::ledger::Ledger::open(&db_path).unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path,
+        }
+    }
+
+    /// Two data centers in two regions, each with the recipe's GPU in stock.
+    fn catalog() -> Value {
+        let gpu = crate::recipe::load("qwen4-35b-a3b").unwrap().compute.gpu;
+        let dc = |id: &str, region: &str| {
+            json!({"id": id, "region": region, "networkVolumeTypes": ["STANDARD"],
+                   "gpuAvailability": [{"id": gpu, "availability": "HIGH"}],
+                   "networkVolumePrice": {"standardPerGbMonth": 0.07}})
+        };
+        json!({"dataCenters": [dc("EU-RO-1", "EUROPE"), dc("US-KS-2", "NORTH_AMERICA")]})
+    }
+
+    fn runpod_pod(id: &str, name: &str, dc: &str) -> Value {
+        json!({"id": id, "name": name, "status": "RUNNING", "dataCenterId": dc, "cost": 0.89})
+    }
+
+    fn request(selectors: &[&str]) -> Request<'static> {
+        Request {
+            name: "qwen4",
+            recipe: "qwen4-35b-a3b",
+            runtime: None,
+            selectors: selectors.iter().map(|s| s.to_string()).collect(),
+            interval: Duration::from_secs(30),
+            cleanup: false,
+        }
+    }
+
+    #[test]
+    fn a_round_tries_its_sites_at_once_and_keeps_the_preferred_of_several_successes() {
+        use std::sync::{Arc, Condvar};
+        // Each Pod request waits until the other has arrived. Tried one
+        // after another, the first would wait alone and be refused.
+        let arrived = Arc::new((Mutex::new(0u32), Condvar::new()));
+        let (api, seen) = stand_in::serve(move |method, path, body| match (method, path) {
+            ("GET", "/catalog/datacenters?include=GPU_AVAILABILITY") => (200, catalog()),
+            ("POST", "/network-volumes") => {
+                let dc = body["dataCenter"].as_str().unwrap();
+                (
+                    200,
+                    json!({"id": format!("vol-{dc}"), "name": body["name"], "dataCenterId": dc,
+                             "size": 75, "type": "STANDARD"}),
+                )
+            }
+            ("POST", "/pods") => {
+                let dc = body["dataCenterIds"][0].as_str().unwrap().to_string();
+                let (count, both) = &*arrived;
+                let mut n = count.lock().unwrap();
+                *n += 1;
+                both.notify_all();
+                let (n, _) = both.wait_timeout_while(n, Duration::from_secs(10), |n| *n < 2).unwrap();
+                if *n < 2 {
+                    return (400, json!({"code": "requests_came_one_at_a_time"}));
+                }
+                drop(n);
+                // The preferred site answers last: order of preference, not
+                // of answers, picks the winner.
+                if dc == "EU-RO-1" {
+                    thread::sleep(Duration::from_millis(300));
+                }
+                (
+                    200,
+                    runpod_pod(&format!("pod-{dc}"), body["name"].as_str().unwrap(), &dc),
+                )
+            }
+            ("GET", "/pods/pod-EU-RO-1") => (200, runpod_pod("pod-EU-RO-1", "w", "EU-RO-1")),
+            ("POST", p) if p.ends_with("/action") => (200, json!({})),
+            ("DELETE", _) => (200, json!({})),
+            ("GET", "/pods" | "/network-volumes") => (200, json!([])),
+            _ => (404, json!({"code": "not_found"})),
+        });
+        let ops = ops_on(&api, "concurrent");
+        let found = super::search(&ops, request(&["EUROPE", "US"])).unwrap();
+        assert_eq!(found["winner"], "EU-RO-1", "the first group is preferred");
+
+        let pods: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/pods")
+            .map(|(_, _, b)| b["dataCenterIds"][0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(pods.len(), 2, "one Pod request per site, both in one round: {pods:?}");
+        // The other success is released with its temporary volume.
+        assert!(stand_in::saw(&seen, "POST", "/pods/pod-US-KS-2/action"));
+        assert!(stand_in::saw(&seen, "DELETE", "/network-volumes/vol-US-KS-2"));
+        assert!(
+            !stand_in::saw(&seen, "POST", "/pods/pod-EU-RO-1/action"),
+            "the winner stays"
+        );
+        assert!(!stand_in::saw(&seen, "DELETE", "/network-volumes/vol-EU-RO-1"));
+        let kept = ops.ledger.deployment("qwen4").unwrap().unwrap();
+        assert_eq!(
+            (kept.resource_id.as_str(), kept.volume_id.as_deref()),
+            ("pod-EU-RO-1", Some("vol-EU-RO-1"))
+        );
+        assert!(
+            ops.ledger.working_pods().unwrap().is_empty(),
+            "nothing left billing unseen"
+        );
+        assert!(
+            !ops.db_path.with_file_name("fanout-qwen4.json").exists(),
+            "no state left"
+        );
+        let _ = fs::remove_dir_all(ops.db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_interrupted_search_resumes_with_the_same_arguments() {
+        let (api, seen) = stand_in::serve(|method, path, _| match (method, path) {
+            ("GET", "/catalog/datacenters?include=GPU_AVAILABILITY") => (200, catalog()),
+            // The Pod whose create answer was lost when the search stopped.
+            ("GET", "/pods") => (200, json!([runpod_pod("pod-found", "modelpnt-t1-us-ks-2", "US-KS-2")])),
+            ("GET", "/pods/pod-found") => (200, runpod_pod("pod-found", "modelpnt-t1-us-ks-2", "US-KS-2")),
+            ("GET", "/network-volumes") => (200, json!([])),
+            ("DELETE", _) => (200, json!({})),
+            ("POST", p) if p.ends_with("/action") => (200, json!({})),
+            _ => (404, json!({"code": "not_found"})),
+        });
+        let ops = ops_on(&api, "resume");
+        // What the interrupted search saved: a temporary volume in EU-RO-1,
+        // and a Pod request in US-KS-2 whose answer never came.
+        let state = ops.db_path.with_file_name("fanout-qwen4.json");
+        let saved = json!({
+            "search_id": "t1", "selectors": ["EUROPE", "US"], "runtime": "qwengine", "recipe": "qwen4-35b-a3b",
+            "volume_type": "STANDARD", "volume_size": 75,
+            "entries": {"EU-RO-1": {"volume": "vol-EU-RO-1"},
+                        "US-KS-2": {"volume": "vol-US-KS-2", "pending": "pod"}},
+        });
+        fs::write(&state, saved.to_string()).unwrap();
+
+        // Other arguments are refused, and the saved search is kept.
+        let error = format!("{:#}", super::search(&ops, request(&["US"])).unwrap_err());
+        assert!(error.contains("resume with the original locations"), "{error}");
+        assert!(state.exists());
+        assert!(!stand_in::saw(&seen, "DELETE", "/network-volumes/vol-EU-RO-1"));
+
+        // The same arguments resume it: the lost Pod is found by its name
+        // and kept, nothing new is made, and the rest is released.
+        let found = super::search(&ops, request(&["EUROPE", "US"])).unwrap();
+        assert_eq!(found["winner"], "US-KS-2");
+        let kept = ops.ledger.deployment("qwen4").unwrap().unwrap();
+        assert_eq!(
+            (kept.resource_id.as_str(), kept.volume_id.as_deref()),
+            ("pod-found", Some("vol-US-KS-2"))
+        );
+        assert!(!stand_in::saw(&seen, "POST", "/pods"), "no new Pod");
+        assert!(!stand_in::saw(&seen, "POST", "/network-volumes"), "no new volume");
+        assert!(stand_in::saw(&seen, "DELETE", "/network-volumes/vol-EU-RO-1"));
+        assert!(!stand_in::saw(&seen, "DELETE", "/network-volumes/vol-US-KS-2"));
+        assert!(!state.exists(), "a finished search leaves no state");
+        let _ = fs::remove_dir_all(ops.db_path.parent().unwrap());
     }
 }
