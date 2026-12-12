@@ -540,4 +540,221 @@ mod tests {
                 .is_empty()
         );
     }
+
+    /// A provider that remembers what it was asked to do. Pods fail for
+    /// lack of capacity in the data centers listed in `full`.
+    #[derive(Default)]
+    struct Fake {
+        full: Vec<&'static str>,
+        calls: Mutex<Vec<String>>,
+        instances: Mutex<Vec<provider::Instance>>,
+    }
+
+    impl Fake {
+        fn log(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Provider for Fake {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn create_instance(&self, _: &Recipe, spec: &provider::InstanceSpec) -> Result<provider::Instance> {
+            if self.full.contains(&spec.data_center.as_str()) {
+                return Err(provider::ProviderError {
+                    // A clear refusal; a 5xx may have made the Pod anyway.
+                    status: 400,
+                    code: "no_capacity".into(),
+                    capacity: true,
+                }
+                .into());
+            }
+            self.log(format!("create pod {}", spec.data_center));
+            let made = provider::Instance {
+                id: format!("pod-{}", spec.data_center),
+                name: spec.name.clone(),
+                status: "RUNNING".into(),
+                ..Default::default()
+            };
+            self.instances.lock().unwrap().push(made.clone());
+            Ok(made)
+        }
+        fn instance(&self, id: &str) -> Result<provider::Instance> {
+            Ok(provider::Instance {
+                id: id.into(),
+                status: "RUNNING".into(),
+                ..Default::default()
+            })
+        }
+        fn instances(&self) -> Result<Vec<provider::Instance>> {
+            Ok(self.instances.lock().unwrap().clone())
+        }
+        fn act(&self, id: &str, action: provider::Action, _: Option<&str>) -> Result<Option<provider::Instance>> {
+            self.log(format!("{action:?} {id}"));
+            Ok(None)
+        }
+        fn set_image(&self, _: &str, _: &str) -> Result<provider::Instance> {
+            unreachable!()
+        }
+        fn reconfigure(
+            &self,
+            _: &str,
+            _: &str,
+            _: &std::collections::BTreeMap<String, String>,
+        ) -> Result<provider::Instance> {
+            unreachable!()
+        }
+        fn exec(&self, _: &str, _: &[&str]) -> Result<String> {
+            unreachable!()
+        }
+        fn volumes(&self) -> Result<Vec<provider::Volume>> {
+            Ok(Vec::new())
+        }
+        fn volume(&self, _: &str) -> Result<provider::Volume> {
+            unreachable!()
+        }
+        fn create_volume(&self, name: &str, dc: &str, _: u32, _: &str) -> Result<provider::Volume> {
+            self.log(format!("create volume {dc}"));
+            Ok(provider::Volume {
+                id: format!("vol-{dc}"),
+                name: name.into(),
+                ..Default::default()
+            })
+        }
+        fn delete_volume(&self, id: &str) -> Result<()> {
+            self.log(format!("delete volume {id}"));
+            Ok(())
+        }
+        fn locations(&self) -> Result<Vec<Location>> {
+            unreachable!()
+        }
+    }
+
+    fn search<'a>(
+        provider: &'a Fake,
+        settings: &'a crate::settings::Settings,
+        recipe: &'a Recipe,
+        file: &Path,
+        entries: Value,
+    ) -> Search<'a> {
+        Search {
+            settings,
+            provider,
+            recipe,
+            file: file.to_path_buf(),
+            data: Mutex::new(json!({"search_id": "t1", "runtime": "qwengine", "entries": entries})),
+        }
+    }
+
+    fn state_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("modelpnt-fanout-{name}-{}.json", std::process::id()))
+    }
+
+    #[test]
+    fn the_preferred_winner_is_kept_and_the_rest_released() {
+        let fake = Fake {
+            full: vec!["CA-MTL-1"],
+            ..Default::default()
+        };
+        let settings = crate::settings::Settings::from_pairs(&[("QW_API_KEY", &"x".repeat(32))]);
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let file = state_file("winner");
+        // The configured cache volume in EUR-NO-1 is not ours to delete.
+        let s = search(
+            &fake,
+            &settings,
+            &recipe,
+            &file,
+            json!({"EUR-NO-1": {"volume": "vol-cache", "created_volume": false}}),
+        );
+        let site = |id: &str| Location {
+            id: id.into(),
+            region: "R".into(),
+            volume_types: vec!["STANDARD".into()],
+            gpu_stock: Vec::new(),
+        };
+        assert!(s.try_site("qwen4", "qwengine", &site("EUR-NO-1")).unwrap().is_some());
+        assert!(s.try_site("qwen4", "qwengine", &site("US-KS-2")).unwrap().is_some());
+        // No capacity: nothing is left pending, and no Pod was made there.
+        assert!(s.try_site("qwen4", "qwengine", &site("CA-MTL-1")).unwrap().is_none());
+        assert!(s.get("/entries/CA-MTL-1/pending").is_null());
+
+        let ledger = crate::ledger::Ledger::in_memory().unwrap();
+        s.select_winner(&ledger, "qwen4", "EUR-NO-1").unwrap();
+        s.cleanup().unwrap();
+        let calls = fake.calls();
+        assert!(calls.contains(&"Terminate pod-US-KS-2".to_string()), "{calls:?}");
+        assert!(calls.contains(&"delete volume vol-US-KS-2".to_string()), "{calls:?}");
+        assert!(
+            calls.contains(&"delete volume vol-CA-MTL-1".to_string()),
+            "temporary volumes go too: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("pod-EUR-NO-1") && !c.starts_with("create")),
+            "the winner stays"
+        );
+        assert!(
+            !calls.contains(&"delete volume vol-cache".to_string()),
+            "the cache volume stays"
+        );
+        let kept = ledger.deployment("qwen4").unwrap().unwrap();
+        assert_eq!(
+            (kept.resource_id.as_str(), kept.volume_id.as_deref()),
+            ("pod-EUR-NO-1", Some("vol-cache"))
+        );
+        assert!(!file.exists(), "a finished search leaves no state");
+    }
+
+    #[test]
+    fn an_interrupted_search_settles_what_it_left_pending() {
+        let fake = Fake::default();
+        let settings = crate::settings::Settings::from_pairs(&[("QW_API_KEY", &"x".repeat(32))]);
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let file = state_file("resume");
+        // The Pod request's answer was lost, but the Pod was made: it is
+        // found by its name and recorded.
+        let s = search(
+            &fake,
+            &settings,
+            &recipe,
+            &file,
+            json!({"US-KS-2": {"volume": "vol-US-KS-2", "pending": "pod"}}),
+        );
+        fake.instances.lock().unwrap().push(provider::Instance {
+            id: "pod-found".into(),
+            name: s.resource_name("US-KS-2"),
+            ..Default::default()
+        });
+        s.reconcile().unwrap();
+        assert_eq!(s.get("/entries/US-KS-2/pod"), "pod-found");
+        assert!(s.get("/entries/US-KS-2/pending").is_null());
+        // A pending volume that cannot be found is not guessed at.
+        let lost = search(
+            &fake,
+            &settings,
+            &recipe,
+            &file,
+            json!({"EUR-IS-1": {"pending": "volume"}}),
+        );
+        assert!(
+            lost.reconcile()
+                .unwrap_err()
+                .to_string()
+                .contains("unconfirmed volume request")
+        );
+        // Cleaning up with no winner releases everything the search made.
+        s.cleanup().unwrap();
+        let calls = fake.calls();
+        assert!(
+            calls.contains(&"Terminate pod-found".to_string())
+                && calls.contains(&"delete volume vol-US-KS-2".to_string())
+        );
+        let _ = fs::remove_file(&file);
+    }
 }
