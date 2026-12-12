@@ -149,12 +149,29 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     let (api, seen) = stand_in();
     let run = Run::new(api, "life");
 
-    let (ok, _, err) = run.modelpnt(&["deploy"]);
-    assert!(!ok && err.contains("--yes"), "deploy spends money, so it needs --yes");
+    // Without --yes, deploy shows what it would create and spends nothing:
+    // the preset and who made it, the recipe, GPU and price. (IFACE-022)
+    let (ok, out, err) = run.modelpnt(&["deploy"]);
+    assert!(ok, "{err}");
+    let plan: Value = serde_json::from_str(&out).unwrap();
+    assert!(plan["preset_text"].as_str().unwrap().contains("QW_KV = k8v8"), "{plan}");
+    assert_eq!(
+        plan["preset_added"]["actor"],
+        "this deploy, from the recipe and your settings"
+    );
+    assert_eq!(plan["gpu"], "NVIDIA GeForce RTX 5090");
+    assert!(plan["price_per_hr"].is_null() && plan["confirm"].as_str().unwrap().contains("--yes"));
+    assert!(seen.lock().unwrap().is_empty(), "a plan asks nothing of the provider");
+    assert!(!out.contains("abcdefghijklmnopqrstuvwxyz0123456789"));
+    let planned_id = plan["preset_id"].clone();
     let (ok, out, err) = run.modelpnt(&["deploy", "--yes"]);
     assert!(ok, "{err}");
     let deployed: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(deployed["deployment"]["resource_id"], "pod123");
+    assert_eq!(
+        deployed["deployment"]["preset_id"], planned_id,
+        "the plan shows what is deployed"
+    );
     assert!(
         deployed["deployment"]["preset_id"]
             .as_str()

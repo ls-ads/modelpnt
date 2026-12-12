@@ -442,6 +442,16 @@ impl Ledger {
     }
 
     /// A configuration by ID, unique ID prefix, or name (the newest one).
+    /// Who added a preset and when, from its `preset-add` event.
+    pub fn preset_added(&self, id: &str) -> Result<Option<(String, String)>> {
+        let mut statement = self.db.prepare(
+            "SELECT actor, time FROM events WHERE kind = 'preset-add' AND outcome = 'ok'
+             AND json_extract(detail, '$.preset_id') = ?1 ORDER BY id LIMIT 1",
+        )?;
+        let mut rows = statement.query_map([id], |r| Ok((r.get::<_, String>(0)?, rfc3339(r.get(1)?))))?;
+        Ok(rows.next().transpose()?)
+    }
+
     pub fn config(&self, key: &str) -> Result<Option<(String, Option<String>, String)>> {
         let mut statement = self.db.prepare(
             "SELECT id, name, text FROM configs WHERE id = ?1 OR name = ?1 OR id LIKE ?1 || '%'

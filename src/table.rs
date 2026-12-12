@@ -427,8 +427,23 @@ pub const OPS: &[Op] = &[
         hints: acts(true, true, true),
     },
     Op {
+        name: "plan_deploy",
+        summary: "What deploy would create, before anyone confirms it: the preset's text and who added it, \
+                  the recipe, GPU, image, data center and price. Spends and saves nothing. (IFACE-022)",
+        params: &[
+            NAME,
+            RECIPE,
+            p("runtime", TEXT, "A runtime of the recipe."),
+            p("preset", TEXT, "A preset's ID, prefix or name."),
+            p("data_center", TEXT, "Where to deploy."),
+            p("volume_id", TEXT, "A network volume to attach."),
+        ],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
         name: "deploy",
-        summary: "Create a Pod for a recipe or a preset. Billed from allocation.",
+        summary: "Create a Pod for a recipe or a preset. Billed from allocation. Show plan_deploy to the person first.",
         params: &[
             NAME,
             RECIPE,

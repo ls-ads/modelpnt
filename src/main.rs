@@ -97,6 +97,10 @@ fn cli_path(op: &str) -> Vec<String> {
     if DOMAIN.contains(&op) {
         return vec![op.to_string()];
     }
+    // A deploy's plan is `deploy` without --yes on the CLI. (IFACE-022)
+    if op == "plan_deploy" {
+        return vec!["deploy".to_string()];
+    }
     let (verb, noun) = op.split_once('_').unwrap_or((op, ""));
     let noun = if verb == "list" {
         noun.strip_suffix('s').unwrap_or(noun)
@@ -184,7 +188,8 @@ enum Command {
     Deploy {
         #[command(flatten)]
         target: Target,
-        #[arg(long, required = true)]
+        /// Create it. Without --yes, deploy shows what it would create.
+        #[arg(long)]
         yes: bool,
         #[arg(long)]
         runtime: Option<String>,
@@ -688,14 +693,18 @@ fn run() -> Result<u8> {
             preset,
             data_center,
             volume_id,
-        } => print(&call(
-            "deploy",
-            with_name(
-                &target.name,
-                json!({"recipe": recipe_name, "runtime": runtime, "preset": preset,
-                       "data_center": data_center, "volume_id": volume_id, "confirm": yes}),
-            ),
-        )?),
+        } => {
+            let args = json!({"recipe": recipe_name, "runtime": runtime, "preset": preset,
+                              "data_center": data_center, "volume_id": volume_id});
+            if yes {
+                let mut args = args;
+                args["confirm"] = json!(true);
+                print(&call("deploy", with_name(&target.name, args))?)
+            } else {
+                // Shown before anything is spent; --yes creates it. (IFACE-022)
+                print(&call("plan_deploy", with_name(&target.name, args))?)
+            }
+        }
         Command::Adopt { target, resource_id } => print(&call(
             "adopt",
             with_name(&target.name, json!({"resource_id": resource_id, "recipe": recipe_name})),
@@ -979,9 +988,11 @@ mod tests {
                 op.name,
                 path.join(" ")
             );
+            // `deploy` without --yes is plan_deploy, so it has --yes though
+            // the plan needs no confirm.
             assert_eq!(
                 sub.get_arguments().any(|a| a.get_id() == "yes"),
-                op.needs_confirm(),
+                op.needs_confirm() || op.name == "plan_deploy",
                 "{}: --yes and confirm disagree",
                 op.name
             );

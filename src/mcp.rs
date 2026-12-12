@@ -691,6 +691,27 @@ mod tests {
     }
 
     #[test]
+    fn a_deploy_plan_names_who_added_its_preset() {
+        let mut s = server(Powers::default());
+        // A throwaway endpoint key: a plan fails where the deploy would.
+        s.ops.settings = Settings::from_pairs(&[("QW_API_KEY", &"x".repeat(32))]);
+        let saved = s
+            .call("add_preset", &json!({"label": "kv4", "set": {"QW_KV": "k8v4"}}))
+            .unwrap();
+        let plan = s
+            .call(
+                "plan_deploy",
+                &json!({"preset": saved["preset_id"], "data_center": "EU-RO-1", "volume_id": "vol1"}),
+            )
+            .unwrap();
+        assert_eq!(plan["preset_id"], saved["preset_id"]);
+        assert!(plan["preset_text"].as_str().unwrap().contains("QW_KV = k8v4"));
+        assert_eq!(plan["preset_added"]["actor"], "mcp", "{plan}");
+        assert!(plan["preset_added"]["time"].as_str().unwrap().ends_with('Z'));
+        assert!(s.ops.ledger.deployments().unwrap().is_empty(), "a plan creates nothing");
+    }
+
+    #[test]
     fn an_added_preset_is_shown() {
         let mut s = server(Powers::default());
         let saved = s

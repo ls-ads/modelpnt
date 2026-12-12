@@ -153,6 +153,17 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
                 text("preset").unwrap_or_default()
             )
         }
+        "plan_deploy" => crate::plan_deploy(
+            ops,
+            &name,
+            text("recipe").as_deref(),
+            text("preset").as_deref(),
+            DeployOptions {
+                runtime: text("runtime"),
+                data_center: text("data_center"),
+                volume_id: text("volume_id"),
+            },
+        ),
         "deploy" => crate::cli_deploy(
             ops,
             &name,

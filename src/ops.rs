@@ -245,26 +245,15 @@ impl Ops {
     /// Deploy exactly this configuration, saved to the ledger first so the
     /// deployment names its version.
     pub fn deploy_with(&self, name: &str, config: &crate::config::Config, options: DeployOptions) -> Result<Value> {
-        let recipe_name = config.recipe.as_str();
-        check_name(name)?;
-        if self.ledger.deployment(name)?.is_some() {
-            bail!("deployment `{name}` already exists: use status/start, or terminate it before deploying again");
-        }
-        let recipe = self.recipe_named(recipe_name)?;
-        config.check(&recipe)?;
-        let settings = config.apply(&recipe, &self.settings)?;
-        let runtime = config.runtime.clone();
-        let data_center = match options.data_center {
-            Some(dc) => dc,
-            None => settings.required("RUNPOD_DATACENTER")?.to_string(),
-        };
-        let volume = match options.volume_id {
-            Some(v) => v,
-            None => settings.required("RUNPOD_VOLUME_ID")?.to_string(),
-        };
+        let Prepared {
+            recipe,
+            runtime,
+            data_center,
+            volume,
+            spec,
+        } = self.prepare(name, config, options)?;
         let config_id = config.id();
         self.ledger.save_config(&config_id, None, &config.to_text())?;
-        let spec = instance_spec(&settings, &recipe, name, &runtime, &data_center, &volume)?;
         let detail = json!({"recipe": recipe.name, "runtime": runtime, "data_center": data_center,
                             "volume_id": volume, "image": spec.image, "preset_id": config_id});
         self.logged(Some(name), "deploy", detail, || {
@@ -287,6 +276,75 @@ impl Ops {
             self.ledger.save_deployment(&deployment)?;
             Ok(json!({"deployment": deployment.summary(), "instance": instance.summary()}))
         })
+    }
+
+    /// Everything a deploy decides before it spends: shared by the deploy
+    /// and its plan, so the plan shows what the deploy would create.
+    fn prepare(&self, name: &str, config: &crate::config::Config, options: DeployOptions) -> Result<Prepared> {
+        check_name(name)?;
+        if self.ledger.deployment(name)?.is_some() {
+            bail!("deployment `{name}` already exists: use status/start, or terminate it before deploying again");
+        }
+        let recipe = self.recipe_named(&config.recipe)?;
+        config.check(&recipe)?;
+        let settings = config.apply(&recipe, &self.settings)?;
+        let runtime = config.runtime.clone();
+        let data_center = match options.data_center {
+            Some(dc) => dc,
+            None => settings.required("RUNPOD_DATACENTER")?.to_string(),
+        };
+        let volume = match options.volume_id {
+            Some(v) => v,
+            None => settings.required("RUNPOD_VOLUME_ID")?.to_string(),
+        };
+        let spec = instance_spec(&settings, &recipe, name, &runtime, &data_center, &volume)?;
+        Ok(Prepared {
+            recipe,
+            runtime,
+            data_center,
+            volume,
+            spec,
+        })
+    }
+
+    /// What a deploy would create, shown before the person confirms it:
+    /// the preset's text and who added it, the recipe, the GPU and the
+    /// price. Nothing is spent or saved. (IFACE-022)
+    pub fn plan_deploy(&self, name: &str, config: &crate::config::Config, options: DeployOptions) -> Result<Value> {
+        let Prepared {
+            recipe,
+            runtime,
+            data_center,
+            volume,
+            spec,
+        } = self.prepare(name, config, options)?;
+        let id = config.id();
+        let added = match self.ledger.preset_added(&id)? {
+            Some((actor, time)) => json!({"actor": actor, "time": time}),
+            None if self.ledger.config(&id)?.is_some() => json!({"actor": "a deploy", "time": null}),
+            None => json!({"actor": "this deploy, from the recipe and your settings", "time": null}),
+        };
+        // The provider names its price only at allocation; the ledger keeps
+        // what it last charged for this recipe.
+        let last_price = self
+            .ledger
+            .deployments()?
+            .into_iter()
+            .filter(|d| d.recipe == recipe.name)
+            .find_map(|d| d.cost_per_hr);
+        Ok(json!({
+            "deployment": name, "preset_id": id, "preset_text": config.to_text(), "preset_added": added,
+            "recipe": recipe.name, "runtime": runtime, "image": spec.image,
+            "gpu": recipe.compute.gpu, "gpu_count": recipe.compute.gpu_count,
+            "data_center": data_center, "volume_id": volume,
+            "price_per_hr": last_price,
+            "price_note": if last_price.is_some() {
+                "the last price the provider charged for this recipe; it names the price at allocation"
+            } else {
+                "the provider names the price at allocation"
+            },
+            "confirm": "deploy with --yes, or confirm: true over MCP, once the person agrees",
+        }))
     }
 
     /// Record an existing Pod, such as the one the Python CLI made.
@@ -419,6 +477,14 @@ impl Ops {
 }
 
 /// The instance a recipe needs, with these settings.
+struct Prepared {
+    recipe: Recipe,
+    runtime: String,
+    data_center: String,
+    volume: String,
+    spec: InstanceSpec,
+}
+
 pub fn instance_spec(
     settings: &Settings,
     recipe: &Recipe,

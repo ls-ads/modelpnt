@@ -86,19 +86,38 @@ pub fn cli_deploy(
     config: Option<&str>,
     options: DeployOptions,
 ) -> Result<Value> {
-    match config {
+    let config = deploy_config(ops, recipe, config, options.runtime.as_deref())?;
+    ops.deploy_with(name, &config, options)
+}
+
+/// What `cli_deploy` would create, without spending. (IFACE-022)
+pub fn plan_deploy(
+    ops: &Ops,
+    name: &str,
+    recipe: Option<&str>,
+    config: Option<&str>,
+    options: DeployOptions,
+) -> Result<Value> {
+    let config = deploy_config(ops, recipe, config, options.runtime.as_deref())?;
+    ops.plan_deploy(name, &config, options)
+}
+
+/// The preset a deploy uses: the one named, with a runtime swapped in, or
+/// the recipe with the person's settings.
+fn deploy_config(ops: &Ops, recipe: Option<&str>, preset: Option<&str>, runtime: Option<&str>) -> Result<Config> {
+    match preset {
         Some(key) => {
             let mut config = load_config(ops, key)?;
-            if let Some(runtime) = &options.runtime {
+            if let Some(runtime) = runtime {
                 let recipe = ops.recipe_named(&config.recipe)?;
                 config = config.with(
-                    &[("runtime".to_string(), runtime.clone())].into(),
+                    &[("runtime".to_string(), runtime.to_string())].into(),
                     &recipe,
                     &ops.settings,
                 )?;
             }
-            ops.deploy_with(name, &config, options)
+            Ok(config)
         }
-        None => ops.deploy(name, recipe.unwrap_or(ops::DEFAULT_RECIPE), options),
+        None => ops.deploy_config(recipe.unwrap_or(ops::DEFAULT_RECIPE), runtime),
     }
 }
