@@ -661,6 +661,21 @@ mod tests {
         assert!(!text.contains("--db") && !text.contains("sqlite3"), "{text}");
     }
 
+    /// A client that gives no usable name is recorded as `mcp:unknown`,
+    /// never as nothing or as the CLI. (A10, IFACE-017)
+    #[test]
+    fn a_nameless_client_is_mcp_unknown() {
+        assert_eq!(client_actor(""), "mcp:unknown");
+        assert_eq!(client_actor(" \n\t"), "mcp:unknown");
+        let mut s = server(Powers::default());
+        s.ops.actor = "mcp:unknown".into();
+        s.answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                         "params": {"clientInfo": {"name": "\n", "version": "1"}}}))
+            .unwrap();
+        call(&mut s, "add_preset", json!({"label": "y"}));
+        assert_eq!(s.ops.ledger.events(None, 1).unwrap()[0]["actor"], "mcp:unknown");
+    }
+
     #[test]
     fn instructions_say_which_powers_are_granted() {
         let mut s = server(Powers {

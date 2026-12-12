@@ -176,6 +176,8 @@ enum Command {
     /// An overview from the ledger, with no provider call.
     Status,
     /// Look for problems in the ledger, the per-user config and the recipes. Exit 1 on any.
+    // CLI only: its findings name config files, key sources and which keys
+    // are unreadable, machine setup an agent does not receive. (IFACE-012)
     Check,
     /// The operations an agent can call, with the powers each needs.
     Tools,
@@ -331,6 +333,9 @@ enum Command {
         run: bool,
     },
     /// Start OpenCode against the private endpoint.
+    // CLI only: it starts an interactive program in the person's terminal
+    // with the endpoint key in its environment; an agent starting a child
+    // process that holds the key would be handing the key on. (SAFE-003)
     Opencode {
         /// Deployment name.
         #[arg(long, default_value = DEFAULT_NAME)]

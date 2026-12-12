@@ -645,3 +645,32 @@ fn a_volume_modelpnt_makes_stays_in_status_until_removed() {
         "{out}"
     );
 }
+
+/// The real OS lookup, with no test override, is not moved by the
+/// variables a decoy would set. Read-only: it only prints the path. (A12)
+#[test]
+fn the_config_folder_comes_from_the_os_not_the_environment() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "os-lookup");
+    let decoy = run.home.join("decoy");
+    let out = Command::new(env!("CARGO_BIN_EXE_modelpnt"))
+        .args(["config", "path"])
+        .env("MODELPNT_HOME", &run.home)
+        .env_remove("MODELPNT_TEST_OS_HOME")
+        .env("APPDATA", &decoy)
+        .env("XDG_CONFIG_HOME", &decoy)
+        .env("HOME", &decoy)
+        .env("USERPROFILE", &decoy)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && text.contains("modelpnt"),
+        "the OS answered: {text}"
+    );
+    assert!(
+        !text.contains(&*decoy.to_string_lossy()) && !text.contains("decoy"),
+        "the decoy is never the config folder: {text}"
+    );
+}
