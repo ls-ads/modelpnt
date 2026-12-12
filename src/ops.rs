@@ -317,12 +317,9 @@ impl Ops {
             bail!("over MCP only Pods modelpnt made can be terminated; a person can terminate others with the CLI");
         }
         self.logged(None, "instance-terminate", json!({"pod_id": pod_id}), || {
-            match self.provider(&provider)?.act(pod_id, provider::Action::Terminate, None) {
-                Err(error) if provider::status_of(&error) != Some(404) => {
-                    self.ledger.teardown_failed(pod_id, "terminate failed")?;
-                    return Err(error.context(format!("terminating Pod {pod_id} failed: it stays in `status`")));
-                }
-                _ => {}
+            if let Err(error) = provider::terminate(self.provider(&provider)?.as_ref(), pod_id) {
+                self.ledger.teardown_failed(pod_id, "terminate failed")?;
+                return Err(error.context(format!("terminating Pod {pod_id} failed: it stays in `status`")));
             }
             self.ledger.forget_working_pod(pod_id)?;
             Ok(json!({"terminated": pod_id}))
@@ -362,22 +359,27 @@ impl Ops {
                             "volume_id": volume, "image": spec.image, "preset_id": config_id});
         self.logged(Some(name), "deploy", detail, || {
             let requested = ledger::now();
-            let instance = self.provider(&provider)?.create_instance(&recipe, &spec)?;
-            let deployment = Deployment {
-                name: name.to_string(),
-                provider: provider.clone(),
-                recipe: recipe.name.clone(),
-                runtime: runtime.clone(),
-                resource_id: instance.id.clone(),
-                data_center: instance.data_center.clone().or(Some(data_center.clone())),
-                volume_id: Some(volume.clone()),
-                status: Some(instance.status.clone()),
-                image: instance.image.clone(),
-                cost_per_hr: instance.cost_per_hr,
-                requested_at: Some(requested),
-                config_id: Some(config_id.clone()),
-            };
-            self.ledger.save_deployment(&deployment)?;
+            let mut deployment = None;
+            let instance = provider::create_recorded(self.provider(&provider)?.as_ref(), &recipe, &spec, |instance| {
+                let made = Deployment {
+                    name: name.to_string(),
+                    provider: provider.clone(),
+                    recipe: recipe.name.clone(),
+                    runtime: runtime.clone(),
+                    resource_id: instance.id.clone(),
+                    data_center: instance.data_center.clone().or(Some(data_center.clone())),
+                    volume_id: Some(volume.clone()),
+                    status: Some(instance.status.clone()),
+                    image: instance.image.clone(),
+                    cost_per_hr: instance.cost_per_hr,
+                    requested_at: Some(requested),
+                    config_id: Some(config_id.clone()),
+                };
+                self.ledger.save_deployment(&made)?;
+                deployment = Some(made);
+                Ok(())
+            })?;
+            let deployment = deployment.expect("recorded");
             Ok(json!({"deployment": deployment.summary(), "instance": instance.summary()}))
         })
     }
@@ -514,10 +516,13 @@ impl Ops {
             || {
                 let stop_at = self.settings.get("RUNPOD_STOP_AT");
                 let requested = ledger::now();
-                let result = match self
-                    .provider(&deployment.provider)?
-                    .act(&deployment.resource_id, action, stop_at)
-                {
+                let provider = self.provider(&deployment.provider)?;
+                let result = match if action == Action::Terminate {
+                    // Retried, and a Pod already gone counts as done. (OPS-003)
+                    provider::terminate(provider.as_ref(), &deployment.resource_id).map(|()| None)
+                } else {
+                    provider.act(&deployment.resource_id, action, stop_at)
+                } {
                     // Already gone, deleted outside modelpnt or by its stop
                     // time: terminating it is done, so the record goes too.
                     Err(error) if action == Action::Terminate && provider::status_of(&error) == Some(404) => None,
@@ -622,7 +627,9 @@ pub fn instance_spec(
     volume: &str,
 ) -> Result<InstanceSpec> {
     Ok(InstanceSpec {
-        name: format!("modelpnt-{name}"),
+        // Unique per request, so a Pod found after a lost answer is this
+        // request's own. (OPS-003)
+        name: provider::unique_name(&format!("modelpnt-{name}")),
         image: recipe.runtime(runtime)?.image_for(settings)?,
         data_center: data_center.to_string(),
         volume_id: volume.to_string(),

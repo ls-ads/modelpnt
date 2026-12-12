@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::{
     ledger::{self, Cache},
     ops::Ops,
-    provider::{self, Action, CpuFlavor, InstanceSpec, Provider},
+    provider::{self, CpuFlavor, InstanceSpec, Provider},
     recipe::{CacheFill, Recipe},
 };
 
@@ -227,7 +227,7 @@ fn fill_volume(
     // The provider stops the Pod at this time even if modelpnt is gone.
     let deadline = ledger::rfc3339(ledger::now() + timeout.as_secs_f64() + 600.0);
     let spec = InstanceSpec {
-        name: format!("modelpnt-cache-{}", cache.data_center.to_ascii_lowercase()),
+        name: crate::provider::unique_name(&format!("modelpnt-cache-{}", cache.data_center.to_ascii_lowercase())),
         image: recipe.runtime(&fill.runtime)?.image_for(&ops.settings)?,
         data_center: cache.data_center.clone(),
         volume_id: cache.volume_id.clone(),
@@ -249,16 +249,17 @@ fn fill_volume(
             ),
         ]),
     };
-    let pod = provider.create_instance(recipe, &spec)?;
     // In the ledger at once: a crash or Ctrl-C from here on still leaves
     // the Pod in `status`, by ID, until it is confirmed gone.
-    ops.ledger.save_working_pod(&ledger::WorkingPod {
-        pod_id: pod.id.clone(),
-        provider: provider.name().into(),
-        data_center: cache.data_center.clone(),
-        purpose: "cache fill".into(),
-        cost_per_hr: pod.cost_per_hr,
-        teardown_error: None,
+    let pod = crate::provider::create_recorded(provider, recipe, &spec, |pod| {
+        ops.ledger.save_working_pod(&ledger::WorkingPod {
+            pod_id: pod.id.clone(),
+            provider: provider.name().into(),
+            data_center: cache.data_center.clone(),
+            purpose: "cache fill".into(),
+            cost_per_hr: pod.cost_per_hr,
+            teardown_error: None,
+        })
     })?;
     let waited = (|| -> Result<()> {
         let end = Instant::now() + timeout;
@@ -282,8 +283,8 @@ fn fill_volume(
             timeout.as_secs() / 60
         )
     })();
-    let stopped = match provider.act(&pod.id, Action::Terminate, None) {
-        Err(error) if provider::status_of(&error) != Some(404) => {
+    let stopped = match provider::terminate(provider, &pod.id) {
+        Err(error) => {
             ops.ledger.teardown_failed(&pod.id, "terminate failed")?;
             Err(error)
         }
@@ -407,7 +408,7 @@ mod tests {
         fn instances(&self) -> Result<Vec<Instance>> {
             unreachable!()
         }
-        fn act(&self, id: &str, action: Action, _: Option<&str>) -> Result<Option<Instance>> {
+        fn act(&self, id: &str, action: crate::provider::Action, _: Option<&str>) -> Result<Option<Instance>> {
             self.log(format!("{action:?} {id}"));
             if self.terminate_fails {
                 bail!("HTTP 500");

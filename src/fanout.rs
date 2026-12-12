@@ -213,8 +213,8 @@ impl Search<'_> {
     /// once the provider confirms. A failure keeps it in `status`.
     fn release(&self, kind: &str, id: &str) -> Result<()> {
         if kind == "pod" {
-            match self.provider.act(id, provider::Action::Terminate, None) {
-                Err(error) if provider::status_of(&error) != Some(404) => {
+            match provider::terminate(self.provider, id) {
+                Err(error) => {
                     self.ledger
                         .lock()
                         .expect("ledger")
