@@ -572,7 +572,7 @@ fn wait_ready(
         if child.is_none()
             && let Ok(tunnel_plan) = tunnel::plan(ops, &plan.deployment)
         {
-            child = tunnel::spawn(&tunnel_plan, &ops.settings).ok();
+            child = tunnel::spawn(&tunnel_plan).ok();
         }
         let left = plan.ready_timeout.saturating_sub(started.elapsed());
         match endpoint::wait(ops, &plan.deployment, left.min(Duration::from_secs(60))) {

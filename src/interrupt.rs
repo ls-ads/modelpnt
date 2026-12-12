@@ -114,7 +114,7 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Read},
         path::Path,
-        process::{Command, Stdio},
+        process::Stdio,
         sync::mpsc,
     };
 
@@ -163,7 +163,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ledger.sqlite3");
         crate::ledger::Ledger::open(&path).unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        // The test binary again, as a system utility: an empty environment.
+        let mut child = crate::child::system(std::env::current_exe().unwrap())
             .args([
                 "interrupt::tests::signalled_child",
                 "--exact",
@@ -194,7 +195,7 @@ mod tests {
             }
         };
         let signal = || {
-            Command::new("kill")
+            crate::child::system("kill")
                 .args(["-TERM", &pid])
                 .status()
                 .is_ok_and(|s| s.success())

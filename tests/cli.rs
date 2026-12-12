@@ -209,9 +209,20 @@ impl Run {
     /// thread's fork still holds it open for writing; that is the tests'
     /// race, not modelpnt's, so it is tried again.
     fn output_placed(&self, args: &[&str], path: &std::ffi::OsStr) -> std::process::Output {
+        self.output_placed_with(args, path, &[])
+    }
+
+    /// `output_placed` with these variables exported to modelpnt too.
+    fn output_placed_with(
+        &self,
+        args: &[&str],
+        path: &std::ffi::OsStr,
+        exported: &[(&str, &str)],
+    ) -> std::process::Output {
         for _ in 0..20 {
             let out = self
                 .command(args)
+                .envs(exported.iter().copied())
                 .env("PATH", path)
                 .stdin(std::process::Stdio::null())
                 .output()
@@ -1437,6 +1448,9 @@ fn at_a_terminal(run: &Run, args: &[&str]) -> std::process::Output {
 }
 
 /// At a pseudo-terminal, as at a keyboard, the actor is the person.
+/// Unix only: Windows has no `script`, and a pseudo-console there needs
+/// the Win32 API, which this crate reaches only through unsafe code; on
+/// Windows the refusal from a script is tested, not the terminal's yes.
 /// (A16)
 #[cfg(unix)]
 #[test]
@@ -1934,7 +1948,10 @@ fn a_failed_ssh_is_named_not_passed_on() {
     #[cfg(windows)]
     std::fs::write(
         run.bin().join("ssh.cmd"),
-        "@echo ssh: connect to host 127.0.0.1: Connection refused 1>&2\r\n@exit /b 255\r\n",
+        format!(
+            "@set > \"{}\"\r\n@echo ssh: connect to host 127.0.0.1: Connection refused 1>&2\r\n@exit /b 255\r\n",
+            run.home.join("ssh-env").display()
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -1943,19 +1960,47 @@ fn a_failed_ssh_is_named_not_passed_on() {
         let ssh = run.bin().join("ssh");
         std::fs::write(
             &ssh,
-            "#!/bin/sh\necho 'ssh: connect to host 127.0.0.1: Connection refused' >&2\nexit 255\n",
+            format!(
+                "#!/bin/sh\n/usr/bin/env > '{}'\necho 'ssh: connect to host 127.0.0.1: Connection refused' >&2\nexit 255\n",
+                run.home.join("ssh-env").display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let (ok, _, err) = run.modelpnt(&["adopt", "--resource-id", "pod456", "sshy"]);
     assert!(ok, "{err}");
-    let out = run.output_placed(
+    // Keys exported in modelpnt's environment, one under a name of the
+    // person's choosing, and the endpoint key: ssh gets none of them.
+    // (SAFE-003, family rule)
+    let out = run.output_placed_with(
         &["tunnel", "open", "sshy", "--ssh-timeout-s", "5"],
         run.bin().as_os_str(),
+        &[
+            ("RUNPOD_API_KEY", "rpa_test"),
+            ("HF_TOKEN", "hf_exported_token_value"),
+            ("MY_RUNPOD_KEY", "rpa_test"),
+            ("QW_API_KEY", "endpoint-key-value-for-ssh"),
+        ],
     );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("modelpnt: ssh exited with code 255"), "{err}");
+    let given = std::fs::read_to_string(run.home.join("ssh-env")).expect("ssh recorded its environment");
+    assert!(
+        given.to_uppercase().contains("PATH="),
+        "the record is an environment: {given}"
+    );
+    for secret in [
+        "rpa_test",
+        "hf_exported_token_value",
+        "endpoint-key-value-for-ssh",
+        "RUNPOD_API_KEY",
+        "HF_TOKEN",
+        "MY_RUNPOD_KEY",
+        "QW_API_KEY",
+    ] {
+        assert!(!given.contains(secret), "ssh was given {secret}");
+    }
     assert_eq!(out.status.code(), Some(1), "not ssh's 255: {err}");
     let tunnel = run
         .events()

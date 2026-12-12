@@ -71,9 +71,16 @@ Only the newest release gets security fixes.
   metadata, readable by anyone allowed to view instances in the project, so
   use a project only you control. The access token comes only from a key
   command, run again before it expires, and is never stored.
-- **Tools get only what they need.** OpenCode gets the endpoint key and
-  never the provider key or HF token. Benchmarks run inside modelpnt, so the
-  key is never handed to another program or written to disk.
+- **Tools get only what they need.** ssh starts from an empty environment
+  and gets back only what it needs to find your keys and agent: no provider
+  key and no endpoint key. OpenCode, which runs your own tools, keeps your
+  environment less every provider key, token and variable holding one, and
+  is handed the endpoint key by name. System utilities start from an empty
+  environment. Only your own editor and key command see your environment
+  whole. No program modelpnt sets up is pointed at the file holding your
+  provider keys, so `install filepnt --run` refuses until modelpnt has a
+  file holding the endpoint key alone. Benchmarks run inside modelpnt, so
+  the key is never handed to another program or written to disk.
 - **Agents get only what you grant.** `modelpnt mcp` offers reading, the
   tunnel and the checks. Starting, stopping, deploying, terminating and
   benchmarking need `--allow-lifecycle`, `--allow-deploy` and

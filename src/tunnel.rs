@@ -196,7 +196,7 @@ pub fn expand_home(path: &str) -> PathBuf {
 /// it ended.
 pub fn run(ops: &Ops, name: &str, plan: &Plan) -> Result<i32> {
     eprintln!("Forwarding http://127.0.0.1:{}/v1 while SSH is open.", plan.local_port);
-    let status = crate::child::task(ssh_program(), &ops.settings)
+    let status = crate::child::ssh(ssh_program())
         .args(&plan.args)
         .status()
         .context("cannot run ssh: install OpenSSH")?;
@@ -214,8 +214,8 @@ pub fn run(ops: &Ops, name: &str, plan: &Plan) -> Result<i32> {
 }
 
 /// Open the tunnel as a child of this process, for the MCP server.
-pub fn spawn(plan: &Plan, settings: &crate::settings::Settings) -> Result<Child> {
-    crate::child::task(ssh_program(), settings)
+pub fn spawn(plan: &Plan) -> Result<Child> {
+    crate::child::ssh(ssh_program())
         .args(&plan.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

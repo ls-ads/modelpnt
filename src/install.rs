@@ -8,13 +8,12 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::{ops::Ops, table::Power};
+use crate::{child::Command, ops::Ops, table::Power};
 
 pub const TARGETS: &[&str] = &[
     "opencode",
@@ -218,7 +217,7 @@ pub fn launch_opencode(ops: &Ops, name: &str, runtime: Option<&str>, args: &[Str
 /// secret in `strip` out, whatever the parent's environment holds.
 /// (SAFE-003)
 fn opencode_command(program: PathBuf, t: &Target, key: &str, args: &[String], strip: &[OsString]) -> Command {
-    let mut command = crate::child::stripped(program, strip);
+    let mut command = crate::child::task(program, strip);
     command
         .args(args)
         .env("QW_API_KEY", key)
