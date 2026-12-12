@@ -84,6 +84,9 @@ pub struct Server {
     ops: Ops,
     powers: Powers,
     tunnels: Vec<(String, Child)>,
+    /// False when the ledger is missing or older than this version: every
+    /// tool then answers one sentence asking the person to set it up. (A17)
+    ledger_ready: bool,
 }
 
 impl Drop for Server {
@@ -101,7 +104,17 @@ impl Server {
             ops,
             powers,
             tunnels: Vec::new(),
+            ledger_ready: true,
         }
+    }
+
+    /// A server whose ledger the person has yet to set up or upgrade: it
+    /// lists its tools, and every call, read or write, answers
+    /// `ledger::NOT_READY`. `ops` holds a throwaway ledger nothing reads.
+    pub fn waiting_for_person(ops: Ops, powers: Powers) -> Server {
+        let mut server = Server::new(ops, powers);
+        server.ledger_ready = false;
+        server
     }
 
     pub fn tools(&self) -> Vec<Value> {
@@ -275,6 +288,11 @@ impl Server {
                 }
                 if table::find(name).is_none() {
                     return Err((INVALID_PARAMS, format!("there is no tool `{name}`")));
+                }
+                if !self.ledger_ready {
+                    return Ok(
+                        json!({"content": [{"type": "text", "text": crate::ledger::NOT_READY}], "isError": true}),
+                    );
                 }
                 let (text, failed) = match self.call(name, &arguments) {
                     Ok(value) => {

@@ -684,15 +684,31 @@ fn run() -> Result<u8> {
     ) {
         modelpnt::interrupt::install();
     }
-    // An MCP server learns its client's name at initialize.
+    // An MCP server learns its client's name at initialize. The CLI is the
+    // person only with a keyboard on stdin; run by a script, it is limited
+    // like an agent. (A16)
     let actor = if matches!(args.command, Some(Command::Mcp { .. })) {
         "mcp:unknown".to_string()
+    } else if io::stdin().is_terminal() {
+        modelpnt::ops::PERSON.to_string()
     } else {
-        "cli".to_string()
+        "cli:script".to_string()
+    };
+    // Over MCP the ledger is opened as it is: never created, never
+    // upgraded. That is the person's act at a terminal. (A17)
+    let serving = matches!(args.command, Some(Command::Mcp { .. }));
+    let (ledger, ledger_ready) = if serving {
+        match Ledger::open_existing(&db_path) {
+            Ok(ledger) => (ledger, true),
+            Err(error) if error.is::<modelpnt::ledger::NotReady>() => (Ledger::in_memory()?, false),
+            Err(error) => return Err(error),
+        }
+    } else {
+        (Ledger::open(&db_path)?, true)
     };
     let ops = Ops {
         settings: Settings::load(env_file.as_deref())?,
-        ledger: Ledger::open(&db_path)?,
+        ledger,
         actor,
         recipe: args.recipe.clone(),
         db_path,
@@ -786,7 +802,11 @@ fn run() -> Result<u8> {
                     whole.join(",")
                 );
             }
-            let mut server = mcp::Server::new(ops, powers);
+            let mut server = if ledger_ready {
+                mcp::Server::new(ops, powers)
+            } else {
+                mcp::Server::waiting_for_person(ops, powers)
+            };
             server
                 .serve(io::stdin().lock(), io::stdout().lock())
                 .context("the connection to the agent failed")?;

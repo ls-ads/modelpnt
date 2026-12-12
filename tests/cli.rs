@@ -137,8 +137,34 @@ impl Run {
         )
     }
 
+    /// Serve MCP with these lines on stdin; the replies, one per line.
+    fn serve(&self, lines: &[Value]) -> Vec<Value> {
+        let mut child = self
+            .command(&["mcp"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut input = child.stdin.take().unwrap();
+            for line in lines {
+                writeln!(input, "{line}").unwrap();
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
     fn raw(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_modelpnt"))
+        self.command(args).stdin(std::process::Stdio::null()).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_modelpnt"));
+        command
             .args(["--env-file", self.env_file.to_str().unwrap()])
             .args(args)
             .env("MODELPNT_HOME", &self.home)
@@ -149,13 +175,11 @@ impl Run {
             .env("APPDATA", self.home.join("decoy"))
             .env("XDG_CONFIG_HOME", self.home.join("decoy"))
             .env("HOME", self.home.join("decoy"))
-            .stdin(std::process::Stdio::null())
             .env("MODELPNT_KEYRING", "off")
             .env("MODELPNT_RUNPOD_API", &self.api)
             .env_remove("RUNPOD_API_KEY")
-            .env_remove("QW_API_KEY")
-            .output()
-            .unwrap()
+            .env_remove("QW_API_KEY");
+        command
     }
 }
 
@@ -318,8 +342,26 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     assert_eq!(volumes["items"][0]["monthly_usd"], 5.25, "{out}");
     let (ok, out, _) = run.modelpnt(&["terminate", "--yes"]);
     assert!(ok && out.contains("volume_kept"));
+    // A script (stdin is not a terminal) is limited like an agent: it may
+    // remove only a volume modelpnt made. (A16)
+    let (ok, _, err) = run.modelpnt(&["volume", "remove", "vol1", "--yes"]);
+    assert!(!ok && err.contains("agent or a script"), "{err}");
+    modelpnt::ledger::Ledger::open(&run.home.join("modelpnt.sqlite3"))
+        .unwrap()
+        .save_volume(&modelpnt::ledger::OwnedVolume {
+            volume_id: "vol1".into(),
+            provider: "runpod".into(),
+            data_center: "EUR-NO-1".into(),
+            size_gb: 75,
+            volume_type: "STANDARD".into(),
+            price_gb_month: None,
+        })
+        .unwrap();
     let (ok, out, err) = run.modelpnt(&["volume", "remove", "vol1", "--yes"]);
     assert!(ok && out.contains("vol1"), "{err}");
+    // Its events name the script as the actor.
+    let (_, out, _) = run.modelpnt(&["event", "list", "--limit", "1"]);
+    assert!(out.contains("cli:script"), "{out}");
     assert!(
         seen.lock()
             .unwrap()
@@ -853,4 +895,62 @@ fn google_vms_and_disks_are_listed_with_the_persons_price() {
     .unwrap();
     let (ok, _, err) = run.modelpnt(&["instance", "list"]);
     assert!(!ok && err.contains("GOOGLE_USD_PER_HR"), "{err}");
+}
+
+#[test]
+fn over_mcp_the_ledger_is_never_created_or_upgraded() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "mcp-ledger");
+    let ledger = run.home.join("modelpnt.sqlite3");
+    let calls = |tool: &str, id: u32| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": {}}});
+    let session = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}),
+        calls("status", 2),
+        calls("list_instances", 3),
+        calls("terminate", 4),
+    ];
+    let said = |replies: &[Value], id: u32| {
+        let reply = replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("{replies:?}"));
+        (
+            reply["result"]["isError"] == true,
+            reply["result"]["content"][0]["text"].as_str().unwrap_or("").to_string(),
+        )
+    };
+
+    // No ledger yet: every tool, read or write, answers the one sentence,
+    // and no file is made.
+    let replies = run.serve(&session);
+    for id in [2, 3, 4] {
+        let (failed, text) = said(&replies, id);
+        assert!(failed && text == modelpnt::ledger::NOT_READY, "{id}: {text}");
+    }
+    assert!(!ledger.exists(), "the server created the ledger");
+
+    // The person sets it up at the CLI; then the server answers.
+    let (ok, _, err) = run.modelpnt(&["status"]);
+    assert!(ok, "{err}");
+    let (failed, text) = said(&run.serve(&session), 2);
+    assert!(!failed && text.contains("note"), "{text}");
+
+    // An older ledger (a column this version adds is missing) is neither
+    // used nor upgraded over MCP.
+    rusqlite::Connection::open(&ledger)
+        .unwrap()
+        .execute_batch("ALTER TABLE benchmarks DROP COLUMN task_set")
+        .unwrap();
+    let (failed, text) = said(&run.serve(&session), 2);
+    assert!(failed && text == modelpnt::ledger::NOT_READY, "{text}");
+    let columns: Vec<String> = rusqlite::Connection::open(&ledger)
+        .unwrap()
+        .prepare("SELECT name FROM pragma_table_info('benchmarks')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!columns.iter().any(|c| c == "task_set"), "the server upgraded it");
 }

@@ -39,7 +39,18 @@ pub struct DeployOptions {
     pub volume_id: Option<String>,
 }
 
+/// The person at a terminal: the CLI with a keyboard on stdin. A script
+/// running the CLI is `cli:script` and, like an agent, acts only on what
+/// modelpnt made. (A16)
+pub const PERSON: &str = "cli:terminal";
+
 impl Ops {
+    /// Whether the person at a terminal is acting, rather than an agent or
+    /// a script, which may act only on what the ledger shows modelpnt made.
+    pub fn is_person(&self) -> bool {
+        self.actor == PERSON
+    }
+
     /// Run `work` and record it, whether it worked or not.
     pub fn logged<T>(
         &self,
@@ -328,10 +339,12 @@ impl Ops {
         if self.ledger.caches()?.iter().any(|c| c.volume_id == volume_id) {
             bail!("this volume holds a cache: remove it with `cache remove`");
         }
-        // An agent removes only what modelpnt made; a person may name any
-        // volume on the CLI. (OPS-002)
-        if self.actor.starts_with("mcp") && !self.ledger.owned_volumes()?.iter().any(|v| v.volume_id == volume_id) {
-            bail!("over MCP only volumes modelpnt made can be removed; a person can remove others with the CLI");
+        // An agent or a script removes only what modelpnt made; the person
+        // at a terminal may name any volume. (OPS-002, A16)
+        if !self.is_person() && !self.ledger.owned_volumes()?.iter().any(|v| v.volume_id == volume_id) {
+            bail!(
+                "only volumes modelpnt made can be removed by an agent or a script; the person can remove others with the CLI at a terminal"
+            );
         }
         self.logged(None, "volume-remove", json!({"volume_id": volume_id}), || {
             match self.provider(&provider)?.delete_volume(volume_id) {
@@ -350,8 +363,10 @@ impl Ops {
         if let Some(d) = self.ledger.deployments()?.into_iter().find(|d| d.resource_id == pod_id) {
             bail!("this Pod is deployment `{}`: use `terminate {}`", d.name, d.name);
         }
-        if self.actor.starts_with("mcp") && !self.ledger.working_pods()?.iter().any(|p| p.pod_id == pod_id) {
-            bail!("over MCP only Pods modelpnt made can be terminated; a person can terminate others with the CLI");
+        if !self.is_person() && !self.ledger.working_pods()?.iter().any(|p| p.pod_id == pod_id) {
+            bail!(
+                "only Pods modelpnt made can be terminated by an agent or a script; the person can terminate others with the CLI at a terminal"
+            );
         }
         self.logged(None, "instance-terminate", json!({"pod_id": pod_id}), || {
             if let Err(error) = provider::terminate(self.provider(&provider)?.as_ref(), pod_id) {
@@ -702,4 +717,40 @@ pub fn check_name(name: &str) -> Result<()> {
         bail!("a deployment name is 1–40 letters, digits, `-` or `_`");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ops(actor: &str) -> Ops {
+        Ops {
+            settings: Settings::default(),
+            ledger: Ledger::in_memory().unwrap(),
+            actor: actor.into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-ops-test.sqlite3"),
+        }
+    }
+
+    #[test]
+    fn only_the_person_at_a_terminal_acts_on_what_modelpnt_did_not_make() {
+        for limited in ["cli:script", "mcp:claudecode", "mcp:unknown"] {
+            let ops = ops(limited);
+            assert!(!ops.is_person());
+            let pod = ops.instance_terminate("someones-pod", None).unwrap_err();
+            assert!(pod.to_string().contains("agent or a script"), "{limited}: {pod:#}");
+            let volume = ops.volume_remove("someones-volume", None).unwrap_err();
+            assert!(
+                volume.to_string().contains("agent or a script"),
+                "{limited}: {volume:#}"
+            );
+        }
+        // The person passes the guard: what stops them here is the missing
+        // provider key, not the guard.
+        let person = ops(PERSON);
+        assert!(person.is_person());
+        let pod = person.instance_terminate("someones-pod", None).unwrap_err();
+        assert!(!format!("{pod:#}").contains("agent or a script"), "{pod:#}");
+    }
 }

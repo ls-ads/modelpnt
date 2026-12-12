@@ -247,6 +247,52 @@ pub struct Benchmark {
 
 /// Columns added since a ledger may have been made, added in place so an
 /// older ledger keeps its rows.
+/// The ledger is missing or older than this version: only the person sets
+/// it up or upgrades it, at a terminal. (A17)
+#[derive(Debug)]
+pub struct NotReady;
+
+/// The one sentence every MCP tool answers while the ledger is not ready.
+pub const NOT_READY: &str =
+    "modelpnt's ledger needs setting up or upgrading, which only the person does: run `modelpnt status` at a terminal";
+
+impl std::fmt::Display for NotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NOT_READY)
+    }
+}
+
+impl std::error::Error for NotReady {}
+
+/// Every table, column and index of this version, read from a fresh
+/// in-memory ledger.
+fn layout(db: &Connection) -> Result<std::collections::BTreeSet<String>> {
+    let mut items = std::collections::BTreeSet::new();
+    let mut objects = db.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")?;
+    let objects: Vec<(String, String)> = objects
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (kind, name) in objects {
+        if kind == "table" {
+            let mut columns = db.prepare("SELECT name FROM pragma_table_info(?1)")?;
+            for column in columns.query_map([&name], |r| r.get::<_, String>(0))? {
+                items.insert(format!("{name}.{}", column?));
+            }
+        }
+        items.insert(format!("{kind} {name}"));
+    }
+    Ok(items)
+}
+
+/// Whether a ledger has everything this version would create or add.
+fn is_current(db: &Connection) -> Result<bool> {
+    let fresh = Connection::open_in_memory()?;
+    fresh.execute_batch(SCHEMA)?;
+    upgrade(&fresh)?;
+    let have = layout(db)?;
+    Ok(layout(&fresh)?.is_subset(&have))
+}
+
 fn upgrade(db: &Connection) -> Result<()> {
     let mut statement = db.prepare("SELECT name FROM pragma_table_info('benchmarks')")?;
     let columns: Vec<String> = statement
@@ -333,6 +379,26 @@ impl Ledger {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.execute_batch(SCHEMA)?;
         upgrade(&db)?;
+        Ok(Ledger { db })
+    }
+
+    /// Open a ledger that exists and is current, creating and changing
+    /// nothing: the MCP server's way in. A ledger that is missing, or older
+    /// than this version, is `NotReady`; setting it up or upgrading it is
+    /// the person's act at the CLI. (A17)
+    pub fn open_existing(path: &Path) -> Result<Ledger> {
+        if !path.is_file() {
+            return Err(NotReady.into());
+        }
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("cannot open the ledger {}", path.display()))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        if !is_current(&db)? {
+            return Err(NotReady.into());
+        }
         Ok(Ledger { db })
     }
 

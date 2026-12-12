@@ -65,9 +65,19 @@ Only the newest release gets security fixes.
   `XDG_CONFIG_HOME` or `MODELPNT_HOME`; if the OS cannot be asked, no
   allowance or key command in it is honoured. Every call is
   recorded with who made it.
-- **Give an agent the MCP server, not a shell.** The CLI is you and is not
-  gated: an agent that can run `modelpnt` in a shell has every power, and
-  modelpnt does not try to stop it.
+- **Give an agent the MCP server, not a shell.** The CLI with a keyboard on
+  its input is you (`cli:terminal` in the ledger) and is not gated. Run with
+  its input from a pipe or a file, it is a script (`cli:script`): like an
+  agent, a script can terminate only Pods and remove only volumes the ledger
+  shows modelpnt made, and the person removes anything else at a terminal.
+  That is the whole of the limit: a script otherwise has every power of the
+  CLI, and an agent that can run `modelpnt` in a shell, or can give it a
+  terminal, has every power, which modelpnt does not try to stop.
+- **Only the person sets up or upgrades the ledger.** The MCP server opens
+  the ledger without creating it or changing its tables. If it is missing
+  or older than this version, every tool, `status` included, answers with
+  one sentence asking for `modelpnt status` at a terminal, which sets it up
+  or upgrades it.
 - **Agents get an operation's own products, nothing more.** Over MCP a
   result never carries the Pod's SSH address or host key alias, local report
   folders, the ledger's path or a preset file it names, and spending or irreversible calls (deploy, fanout,
