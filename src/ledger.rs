@@ -186,6 +186,17 @@ pub fn for_people(text: &str) -> String {
 }
 
 impl Ledger {
+    /// SQLite's own integrity check: empty when the file is sound.
+    pub fn integrity(&self) -> Result<Vec<String>> {
+        let mut statement = self.db.prepare("PRAGMA integrity_check")?;
+        let lines = statement.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(lines
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|l| l != "ok")
+            .collect())
+    }
+
     pub fn open(path: &Path) -> Result<Ledger> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;

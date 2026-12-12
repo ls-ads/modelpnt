@@ -357,6 +357,16 @@ fn config_names_keys_and_powers_need_both_halves() {
     // An unset key variable is an error for `check`, which exits 1.
     let checked = run.raw(&["config", "check"]);
     assert_eq!(checked.status.code(), Some(1));
+    // The top-level check finds the same problem and names where it is. (IFACE-020)
+    let checked = run.raw(&["--json", "check"]);
+    assert_eq!(checked.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    let problems = report["problems"].to_string();
+    assert!(problems.contains("config: [runpod]"), "{problems}");
+    assert!(
+        !problems.contains("ledger:") && !problems.contains("recipe "),
+        "{problems}"
+    );
 
     // Off a terminal, nothing grants an allowance.
     let (ok, _, err) = run.modelpnt(&["config", "set", "ledger", "--allow", "bench"]);

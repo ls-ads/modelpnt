@@ -187,15 +187,8 @@ pub fn run(command: ConfigCommand, db: &Path, print: impl Fn(&Value)) -> Result<
             print(&json!({"removed": entries.len() != before, "name": name}));
         }
         ConfigCommand::Check { name } => {
-            let entries = machine::load()?;
             let only = name.map(|n| entry_name(&n, db)).transpose()?;
-            let mut errors = Vec::new();
-            for entry in entries
-                .iter()
-                .filter(|e| only.as_ref().is_none_or(|o| e.name.eq_ignore_ascii_case(o)))
-            {
-                errors.extend(check(entry).into_iter().map(|e| format!("[{}] {e}", entry.name)));
-            }
+            let errors = problems(only.as_deref())?;
             let failed = !errors.is_empty();
             print(&json!({"errors": errors.len(), "problems": errors,
                           "note": if failed { Value::Null } else { json!("every entry checks out") }}));
@@ -204,6 +197,16 @@ pub fn run(command: ConfigCommand, db: &Path, print: impl Fn(&Value)) -> Result<
         ConfigCommand::Edit => edit(&print)?,
     }
     Ok(0)
+}
+
+/// Every entry's problems (or one entry's), each named by its section.
+pub fn problems(only: Option<&str>) -> Result<Vec<String>> {
+    let entries = machine::load()?;
+    Ok(entries
+        .iter()
+        .filter(|e| only.is_none_or(|o| e.name.eq_ignore_ascii_case(o)))
+        .flat_map(|entry| check(entry).into_iter().map(|e| format!("[{}] {e}", entry.name)))
+        .collect())
 }
 
 /// What could stop an entry from working. Never shows a key.

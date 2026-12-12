@@ -18,7 +18,7 @@ use modelpnt::{
     ledger::Ledger,
     mcp::{self, Powers},
     ops::{DEFAULT_NAME, DEFAULT_RECIPE, Ops},
-    secrets,
+    recipe, secrets,
     settings::Settings,
     table::Power,
     tui, tunnel,
@@ -161,6 +161,8 @@ enum Command {
     View,
     /// An overview from the ledger, with no provider call.
     Status,
+    /// Look for problems in the ledger, the per-user config and the recipes. Exit 1 on any.
+    Check,
     /// The operations an agent can call, with the powers each needs.
     Tools,
     /// Serve MCP on stdio for an agent harness.
@@ -498,6 +500,39 @@ fn parse_sets(sets: &[String]) -> Result<BTreeMap<String, String>> {
 
 /// Exits: 0 success, 1 failure, 2 usage (clap exits 2 itself). An error is
 /// one line on stderr. (family convention 6.3, 6.4)
+/// Problems with the ledger, the per-user config and the recipes, each
+/// prefixed by where it is. Never shows a key. (IFACE-020)
+fn check(ops: &Ops) -> Result<Vec<String>> {
+    let mut problems: Vec<String> = Vec::new();
+    for line in ops.ledger.integrity()? {
+        problems.push(format!("ledger: {line}"));
+    }
+    for deployment in ops.ledger.deployments()? {
+        if let Err(e) = ops.recipe_for(&deployment) {
+            problems.push(format!(
+                "ledger: deployment {} names recipe {}, which does not load: {e:#}",
+                deployment.name, deployment.recipe
+            ));
+        }
+    }
+    for line in ops.settings.problems() {
+        problems.push(format!("config: {line}"));
+    }
+    match config_cli::problems(None) {
+        Ok(lines) => problems.extend(lines.into_iter().map(|l| format!("config: {l}"))),
+        Err(e) => problems.push(format!("config: {e:#}")),
+    }
+    let mut recipes: Vec<String> = recipe::built_in_names().into_iter().map(str::to_string).collect();
+    recipes.extend(ops.recipe.clone());
+    for name in recipes {
+        if let Err(e) = recipe::load(&name) {
+            problems.push(format!("recipe {name}: {e:#}"));
+        }
+    }
+    problems.dedup();
+    Ok(problems)
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
@@ -587,6 +622,13 @@ fn run() -> Result<u8> {
             tui::run(&ops.ledger)?
         }
         Command::Status => print(&call("status", json!({}))?),
+        Command::Check => {
+            let problems = check(&ops)?;
+            let failed = !problems.is_empty();
+            print(&json!({"errors": problems.len(), "problems": problems,
+                          "note": if failed { Value::Null } else { json!("the ledger, config and recipes check out") }}));
+            return Ok(u8::from(failed));
+        }
         Command::Tools => {
             let mut text = String::new();
             for op in modelpnt::table::OPS {

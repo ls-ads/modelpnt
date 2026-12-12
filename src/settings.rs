@@ -35,6 +35,11 @@ impl fmt::Debug for Settings {
 pub const PROVIDER_SECRETS: &[&str] = &["RUNPOD_API_KEY", "HF_TOKEN"];
 
 impl Settings {
+    /// What kept a setting the config names from being read, by entry.
+    pub fn problems(&self) -> &[String] {
+        &self.problems
+    }
+
     /// The dotenv file, if any, with the process environment on top: a
     /// variable set in the shell wins, as it did in the Python CLI.
     /// A secret not set either way is read from the credential store.

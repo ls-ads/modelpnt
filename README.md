@@ -47,6 +47,7 @@ modelpnt wait --timeout-s 1800 && modelpnt smoke
 modelpnt benchmark run --profile short
 modelpnt stop                                 # keeps the volume and its model cache
 modelpnt status                               # what the ledger knows, without asking the provider
+modelpnt check                                # the ledger, config and recipes; exit 1 on any problem
 modelpnt deployment show                      # the provider's current state and cost
 ```
 
