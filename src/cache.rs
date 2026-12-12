@@ -353,18 +353,34 @@ pub fn strip_secrets(text: &str, settings: &crate::settings::Settings) -> String
         .collect()
 }
 
+/// The folder where failed fills' stripped output is kept.
+fn fill_logs(ops: &Ops) -> std::path::PathBuf {
+    ops.db_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default()
+        .join("cache-fills")
+}
+
+/// Delete the saved fill logs of one data center; how many went.
+fn clear_fill_logs(ops: &Ops, data_center: &str) -> usize {
+    let prefix = format!("{}-", data_center.to_ascii_lowercase());
+    std::fs::read_dir(fill_logs(ops))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
+        .count()
+}
+
 /// Keep a failed fill's output for the person and say why it failed: the
 /// stripped text is saved beside the ledger and shown on the command line;
 /// an agent is told only the category. (SAFE-001, IFACE-017)
 fn fill_log(ops: &Ops, data_center: &str, code: &str, log: &str) -> Result<String> {
     let category = fill_category(code, log);
     let text = strip_secrets(log, &ops.settings);
-    let dir = ops
-        .db_path
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_default()
-        .join("cache-fills");
+    let dir = fill_logs(ops);
     std::fs::create_dir_all(&dir)?;
     // Unique, so two fills ending in the same second keep both logs.
     let file = dir.join(format!(
@@ -456,8 +472,12 @@ pub fn remove_with(ops: &Ops, provider: &dyn Provider, key: &str) -> Result<Valu
             _ => {}
         }
         ops.ledger.remove_cache(&cache.volume_id)?;
-        Ok(json!({"removed": cache.volume_id, "data_center": cache.data_center,
-                  "monthly_usd_saved": cache.monthly_usd()}))
+        // Its saved fill logs go with it; the ledger's category events stay.
+        let cleared = clear_fill_logs(ops, &cache.data_center);
+        Ok(
+            json!({"removed": cache.volume_id, "data_center": cache.data_center, "fill_logs_cleared": cleared,
+                  "monthly_usd_saved": cache.monthly_usd()}),
+        )
     })
 }
 
@@ -741,7 +761,17 @@ mod tests {
             .find(|e| e["kind"] == "cache-fill-log")
             .unwrap();
         assert_eq!(event["outcome"], "not_enough_space");
-        let _ = std::fs::remove_file(saved);
+        // Removing the cache clears its saved logs; the category event stays.
+        let removed = remove_with(&ops, &fake, "EU-RO-1").unwrap();
+        assert!(removed["fill_logs_cleared"].as_u64().unwrap() >= 1, "{removed}");
+        assert!(!std::path::Path::new(saved).exists());
+        assert!(
+            ops.ledger
+                .events(None, 10)
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "cache-fill-log")
+        );
 
         // An agent is told the category only: no text, no path.
         let mut agent = super::tests::ops();
