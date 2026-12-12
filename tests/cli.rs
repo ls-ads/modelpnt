@@ -1399,7 +1399,8 @@ fn at_a_pseudo_terminal_the_actor_is_the_person() {
         .chain(inner.get_args())
         .map(|w| w.to_string_lossy().into_owned())
         .collect();
-    let mut script = Command::new("script");
+    // By its path: the test's PATH holds only stand-ins.
+    let mut script = Command::new("/usr/bin/script");
     if cfg!(target_os = "linux") {
         let quoted: Vec<String> = words
             .iter()
