@@ -22,10 +22,13 @@
 //! - `endpoint` — readiness and smoke checks through the tunnel.
 //! - `tunnel` — SSH forwarding with a host key pinned through the provider.
 //! - `fanout` — concurrent capacity search across locations.
+//! - `cache` — model caches filled in advance on a CPU Pod, so a Pod starts
+//!   warm; each volume bills monthly until removed.
 //! - `install` — snippets and launchers for harnesses and datapnt tools.
 //! - `provider` — the provider interface, and Runpod behind it.
 //! - `recipe` — what to deploy, pinned.
-//! - `ledger` — SQLite: deployments, events, configs, benchmarks, experiments.
+//! - `ledger` — SQLite: deployments, events, configs, benchmarks, experiments,
+//!   caches.
 //! - `machine` — the per-user `config`: how keys are named, defaults, and
 //!   the agent powers each ledger allows.
 //! - `settings` — environment, dotenv, config and credential store, never
@@ -33,6 +36,7 @@
 //! - `secrets` — the OS credential store: get, set, delete, read hidden.
 
 pub mod bench;
+pub mod cache;
 pub mod config;
 pub mod dispatch;
 pub mod endpoint;

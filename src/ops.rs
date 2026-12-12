@@ -103,6 +103,8 @@ impl Ops {
         Ok(json!({
             "deployments": self.deployments()?,
             "presets": self.ledger.configs()?.len(),
+            // Each bills every month until removed, so it is always shown.
+            "caches": self.ledger.caches()?.iter().map(crate::ledger::Cache::summary).collect::<Vec<_>>(),
             "latest_benchmark": latest(self.ledger.benchmarks(1)?),
             "latest_experiment": latest(self.ledger.experiments(1)?),
             "latest_event": latest(self.ledger.events(None, 1)?),
@@ -501,6 +503,8 @@ pub fn instance_spec(
         env: recipe.pod_env(settings)?,
         stop_at: settings.get("RUNPOD_STOP_AT").map(str::to_string),
         registry: settings.get("RUNPOD_REGISTRY_ID").map(str::to_string),
+        cpu: None,
+        command: None,
     })
 }
 

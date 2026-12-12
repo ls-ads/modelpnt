@@ -67,6 +67,17 @@ CREATE TABLE IF NOT EXISTS benchmarks (
     metadata TEXT NOT NULL,
     UNIQUE(report, streams, started_at)
 );
+CREATE TABLE IF NOT EXISTS caches (
+    volume_id TEXT PRIMARY KEY,
+    recipe TEXT NOT NULL,
+    data_center TEXT NOT NULL,
+    size_gb INTEGER NOT NULL,
+    volume_type TEXT NOT NULL,
+    price_gb_month REAL,
+    state TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS configs (
     id TEXT PRIMARY KEY,
     name TEXT,
@@ -88,6 +99,34 @@ CREATE TABLE IF NOT EXISTS experiment_runs (
 
 pub struct Ledger {
     db: Connection,
+}
+
+/// A network volume holding a recipe's model cache. It bills every month
+/// until removed. (COLD-003)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cache {
+    pub volume_id: String,
+    pub recipe: String,
+    pub data_center: String,
+    pub size_gb: u32,
+    pub volume_type: String,
+    pub price_gb_month: Option<f64>,
+    /// `filling`, `filled`, or `partial` when a fill did not finish.
+    pub state: String,
+}
+
+impl Cache {
+    /// What it costs each month, where the price is known.
+    pub fn monthly_usd(&self) -> Option<f64> {
+        self.price_gb_month
+            .map(|p| (p * f64::from(self.size_gb) * 100.0).round() / 100.0)
+    }
+
+    pub fn summary(&self) -> Value {
+        json!({"volume_id": self.volume_id, "recipe": self.recipe, "data_center": self.data_center,
+               "size_gb": self.size_gb, "volume_type": self.volume_type, "state": self.state,
+               "monthly_usd": self.monthly_usd(), "bills": "every month until removed"})
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -442,6 +481,54 @@ impl Ledger {
     }
 
     /// A configuration by ID, unique ID prefix, or name (the newest one).
+    /// Record a model cache volume, or update its state. (COLD-003)
+    pub fn save_cache(&self, cache: &Cache) -> Result<()> {
+        let now = now();
+        self.db.execute(
+            "INSERT INTO caches (volume_id, recipe, data_center, size_gb, volume_type, price_gb_month, state,
+                                 created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT(volume_id) DO UPDATE SET state = ?7, price_gb_month = ?6, updated_at = ?8",
+            rusqlite::params![
+                cache.volume_id,
+                cache.recipe,
+                cache.data_center,
+                cache.size_gb,
+                cache.volume_type,
+                cache.price_gb_month,
+                cache.state,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn caches(&self) -> Result<Vec<Cache>> {
+        let mut statement = self.db.prepare(
+            "SELECT volume_id, recipe, data_center, size_gb, volume_type, price_gb_month, state
+             FROM caches ORDER BY data_center",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok(Cache {
+                volume_id: r.get(0)?,
+                recipe: r.get(1)?,
+                data_center: r.get(2)?,
+                size_gb: r.get(3)?,
+                volume_type: r.get(4)?,
+                price_gb_month: r.get(5)?,
+                state: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn remove_cache(&self, volume_id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .execute("DELETE FROM caches WHERE volume_id = ?1", [volume_id])?
+            > 0)
+    }
+
     /// Who added a preset and when, from its `preset-add` event.
     pub fn preset_added(&self, id: &str) -> Result<Option<(String, String)>> {
         let mut statement = self.db.prepare(

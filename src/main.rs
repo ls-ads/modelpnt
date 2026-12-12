@@ -276,6 +276,9 @@ enum Command {
     /// Network volumes.
     #[command(subcommand)]
     Volume(VolumeCommand),
+    /// Model caches filled in advance, so a Pod in that data center starts warm.
+    #[command(subcommand)]
+    Cache(CacheCommand),
     /// Data centers and their stock for the recipe's GPU.
     #[command(subcommand)]
     Location(ListOnly),
@@ -368,6 +371,31 @@ enum VolumeCommand {
     Add {
         #[arg(long)]
         data_center: Option<String>,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// What add would make and cost; spends nothing.
+    Plan {
+        #[arg(long = "data-center", num_args = 1.., required = true)]
+        data_centers: Vec<String>,
+    },
+    /// Make and fill a cache in each data center. Each volume bills monthly: needs --yes.
+    Add {
+        #[arg(long = "data-center", num_args = 1.., required = true)]
+        data_centers: Vec<String>,
+        #[arg(long, default_value_t = 90)]
+        timeout_minutes: i64,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
+    List(Page),
+    /// Delete a cache's volume, by data center or volume ID. Needs --yes.
+    Remove {
+        cache: String,
         #[arg(long, required = true)]
         yes: bool,
     },
@@ -766,6 +794,23 @@ fn run() -> Result<u8> {
             "add_volume",
             json!({"recipe": recipe_name, "data_center": data_center, "confirm": yes}),
         )?),
+        Command::Cache(CacheCommand::Plan { data_centers }) => print(&call(
+            "plan_caches",
+            json!({"recipe": recipe_name, "data_centers": data_centers}),
+        )?),
+        Command::Cache(CacheCommand::Add {
+            data_centers,
+            timeout_minutes,
+            yes,
+        }) => print(&call(
+            "add_caches",
+            json!({"recipe": recipe_name, "data_centers": data_centers,
+                   "timeout_minutes": timeout_minutes, "confirm": yes}),
+        )?),
+        Command::Cache(CacheCommand::List(page)) => print(&call("list_caches", page.args())?),
+        Command::Cache(CacheCommand::Remove { cache, yes }) => {
+            print(&call("remove_cache", json!({"cache": cache, "confirm": yes}))?)
+        }
         Command::Location(ListOnly::List(page)) => {
             let mut args = page.args();
             args["recipe"] = json!(recipe_name);

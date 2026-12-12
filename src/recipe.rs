@@ -28,6 +28,20 @@ pub struct Recipe {
     pub runtimes: Vec<Runtime>,
     pub compute: Compute,
     pub tokenizer: Tokenizer,
+    /// How to fill a model cache without a GPU, when the recipe says.
+    pub cache: Option<CacheFill>,
+}
+
+/// A recipe's way to fill a model cache on a CPU Pod. (COLD-003)
+#[derive(Clone, Debug)]
+pub struct CacheFill {
+    /// The runtime whose image does the download.
+    pub runtime: String,
+    /// A shell command that fills the volume and exits 0 when it is done.
+    pub fill: String,
+    pub vcpus: u32,
+    /// About how long a fill takes, for the plan's estimate.
+    pub minutes: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +169,15 @@ pub fn parse(text: &str) -> Result<Recipe> {
     }
     let compute = section("compute")?;
     let tokenizer = section("tokenizer")?;
+    let cache = match all.get("cache") {
+        Some(body) => Some(CacheFill {
+            runtime: field(body, "runtime", "cache")?,
+            fill: field(body, "fill", "cache")?,
+            vcpus: number(body, "vcpus", "cache")?,
+            minutes: number(body, "minutes", "cache")?,
+        }),
+        None => None,
+    };
     let recipe = Recipe {
         name: field(head, "name", "recipe")?,
         title: head.get("title").cloned().unwrap_or_default(),
@@ -188,8 +211,12 @@ pub fn parse(text: &str) -> Result<Recipe> {
                 .collect(),
         },
         runtimes,
+        cache,
     };
     recipe.runtime(&recipe.default_runtime)?;
+    if let Some(cache) = &recipe.cache {
+        recipe.runtime(&cache.runtime)?;
+    }
     Ok(recipe)
 }
 

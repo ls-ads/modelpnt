@@ -51,6 +51,22 @@ pub struct Location {
     /// The provider's stock signal for a GPU type: HIGH, MEDIUM, LOW,
     /// NONE, or UNKNOWN where it gives none.
     pub gpu_stock: Vec<(String, String)>,
+    /// Network volume storage in USD per GB per month, by volume type,
+    /// where the provider gives it. It bills every month until deleted.
+    pub volume_price: Vec<(String, f64)>,
+}
+
+/// A CPU-only machine type, for work that needs no GPU such as filling
+/// a model cache. (COLD-003)
+#[derive(Clone, Debug, PartialEq)]
+pub struct CpuFlavor {
+    pub id: String,
+    pub min_vcpus: u32,
+    pub max_vcpus: u32,
+    /// USD per vCPU per hour on Secure Cloud, as the catalog gives it.
+    pub price_per_vcpu: Option<f64>,
+    /// Data centers where the flavor is available now.
+    pub data_centers: Vec<String>,
 }
 
 /// What a new instance should be.
@@ -63,6 +79,10 @@ pub struct InstanceSpec {
     pub env: std::collections::BTreeMap<String, String>,
     pub stop_at: Option<String>,
     pub registry: Option<String>,
+    /// A CPU flavor and vCPU count instead of the recipe's GPU.
+    pub cpu: Option<(String, u32)>,
+    /// The container's command in exec form, replacing the image's own.
+    pub command: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,6 +150,8 @@ pub trait Provider: Sync {
     fn create_volume(&self, name: &str, data_center: &str, size_gb: u32, kind: &str) -> Result<Volume>;
     fn delete_volume(&self, id: &str) -> Result<()>;
     fn locations(&self) -> Result<Vec<Location>>;
+    /// CPU flavors, with where each is available. (COLD-003)
+    fn cpu_flavors(&self) -> Result<Vec<CpuFlavor>>;
 }
 
 /// The provider a deployment lives on.
@@ -158,6 +180,14 @@ impl Volume {
 }
 
 impl Location {
+    /// USD per GB per month for this volume type, if the provider says.
+    pub fn volume_price(&self, kind: &str) -> Option<f64> {
+        self.volume_price
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(kind))
+            .map(|(_, p)| *p)
+    }
+
     pub fn stock(&self, gpu: &str) -> &str {
         self.gpu_stock
             .iter()

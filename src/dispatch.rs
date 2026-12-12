@@ -59,6 +59,12 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
     let page = |rows: Vec<Value>| page(rows, limit, cursor.as_deref(), &query);
     let enough = || -> Result<u32> { Ok((offset(cursor.as_deref(), &query)? + limit + 1) as u32) };
     let items = |v: Value| v.as_array().cloned().unwrap_or_default();
+    let list = |name: &str| -> Vec<String> {
+        items(arg(name).clone())
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    };
     match op.name {
         "status" => ops.status(),
         "list_recipes" => page(items(ops.recipes()?)),
@@ -123,6 +129,20 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         "list_locations" => page(items(ops.locations(&text("recipe").unwrap_or_default())?)),
         "list_volumes" => page(items(ops.volumes()?)),
         "add_volume" => ops.volume_create(&text("recipe").unwrap_or_default(), text("data_center").as_deref()),
+        "plan_caches" => crate::cache::plan(ops, &text("recipe").unwrap_or_default(), &list("data_centers")),
+        "add_caches" => crate::cache::add(
+            ops,
+            &text("recipe").unwrap_or_default(),
+            &list("data_centers"),
+            Duration::from_secs(int("timeout_minutes") as u64 * 60),
+        ),
+        "list_caches" => {
+            let listed = crate::cache::list(ops)?;
+            let mut paged = page(items(listed["items"].clone()))?;
+            paged["monthly_usd"] = listed["monthly_usd"].clone();
+            Ok(paged)
+        }
+        "remove_cache" => crate::cache::remove(ops, &text("cache").unwrap_or_default()),
         "diagnose" => ops.diagnose(&name),
         "show_log" => Ok(json!({"log": ops.logs(&name, int("lines") as u32)?})),
         "install" => {

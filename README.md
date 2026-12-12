@@ -56,6 +56,19 @@ Commands name the deployment after the verb (`modelpnt stop qwen4`); it defaults
 
 Output is plain text with times in UTC. `--json` prints instead exactly what the matching MCP tool returns. Exit codes are 0 on success, 1 on failure and 2 on a usage error; when ssh or OpenCode fails, the error names it and its code.
 
+## Warm caches
+
+A Pod downloads the model into its network volume the first time, which takes a while. A cache fills that volume in advance, on a CPU Pod running the recipe's own download, so a Pod in that data center starts warm. Fanout tries data centers with a cache first and reuses their volume.
+
+```sh
+modelpnt cache plan --data-center EU-RO-1        # the volume's monthly cost and the one-off fill; spends nothing
+modelpnt cache add --data-center EU-RO-1 --yes   # make and fill it; the CPU Pod is terminated when done
+modelpnt cache list                              # each cache and what it costs a month
+modelpnt cache remove EU-RO-1 --yes              # delete the volume
+```
+
+A cache volume bills every month until you remove it; `status` lists them so they are not forgotten.
+
 ## Presets and experiments
 
 A preset is a saved serving setup: canonical text whose ID is the start of its SHA-256, the same on any machine.

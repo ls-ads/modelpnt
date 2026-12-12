@@ -81,6 +81,15 @@ pub fn candidate_groups(
     Ok(groups)
 }
 
+/// Within each group, data centers holding a filled cache come first, so
+/// the search tries the warm ones before the cold. Group order, the
+/// person's preference, is kept.
+fn prefer_cached(groups: &mut [Vec<Location>], caches: &[crate::ledger::Cache]) {
+    for group in groups {
+        group.sort_by_key(|s| !caches.iter().any(|c| c.data_center == s.id));
+    }
+}
+
 /// The saved state of one search.
 struct Search<'a> {
     settings: &'a crate::settings::Settings,
@@ -403,13 +412,21 @@ pub fn search(ops: &Ops, request: Request) -> Result<Value> {
         if !same {
             bail!("resume with the original locations, runtime and volume settings, or use --cleanup");
         }
+        // Filled model caches for this recipe: a Pod there starts warm. (COLD-003)
+        let caches: Vec<crate::ledger::Cache> = ops
+            .ledger
+            .caches()?
+            .into_iter()
+            .filter(|c| c.recipe == recipe.name && c.state == "filled" && c.volume_type == volume_type)
+            .collect();
         loop {
-            let groups = candidate_groups(
+            let mut groups = candidate_groups(
                 &provider.locations()?,
                 &request.selectors,
                 &volume_type,
                 &recipe.compute.gpu,
             )?;
+            prefer_cached(&mut groups, &caches);
             if groups.is_empty() {
                 bail!("no matching data centers support {volume_type} network volumes");
             }
@@ -426,6 +443,15 @@ pub fn search(ops: &Ops, request: Request) -> Result<Value> {
                     && volume.size_gb.unwrap_or(0) >= u64::from(volume_size)
                 {
                     search.record(dc, json!({"volume": configured, "created_volume": false}))?;
+                }
+            }
+            for cache in &caches {
+                let tried = search.get(&format!("/entries/{}", cache.data_center));
+                if tried.is_null() && groups.iter().flatten().any(|s| s.id == cache.data_center) {
+                    search.record(
+                        &cache.data_center,
+                        json!({"volume": cache.volume_id, "created_volume": false}),
+                    )?;
                 }
             }
             let longest = groups.iter().map(Vec::len).max().unwrap_or(0);
@@ -512,6 +538,7 @@ mod tests {
             region: region.into(),
             volume_types: vec!["STANDARD".into()],
             gpu_stock: vec![("GPU".into(), stock.into())],
+            volume_price: Vec::new(),
         }
     }
 
@@ -539,6 +566,26 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cached_data_centers_are_tried_first_within_their_group() {
+        let mut groups = vec![
+            vec![site("US-KS-2", "NA", "HIGH")],
+            vec![site("EUR-IS-1", "EU", "HIGH"), site("EUR-NO-1", "EU", "LOW")],
+        ];
+        let cache = crate::ledger::Cache {
+            volume_id: "vol-cache".into(),
+            recipe: "r".into(),
+            data_center: "EUR-NO-1".into(),
+            size_gb: 75,
+            volume_type: "STANDARD".into(),
+            price_gb_month: None,
+            state: "filled".into(),
+        };
+        prefer_cached(&mut groups, &[cache]);
+        assert_eq!(groups[0][0].id, "US-KS-2", "the person's group order stands");
+        assert_eq!(groups[1][0].id, "EUR-NO-1", "warm before cold within a group");
     }
 
     /// A provider that remembers what it was asked to do. Pods fail for
@@ -632,6 +679,9 @@ mod tests {
         fn locations(&self) -> Result<Vec<Location>> {
             unreachable!()
         }
+        fn cpu_flavors(&self) -> Result<Vec<provider::CpuFlavor>> {
+            unreachable!()
+        }
     }
 
     fn search<'a>(
@@ -676,6 +726,7 @@ mod tests {
             region: "R".into(),
             volume_types: vec!["STANDARD".into()],
             gpu_stock: Vec::new(),
+            volume_price: Vec::new(),
         };
         assert!(s.try_site("qwen4", "qwengine", &site("EUR-NO-1")).unwrap().is_some());
         assert!(s.try_site("qwen4", "qwengine", &site("US-KS-2")).unwrap().is_some());

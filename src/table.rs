@@ -152,6 +152,7 @@ const CONFIRM: Param = must(
 /// Paging, the same on every list. (family convention 7.9)
 const LIMIT: Param = or("limit", Kind::Int { min: 1, max: 500 }, Default::Int(50), "Page size.");
 const CURSOR: Param = p("cursor", Kind::Text, "The last page's next_cursor.");
+const DATA_CENTERS: Param = must("data_centers", Kind::TextList, "Data center IDs, such as EU-RO-1.");
 const RECIPE: Param = or("recipe", Kind::Text, Default::Text("qwen4-35b-a3b"), "Recipe name.");
 const EXPERIMENT_TEXT: Param = must("text", Kind::Text, "The experiment file's text.");
 const RUN_ID: Param = must("run_id", Kind::Int { min: 1, max: i64::MAX }, "An experiment run.");
@@ -323,6 +324,47 @@ pub const OPS: &[Op] = &[
         params: &[RECIPE, p("data_center", TEXT, "Where to create it."), CONFIRM],
         powers: &[Power::Deploy],
         hints: acts(false, false, true),
+    },
+    Op {
+        name: "plan_caches",
+        summary: "What cache add would make and cost: each data center's volume, billed every month until \
+                  removed, and the one-off CPU Pod that fills it. Spends nothing. (COLD-003)",
+        params: &[RECIPE, DATA_CENTERS],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "add_caches",
+        summary: "Make a model cache volume in each data center and fill it with a CPU Pod, terminated when \
+                  done, so a Pod there starts warm. Each volume bills every month until removed. Show \
+                  plan_caches to the person first.",
+        params: &[
+            RECIPE,
+            DATA_CENTERS,
+            or(
+                "timeout_minutes",
+                Kind::Int { min: 5, max: 240 },
+                Default::Int(90),
+                "Give up on a fill after this long.",
+            ),
+            CONFIRM,
+        ],
+        powers: &[Power::Deploy],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "list_caches",
+        summary: "Model cache volumes, each with what it costs a month until removed.",
+        params: &[LIMIT, CURSOR],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "remove_cache",
+        summary: "Delete a model cache volume, by data center or volume ID. Refused while a deployment uses it.",
+        params: &[must("cache", Kind::Text, "Its data center or volume ID."), CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(true, true, true),
     },
     Op {
         name: "diagnose",

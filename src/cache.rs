@@ -1,0 +1,535 @@
+//! Model caches filled in advance, so a Pod in that data center starts
+//! warm. (COLD-003)
+//!
+//! A cache is a network volume in one data center, filled by a CPU Pod
+//! running the recipe's own download, which needs no GPU. The Pod is
+//! terminated as soon as the fill ends, whatever happens. The volume
+//! stays, and bills every month until `cache remove`: the plan, `cache
+//! list` and `status` all say so. Fanout reuses a cache in a data center
+//! it tries.
+
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+
+use crate::{
+    ledger::{self, Cache},
+    ops::Ops,
+    provider::{self, Action, CpuFlavor, InstanceSpec, Provider},
+    recipe::{CacheFill, Recipe},
+};
+
+/// How often a fill is checked.
+const POLL: Duration = Duration::from_secs(30);
+
+/// The recipe's fill, or why it has none.
+fn fill_of(recipe: &Recipe) -> Result<&CacheFill> {
+    recipe
+        .cache
+        .as_ref()
+        .ok_or_else(|| anyhow!("the recipe `{}` says no way to fill a cache without a GPU", recipe.name))
+}
+
+/// The cheapest CPU flavor available in this data center that takes the
+/// recipe's vCPU count.
+fn cheapest(flavors: &[CpuFlavor], data_center: &str, vcpus: u32) -> Option<CpuFlavor> {
+    flavors
+        .iter()
+        .filter(|f| f.data_centers.iter().any(|d| d == data_center))
+        .filter(|f| (f.min_vcpus..=f.max_vcpus).contains(&vcpus))
+        .min_by(|a, b| {
+            let price = |f: &CpuFlavor| f.price_per_vcpu.unwrap_or(f64::MAX);
+            price(a).total_cmp(&price(b))
+        })
+        .cloned()
+}
+
+fn round(usd: f64) -> f64 {
+    (usd * 100.0).round() / 100.0
+}
+
+fn volume_size(ops: &Ops, recipe: &Recipe) -> Result<(u32, String)> {
+    let size: u32 = ops.settings.number("RUNPOD_VOLUME_GB", recipe.compute.volume_gb)?;
+    let kind = ops
+        .settings
+        .get_or("RUNPOD_VOLUME_TYPE", &recipe.compute.volume_type)
+        .to_string();
+    Ok((size, kind))
+}
+
+/// What `cache add` would make and what it would cost, before anyone
+/// confirms it. Storage is recurring; the fill is once.
+pub fn plan(ops: &Ops, recipe_name: &str, data_centers: &[String]) -> Result<Value> {
+    plan_with(ops, ops.provider("runpod")?.as_ref(), recipe_name, data_centers)
+}
+
+pub fn plan_with(ops: &Ops, provider: &dyn Provider, recipe_name: &str, data_centers: &[String]) -> Result<Value> {
+    if data_centers.is_empty() {
+        bail!("name at least one data center");
+    }
+    let recipe = ops.recipe_named(recipe_name)?;
+    let fill = fill_of(&recipe)?;
+    let (size, kind) = volume_size(ops, &recipe)?;
+    let locations = provider.locations()?;
+    let flavors = provider.cpu_flavors()?;
+    let existing = ops.ledger.caches()?;
+    let mut monthly_total = Some(0.0);
+    let mut fill_total = Some(0.0);
+    let mut sites = Vec::new();
+    for dc in data_centers {
+        let location = locations
+            .iter()
+            .find(|l| l.id.eq_ignore_ascii_case(dc))
+            .ok_or_else(|| anyhow!("there is no data center `{dc}`"))?;
+        if !location.volume_types.iter().any(|t| t == &kind) {
+            bail!("{dc} has no {kind} network volumes");
+        }
+        let held = existing
+            .iter()
+            .find(|c| c.recipe == recipe.name && c.data_center == location.id);
+        let monthly = location.volume_price(&kind).map(|p| round(p * f64::from(size)));
+        let flavor = cheapest(&flavors, &location.id, fill.vcpus);
+        let fill_usd = flavor
+            .as_ref()
+            .and_then(|f| f.price_per_vcpu)
+            .map(|p| round(p * f64::from(fill.vcpus) * f64::from(fill.minutes) / 60.0));
+        let filled = held.is_some_and(|c| c.state == "filled");
+        if held.is_none() {
+            monthly_total = monthly_total.zip(monthly).map(|(a, b)| a + b);
+        }
+        if !filled {
+            fill_total = fill_total.zip(fill_usd).map(|(a, b)| a + b);
+        }
+        sites.push(json!({
+            "data_center": location.id,
+            "volume": match held {
+                Some(c) => json!({"existing": c.volume_id, "state": c.state}),
+                None => json!({"size_gb": size, "type": kind, "monthly_usd": monthly}),
+            },
+            "fill": if filled {
+                json!("already filled: nothing to do")
+            } else {
+                json!({"cpu": flavor.as_ref().map(|f| &f.id), "vcpus": fill.vcpus,
+                       "about_minutes": fill.minutes, "about_usd": fill_usd,
+                       "available": flavor.is_some()})
+            },
+        }));
+    }
+    Ok(json!({
+        "recipe": recipe.name,
+        "data_centers": sites,
+        "storage_monthly_usd": monthly_total.map(round),
+        "storage_bills": "every month, for each new volume, until `cache remove`",
+        "fill_once_usd": fill_total.map(round),
+        "confirm": "add with --yes, or confirm: true over MCP, once the person agrees",
+    }))
+}
+
+/// Make and fill the caches the plan shows. (COLD-003)
+pub fn add(ops: &Ops, recipe_name: &str, data_centers: &[String], timeout: Duration) -> Result<Value> {
+    add_with(
+        ops,
+        ops.provider("runpod")?.as_ref(),
+        recipe_name,
+        data_centers,
+        timeout,
+        POLL,
+    )
+}
+
+pub fn add_with(
+    ops: &Ops,
+    provider: &dyn Provider,
+    recipe_name: &str,
+    data_centers: &[String],
+    timeout: Duration,
+    poll: Duration,
+) -> Result<Value> {
+    let plan = plan_with(ops, provider, recipe_name, data_centers)?;
+    let recipe = ops.recipe_named(recipe_name)?;
+    let fill = fill_of(&recipe)?;
+    let (size, kind) = volume_size(ops, &recipe)?;
+    let flavors = provider.cpu_flavors()?;
+    let detail = json!({"recipe": recipe.name, "data_centers": data_centers});
+    ops.logged(None, "cache-add", detail, || {
+        let mut results = Vec::new();
+        for site in plan["data_centers"].as_array().into_iter().flatten() {
+            let dc = site["data_center"].as_str().unwrap_or_default();
+            let held = ops
+                .ledger
+                .caches()?
+                .into_iter()
+                .find(|c| c.recipe == recipe.name && c.data_center == dc);
+            if held.as_ref().is_some_and(|c| c.state == "filled") {
+                results.push(json!({"data_center": dc, "state": "filled", "note": "already filled"}));
+                continue;
+            }
+            let flavor = cheapest(&flavors, dc, fill.vcpus)
+                .ok_or_else(|| anyhow!("{dc} has no CPU Pod with {} vCPUs available now", fill.vcpus))?;
+            let mut cache = match held {
+                Some(cache) => cache,
+                None => {
+                    let volume = provider.create_volume(&format!("modelpnt-cache-{}", recipe.name), dc, size, &kind)?;
+                    let cache = Cache {
+                        volume_id: volume.id,
+                        recipe: recipe.name.clone(),
+                        data_center: dc.to_string(),
+                        size_gb: size,
+                        volume_type: kind.clone(),
+                        price_gb_month: site["volume"]["monthly_usd"].as_f64().map(|m| m / f64::from(size)),
+                        state: "filling".into(),
+                    };
+                    ops.ledger.save_cache(&cache)?;
+                    cache
+                }
+            };
+            let filled = fill_volume(ops, provider, &recipe, fill, &cache, &flavor, timeout, poll);
+            cache.state = if filled.is_ok() { "filled" } else { "partial" }.into();
+            ops.ledger.save_cache(&cache)?;
+            filled?;
+            results.push(cache.summary());
+        }
+        Ok(json!({"caches": results,
+                  "note": "each volume bills every month until `cache remove`; fanout reuses it"}))
+    })
+}
+
+/// Run the recipe's fill on a CPU Pod and wait for it, then terminate
+/// the Pod whatever happened. The fill marks its success with a file
+/// named for the revision, so a later fill of another revision is not
+/// mistaken for this one.
+#[allow(clippy::too_many_arguments)]
+fn fill_volume(
+    ops: &Ops,
+    provider: &dyn Provider,
+    recipe: &Recipe,
+    fill: &CacheFill,
+    cache: &Cache,
+    flavor: &CpuFlavor,
+    timeout: Duration,
+    poll: Duration,
+) -> Result<()> {
+    let marker = format!(
+        "{}/.modelpnt-cache-{}-{}",
+        recipe.compute.volume_path, recipe.name, recipe.revision
+    );
+    let mut env = std::collections::BTreeMap::new();
+    if let Some(token) = ops.settings.get("HF_TOKEN") {
+        env.insert("HF_TOKEN".to_string(), token.to_string());
+    }
+    // The provider stops the Pod at this time even if modelpnt is gone.
+    let deadline = ledger::rfc3339(ledger::now() + timeout.as_secs_f64() + 600.0);
+    let spec = InstanceSpec {
+        name: format!("modelpnt-cache-{}", cache.data_center.to_ascii_lowercase()),
+        image: recipe.runtime(&fill.runtime)?.image_for(&ops.settings)?,
+        data_center: cache.data_center.clone(),
+        volume_id: cache.volume_id.clone(),
+        env,
+        stop_at: Some(deadline),
+        registry: ops.settings.get("RUNPOD_REGISTRY_ID").map(str::to_string),
+        cpu: Some((flavor.id.clone(), fill.vcpus)),
+        command: Some(vec![
+            "/bin/bash".into(),
+            "-c".into(),
+            format!("{} && touch {marker}; sleep infinity", fill.fill),
+        ]),
+    };
+    let pod = provider.create_instance(recipe, &spec)?;
+    let waited = (|| -> Result<()> {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            thread::sleep(poll);
+            if provider.exec(&pod.id, &["test", "-f", &marker]).is_ok() {
+                return Ok(());
+            }
+        }
+        bail!(
+            "the cache in {} did not fill within {} minutes; it is kept as partial: `cache add` again resumes it",
+            cache.data_center,
+            timeout.as_secs() / 60
+        )
+    })();
+    let stopped = match provider.act(&pod.id, Action::Terminate, None) {
+        Err(error) if provider::status_of(&error) != Some(404) => Err(error),
+        _ => Ok(()),
+    };
+    waited?;
+    stopped
+}
+
+/// Every cache, with what each costs a month.
+pub fn list(ops: &Ops) -> Result<Value> {
+    let caches = ops.ledger.caches()?;
+    let monthly: Option<f64> = caches.iter().map(Cache::monthly_usd).sum();
+    Ok(json!({
+        "items": caches.iter().map(Cache::summary).collect::<Vec<_>>(),
+        "monthly_usd": monthly.map(round),
+    }))
+}
+
+/// Delete a cache's volume, named by its data center or volume ID.
+pub fn remove(ops: &Ops, key: &str) -> Result<Value> {
+    remove_with(ops, ops.provider("runpod")?.as_ref(), key)
+}
+
+pub fn remove_with(ops: &Ops, provider: &dyn Provider, key: &str) -> Result<Value> {
+    let matching: Vec<Cache> = ops
+        .ledger
+        .caches()?
+        .into_iter()
+        .filter(|c| c.volume_id == key || c.data_center.eq_ignore_ascii_case(key))
+        .collect();
+    let cache = match matching.as_slice() {
+        [one] => one.clone(),
+        [] => bail!("there is no cache `{key}`: `cache list` shows them"),
+        _ => bail!("more than one cache is in {key}: name its volume ID"),
+    };
+    if let Some(d) = ops
+        .ledger
+        .deployments()?
+        .into_iter()
+        .find(|d| d.volume_id.as_deref() == Some(cache.volume_id.as_str()))
+    {
+        bail!("deployment `{}` uses this volume: terminate it first", d.name);
+    }
+    ops.logged(None, "cache-remove", json!({"volume_id": cache.volume_id}), || {
+        match provider.delete_volume(&cache.volume_id) {
+            Err(error) if provider::status_of(&error) != Some(404) => return Err(error),
+            _ => {}
+        }
+        ops.ledger.remove_cache(&cache.volume_id)?;
+        Ok(json!({"removed": cache.volume_id, "data_center": cache.data_center,
+                  "monthly_usd_saved": cache.monthly_usd()}))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ledger::Ledger,
+        provider::{Instance, Location, Volume},
+        settings::Settings,
+    };
+    use std::sync::Mutex;
+
+    /// A provider whose fill finishes on the first check, or never.
+    struct Fake {
+        fills: bool,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        fn new(fills: bool) -> Fake {
+            Fake {
+                fills,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+        fn log(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl Provider for Fake {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn create_instance(&self, _: &Recipe, spec: &InstanceSpec) -> Result<Instance> {
+            assert!(spec.cpu.is_some(), "a cache is filled by a CPU Pod");
+            assert!(spec.stop_at.is_some(), "with a deadline the provider enforces");
+            assert!(!spec.env.contains_key("QW_API_KEY"), "the fill needs no endpoint key");
+            self.log(format!("create cpu pod {} on {}", spec.data_center, spec.volume_id));
+            Ok(Instance {
+                id: "cpupod".into(),
+                ..Default::default()
+            })
+        }
+        fn instance(&self, _: &str) -> Result<Instance> {
+            unreachable!()
+        }
+        fn instances(&self) -> Result<Vec<Instance>> {
+            unreachable!()
+        }
+        fn act(&self, id: &str, action: Action, _: Option<&str>) -> Result<Option<Instance>> {
+            self.log(format!("{action:?} {id}"));
+            Ok(None)
+        }
+        fn set_image(&self, _: &str, _: &str) -> Result<Instance> {
+            unreachable!()
+        }
+        fn reconfigure(&self, _: &str, _: &str, _: &std::collections::BTreeMap<String, String>) -> Result<Instance> {
+            unreachable!()
+        }
+        fn exec(&self, _: &str, command: &[&str]) -> Result<String> {
+            assert_eq!(command[..2], ["test", "-f"]);
+            if self.fills {
+                Ok(String::new())
+            } else {
+                bail!("not yet")
+            }
+        }
+        fn volumes(&self) -> Result<Vec<Volume>> {
+            unreachable!()
+        }
+        fn volume(&self, _: &str) -> Result<Volume> {
+            unreachable!()
+        }
+        fn create_volume(&self, _: &str, dc: &str, size: u32, _: &str) -> Result<Volume> {
+            self.log(format!("create volume {dc} {size}"));
+            Ok(Volume {
+                id: format!("vol-{dc}"),
+                ..Default::default()
+            })
+        }
+        fn delete_volume(&self, id: &str) -> Result<()> {
+            self.log(format!("delete volume {id}"));
+            Ok(())
+        }
+        fn locations(&self) -> Result<Vec<Location>> {
+            Ok(vec![Location {
+                id: "EU-RO-1".into(),
+                region: "EUROPE".into(),
+                volume_types: vec!["STANDARD".into()],
+                gpu_stock: Vec::new(),
+                volume_price: vec![("STANDARD".into(), 0.07)],
+            }])
+        }
+        fn cpu_flavors(&self) -> Result<Vec<CpuFlavor>> {
+            let flavor = |id: &str, price: f64| CpuFlavor {
+                id: id.into(),
+                min_vcpus: 2,
+                max_vcpus: 32,
+                price_per_vcpu: Some(price),
+                data_centers: vec!["EU-RO-1".into()],
+            };
+            Ok(vec![flavor("dear", 0.10), flavor("cheap", 0.03)])
+        }
+    }
+
+    fn ops() -> Ops {
+        Ops {
+            settings: Settings::default(),
+            ledger: Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-cache-test.sqlite3"),
+        }
+    }
+
+    #[test]
+    fn the_plan_says_storage_recurs_and_spends_nothing() {
+        let (ops, fake) = (ops(), Fake::new(true));
+        let plan = plan_with(&ops, &fake, "qwen4-35b-a3b", &["EU-RO-1".into()]).unwrap();
+        // 75 GB at $0.07 a month; four vCPUs at $0.03 an hour for 30 minutes.
+        assert_eq!(plan["storage_monthly_usd"], 5.25);
+        assert!(plan["storage_bills"].as_str().unwrap().contains("every month"));
+        assert_eq!(plan["data_centers"][0]["fill"]["cpu"], "cheap");
+        assert_eq!(plan["fill_once_usd"], 0.06);
+        assert!(fake.calls().is_empty(), "a plan makes nothing");
+        assert!(plan_with(&ops, &fake, "qwen4-35b-a3b", &["MARS-1".into()]).is_err());
+    }
+
+    #[test]
+    fn a_cache_is_filled_by_a_cpu_pod_that_is_then_terminated() {
+        let (ops, fake) = (ops(), Fake::new(true));
+        let added = add_with(
+            &ops,
+            &fake,
+            "qwen4-35b-a3b",
+            &["EU-RO-1".into()],
+            Duration::from_secs(5),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(added["caches"][0]["state"], "filled");
+        assert_eq!(
+            fake.calls(),
+            [
+                "create volume EU-RO-1 75",
+                "create cpu pod EU-RO-1 on vol-EU-RO-1",
+                "Terminate cpupod"
+            ]
+        );
+        let listed = list(&ops).unwrap();
+        assert_eq!(listed["items"][0]["monthly_usd"], 5.25);
+        assert_eq!(listed["monthly_usd"], 5.25);
+        // A filled cache is not filled again, so a second add spends nothing.
+        add_with(
+            &ops,
+            &fake,
+            "qwen4-35b-a3b",
+            &["EU-RO-1".into()],
+            Duration::from_secs(5),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(fake.calls().len(), 3);
+
+        let removed = remove_with(&ops, &fake, "eu-ro-1").unwrap();
+        assert_eq!(removed["removed"], "vol-EU-RO-1");
+        assert!(fake.calls().contains(&"delete volume vol-EU-RO-1".to_string()));
+        assert!(ops.ledger.caches().unwrap().is_empty());
+        assert!(remove_with(&ops, &fake, "EU-RO-1").is_err(), "nothing left to remove");
+    }
+
+    #[test]
+    fn a_fill_that_does_not_finish_still_terminates_its_pod() {
+        let (ops, fake) = (ops(), Fake::new(false));
+        let error = add_with(
+            &ops,
+            &fake,
+            "qwen4-35b-a3b",
+            &["EU-RO-1".into()],
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("did not fill"), "{error:#}");
+        assert!(fake.calls().contains(&"Terminate cpupod".to_string()));
+        assert_eq!(ops.ledger.caches().unwrap()[0].state, "partial");
+    }
+
+    #[test]
+    fn a_cache_a_deployment_uses_is_not_removed() {
+        let (ops, fake) = (ops(), Fake::new(true));
+        add_with(
+            &ops,
+            &fake,
+            "qwen4-35b-a3b",
+            &["EU-RO-1".into()],
+            Duration::from_secs(5),
+            Duration::ZERO,
+        )
+        .unwrap();
+        ops.ledger
+            .save_deployment(&crate::ledger::Deployment {
+                name: "qwen4".into(),
+                provider: "runpod".into(),
+                recipe: "qwen4-35b-a3b".into(),
+                runtime: "qwengine".into(),
+                resource_id: "pod1".into(),
+                data_center: Some("EU-RO-1".into()),
+                volume_id: Some("vol-EU-RO-1".into()),
+                status: None,
+                image: None,
+                cost_per_hr: None,
+                requested_at: None,
+                config_id: None,
+            })
+            .unwrap();
+        assert!(
+            remove_with(&ops, &fake, "EU-RO-1")
+                .unwrap_err()
+                .to_string()
+                .contains("terminate it first")
+        );
+    }
+}

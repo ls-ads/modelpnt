@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use ureq::Agent;
 
-use super::{Action, Instance, InstanceSpec, Location, Provider, ProviderError, SshAddress, Volume};
+use super::{Action, CpuFlavor, Instance, InstanceSpec, Location, Provider, ProviderError, SshAddress, Volume};
 use crate::{http, recipe::Recipe, settings::Settings};
 
 const API: &str = "https://api.runpod.io/v2";
@@ -165,6 +165,25 @@ fn volume(value: &Value) -> Result<Volume> {
 /// mounted, the engine settings in its environment.
 pub fn pod_payload(recipe: &Recipe, spec: &InstanceSpec) -> Value {
     let c = &recipe.compute;
+    if let Some((flavor, vcpus)) = &spec.cpu {
+        // A CPU Pod: no GPU, no SSH, only the volume and the command.
+        // CPU Pods take network volumes but not a volume disk.
+        let mut payload = json!({
+            "name": spec.name, "cloud": c.cloud, "image": spec.image,
+            "cpu": {"id": flavor, "vcpuCount": vcpus},
+            "dataCenterIds": [spec.data_center], "disk": c.container_disk_gb,
+            "mounts": {"network": [{"volumeId": spec.volume_id, "path": c.volume_path}]},
+            "env": spec.env,
+        });
+        if let Some(command) = &spec.command {
+            payload["entrypoint"] = json!(&command[..1]);
+            payload["cmd"] = json!(&command[1..]);
+        }
+        if let Some(registry) = &spec.registry {
+            payload["registry"] = json!(registry);
+        }
+        return payload;
+    }
     let mut payload = json!({
         "name": spec.name,
         "cloud": c.cloud,
@@ -288,6 +307,18 @@ impl Provider for Runpod {
                         .unwrap_or_default()
                 };
                 Some(Location {
+                    volume_price: ["standard", "highPerformance"]
+                        .iter()
+                        .filter_map(|k| {
+                            let price = site["networkVolumePrice"][format!("{k}PerGbMonth")].as_f64()?;
+                            let kind = if *k == "standard" {
+                                "STANDARD"
+                            } else {
+                                "HIGH_PERFORMANCE"
+                            };
+                            Some((kind.to_string(), price))
+                        })
+                        .collect(),
                     id: site["id"].as_str()?.to_string(),
                     region: site["region"].as_str().unwrap_or("UNKNOWN").to_string(),
                     volume_types: strings(&site["networkVolumeTypes"]),
@@ -305,6 +336,36 @@ impl Provider for Runpod {
             })
             .collect())
     }
+
+    fn cpu_flavors(&self) -> Result<Vec<CpuFlavor>> {
+        let catalog = self.call("GET", "/catalog/cpus?include=AVAILABILITY&product=POD", None)?;
+        Ok(cpu_flavors(&catalog))
+    }
+}
+
+/// CPU flavors from the catalog: the flavor ID, its vCPU range, the
+/// Secure Cloud price per vCPU, and the data centers that have it now.
+fn cpu_flavors(catalog: &Value) -> Vec<CpuFlavor> {
+    catalog["cpus"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some(CpuFlavor {
+                id: c["id"].as_str()?.to_string(),
+                min_vcpus: c["vcpu"]["min"].as_u64().unwrap_or(2) as u32,
+                max_vcpus: c["vcpu"]["max"].as_u64().unwrap_or(2) as u32,
+                price_per_vcpu: c["price"]["securePerVcpu"].as_f64(),
+                data_centers: c["dataCenters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|d| d["availability"].as_str().is_some_and(|a| a != "NONE"))
+                    .filter_map(|d| d["id"].as_str().map(str::to_string))
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 /// The override URL, if it names this machine: `http(s)://` then
@@ -420,6 +481,8 @@ mod tests {
             env: [("QW_KV".to_string(), "k8v8".to_string())].into(),
             stop_at: None,
             registry: None,
+            cpu: None,
+            command: None,
         };
         let payload = pod_payload(&recipe, &spec);
         assert_eq!(payload["cloud"], "SECURE");
@@ -427,5 +490,31 @@ mod tests {
         assert_eq!(payload["mounts"]["network"][0]["path"], "/runpod-volume");
         assert_eq!(payload["ports"], json!(["22/tcp"]));
         assert!(payload.get("stopAt").is_none());
+
+        // A CPU Pod to fill a cache: no GPU, no SSH, the command replaced.
+        let cpu = InstanceSpec {
+            cpu: Some(("cpu3c".into(), 4)),
+            command: Some(vec!["/bin/bash".into(), "-c".into(), "fill".into()]),
+            ..spec
+        };
+        let payload = pod_payload(&recipe, &cpu);
+        assert!(payload.get("gpu").is_none() && payload.get("ports").is_none());
+        assert_eq!(payload["cpu"], json!({"id": "cpu3c", "vcpuCount": 4}));
+        assert_eq!(payload["entrypoint"], json!(["/bin/bash"]));
+        assert_eq!(payload["cmd"], json!(["-c", "fill"]));
+        assert_eq!(payload["mounts"]["network"][0]["volumeId"], "v1");
+    }
+
+    #[test]
+    fn cpu_flavors_and_volume_prices_are_read_from_the_catalog() {
+        let catalog = json!({"cpus": [
+            {"id": "cpu3c", "vcpu": {"min": 2, "max": 32}, "price": {"securePerVcpu": 0.03},
+             "dataCenters": [{"id": "EU-RO-1", "availability": "HIGH"}, {"id": "US-KS-2", "availability": "NONE"}]},
+            {"name": "no id"}
+        ]});
+        let flavors = cpu_flavors(&catalog);
+        assert_eq!(flavors.len(), 1);
+        assert_eq!(flavors[0].data_centers, ["EU-RO-1"]);
+        assert_eq!(flavors[0].price_per_vcpu, Some(0.03));
     }
 }
