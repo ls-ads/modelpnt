@@ -27,6 +27,8 @@
 //! - `cache` — model caches filled in advance on a CPU Pod, so a Pod starts
 //!   warm; each volume bills monthly until removed.
 //! - `install` — snippets and launchers for harnesses and datapnt tools.
+//! - `interrupt` — Ctrl-C raises a flag the wait loops obey, so a command
+//!   tears down what it made instead of dying with it billing.
 //! - `provider` — the provider interface, and Runpod and Google Cloud behind it.
 //! - `recipe` — what to deploy, pinned.
 //! - `ledger` — SQLite: deployments, events, configs, benchmarks, experiments,
@@ -47,6 +49,7 @@ pub mod fanout;
 pub mod folders;
 pub mod http;
 pub mod install;
+pub mod interrupt;
 pub mod ledger;
 pub mod load;
 pub mod machine;

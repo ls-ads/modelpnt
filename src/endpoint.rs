@@ -7,7 +7,6 @@
 
 use std::{
     io::{BufRead, BufReader, Read},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -142,7 +141,7 @@ pub fn wait(ops: &Ops, name: &str, timeout: Duration) -> Result<Value> {
                     status => bail!("/v1/models answered HTTP {status}"),
                 }
             }
-            thread::sleep(Duration::from_secs(1));
+            crate::interrupt::sleep(Duration::from_secs(1))?;
         }
         bail!("timed out waiting for the endpoint: check the tunnel and the Pod logs")
     })?;

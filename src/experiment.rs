@@ -15,7 +15,6 @@
 
 use std::{
     collections::BTreeMap,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -388,7 +387,7 @@ fn wait_ready(
         if started.elapsed() > plan.ready_timeout {
             bail!("variant {variant}: the Pod did not come back within the ready timeout");
         }
-        thread::sleep(Duration::from_secs(5));
+        crate::interrupt::sleep(Duration::from_secs(5))?;
     };
     let mut child = None;
     let ready = loop {

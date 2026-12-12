@@ -604,7 +604,13 @@ pub fn search(ops: &Ops, request: Request) -> Result<Value> {
                 "No allocation this round. Retrying in {} seconds.",
                 request.interval.as_secs()
             );
-            thread::sleep(request.interval);
+            // An interrupt between rounds releases what the search made.
+            if let Err(stop) = crate::interrupt::sleep(request.interval) {
+                return Err(match search.cleanup() {
+                    Ok(()) => stop.context("released everything the search made"),
+                    Err(left) => stop.context(format!("{left:#}")),
+                });
+            }
         }
     })
 }

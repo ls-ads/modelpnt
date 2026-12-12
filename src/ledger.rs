@@ -138,7 +138,7 @@ impl WorkingPod {
         let mut row = json!({"pod_id": self.pod_id, "provider": self.provider, "data_center": self.data_center,
                              "purpose": self.purpose, "cost_per_hr": self.cost_per_hr,
                              "bills": "every hour until terminated",
-                             "next": format!("modelpnt pod terminate {} --yes, if no command is still using it", self.pod_id)});
+                             "next": format!("modelpnt instance terminate {} --yes, if no command is still using it", self.pod_id)});
         if let Some(error) = &self.teardown_error {
             row["teardown_failed"] = json!(error);
         }

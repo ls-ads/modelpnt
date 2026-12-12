@@ -637,6 +637,20 @@ fn run() -> Result<u8> {
         other => other,
     };
     let args = Args { command, ..args };
+    // Commands that make or wait on things that bill tear them down on
+    // Ctrl-C. The others keep the default: an interrupt ends them.
+    if matches!(
+        args.command,
+        Some(
+            Command::Deploy { .. }
+                | Command::Wait { .. }
+                | Command::Fanout { .. }
+                | Command::Cache(CacheCommand::Add { .. })
+                | Command::Experiment(ExperimentCommand::Run { .. } | ExperimentCommand::Rerun { .. })
+        )
+    ) {
+        modelpnt::interrupt::install();
+    }
     // An MCP server learns its client's name at initialize.
     let actor = if matches!(args.command, Some(Command::Mcp { .. })) {
         "mcp:unknown".to_string()

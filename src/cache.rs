@@ -8,10 +8,7 @@
 //! list` and `status` all say so. Fanout reuses a cache in a data center
 //! it tries.
 
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -266,7 +263,7 @@ fn fill_volume(
     let waited = (|| -> Result<()> {
         let end = Instant::now() + timeout;
         while Instant::now() < end {
-            thread::sleep(poll);
+            crate::interrupt::sleep(poll)?;
             // Not there yet while the fill runs; then its exit code.
             if let Ok(code) = provider.exec(&pod.id, &["cat", EXIT]) {
                 if code.trim() == "0" {
@@ -595,6 +592,27 @@ mod tests {
         assert_eq!(left[0].pod_id, "cpupod");
         assert_eq!(left[0].teardown_error.as_deref(), Some("terminate failed"));
         assert!(ops.status().unwrap()["working_pods"][0]["pod_id"] == "cpupod");
+    }
+
+    #[test]
+    fn an_interrupt_terminates_the_fill_pod() {
+        let (ops, fake) = (ops(), Fake::new(None));
+        crate::interrupt::raise_for_test();
+        let error = add_with(
+            &ops,
+            &fake,
+            "qwen4-35b-a3b",
+            &["EU-RO-1".into()],
+            Duration::from_secs(3600),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("interrupted"), "{error:#}");
+        assert!(
+            fake.calls().contains(&"Terminate cpupod".to_string()),
+            "the Pod goes on Ctrl-C"
+        );
+        assert!(ops.ledger.working_pods().unwrap().is_empty());
     }
 
     #[test]
