@@ -344,18 +344,22 @@ fn is_variable_name(text: &str) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// A word of 24 or more token characters mixing letters and digits, or a
-/// known key prefix, is taken for a secret.
+/// A known key prefix, or a run of 24 or more letters and digits mixed
+/// together, is taken for a secret. Hyphens split runs: a folder such as
+/// `my-keys-backup-2024-laptop` is a name, not a key, and was refused when
+/// they did not.
 pub fn looks_secret(value: &str) -> bool {
-    value
+    let prefixed = value
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(|word| ["rpa_", "hf_", "sk-", "ghp_"].iter().any(|p| word.starts_with(p)) && word.len() >= 16);
+    let random = value
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|word| {
-            let prefixed = ["rpa_", "hf_", "sk-", "ghp_"].iter().any(|p| word.starts_with(p)) && word.len() >= 16;
-            let random = word.len() >= 24
+            word.len() >= 24
                 && word.chars().any(|c| c.is_ascii_digit())
-                && word.chars().any(|c| c.is_ascii_alphabetic());
-            prefixed || random
-        })
+                && word.chars().any(|c| c.is_ascii_alphabetic())
+        });
+    prefixed || random
 }
 
 fn entry_names() -> String {
@@ -522,6 +526,29 @@ pub fn run_key_command(command: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hyphenated_path_is_not_taken_for_a_secret() {
+        for path in [
+            "/home/me/my-keys-backup-2024-laptop/id_ed25519",
+            "C:/Users/me/modelpnt-cli-12345-config-applies/keys/id_config",
+        ] {
+            assert!(!looks_secret(path), "{path}");
+            let runpod = Entry {
+                name: "runpod".into(),
+                values: BTreeMap::new(),
+            };
+            assert!(check_value(&runpod, "ssh-key", path).is_ok(), "{path}");
+        }
+        // Keys are still refused, hyphenated prefixes included.
+        for key in [
+            "rpa_ABCDEFGHIJKLMNOP1234",
+            "sk-abcdefghijklmnop1234",
+            "a1b2c3d4e5f6g7h8i9j0k1l2m3",
+        ] {
+            assert!(looks_secret(key), "{key}");
+        }
+    }
 
     #[test]
     fn the_os_answers_are_read_exactly() {

@@ -410,9 +410,13 @@ impl Ops {
         let detail = json!({"provider": provider, "recipe": recipe.name, "runtime": runtime, "data_center": data_center,
                             "volume_id": volume, "image": spec.image, "preset_id": config_id});
         self.logged(Some(name), "deploy", detail, || {
+            if crate::interrupt::requested() {
+                bail!("interrupted before the Pod was asked for: nothing was created");
+            }
             let requested = ledger::now();
             let mut deployment = None;
-            let instance = provider::create_recorded(self.provider(&provider)?.as_ref(), &recipe, &spec, |instance| {
+            let api = self.provider(&provider)?;
+            let instance = provider::create_recorded(api.as_ref(), &recipe, &spec, |instance| {
                 let made = Deployment {
                     name: name.to_string(),
                     provider: provider.clone(),
@@ -432,6 +436,21 @@ impl Ops {
                 Ok(())
             })?;
             let deployment = deployment.expect("recorded");
+            // Ctrl-C during the create cannot stop the request in flight;
+            // it is honoured as soon as the answer is in: the Pod this
+            // command made is terminated, not left billing. (OPS-004)
+            if crate::interrupt::requested() {
+                return Err(match provider::terminate(api.as_ref(), &instance.id) {
+                    Ok(()) => {
+                        self.ledger.forget_deployment(name)?;
+                        anyhow::anyhow!("interrupted: Pod {} was terminated and `{name}` forgotten", instance.id)
+                    }
+                    Err(error) => error.context(format!(
+                        "interrupted, but Pod {} could not be terminated: it bills and stays in `status`",
+                        instance.id
+                    )),
+                });
+            }
             Ok(json!({"deployment": deployment.summary(), "instance": instance.summary()}))
         })
     }
@@ -696,6 +715,14 @@ pub fn instance_spec(
     data_center: &str,
     volume: &str,
 ) -> Result<InstanceSpec> {
+    let mut env = recipe.pod_env(settings)?;
+    // The runtime's own context setting: `pod_env` sends only the engine's,
+    // and the vLLM image reads its context from VLLM_CONTEXT, so without
+    // this a deploy or fanout of vLLM ran at the image's default.
+    let serving = recipe.runtime(runtime)?;
+    if let Some(name) = &serving.context_env {
+        env.insert(name.clone(), serving.context_for(settings)?.to_string());
+    }
     Ok(InstanceSpec {
         // Unique per request, so a Pod found after a lost answer is this
         // request's own. (OPS-003)
@@ -703,7 +730,7 @@ pub fn instance_spec(
         image: recipe.runtime(runtime)?.image_for(settings)?,
         data_center: data_center.to_string(),
         volume_id: volume.to_string(),
-        env: recipe.pod_env(settings)?,
+        env,
         stop_at: settings.get("RUNPOD_STOP_AT").map(str::to_string),
         registry: settings.get("RUNPOD_REGISTRY_ID").map(str::to_string),
         cpu: None,
@@ -722,6 +749,98 @@ pub fn check_name(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vllm_deploy_sends_its_own_context_setting() {
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let vllm = recipe.runtime("vllm").unwrap();
+        let name = vllm
+            .context_env
+            .clone()
+            .expect("the vLLM runtime names its context setting");
+        let key = "k".repeat(40);
+        let set = Settings::from_pairs(&[("QW_API_KEY", key.as_str()), (name.as_str(), "16384")]);
+        let spec = instance_spec(&set, &recipe, "qwen4", "vllm", "EU-RO-1", "vol1").unwrap();
+        assert_eq!(spec.env.get(&name).map(String::as_str), Some("16384"));
+        // Unset, the runtime's own default is sent, not left to the image.
+        let unset = Settings::from_pairs(&[("QW_API_KEY", key.as_str())]);
+        let spec = instance_spec(&unset, &recipe, "qwen4", "vllm", "EU-RO-1", "vol1").unwrap();
+        assert_eq!(spec.env.get(&name), Some(&vllm.context.to_string()));
+        // qwengine has no such setting and gains none.
+        let spec = instance_spec(&set, &recipe, "qwen4", "qwengine", "EU-RO-1", "vol1").unwrap();
+        assert!(!spec.env.contains_key(&name));
+    }
+
+    #[test]
+    fn an_interrupt_during_a_deploy_terminates_the_pod_it_made() {
+        // The interrupt arrives while the create is in flight: the stand-in
+        // raises it as it answers, as Ctrl-C would mid-request.
+        let interrupt = crate::interrupt::watch();
+        let raise = interrupt.clone();
+        let (api, seen) = crate::fanout::stand_in::serve(move |method, path, body| match (method, path) {
+            ("GET", "/pods") => (200, json!([])),
+            ("POST", "/pods") => {
+                raise.raise();
+                (
+                    200,
+                    json!({"id": "pod9", "name": body["name"], "status": "RUNNING", "dataCenterId": "EU-RO-1"}),
+                )
+            }
+            ("POST", "/pods/pod9/action") if body["action"] == "terminate" => (200, json!({})),
+            _ => (404, json!({"code": "not_found"})),
+        });
+        let key = "k".repeat(40);
+        let ops = Ops {
+            settings: Settings::from_pairs(&[
+                ("QW_API_KEY", key.as_str()),
+                ("RUNPOD_API_KEY", "rpa_test"),
+                ("MODELPNT_RUNPOD_API", api.as_str()),
+            ]),
+            ledger: Ledger::in_memory().unwrap(),
+            actor: PERSON.into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-ops-interrupt.sqlite3"),
+        };
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let config = crate::config::Config::from_settings(&recipe, "qwengine", &ops.settings).unwrap();
+        let options = DeployOptions {
+            provider: None,
+            runtime: None,
+            data_center: Some("EU-RO-1".into()),
+            volume_id: Some("vol1".into()),
+        };
+        let error = ops.deploy_with("qwen4", &config, options).unwrap_err();
+        assert!(format!("{error:#}").contains("Pod pod9 was terminated"), "{error:#}");
+        let requests: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert!(requests.contains(&"POST /pods/pod9/action".to_string()), "{requests:?}");
+        assert!(
+            ops.ledger.deployment("qwen4").unwrap().is_none(),
+            "nothing left recorded"
+        );
+
+        // Interrupted before it asks: nothing is requested at all.
+        let before = seen.lock().unwrap().len();
+        let error = ops
+            .deploy_with(
+                "qwen5",
+                &config,
+                DeployOptions {
+                    provider: None,
+                    runtime: None,
+                    data_center: Some("EU-RO-1".into()),
+                    volume_id: Some("vol1".into()),
+                },
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("nothing was created"), "{error:#}");
+        assert_eq!(seen.lock().unwrap().len(), before);
+        drop(interrupt);
+    }
 
     fn ops(actor: &str) -> Ops {
         Ops {
