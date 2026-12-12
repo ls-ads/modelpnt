@@ -54,6 +54,9 @@ struct App {
     rows: Vec<Value>,
     last_event: i64,
     loaded: bool,
+    /// The ledger's change counter at the last check, and when that was.
+    last_version: Option<i64>,
+    last_check: Option<std::time::Instant>,
     note: Option<String>,
     /// Digits typed before a motion, and a pending `g`.
     count: Option<usize>,
@@ -73,6 +76,8 @@ impl App {
             table: TableState::default(),
             rows: Vec::new(),
             last_event: -1,
+            last_version: None,
+            last_check: None,
             loaded: false,
             note,
             count: None,
@@ -98,7 +103,7 @@ pub fn run(ledger: &Ledger) -> Result<()> {
     let mut app = App::new(problem);
     let result = (|| -> Result<()> {
         loop {
-            follow(&mut app, ledger)?;
+            follow(&mut app, ledger, std::time::Instant::now())?;
             terminal.draw(|frame| draw(frame, &mut app, &theme))?;
             if !event::poll(Duration::from_millis(500))? {
                 continue;
@@ -123,14 +128,33 @@ pub fn run(ledger: &Ledger) -> Result<()> {
     result
 }
 
-/// Reload the view when the ledger has a new event. The ledger is local:
-/// a cheap check each tick follows what the CLI and agents record, with
-/// no remote call. (VIEW-001, 11.5) Says whether it reloaded.
-fn follow(app: &mut App, ledger: &Ledger) -> Result<bool> {
-    let last = ledger.last_event_id()?;
-    if last == app.last_event && app.loaded {
-        return Ok(false);
+/// The least time between two checks of the ledger while idle. (11.5)
+const CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// Reload the view when another process has written to the ledger. A view's
+/// own key reloads at once; otherwise the ledger's change counter is read
+/// at most once a second: a local check, no table read and no remote call,
+/// so it is not a polling loop. (VIEW-001, convention 11.5) Says whether it
+/// reloaded.
+fn follow(app: &mut App, ledger: &Ledger, now: std::time::Instant) -> Result<bool> {
+    if app.loaded {
+        if app.last_check.is_some_and(|at| now.duration_since(at) < CHECK_EVERY) {
+            return Ok(false);
+        }
+        app.last_check = Some(now);
+        let version = ledger.data_version()?;
+        if app.last_version == Some(version) {
+            return Ok(false);
+        }
+        app.last_version = Some(version);
+        if ledger.last_event_id()? == app.last_event {
+            return Ok(false);
+        }
+    } else {
+        app.last_check = Some(now);
+        app.last_version = Some(ledger.data_version()?);
     }
+    let last = ledger.last_event_id()?;
     app.rows = load(ledger, app.view)?;
     app.last_event = last;
     app.loaded = true;
@@ -673,12 +697,28 @@ mod tests {
             .iter()
             .position(|v| v.to_lowercase().contains("activ"))
             .unwrap_or(1);
-        assert!(follow(&mut app, &viewer).unwrap(), "the first tick loads");
+        let start = std::time::Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        assert!(follow(&mut app, &viewer, at(0)).unwrap(), "the first tick loads");
         let before = app.rows.len();
-        assert!(!follow(&mut app, &viewer).unwrap(), "nothing new, nothing reloaded");
+        assert!(
+            !follow(&mut app, &viewer, at(1)).unwrap(),
+            "nothing new, nothing reloaded"
+        );
         writer.record("cli", Some("qwen4"), "stop", "ok", json!({})).unwrap();
-        assert!(follow(&mut app, &viewer).unwrap(), "a new event reloads the view");
+        // Checked at most once a second: a tick within the second waits.
+        assert!(
+            !follow(&mut app, &viewer, at(1)).unwrap(),
+            "checked again within the second"
+        );
+        assert!(
+            follow(&mut app, &viewer, at(2)).unwrap(),
+            "a new event reloads the view"
+        );
         assert_eq!(app.rows.len(), before + 1);
+        // A view's own key reloads at once, whatever the clock.
+        app.loaded = false;
+        assert!(follow(&mut app, &viewer, at(2)).unwrap());
         drop((viewer, writer));
         let _ = std::fs::remove_file(&path);
     }

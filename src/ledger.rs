@@ -520,6 +520,12 @@ impl Ledger {
         Ok(rows)
     }
 
+    /// SQLite's change counter for this connection: it moves when another
+    /// connection commits. Reading it touches no table. (11.5)
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self.db.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     pub fn last_event_id(&self) -> Result<i64> {
         Ok(self
             .db
