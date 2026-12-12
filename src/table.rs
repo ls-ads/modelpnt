@@ -841,12 +841,17 @@ mod tests {
         assert!(find("fanout").unwrap().check(&json!({"regions": [1]})).is_err());
     }
 
-    /// The verbs every datapnt tool shares, each meaning one thing, and
-    /// modelpnt's own domain verbs. (IFACE-002)
+    /// The verbs every datapnt tool shares, each meaning one thing: the
+    /// family convention's list (2.3), word for word. (IFACE-002)
     const SHARED: &[&str] = &[
-        "list", "show", "add", "remove", "import", "plan", "run", "rerun", "open", "close",
+        "list", "show", "add", "edit", "remove", "set", "run", "plan", "check", "search", "apply", "revert", "send",
     ];
+    /// modelpnt's own domain verbs: none says a shared verb another way.
     const DOMAIN: &[&str] = &[
+        "import",
+        "rerun",
+        "open",
+        "close",
         "status",
         "deploy",
         "adopt",
@@ -864,7 +869,7 @@ mod tests {
     ];
     /// Words that would say a shared verb's meaning another way.
     const SYNONYMS: &[&str] = &[
-        "get", "describe", "view", "read", "fetch", "query", "ls", "find", "search", "create", "new", "make", "put",
+        "get", "describe", "view", "read", "fetch", "query", "ls", "find", "lookup", "create", "new", "make", "put",
         "insert", "save", "delete", "del", "rm", "destroy", "drop", "erase", "purge", "ingest", "load", "exec",
         "execute", "launch", "preview", "dry", "bench",
     ];
@@ -909,7 +914,8 @@ mod tests {
                 // A show reads one thing; a remove destroys one, once confirmed.
                 "show" => assert!(!op.needs_confirm() && !op.hints.destructive, "{}", op.name),
                 "remove" => assert!(op.needs_confirm() && op.hints.destructive, "{}", op.name),
-                "add" | "import" => assert!(!op.hints.destructive && !op.hints.read_only, "{}", op.name),
+                "add" => assert!(!op.hints.destructive && !op.hints.read_only, "{}", op.name),
+                "search" => assert!(op.hints.read_only && op.powers.is_empty(), "{}", op.name),
                 _ => {}
             }
         }

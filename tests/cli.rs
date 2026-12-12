@@ -27,6 +27,9 @@ fn stand_in() -> (String, Seen) {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
+    // A loopback port nothing listens on, for the one Pod with an SSH
+    // address: a real ssh to it fails at once.
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     thread::spawn(move || {
         let mut status = "RUNNING".to_string();
         let mut image = "ghcr.io/ls-ads/runpod-qwen4-35b-a3b-nvfp4-abliterated@sha256:85adbe3ef21117f7f55e6664e0aecc659f9da280a968dedd579309f14bdb79b8".to_string();
@@ -111,6 +114,12 @@ fn stand_in() -> (String, Seen) {
                     };
                     pod(&status)
                 }
+                // A second Pod, the only one with an SSH address.
+                ("GET", "/pods/pod456") => json!({"id": "pod456", "name": "modelpnt-sshy", "status": "RUNNING",
+                    "dataCenterId": "EUR-NO-1", "image": image, "cost": 0.89,
+                    "ssh": {"direct": {"host": "127.0.0.1", "port": closed, "username": "root"}}}),
+                ("POST", "/pods/pod456/exec") => json!({"exitCode": 0,
+                    "stdout": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGl4dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtl root@pod"}),
                 _ => json!({"code": "not_found"}),
             };
             let text = reply.to_string();
@@ -1693,4 +1702,138 @@ fn config_sets_the_ssh_key_port_and_volume_and_the_environment_wins() {
         .cloned()
         .expect("the variant changes the Pod");
     assert_eq!(patch.2["env"]["PUBLIC_KEY"], "ssh-ed25519 AAAAconfig me");
+}
+
+/// ssh's failure is named, not passed on as modelpnt's own exit: a real
+/// ssh to a loopback port nothing listens on exits 255. (IFACE-006)
+#[test]
+fn a_failed_ssh_is_named_not_passed_on() {
+    let has_ssh = Command::new("ssh").arg("-V").output().is_ok()
+        || std::env::var_os("SystemRoot")
+            .is_some_and(|root| std::path::Path::new(&root).join("System32/OpenSSH/ssh.exe").is_file());
+    if !has_ssh {
+        eprintln!("no ssh on this machine: skipped");
+        return;
+    }
+    let (api, _) = stand_in();
+    let run = Run::new(api, "ssh-child");
+    let (ok, _, err) = run.modelpnt(&["adopt", "--resource-id", "pod456", "sshy"]);
+    assert!(ok, "{err}");
+    let out = run.raw(&["tunnel", "open", "sshy", "--ssh-timeout-s", "5"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("modelpnt: ssh exited with code 255"), "{err}");
+    assert_eq!(out.status.code(), Some(1), "not ssh's 255: {err}");
+    let tunnel = run
+        .events()
+        .into_iter()
+        .find(|e| e["kind"] == "tunnel")
+        .expect("the tunnel is recorded");
+    assert_eq!(tunnel["outcome"], "error");
+    assert_eq!(tunnel["detail"]["exit"], 255);
+}
+
+/// `install filepnt --run` runs the very command it prints, and a failure
+/// of filepnt's is named. A stand-in filepnt records its arguments where a
+/// shell script can (Unix); everywhere, a filepnt that fails is reported.
+/// (IFACE-015)
+#[test]
+fn install_filepnt_run_runs_the_printed_command() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "filepnt-run");
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = run.modelpnt(&["install", "filepnt"]);
+    assert!(ok, "{err}");
+    let printed: Vec<String> = serde_json::from_str::<Value>(&out).unwrap()["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(printed[0], "filepnt");
+    let bin = run.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let seen = run.home.join("filepnt-args");
+        let script = bin.join("filepnt");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", seen.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = run
+            .command(&["--json", "install", "filepnt", "--run"])
+            .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let args: Vec<String> = std::fs::read_to_string(&seen)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(args, printed[1..], "filepnt got the printed command's arguments");
+    }
+
+    // A filepnt that fails (modelpnt itself, which knows no such flags).
+    let name = if cfg!(windows) { "filepnt.exe" } else { "filepnt" };
+    std::fs::copy(env!("CARGO_BIN_EXE_modelpnt"), bin.join(name)).unwrap();
+    let out = run
+        .command(&["install", "filepnt", "--run"])
+        .env("PATH", &bin)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("filepnt config exited with"), "{err}");
+}
+
+/// `restart` and `switch` ask at a terminal: a yes goes ahead, anything
+/// else refuses and changes nothing. The debug build's test hook stands in
+/// for the terminal. (IFACE-023)
+#[test]
+fn restart_and_switch_ask_at_a_terminal() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "asked");
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    let answer = |args: &[&str], reply: &str| {
+        let mut child = run
+            .command(args)
+            .env("MODELPNT_TEST_TERMINAL", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{reply}").unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let actions = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| (m == "POST" && p.ends_with("/action")) || m == "PATCH")
+            .count()
+    };
+    for args in [&["restart"][..], &["switch", "--runtime", "vllm"][..]] {
+        let before = actions();
+        let out = answer(args, "n");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: a no refuses");
+        assert!(err.contains("[y/N]"), "{args:?} asked: {err}");
+        assert_eq!(actions(), before, "{args:?}: nothing sent after a no");
+
+        let out = answer(args, "y");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        assert!(err.contains("[y/N]"), "{args:?} asked: {err}");
+        assert_eq!(actions(), before + 1, "{args:?}: sent after a yes");
+    }
 }

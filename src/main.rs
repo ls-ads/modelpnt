@@ -79,6 +79,11 @@ fn at(cli: clap::Command, path: &[String], change: &dyn Fn(clap::Command) -> cla
 /// Ask a yes-or-no question at a terminal; anywhere else the answer is no.
 fn ask_yes(question: &str) -> Result<bool> {
     let at_terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
+    // Debug builds alone let a test answer as if at a terminal, so the
+    // commands that ask are driven end to end; a release binary compiles
+    // this out. (IFACE-023)
+    #[cfg(debug_assertions)]
+    let at_terminal = at_terminal || std::env::var_os("MODELPNT_TEST_TERMINAL").is_some();
     ask_yes_at(at_terminal, &mut io::stdin().lock(), &mut io::stderr(), question)
 }
 
