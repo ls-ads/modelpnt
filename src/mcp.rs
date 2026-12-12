@@ -1043,25 +1043,40 @@ mod tests {
         ("SSH_KEY_PATH", "planted-dir/planted_ssh_key_four"),
         ("RUNPOD_REGISTRY_ID", "planted-registry-five"),
         ("RUNPOD_STOP_AT", "2099-01-01T00:00:00Z"),
+        ("GOOGLE_PROJECT", "planted-project-six"),
+        ("GOOGLE_ACCESS_TOKEN", "ya29.planted_secret_seven"),
+        ("GOOGLE_MACHINE_TYPE", "planted-machine-ten"),
+        ("GOOGLE_SSH_USER", "planted-user-eleven"),
+        ("GOOGLE_IMAGE", "planted-image-twelve"),
     ];
 
-    /// No MCP operation hands an agent a variable's name or value, nor the
-    /// env file's path: every tool in the table is called with every power,
-    /// against a stand-in provider, twice so the second pass also reads
-    /// what the first recorded, and each reply is searched. (MIG-002)
+    /// No MCP result carries a variable's value or any key material, nor
+    /// the env file's path, and a variable's name appears only where the
+    /// agent must tell the person what to set (a refusal, or the endpoint
+    /// key's name in an install snippet). Every tool in the table is called
+    /// with every power, against stand-in providers, Runpod and Google,
+    /// twice so the second pass also reads what the first recorded, and
+    /// each reply is searched. (MIG-002)
     #[test]
     fn no_mcp_result_carries_a_variable_or_the_env_file() {
         let (api, _) = stand_in(pod_json("pod-dep", "EXITED", false));
         let port = closed_port().to_string();
         let mut pairs: Vec<(&str, &str)> = PLANTED.to_vec();
-        pairs.extend([("MODELPNT_RUNPOD_API", api.as_str()), ("LOCAL_PORT", port.as_str())]);
+        pairs.extend([
+            ("MODELPNT_RUNPOD_API", api.as_str()),
+            ("MODELPNT_GOOGLE_API", api.as_str()),
+            // Not planted: the zone and disk a call acts on are its own
+            // products, shown as a Runpod data center and volume are.
+            ("GOOGLE_ZONE", "us-east1-b"),
+            ("LOCAL_PORT", port.as_str()),
+        ]);
         let mut s = server(all_powers());
         s.ops.settings = Settings::from_pairs(&pairs);
         let home = std::env::temp_dir().join(format!("modelpnt-sweep-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         s.ops.db_path = home.join("ledger.sqlite3");
         let mut replies = Vec::new();
-        for _ in 0..2 {
+        for provider in ["runpod", "runpod", "google", "google"] {
             for op in table::OPS {
                 // A Pod only modelpnt's records have, so each call gets as
                 // far as it can; terminate forgets it.
@@ -1074,26 +1089,50 @@ mod tests {
                         args[key] = json!(value);
                     }
                 }
-                replies.push((op.name, reply_text(&call(&mut s, op.name, args))));
+                if op.param("provider").is_some() {
+                    args["provider"] = json!(provider);
+                }
+                let reply = call(&mut s, op.name, args);
+                replies.push((op.name, reply_text(&reply), reply["result"]["isError"] == true));
             }
             for target in install::TARGETS {
                 let reply = call(&mut s, "install", json!({"target": target}));
-                replies.push(("install", reply_text(&reply)));
+                replies.push(("install", reply_text(&reply), false));
             }
         }
         let mut forbidden: Vec<&str> = PLANTED.iter().map(|(_, v)| *v).collect();
-        forbidden.extend(PLANTED.iter().map(|(k, _)| *k).filter(|k| *k != "QW_API_KEY"));
-        forbidden.extend(["--env-file", "env_file", "MODELPNT_RUNPOD_API", "planted"]);
-        for (tool, text) in &replies {
+        forbidden.extend([
+            "--env-file",
+            "env_file",
+            "MODELPNT_RUNPOD_API",
+            "MODELPNT_GOOGLE_API",
+            "planted",
+        ]);
+        for (tool, text, _) in &replies {
             for word in &forbidden {
                 assert!(!text.contains(word), "{tool} gave `{word}`: {text}");
             }
         }
+        // A name only where the person must be told what to set.
+        for (tool, text, _) in replies.iter().filter(|(_, _, refused)| !refused) {
+            for (name, _) in PLANTED
+                .iter()
+                .filter(|(k, _)| !(*tool == "install" && *k == "QW_API_KEY"))
+            {
+                assert!(!text.contains(name), "{tool} named `{name}` in a result: {text}");
+            }
+        }
+        assert!(
+            replies
+                .iter()
+                .any(|(_, text, _)| text.contains("Google") || text.contains("google")),
+            "the Google pass reached the provider"
+        );
         // The sweep reached real results, not only refusals.
         let products = replies
             .iter()
-            .filter(|(t, _)| *t == "install")
-            .map(|(_, r)| r)
+            .filter(|(t, _, _)| *t == "install")
+            .map(|(_, r, _)| r)
             .any(|r| r.contains("127.0.0.1") && r.contains("QW_API_KEY"));
         assert!(products, "the install snippets were made");
         std::fs::remove_dir_all(&home).ok();

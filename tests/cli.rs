@@ -1427,6 +1427,12 @@ fn checks_and_benchmarks_are_recorded_with_their_actor() {
     let row = &serde_json::from_str::<Value>(&out).unwrap()["items"][0];
     assert_eq!(row["deployment"], "qwen4", "{out}");
     assert_eq!(row["task_set"], "modelpnt-tools/1", "{out}");
+    // The report's own time is RFC 3339 UTC. (IFACE-018)
+    let report = std::path::PathBuf::from(row["report"].as_str().expect("the report's folder"));
+    let metadata: Value =
+        serde_json::from_str(&std::fs::read_to_string(report.join("metadata.json")).unwrap()).unwrap();
+    let started_at = metadata["started_at"].as_str().unwrap();
+    assert!(started_at.len() == 20 && started_at.ends_with('Z'), "{started_at}");
 }
 
 /// `status` reads the ledger and records nothing; `deployment show` asks

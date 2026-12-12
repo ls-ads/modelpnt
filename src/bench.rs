@@ -90,8 +90,12 @@ pub fn run(ops: &Ops, name: &str, options: &RunOptions) -> Result<Value> {
     let detail = json!({"profile": options.profile, "seconds": options.seconds, "input_tokens": input, "report": out});
     ops.logged(Some(name), "benchmark", detail, || {
         let calibration = load::calibrate(&endpoint, &mut workload, input)?;
+        // A report is read by people and other programs, so its own time is
+        // RFC 3339 UTC; benchmarks.json keeps GuideLLM's numeric start_time,
+        // its own format, which modelpnt also imports. (IFACE-018)
         let metadata = json!({
             "engine": format!("modelpnt {}", env!("CARGO_PKG_VERSION")), "checkpoint": recipe.checkpoint,
+            "started_at": ledger::rfc3339(started),
             "model_revision": recipe.revision, "recipe": recipe.name, "deployment": name, "runtime": runtime,
             "profile": options.profile, "seconds_per_strategy": options.seconds, "seed": workload.seed,
             "input_tokens": input, "output_token_budget": output, "reasoning_effort": options.reasoning,
@@ -174,6 +178,7 @@ fn run_tools(ops: &Ops, name: &str, reasoning: &str) -> Result<Value> {
         let seconds = ledger::now() - started;
         let metadata = json!({
             "engine": format!("modelpnt {}", env!("CARGO_PKG_VERSION")), "checkpoint": recipe.checkpoint,
+            "started_at": ledger::rfc3339(started),
             "model_revision": recipe.revision, "recipe": recipe.name, "deployment": name, "runtime": runtime,
             "profile": "tools", "reasoning_effort": reasoning, "image": deployment.image,
             "config": deployment.config_id, "data_center": deployment.data_center,
@@ -544,6 +549,12 @@ mod profile_tests {
             let metadata: Value =
                 serde_json::from_str(&fs::read_to_string(report.join("metadata.json")).unwrap()).unwrap();
             assert_eq!(metadata["profile"], profile);
+            // Its own time is RFC 3339 UTC. (IFACE-018)
+            let started_at = metadata["started_at"].as_str().unwrap();
+            assert!(
+                started_at.len() == 20 && started_at.ends_with('Z') && started_at.as_bytes()[10] == b'T',
+                "{started_at}"
+            );
             assert_eq!(
                 metadata["calibration"]["measured_prompt_tokens"],
                 f64::from(prompt_tokens),
