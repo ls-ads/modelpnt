@@ -29,6 +29,7 @@ fn stand_in() -> (String, Seen) {
     let log = seen.clone();
     thread::spawn(move || {
         let mut status = "RUNNING".to_string();
+        let mut image = "ghcr.io/ls-ads/runpod-qwen4-35b-a3b-nvfp4-abliterated@sha256:85adbe3ef21117f7f55e6664e0aecc659f9da280a968dedd579309f14bdb79b8".to_string();
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -60,14 +61,19 @@ fn stand_in() -> (String, Seen) {
                 "every call carries the key"
             );
             log.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
+            // switch replaces the image on the same Pod, and the Pod keeps it.
+            if method == "PATCH" && path == "/pods/pod123" {
+                image = body["image"].as_str().unwrap_or(&image).to_string();
+            }
             let pod = |status: &str| {
                 json!({"id": "pod123", "name": "modelpnt-qwen4", "status": status, "dataCenterId": "EUR-NO-1",
-                       "image": "ghcr.io/ls-ads/runpod-qwen4-35b-a3b-nvfp4-abliterated@sha256:85adbe3ef21117f7f55e6664e0aecc659f9da280a968dedd579309f14bdb79b8",
+                       "image": image,
                        "cost": 0.89, "mounts": {"network": [{"volumeId": "vol1", "path": "/runpod-volume"}]}})
             };
             let reply = match (method.as_str(), path.as_str()) {
                 ("POST", "/pods") => pod("RUNNING"),
                 ("GET", "/pods/pod123") => pod(&status),
+                ("PATCH", "/pods/pod123") => pod(&status),
                 ("POST", "/pods/pod123/action") => {
                     status = match body["action"].as_str() {
                         Some("stop") => "EXITED".into(),
@@ -229,6 +235,36 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     let (_, out, _) = run.modelpnt(&["deployment", "list"]);
     assert!(out.contains("EXITED"));
 
+    // Starting resumes billing, so it is confirmed. (LIFE-001, IFACE-019)
+    let (ok, _, err) = run.modelpnt(&["start"]);
+    assert!(!ok && err.contains("--yes"), "start needs --yes: {err}");
+    let (ok, out, err) = run.modelpnt(&["start", "--yes"]);
+    assert!(ok && out.contains("RUNNING"), "{err}");
+    let (ok, _, err) = run.modelpnt(&["restart"]);
+    assert!(ok, "{err}");
+    // Switching puts the other runtime's pinned image on the same Pod.
+    let (ok, out, err) = run.modelpnt(&["switch", "--runtime", "vllm"]);
+    assert!(ok, "{err}");
+    let patch = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(m, _, _)| m == "PATCH")
+        .cloned()
+        .unwrap();
+    assert!(patch.2["image"].as_str().unwrap().contains("@sha256:"), "{out}");
+    let (_, shown, _) = run.modelpnt(&["deployment", "show"]);
+    assert!(shown.contains("vllm"), "{shown}");
+    // Adopting the same Pod again under its name re-records it; under a
+    // name that points elsewhere it is refused.
+    let (ok, _, err) = run.modelpnt(&["adopt", "--resource-id", "pod123"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = run.modelpnt(&["adopt", "--resource-id", "pod999"]);
+    assert!(!ok && err.contains("already points at"), "{err}");
+    let (ok, _, _) = run.modelpnt(&["stop"]);
+    assert!(ok);
+
     let (ok, _, err) = run.modelpnt(&["terminate"]);
     assert!(!ok && err.contains("--yes"), "terminate needs --yes");
     let (ok, out, _) = run.modelpnt(&["terminate", "--yes"]);
@@ -248,7 +284,9 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
         .iter()
         .map(|e| e["kind"].as_str().unwrap())
         .collect();
-    assert!(kinds.contains(&"deploy") && kinds.contains(&"stop") && kinds.contains(&"terminate"));
+    for kind in ["deploy", "stop", "start", "restart", "switch", "adopt", "terminate"] {
+        assert!(kinds.contains(&kind), "{kind} is recorded: {kinds:?}");
+    }
     let ledger = std::fs::read(run.home.join("modelpnt.sqlite3")).unwrap();
     assert!(
         !String::from_utf8_lossy(&ledger).contains("abcdefghijklmnopqrstuvwxyz0123456789"),
