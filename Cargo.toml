@@ -1,6 +1,6 @@
 [package]
 name = "modelpnt"
-version = "0.1.0"
+version = "0.1.0-alpha"
 edition = "2024"
 description = "Private model endpoints on rented GPUs: deploy, watch, tunnel, and benchmark from one terminal tool."
 license = "GPL-3.0-only"

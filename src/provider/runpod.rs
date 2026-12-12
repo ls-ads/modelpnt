@@ -610,9 +610,13 @@ mod tests {
             ("GET", "/network-volumes/vol7") => (200, other_volume.clone()),
             _ => (404, json!({"code": "not_found"})),
         });
+        // A key of the test's own, never the person's ~/.ssh.
+        let key = crate::folders::sandbox().unwrap().join("id_answer_test");
+        std::fs::write(key.with_extension("pub"), "ssh-ed25519 AAAA test").unwrap();
         let runpod = Runpod::new(&Settings::from_pairs(&[
             ("RUNPOD_API_KEY", "rpa_test"),
             ("MODELPNT_RUNPOD_API", &api),
+            ("SSH_KEY_PATH", &key.to_string_lossy()),
         ]))
         .unwrap();
         let refused = |what: &str, result: Result<()>| {

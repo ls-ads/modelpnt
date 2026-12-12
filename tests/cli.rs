@@ -2107,7 +2107,10 @@ fn opencode_gets_the_endpoint_key_and_no_provider_key() {
     assert!(ok, "{err}");
     let record = run.home.join("opencode-env");
     let bin = run.bin();
+    #[cfg(windows)]
     let mut args = vec!["opencode".to_string()];
+    #[cfg(unix)]
+    let args = ["opencode".to_string()];
     #[cfg(windows)]
     {
         // cmd.exe, renamed, stands in: `set` writes its environment.

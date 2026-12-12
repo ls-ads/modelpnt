@@ -1,0 +1,175 @@
+name: release
+
+# The one pre-release, v0.1.0-alpha, rebuilt from main and overwritten
+# each time CI passes there, or by hand. A tag push releases nothing. No
+# provider key and no provider call: only the workflow's own token, used
+# by the publish job alone. (family rule, datapnt-convention RELEASES.md)
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release at a time; a newer passing commit waits for the older one.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  TAG: v0.1.0-alpha
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    # Only a CI run that passed on a push to main; by hand, main's tip.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            binary: target/release/modelpnt
+            ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            binary: target/release/modelpnt
+            ext: tar.gz
+          - os: macos-latest
+            target: macos-arm64
+            binary: target/release/modelpnt
+            ext: tar.gz
+          - os: macos-15-intel
+            target: macos-x86_64
+            binary: target/release/modelpnt
+            ext: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            binary: target/release/modelpnt.exe
+            ext: zip
+            # The MSVC runtime linked in, so no redistributable is needed.
+            rustflags: -C target-feature=+crt-static
+          - os: windows-11-arm
+            target: windows-arm64
+            binary: target/release/modelpnt.exe
+            ext: zip
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup update stable && rustup default stable
+      - name: Build release
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --locked
+      - name: It starts and names its commit
+        shell: bash
+        run: |
+          ./${{ matrix.binary }} --help > /dev/null
+          actual="$(./${{ matrix.binary }} --version | tr -d '\r')"
+          commit="$(git rev-parse --short=7 HEAD)"
+          case "$actual" in
+            "modelpnt 0.1.0-alpha ($commit "*) echo "$actual" ;;
+            *) echo "expected modelpnt 0.1.0-alpha ($commit ...), got '$actual'"; exit 1 ;;
+          esac
+      - name: No test sandbox or test terminal in it
+        # Both are debug-build only (src/folders.rs, src/main.rs).
+        shell: bash
+        run: |
+          for marker in modelpnt-unit- MODELPNT_TEST_TERMINAL; do
+            if grep -q -a "$marker" "./${{ matrix.binary }}"; then
+              echo "the release binary holds $marker"
+              exit 1
+            fi
+          done
+      - name: Package (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          name="modelpnt-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp "${{ matrix.binary }}" LICENSE README.md "dist/${name}/"
+          tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+      - name: Package (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          $name = "modelpnt-$env:TAG-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist\$name" | Out-Null
+          Copy-Item "${{ matrix.binary }}", "LICENSE", "README.md" "dist\$name\"
+          Compress-Archive -Path "dist\$name" -DestinationPath "dist\$name.zip"
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/modelpnt-${{ env.TAG }}-${{ matrix.target }}.${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish v0.1.0-alpha
+    needs: build
+    # Publish what built; a target that failed is named in the notes.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        run: |
+          cd dist
+          ls modelpnt-* > /dev/null
+          sha256sum modelpnt-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Move the tag and replace the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          missing=""
+          for target in linux-x86_64 linux-arm64 macos-arm64 macos-x86_64 windows-x86_64 windows-arm64; do
+            ls dist/modelpnt-${TAG}-${target}.* > /dev/null 2>&1 || missing="$missing $target"
+          done
+          date="$(date -u +%Y-%m-%d)"
+          {
+            echo "Built from ${SHA:0:7} on ${date}."
+            echo
+            echo "Alpha: rebuilt on every passing change to main, so expect breaking changes."
+            echo
+            echo "Nothing is signed yet; check a download against SHA256SUMS.txt."
+            if [ -n "$missing" ]; then
+              echo
+              echo "Not built this time:${missing}."
+            fi
+          } > notes.md
+          # The tag moves to this commit; the old release and its files go,
+          # so nothing stale is left beside the new ones.
+          gh release delete "$TAG" --yes > /dev/null 2>&1 || true
+          gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/${TAG}" > /dev/null 2>&1 || true
+          gh api "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${TAG}" -f sha="$SHA" > /dev/null
+          gh release create "$TAG" dist/* \
+            --verify-tag \
+            --prerelease \
+            --latest=false \
+            --title "modelpnt ${TAG}" \
+            --notes-file notes.md

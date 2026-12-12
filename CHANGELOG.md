@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Version 0.1.0-alpha, published as the one pre-release `v0.1.0-alpha` and
+  rebuilt from `main` each time its checks pass. `modelpnt --version` names
+  the commit and its date.
 - `install mcp-claude-code` and `install mcp-opencode` no longer name your
   keys file in the server's launch: an agent host's config is often readable
   by the agents in it. The server finds the provider key in the credential

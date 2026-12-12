@@ -24,9 +24,13 @@ use modelpnt::{
     tui, tunnel,
 };
 
+/// `modelpnt 0.1.0-alpha (abc1234 2026-12-12)`: the version, then the
+/// commit and its date from build.rs.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("MODELPNT_BUILD"), ")");
+
 #[derive(Parser)]
 #[command(
-    version,
+    version = VERSION,
     about = "Private model endpoints on rented GPUs: deploy, watch, tunnel, benchmark and experiment."
 )]
 struct Args {

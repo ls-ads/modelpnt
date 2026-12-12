@@ -637,7 +637,7 @@ mod tests {
                 "/bin/sh"
             }
         );
-        let source = include_str!("machine.rs");
+        let source = include_str!("machine.rs").replace("\r\n", "\n");
         let body = &source[source.find("pub fn run_key_command").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         for word in ["SystemRoot", "var_os", "env::var", "\"cmd\"", "\"sh\""] {

@@ -18,11 +18,13 @@ Part of datapnt, with [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](h
 
 ## Install
 
+Download the alpha for your system from the [v0.1.0-alpha release](https://github.com/ls-ads/modelpnt/releases/tag/v0.1.0-alpha). It is rebuilt on every passing change, so expect breaking changes. Or build it:
+
 ```sh
 cargo install --git https://github.com/ls-ads/modelpnt
 ```
 
-From a checkout: `cargo install --path .`
+See [Install](docs/install.md).
 
 ## Quick start
 
@@ -75,6 +77,7 @@ Secrets live in the OS credential store and never reach output, the ledger, a co
 
 ## Documentation
 
+- [Install](docs/install.md)
 - [modelpnt in more detail](docs/overview.md)
 - [Getting started](docs/getting-started.md)
 - [Google Cloud](docs/google-cloud.md)
