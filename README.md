@@ -6,6 +6,8 @@ Status: early, no release yet.
 
 Part of datapnt, with [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](https://github.com/ls-ads/storypnt), [filepnt](https://github.com/ls-ads/filepnt) and [specpnt](https://github.com/ls-ads/specpnt).
 
+![modelpnt's viewer on its Benchmarks view: seven runs of one deployment with time to first token, output tokens a second and cost per million output tokens, and the selected run in full below](docs/images/modelpnt.svg)
+
 ## What it does
 
 - Deploys a pinned recipe (checkpoint, image digest, GPU, storage) and manages its lifecycle: `deploy`, `start`, `stop`, `switch`, `terminate`, and `fanout` to search regions for capacity.

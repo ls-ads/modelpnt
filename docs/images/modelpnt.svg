@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 884.8 460.0" width="885" height="460" font-family="&#x27;Cascadia Mono&#x27;, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, &#x27;Liberation Mono&#x27;, monospace" font-size="14" xml:space="preserve" style="white-space:pre">
+<title>modelpnt&#x27;s viewer on its Benchmarks view: seven runs of one deployment, each with its runtime, workload, streams, time to first token, output tokens a second and cost per million output tokens, and the selected run in full below</title>
+<rect width="884.8" height="460.0" rx="8" fill="#1e1e2e"/>
+<rect x="22.4" y="14.0" width="84.0" height="18.0" fill="#cba6f7"/>
+<rect x="30.8" y="68.0" width="823.2" height="18.0" fill="#585b70"/>
+<text x="30.8" y="27.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#11111b" font-weight="bold">modelpnt</text>
+<text x="123.2" y="27.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">1</text>
+<text x="140.0" y="27.0" textLength="92.4" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">Deployments</text>
+<text x="257.6" y="27.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">2</text>
+<text x="274.4" y="27.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">Activity</text>
+<text x="366.8" y="27.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7" font-weight="bold">3</text>
+<text x="383.6" y="27.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#cba6f7" font-weight="bold">Benchmarks</text>
+<text x="492.8" y="27.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">4</text>
+<text x="509.6" y="27.0" textLength="92.4" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">Experiments</text>
+<text x="22.4" y="45.0" textLength="840.0" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">┌Benchmarks────────────────────────────────────────────────────────────────────────────────────────┐</text>
+<text x="22.4" y="63.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="63.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">Started</text>
+<text x="173.6" y="63.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">Runtime</text>
+<text x="257.6" y="63.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">Profile</text>
+<text x="341.6" y="63.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">Streams</text>
+<text x="408.8" y="63.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">TTFT</text>
+<text x="450.8" y="63.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">p50</text>
+<text x="492.8" y="63.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">TTFT</text>
+<text x="534.8" y="63.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">p95</text>
+<text x="576.8" y="63.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">tok/s</text>
+<text x="644.0" y="63.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">$/Mtok</text>
+<text x="711.2" y="63.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">ok/err/i</text>
+<text x="786.8" y="63.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">Variant</text>
+<text x="854.0" y="63.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="81.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="81.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">2026-12-10</text>
+<text x="123.2" y="81.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">11:05</text>
+<text x="173.6" y="81.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">vllm</text>
+<text x="257.6" y="81.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">coding</text>
+<text x="341.6" y="81.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">1</text>
+<text x="408.8" y="81.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">759</text>
+<text x="492.8" y="81.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">837</text>
+<text x="576.8" y="81.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#94e2d5">8.50</text>
+<text x="644.0" y="81.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#fab387">29.08</text>
+<text x="711.2" y="81.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">3/0/1</text>
+<text x="786.8" y="81.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">–</text>
+<text x="854.0" y="81.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="99.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="99.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">2026-12-10</text>
+<text x="123.2" y="99.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">11:03</text>
+<text x="173.6" y="99.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">vllm</text>
+<text x="257.6" y="99.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">short</text>
+<text x="341.6" y="99.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">1</text>
+<text x="408.8" y="99.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">403</text>
+<text x="492.8" y="99.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">430</text>
+<text x="576.8" y="99.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#94e2d5">11.80</text>
+<text x="644.0" y="99.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#fab387">20.95</text>
+<text x="711.2" y="99.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">9/0/1</text>
+<text x="786.8" y="99.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">–</text>
+<text x="854.0" y="99.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="117.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="117.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">2026-12-10</text>
+<text x="123.2" y="117.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">11:01</text>
+<text x="173.6" y="117.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">qwengine</text>
+<text x="257.6" y="117.0" textLength="75.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">concurren</text>
+<text x="341.6" y="117.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">8</text>
+<text x="408.8" y="117.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">5640</text>
+<text x="492.8" y="117.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">6300</text>
+<text x="576.8" y="117.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#94e2d5">304</text>
+<text x="644.0" y="117.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#fab387">0.81</text>
+<text x="711.2" y="117.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">116/0/8</text>
+<text x="786.8" y="117.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">–</text>
+<text x="854.0" y="117.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="135.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="135.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">2026-12-10</text>
+<text x="123.2" y="135.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">10:59</text>
+<text x="173.6" y="135.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">qwengine</text>
+<text x="257.6" y="135.0" textLength="75.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">concurren</text>
+<text x="341.6" y="135.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">2</text>
+<text x="408.8" y="135.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">1010</text>
+<text x="492.8" y="135.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">1180</text>
+<text x="576.8" y="135.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#94e2d5">302</text>
+<text x="644.0" y="135.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#fab387">0.82</text>
+<text x="711.2" y="135.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">115/0/2</text>
+<text x="786.8" y="135.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">–</text>
+<text x="854.0" y="135.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="153.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="153.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">2026-12-10</text>
+<text x="123.2" y="153.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">10:57</text>
+<text x="173.6" y="153.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">qwengine</text>
+<text x="257.6" y="153.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">document</text>
+<text x="341.6" y="153.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">1</text>
+<text x="408.8" y="153.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">1590</text>
+<text x="492.8" y="153.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">1650</text>
+<text x="576.8" y="153.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#94e2d5">101</text>
+<text x="644.0" y="153.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#fab387">2.45</text>
+<text x="711.2" y="153.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">43/0/1</text>
+<text x="786.8" y="153.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">–</text>
+<text x="854.0" y="153.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="171.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="171.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">2026-12-10</text>
+<text x="123.2" y="171.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">10:55</text>
+<text x="173.6" y="171.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">qwengine</text>
+<text x="257.6" y="171.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">coding</text>
+<text x="341.6" y="171.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">1</text>
+<text x="408.8" y="171.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">539</text>
+<text x="492.8" y="171.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">757</text>
+<text x="576.8" y="171.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#94e2d5">211</text>
+<text x="644.0" y="171.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#fab387">1.17</text>
+<text x="711.2" y="171.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">81/0/1</text>
+<text x="786.8" y="171.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">–</text>
+<text x="854.0" y="171.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="189.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="189.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">2026-12-10</text>
+<text x="123.2" y="189.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">10:53</text>
+<text x="173.6" y="189.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">qwengine</text>
+<text x="257.6" y="189.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">short</text>
+<text x="341.6" y="189.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">1</text>
+<text x="408.8" y="189.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">180</text>
+<text x="492.8" y="189.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">213</text>
+<text x="576.8" y="189.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#94e2d5">251</text>
+<text x="644.0" y="189.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#fab387">0.98</text>
+<text x="711.2" y="189.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">185/0/1</text>
+<text x="786.8" y="189.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">–</text>
+<text x="854.0" y="189.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="207.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="854.0" y="207.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="225.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="854.0" y="225.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="243.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="854.0" y="243.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="261.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="854.0" y="261.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="279.0" textLength="840.0" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="22.4" y="297.0" textLength="840.0" lengthAdjust="spacingAndGlyphs" fill="#585b70">┌Detail────────────────────────────────────────────────────────────────────────────────────────────┐</text>
+<text x="22.4" y="315.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="30.8" y="315.0" textLength="823.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">{"benchmark_id":7,"completed":3,"cost_per_hr":0.89,"cost_per_million_output_tokens":29.08496732026</text>
+<text x="854.0" y="315.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="333.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="30.8" y="333.0" textLength="823.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">1438,"deployment":"demo","errored":0,"incomplete":1,"input_tokens":null,"itl_p50_ms":null,"latency</text>
+<text x="854.0" y="333.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="351.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="30.8" y="351.0" textLength="823.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">_p95_s":null,"output_budget":null,"output_tps":8.5,"preset_id":null,"profile":"coding","recipe":"q</text>
+<text x="854.0" y="351.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="369.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="30.8" y="369.0" textLength="823.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">wen4-35b-a3b","report":"fixture","run_id":null,"runtime":"vllm","seconds":90.0,"started":"2026-12-</text>
+<text x="854.0" y="369.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="387.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="30.8" y="387.0" textLength="680.4" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">10T11:05:20Z","streams":1,"ttft_p50_ms":759.0,"ttft_p95_ms":837.0,"variant":null}</text>
+<text x="854.0" y="387.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="405.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="854.0" y="405.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="423.0" textLength="840.0" lengthAdjust="spacingAndGlyphs" fill="#585b70">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="22.4" y="441.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#6c7086">gt/gT</text>
+<text x="72.8" y="441.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#6c7086">views</text>
+<text x="140.0" y="441.0" textLength="25.2" lengthAdjust="spacingAndGlyphs" fill="#6c7086">Tab</text>
+<text x="173.6" y="441.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#6c7086">pane</text>
+<text x="232.4" y="441.0" textLength="16.8" lengthAdjust="spacingAndGlyphs" fill="#6c7086">jk</text>
+<text x="257.6" y="441.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#6c7086">move</text>
+<text x="316.4" y="441.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#6c7086">gg/G</text>
+<text x="358.4" y="441.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#6c7086">ends</text>
+<text x="417.2" y="441.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">/</text>
+<text x="434.0" y="441.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#6c7086">find</text>
+<text x="492.8" y="441.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">?</text>
+<text x="509.6" y="441.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#6c7086">keys</text>
+<text x="568.4" y="441.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">q</text>
+<text x="585.2" y="441.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#6c7086">quit</text>
+</svg>

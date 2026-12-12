@@ -1008,4 +1008,170 @@ mod tests {
             }
         }
     }
+
+    /// The README's picture: the Benchmarks view drawn by `draw` on a
+    /// made-up in-memory ledger, written as SVG in the theme's colours.
+    /// No provider, key, file or real ledger is touched. Regenerate with
+    /// `cargo test --lib readme_image -- --ignored`.
+    #[test]
+    #[ignore]
+    fn readme_image() {
+        use crate::ledger::{Benchmark, Deployment};
+        let ledger = Ledger::in_memory().unwrap();
+        ledger
+            .save_deployment(&Deployment {
+                name: "demo".into(),
+                provider: "runpod".into(),
+                recipe: "qwen4-35b-a3b".into(),
+                runtime: "qwengine".into(),
+                resource_id: "pod-demo".into(),
+                data_center: Some("EU-XX-1".into()),
+                status: Some("RUNNING".into()),
+                cost_per_hr: Some(0.89),
+                ..Deployment::default()
+            })
+            .unwrap();
+        // runtime, profile, streams, TTFT p50 and p95, tok/s, ok/err/incomplete
+        type Row<'a> = (&'a str, &'a str, i64, f64, f64, f64, (i64, i64, i64));
+        let rows: [Row; 7] = [
+            ("qwengine", "short", 1, 180.0, 213.0, 251.0, (185, 0, 1)),
+            ("qwengine", "coding", 1, 539.0, 757.0, 211.0, (81, 0, 1)),
+            ("qwengine", "document", 1, 1590.0, 1650.0, 101.0, (43, 0, 1)),
+            ("qwengine", "concurrency", 2, 1010.0, 1180.0, 302.0, (115, 0, 2)),
+            ("qwengine", "concurrency", 8, 5640.0, 6300.0, 304.0, (116, 0, 8)),
+            ("vllm", "short", 1, 403.0, 430.0, 11.8, (9, 0, 1)),
+            ("vllm", "coding", 1, 759.0, 837.0, 8.5, (3, 0, 1)),
+        ];
+        for (i, (runtime, profile, streams, p50, p95, tps, (ok, err, inc))) in rows.into_iter().enumerate() {
+            ledger
+                .add_benchmark(&Benchmark {
+                    deployment: Some("demo".into()),
+                    recipe: Some("qwen4-35b-a3b".into()),
+                    runtime: Some(runtime.into()),
+                    profile: profile.into(),
+                    streams: Some(streams),
+                    seconds: Some(90.0),
+                    ttft_p50_ms: Some(p50),
+                    ttft_p95_ms: Some(p95),
+                    output_tps: Some(tps),
+                    completed: Some(ok),
+                    errored: Some(err),
+                    incomplete: Some(inc),
+                    started_at: Some(1_796_900_000.0 + 120.0 * i as f64),
+                    cost_per_hr: Some(0.89),
+                    report: "fixture".into(),
+                    metadata: json!({}),
+                    ..Benchmark::default()
+                })
+                .unwrap();
+        }
+        let theme = Theme::catppuccin_mocha();
+        let (width, height) = (100u16, 24u16);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut app = App::new(None);
+        app.view = 2;
+        app.rows = load(&ledger, 2).unwrap();
+        app.table.select(Some(0));
+        terminal.draw(|frame| draw(frame, &mut app, &theme)).unwrap();
+        let svg = to_svg(terminal.backend().buffer(), &theme, VIEWS_TITLE);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/images/modelpnt.svg");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, svg).unwrap();
+    }
+
+    const VIEWS_TITLE: &str = "modelpnt's viewer on its Benchmarks view: seven runs of one deployment, \
+        each with its runtime, workload, streams, time to first token, output tokens a second and cost \
+        per million output tokens, and the selected run in full below";
+
+    /// A drawn screen as SVG: a rectangle per background run, a text per
+    /// foreground run, cell for cell.
+    fn to_svg(buffer: &ratatui::buffer::Buffer, theme: &Theme, title: &str) -> String {
+        use ratatui::style::{Color, Modifier};
+        let hex = |c: Color, default: Color| {
+            let c = if c == Color::Reset { default } else { c };
+            match c {
+                Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+                other => panic!("the theme drew a colour with no RGB value: {other:?}"),
+            }
+        };
+        let escape = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('\'', "&#x27;")
+        };
+        let background = Color::Rgb(0x1e, 0x1e, 0x2e);
+        let (cw, ch, px, py) = (8.4, 18.0, 22.4, 14.0);
+        let (w, h) = (
+            buffer.area.width as f64 * cw + 2.0 * px,
+            buffer.area.height as f64 * ch + 2.0 * py,
+        );
+        let mut out = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w:.1} {h:.1}\" width=\"{w:.0}\" height=\"{h:.0}\" \
+             font-family=\"&#x27;Cascadia Mono&#x27;, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, \
+             &#x27;Liberation Mono&#x27;, monospace\" font-size=\"14\" xml:space=\"preserve\" style=\"white-space:pre\">\n\
+             <title>{}</title>\n<rect width=\"{w:.1}\" height=\"{h:.1}\" rx=\"8\" fill=\"{}\"/>\n",
+            escape(title),
+            hex(background, background)
+        );
+        let mut texts = String::new();
+        for y in 0..buffer.area.height {
+            let row: Vec<_> = (0..buffer.area.width).map(|x| &buffer[(x, y)]).collect();
+            let top = py + y as f64 * ch;
+            // Background runs.
+            let mut x = 0;
+            while x < row.len() {
+                let bg = row[x].bg;
+                let mut end = x + 1;
+                while end < row.len() && row[end].bg == bg {
+                    end += 1;
+                }
+                if bg != Color::Reset {
+                    out += &format!(
+                        "<rect x=\"{:.1}\" y=\"{top:.1}\" width=\"{:.1}\" height=\"{ch:.1}\" fill=\"{}\"/>\n",
+                        px + x as f64 * cw,
+                        (end - x) as f64 * cw,
+                        hex(bg, background)
+                    );
+                }
+                x = end;
+            }
+            // Foreground runs, blanks dropped.
+            let mut x = 0;
+            while x < row.len() {
+                let (fg, bold) = (row[x].fg, row[x].modifier.contains(Modifier::BOLD));
+                let mut end = x + 1;
+                while end < row.len() && row[end].fg == fg && row[end].modifier.contains(Modifier::BOLD) == bold {
+                    end += 1;
+                }
+                // Each word its own text, so a renderer that closes up
+                // spaces cannot stretch the glyphs around them.
+                let symbols: Vec<&str> = row[x..end].iter().map(|c| c.symbol()).collect();
+                let mut i = 0;
+                while i < symbols.len() {
+                    if symbols[i] == " " {
+                        i += 1;
+                        continue;
+                    }
+                    let first = i;
+                    while i < symbols.len() && symbols[i] != " " {
+                        i += 1;
+                    }
+                    let word: String = symbols[first..i].concat();
+                    let (start, cells) = (x + first, i - first);
+                    texts += &format!(
+                        "<text x=\"{:.1}\" y=\"{:.1}\" textLength=\"{:.1}\" lengthAdjust=\"spacingAndGlyphs\" fill=\"{}\"{}>{}</text>\n",
+                        px + start as f64 * cw,
+                        top + 13.0,
+                        cells as f64 * cw,
+                        hex(fg, theme.text),
+                        if bold { " font-weight=\"bold\"" } else { "" },
+                        escape(&word)
+                    );
+                }
+                x = end;
+            }
+        }
+        out + &texts + "</svg>\n"
+    }
 }
