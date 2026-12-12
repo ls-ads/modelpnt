@@ -1152,6 +1152,14 @@ fn over_mcp_the_ledger_is_never_created_or_upgraded() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert!(!columns.iter().any(|c| c == "task_set"), "the server upgraded it");
+
+    // A ledger that is not a database at all: the server still starts and
+    // answers the sentence, and the file is left as it was.
+    std::fs::remove_file(&ledger).unwrap();
+    std::fs::write(&ledger, b"not a database").unwrap();
+    let (failed, text) = said(&run.serve(&session), 2);
+    assert!(failed && text == modelpnt::ledger::NOT_READY, "{text}");
+    assert_eq!(std::fs::read(&ledger).unwrap(), b"not a database");
 }
 
 /// Every command that spends or destroys is refused without --yes, before

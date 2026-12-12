@@ -157,6 +157,45 @@ impl Google {
         )
     }
 
+    /// Settle an insert's answer. A refusal of the request itself made
+    /// nothing. Once the insert is accepted, no later answer (the
+    /// operation's wait, the read back) shows that nothing was made: the
+    /// error is marked may-exist, so the caller looks for the resource by
+    /// name and records or ends it rather than deleting it here behind its
+    /// back. Even the operation's own finished failure counts as nothing
+    /// made only once two listings, a few seconds apart, both lack it: a
+    /// listing can lag the resource it should show. (OPS-003)
+    fn inserted<T>(
+        &self,
+        what: &str,
+        insert: Result<Value>,
+        read: impl Fn() -> Result<T>,
+        listed: impl Fn() -> Result<bool>,
+    ) -> Result<T> {
+        let may_exist = || super::MayExist(what.to_string());
+        match insert {
+            Err(error) if super::made_nothing(&error) => Err(error),
+            Err(error) => Err(error.context(may_exist())),
+            Ok(operation) => match self.finish(operation) {
+                Ok(Ok(())) => read().map_err(|e| e.context(may_exist())),
+                Ok(Err(failed)) => {
+                    let absent = (0..2).all(|attempt| {
+                        if attempt > 0 {
+                            std::thread::sleep(super::retry_pause());
+                        }
+                        matches!(listed(), Ok(false))
+                    });
+                    if absent {
+                        Err(failed.into())
+                    } else {
+                        Err(anyhow::Error::from(failed).context(may_exist()))
+                    }
+                }
+                Err(error) => Err(error.context(may_exist())),
+            },
+        }
+    }
+
     fn operate(&self, method: &str, path: &str, body: Option<&Value>) -> Result<()> {
         let operation = self.call(method, path, body)?;
         self.finish(operation)?.map_err(Into::into)
@@ -486,22 +525,13 @@ impl Provider for Google {
         // operation's own finished failure counts as nothing made only once
         // a lookup by name lists no VM: one call, so a stockout still moves
         // fanout on at once.
-        let may_exist = || super::MayExist(format!("VM {id}"));
-        match self.call("POST", &format!("/zones/{zone}/instances"), Some(&payload)) {
-            Err(error) if super::made_nothing(&error) => Err(error),
-            Err(error) => Err(error.context(may_exist())),
-            Ok(operation) => match self.finish(operation) {
-                Ok(Ok(())) => self.instance(&id).map_err(|e| e.context(may_exist())),
-                Ok(Err(failed)) => {
-                    let wanted = vm_name(&spec.name);
-                    match self.instances() {
-                        Ok(all) if !all.iter().any(|vm| vm.name == wanted) => Err(failed.into()),
-                        _ => Err(anyhow::Error::from(failed).context(may_exist())),
-                    }
-                }
-                Err(error) => Err(error.context(may_exist())),
-            },
-        }
+        let wanted = vm_name(&spec.name);
+        self.inserted(
+            &format!("VM {id}"),
+            self.call("POST", &format!("/zones/{zone}/instances"), Some(&payload)),
+            || self.instance(&id),
+            || Ok(self.instances()?.iter().any(|vm| vm.name == wanted)),
+        )
     }
 
     fn instance(&self, id: &str) -> Result<Instance> {
@@ -589,8 +619,15 @@ impl Provider for Google {
         };
         let body = json!({"name": name, "sizeGb": size_gb.to_string(),
                           "type": format!("zones/{zone}/diskTypes/{disk_type}"), "labels": {LABEL: "yes"}});
-        self.operate("POST", &format!("/zones/{zone}/disks"), Some(&body))?;
-        self.volume(&format!("{zone}/{name}"))
+        // A disk bills as a VM does: the same rules for what an answer
+        // shows was made. (OPS-003)
+        let id = format!("{zone}/{name}");
+        self.inserted(
+            &format!("disk {id}"),
+            self.call("POST", &format!("/zones/{zone}/disks"), Some(&body)),
+            || self.volume(&id),
+            || Ok(self.volumes()?.iter().any(|disk| disk.id == id)),
+        )
     }
 
     fn delete_volume(&self, id: &str) -> Result<()> {
@@ -799,7 +836,7 @@ mod tests {
                        "error": {"errors": [{"code": "ZONE_RESOURCE_POOL_EXHAUSTED",
                                              "message": "echoes QW_API_KEY=secret"}]}}),
             ),
-            // One lookup confirms the failed operation left no VM.
+            // Two lookups confirm the failed operation left no VM.
             (
                 "GET",
                 "/aggregated/instances?filter=labels.modelpnt%3Dyes",
@@ -829,7 +866,7 @@ mod tests {
             .iter()
             .filter(|(r, _)| r.starts_with("GET "))
             .count();
-        assert_eq!(looked, 1, "one lookup, then on to the next site");
+        assert_eq!(looked, 2, "two lookups, then on to the next site");
     }
 
     #[test]
@@ -1045,5 +1082,56 @@ mod tests {
         let (url, _) = stand_in(vec![("POST", "/zones/us-east1-b/instances", failed)]);
         let error = google(&url).create_instance(&recipe, &spec).unwrap_err();
         assert!(!super::super::made_nothing(&error), "{error:#}");
+    }
+
+    /// A disk whose insert was accepted is never taken for nothing made by
+    /// a later answer: a refused read back marks it may-exist, so the
+    /// caller looks for it by name. A finished failure counts as nothing
+    /// made only once two listings lack the disk. (OPS-003)
+    #[test]
+    fn a_disk_whose_insert_was_accepted_may_exist_whatever_follows() {
+        let done = json!({"name": "op8", "zone": "zones/us-east1-b", "status": "DONE"});
+        // Accepted and finished, then the read back is refused (404 here;
+        // a 403 or 429 is the same class of answer).
+        let (url, _) = stand_in(vec![("POST", "/zones/us-east1-b/disks", done)]);
+        let error = google(&url)
+            .create_volume("cache", "us-east1-b", 75, "STANDARD")
+            .unwrap_err();
+        assert!(!super::super::made_nothing(&error), "{error:#}");
+
+        // The operation failed and a listing shows the disk: it may exist.
+        let failed = json!({"name": "op9", "zone": "zones/us-east1-b", "status": "DONE",
+                            "error": {"errors": [{"code": "QUOTA_EXCEEDED"}]}});
+        let listed = json!({"items": {"zones/us-east1-b": {"disks": [
+            {"name": "modelpnt-cache", "zone": "zones/us-east1-b", "sizeGb": "75"}]}}});
+        let (url, _) = stand_in(vec![
+            ("POST", "/zones/us-east1-b/disks", failed.clone()),
+            ("GET", "/aggregated/disks?filter=labels.modelpnt%3Dyes", listed),
+        ]);
+        let error = google(&url)
+            .create_volume("cache", "us-east1-b", 75, "STANDARD")
+            .unwrap_err();
+        assert!(!super::super::made_nothing(&error), "a disk is listed: {error:#}");
+
+        // The operation failed and two listings lack the disk: nothing made.
+        let (url, seen) = stand_in(vec![
+            ("POST", "/zones/us-east1-b/disks", failed),
+            (
+                "GET",
+                "/aggregated/disks?filter=labels.modelpnt%3Dyes",
+                json!({"items": {}}),
+            ),
+        ]);
+        let error = google(&url)
+            .create_volume("cache", "us-east1-b", 75, "STANDARD")
+            .unwrap_err();
+        assert!(super::super::made_nothing(&error), "{error:#}");
+        let looked = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, _)| r.starts_with("GET "))
+            .count();
+        assert_eq!(looked, 2, "two listings before nothing made");
     }
 }

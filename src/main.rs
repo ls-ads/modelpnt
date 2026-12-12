@@ -720,10 +720,12 @@ fn run() -> Result<u8> {
     // upgraded. That is the person's act at a terminal. (A17)
     let serving = matches!(args.command, Some(Command::Mcp { .. }));
     let (ledger, ledger_ready) = if serving {
+        // A ledger that is missing, older, corrupt or locked: the server
+        // still starts, and every tool answers that the person must see to
+        // it. Nothing here creates or repairs it.
         match Ledger::open_existing(&db_path) {
             Ok(ledger) => (ledger, true),
-            Err(error) if error.is::<modelpnt::ledger::NotReady>() => (Ledger::in_memory()?, false),
-            Err(error) => return Err(error),
+            Err(_) => (Ledger::in_memory()?, false),
         }
     } else {
         (Ledger::open(&db_path)?, true)

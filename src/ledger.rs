@@ -119,6 +119,9 @@ CREATE TABLE IF NOT EXISTS experiment_runs (
 
 pub struct Ledger {
     db: Connection,
+    /// Opened as it is, never created or upgraded (the MCP server's way
+    /// in): a second connection is opened the same way. (A17)
+    as_is: bool,
 }
 
 /// A Pod a running command made for its own work. It bills by the hour,
@@ -379,7 +382,7 @@ impl Ledger {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.execute_batch(SCHEMA)?;
         upgrade(&db)?;
-        Ok(Ledger { db })
+        Ok(Ledger { db, as_is: false })
     }
 
     /// Open a ledger that exists and is current, creating and changing
@@ -399,13 +402,14 @@ impl Ledger {
         if !is_current(&db)? {
             return Err(NotReady.into());
         }
-        Ok(Ledger { db })
+        Ok(Ledger { db, as_is: true })
     }
 
     /// A second connection to the same ledger, for work on other threads.
     /// An in-memory ledger cannot be shared, so it gets a fresh one.
     pub fn reopen(&self) -> Result<Ledger> {
         match self.db.path().filter(|p| !p.is_empty()) {
+            Some(path) if self.as_is => Ledger::open_existing(Path::new(path)),
             Some(path) => Ledger::open(Path::new(path)),
             None => Ledger::in_memory(),
         }
@@ -415,7 +419,7 @@ impl Ledger {
         let db = Connection::open_in_memory()?;
         db.execute_batch(SCHEMA)?;
         upgrade(&db)?;
-        Ok(Ledger { db })
+        Ok(Ledger { db, as_is: false })
     }
 
     // ---- deployments
@@ -993,6 +997,57 @@ impl Deployment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ledger opened as it is opens its second connection as it is: one
+    /// removed, or swapped for an older one, after the MCP server started
+    /// is neither created nor upgraded by an agent's call. (A17)
+    #[test]
+    fn a_second_connection_never_creates_or_upgrades_what_was_opened_as_is() {
+        let path = std::env::temp_dir().join(format!("modelpnt-as-is-{}.sqlite3", std::process::id()));
+        let clear = || {
+            for suffix in ["", "-wal", "-shm"] {
+                std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+            }
+        };
+        clear();
+        drop(Ledger::open(&path).unwrap());
+        let serving = Ledger::open_existing(&path).unwrap();
+        assert!(serving.reopen().is_ok(), "a current ledger opens again");
+
+        // Removed after the server started (where an open file can be
+        // removed: not on Windows).
+        clear();
+        if !path.exists() {
+            let error = serving.reopen().err().expect("refused");
+            assert!(error.is::<NotReady>(), "{error:#}");
+            assert!(!path.exists(), "the second connection created the ledger");
+        }
+
+        // Swapped for an older one.
+        {
+            let older = Connection::open(&path).unwrap();
+            older.execute_batch(SCHEMA).unwrap();
+            older
+                .execute_batch("ALTER TABLE benchmarks DROP COLUMN task_set")
+                .unwrap();
+        }
+        let error = serving.reopen().err().expect("refused");
+        assert!(error.is::<NotReady>(), "{error:#}");
+        let columns: Vec<String> = Connection::open(&path)
+            .unwrap()
+            .prepare("SELECT name FROM pragma_table_info('benchmarks')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            !columns.iter().any(|c| c == "task_set"),
+            "the second connection upgraded it"
+        );
+        drop(serving);
+        clear();
+    }
 
     fn sample() -> Deployment {
         Deployment {
