@@ -131,17 +131,19 @@ pub fn every_page(
     mut fetch: impl FnMut(Option<&str>) -> Result<serde_json::Value>,
     cursor_of: impl Fn(&serde_json::Value) -> Option<String>,
 ) -> Result<Vec<serde_json::Value>> {
-    // A bound, so a provider that repeats its cursor cannot loop forever.
+    // Bounds, so a provider whose cursors cycle, at once or after several
+    // pages, cannot loop forever.
     const MOST_PAGES: usize = 200;
     let mut pages = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MOST_PAGES {
         let page = fetch(cursor.as_deref())?;
         let next = cursor_of(&page).filter(|c| !c.is_empty());
         pages.push(page);
         match next {
-            Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
-            Some(_) => bail!("the provider's listing repeated its page cursor"),
+            Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+            Some(_) => bail!("the provider's listing repeated a page cursor"),
             None => return Ok(pages),
         }
     }
@@ -340,10 +342,10 @@ pub fn terminate(provider: &dyn Provider, id: &str) -> Result<()> {
             Ok(_) => return Ok(()),
             // Already gone: terminating it is done.
             Err(error) if status_of(&error) == Some(404) => return Ok(()),
-            // The same certificate would be refused again.
-            Err(error) if refused_certificate(&error) => {
-                return Err(error.context(format!("terminating Pod {id} failed")));
-            }
+            // The same certificate would be refused again: say at once that
+            // the Pod is real and billing, and how to end it. The caller
+            // keeps it in `status`. (review item 4)
+            Err(error) if refused_certificate(&error) => return Err(error.context(unreachable(id, "terminated"))),
             Err(error) => last = Some(error),
         }
     }
@@ -362,13 +364,23 @@ pub fn stop(provider: &dyn Provider, id: &str) -> Result<()> {
         }
         match provider.act(id, Action::Stop, None) {
             Ok(_) => return Ok(()),
-            Err(error) if refused_certificate(&error) => return Err(error.context(format!("stopping Pod {id} failed"))),
+            Err(error) if refused_certificate(&error) => return Err(error.context(unreachable(id, "stopped"))),
             Err(error) => last = Some(error),
         }
     }
     Err(last
         .expect("three attempts")
         .context(format!("stopping Pod {id} failed three times")))
+}
+
+/// A teardown the provider could not be reached for securely: the Pod is
+/// real and still billing.
+fn unreachable(id: &str, done: &str) -> String {
+    format!(
+        "Pod {id} could not be {done}: the provider could not be reached securely (its certificate was refused), \
+         so Pod {id} is still billing until its stop time, if it has one; once the connection is trusted, end it \
+         with `modelpnt instance terminate {id} --yes`"
+    )
 }
 
 /// The pause between tries of a request worth repeating.
@@ -688,6 +700,28 @@ mod tests {
         assert!(!refused_certificate(&anyhow!("connection reset")));
     }
 
+    /// A teardown that meets a refused certificate is reported at once:
+    /// the Pod is real and billing, with the command that ends it. Asking
+    /// again would meet the same certificate. (review item 4)
+    #[test]
+    fn a_teardown_refused_a_certificate_says_the_pod_still_bills() {
+        for (name, teardown) in [
+            ("terminated", terminate as fn(&dyn Provider, &str) -> Result<()>),
+            ("stopped", stop),
+        ] {
+            let api = Lossy {
+                refuses_certificate: true,
+                ..Default::default()
+            };
+            let text = format!("{:#}", teardown(&api, "pod7").unwrap_err());
+            assert!(text.contains(&format!("Pod pod7 could not be {name}")), "{text}");
+            assert!(text.contains("could not be reached securely"), "{text}");
+            assert!(text.contains("still billing until its stop time"), "{text}");
+            assert!(text.contains("modelpnt instance terminate pod7 --yes"), "{text}");
+            assert_eq!(*api.acts.lock().unwrap(), 1, "asked once");
+        }
+    }
+
     #[derive(Default)]
     struct Lossy {
         /// What the create answers: Ok, a 502 after making the Pod, a
@@ -711,6 +745,10 @@ mod tests {
         twin: bool,
         /// Terminating this Pod fails.
         stuck: Option<&'static str>,
+        /// Every action meets a refused certificate.
+        refuses_certificate: bool,
+        /// Actions asked for.
+        acts: Mutex<u32>,
         created: std::sync::atomic::AtomicBool,
         pods: Mutex<Vec<Instance>>,
         terminated: Mutex<Vec<String>>,
@@ -793,6 +831,10 @@ mod tests {
             Ok(self.pods.lock().unwrap().clone())
         }
         fn act(&self, id: &str, action: Action, _: Option<&str>) -> Result<Option<Instance>> {
+            *self.acts.lock().unwrap() += 1;
+            if self.refuses_certificate {
+                return Err(refused_certificate_from_a_real_handshake().0);
+            }
             assert_eq!(action, Action::Terminate);
             if self.stuck == Some(id) {
                 bail!("HTTP 500");
@@ -1087,6 +1129,29 @@ mod tests {
             |page| page["pagination"]["nextCursor"].as_str().map(str::to_string),
         );
         assert!(stuck.is_err());
+        // A cycle over several pages is caught as well. (review item 7)
+        let cycle = ["a", "b", "c", "a"];
+        let mut asked = 0;
+        let cycled = every_page(
+            |_| {
+                asked += 1;
+                Ok(serde_json::json!({"next": cycle[(asked - 1) % cycle.len()]}))
+            },
+            |page| page["next"].as_str().map(str::to_string),
+        );
+        assert!(cycled.unwrap_err().to_string().contains("repeated a page cursor"));
+        assert_eq!(asked, 4, "stopped at the first cursor seen before");
+        // A listing that never ends stops at the bound, as an error.
+        let mut asked = 0;
+        let endless = every_page(
+            |_| {
+                asked += 1;
+                Ok(serde_json::json!({"next": asked.to_string()}))
+            },
+            |page| page["next"].as_str().map(str::to_string),
+        );
+        assert!(endless.unwrap_err().to_string().contains("past 200 pages"));
+        assert_eq!(asked, 200);
     }
 
     #[test]

@@ -157,6 +157,17 @@ impl Google {
         )
     }
 
+    /// `every` for a path that has no query of its own yet.
+    fn every_listing(&self, path: &str) -> Result<Vec<Value>> {
+        super::every_page(
+            |token| match token {
+                None => self.call("GET", path, None),
+                Some(t) => self.call("GET", &format!("{path}?pageToken={}", super::query_value(t)), None),
+            },
+            |page| page["nextPageToken"].as_str().map(str::to_string),
+        )
+    }
+
     /// Settle an insert's answer. A refusal of the request itself made
     /// nothing. Once the insert is accepted, no later answer (the
     /// operation's wait, the read back) shows that nothing was made: the
@@ -636,9 +647,11 @@ impl Provider for Google {
     }
 
     fn locations(&self) -> Result<Vec<Location>> {
-        let listing = self.call("GET", "/aggregated/acceleratorTypes", None)?;
+        // Every page: a zone on a later page is a zone like any other.
+        // (review item 7)
+        let listing = self.every_listing("/aggregated/acceleratorTypes")?;
         let mut zones: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for accelerator in aggregated(&listing, "acceleratorTypes") {
+        for accelerator in listing.iter().flat_map(|page| aggregated(page, "acceleratorTypes")) {
             if let (Some(zone), Some(name)) = (last(&accelerator["zone"]), accelerator["name"].as_str()) {
                 zones.entry(zone.to_string()).or_default().push(name.to_string());
             }
@@ -1133,5 +1146,32 @@ mod tests {
             .filter(|(r, _)| r.starts_with("GET "))
             .count();
         assert_eq!(looked, 2, "two listings before nothing made");
+    }
+
+    /// Zones on a later page of the accelerator listing are locations too.
+    /// (review item 7)
+    #[test]
+    fn locations_are_read_from_every_page() {
+        let (url, _) = stand_in(vec![
+            (
+                "GET",
+                "/aggregated/acceleratorTypes",
+                json!({"items": {"zones/us-central1-a": {"acceleratorTypes": [
+                    {"name": "nvidia-l4", "zone": "x/zones/us-central1-a"}]}},
+                       "nextPageToken": "t2"}),
+            ),
+            (
+                "GET",
+                "/aggregated/acceleratorTypes?pageToken=t2",
+                json!({"items": {"zones/asia-east1-a": {"acceleratorTypes": [
+                    {"name": "nvidia-l4", "zone": "x/zones/asia-east1-a"}]}}}),
+            ),
+        ]);
+        let zones: Vec<String> = google(&url).locations().unwrap().into_iter().map(|l| l.id).collect();
+        assert!(zones.contains(&"us-central1-a".to_string()), "{zones:?}");
+        assert!(
+            zones.contains(&"asia-east1-a".to_string()),
+            "the second page: {zones:?}"
+        );
     }
 }

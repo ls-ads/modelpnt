@@ -323,10 +323,14 @@ impl Search<'_> {
                     let mut data = self.data.lock().expect("search state");
                     data["prices"][dc] = json!(price);
                 }
+                // Through the shared create, as every create goes: the name
+                // is checked unused first, and a lost answer is looked for
+                // and recorded. (OPS-003)
                 match self.create(dc, "volume", || {
-                    let id = self.provider.create_volume(&name, dc, size, &kind)?.id;
-                    self.owned(dc, "volume", &id, None)?;
-                    Ok(id)
+                    let made = provider::create_volume_recorded(self.provider, &name, dc, size, &kind, |volume| {
+                        self.owned(dc, "volume", &volume.id, None)
+                    })?;
+                    Ok(made.id)
                 })? {
                     Some(id) => id,
                     None => return Ok(None),
@@ -342,8 +346,9 @@ impl Search<'_> {
             self.recipe.compute.gpu_count, self.recipe.compute.gpu
         );
         self.create(dc, "pod", || {
-            let made = self.provider.create_instance(self.recipe, &spec)?;
-            self.owned(dc, "pod", &made.id, made.cost_per_hr)?;
+            let made = provider::create_recorded(self.provider, self.recipe, &spec, |pod| {
+                self.owned(dc, "pod", &pod.id, pod.cost_per_hr)
+            })?;
             Ok(made.id)
         })
     }
@@ -1528,6 +1533,59 @@ mod tests {
             interval: Duration::from_secs(30),
             cleanup: false,
         }
+    }
+
+    /// A search creates as every create does: it lists the account first
+    /// and makes nothing under a name already in use. (OPS-003, review 3)
+    #[test]
+    fn a_search_lists_the_account_before_it_creates_and_reuses_no_name() {
+        let (api, seen) = stand_in::serve(|method, path, body| match (method, path) {
+            ("GET", "/catalog/datacenters?include=GPU_AVAILABILITY") => (200, catalog()),
+            ("POST", "/network-volumes") => {
+                let dc = body["dataCenter"].as_str().unwrap();
+                (
+                    200,
+                    json!({"id": format!("vol-{dc}"), "name": body["name"], "dataCenterId": dc,
+                             "size": 75, "type": "STANDARD"}),
+                )
+            }
+            ("POST", "/pods") => {
+                let dc = body["dataCenterIds"][0].as_str().unwrap().to_string();
+                (
+                    200,
+                    runpod_pod(&format!("pod-{dc}"), body["name"].as_str().unwrap(), &dc),
+                )
+            }
+            ("GET", p) if p.starts_with("/pods/pod-") => {
+                let dc = p.trim_start_matches("/pods/pod-");
+                (200, runpod_pod(&format!("pod-{dc}"), "w", dc))
+            }
+            ("POST", p) if p.ends_with("/action") => (200, json!({})),
+            ("DELETE", _) => (200, json!({})),
+            ("GET", "/pods" | "/network-volumes") => (200, json!([])),
+            _ => (404, json!({"code": "not_found"})),
+        });
+        let ops = ops_on(&api, "lists-first");
+        super::search(&ops, request(&["EUROPE"])).unwrap();
+        let requests: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        let first = |wanted: &str| requests.iter().position(|r| r == wanted);
+        let (list_volumes, make_volume) = (first("GET /network-volumes"), first("POST /network-volumes"));
+        let (list_pods, make_pod) = (first("GET /pods"), first("POST /pods"));
+        assert!(make_volume.is_some() && make_pod.is_some(), "{requests:?}");
+        assert!(
+            list_volumes < make_volume && list_volumes.is_some(),
+            "volumes listed first: {requests:?}"
+        );
+        assert!(
+            list_pods < make_pod && list_pods.is_some(),
+            "Pods listed first: {requests:?}"
+        );
+        let _ = fs::remove_dir_all(ops.db_path.parent().unwrap());
     }
 
     #[test]
