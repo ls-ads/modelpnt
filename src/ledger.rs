@@ -197,7 +197,7 @@ impl Cache {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Deployment {
     pub name: String,
     pub provider: String,

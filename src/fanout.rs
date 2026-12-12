@@ -373,6 +373,18 @@ impl Search<'_> {
         Err(error)
     }
 
+    /// Wait between rounds. An interrupt releases everything the search
+    /// made before the error goes up. (OPS-004)
+    fn pause(&self, interval: Duration) -> Result<()> {
+        let Err(stop) = crate::interrupt::sleep(interval) else {
+            return Ok(());
+        };
+        Err(match self.cleanup() {
+            Ok(()) => stop.context("released everything the search made"),
+            Err(left) => stop.context(format!("{left:#}")),
+        })
+    }
+
     fn cleanup(&self) -> Result<()> {
         self.reconcile()?;
         let winner = self.get("/winner");
@@ -604,13 +616,7 @@ pub fn search(ops: &Ops, request: Request) -> Result<Value> {
                 "No allocation this round. Retrying in {} seconds.",
                 request.interval.as_secs()
             );
-            // An interrupt between rounds releases what the search made.
-            if let Err(stop) = crate::interrupt::sleep(request.interval) {
-                return Err(match search.cleanup() {
-                    Ok(()) => stop.context("released everything the search made"),
-                    Err(left) => stop.context(format!("{left:#}")),
-                });
-            }
+            search.pause(request.interval)?;
         }
     })
 }
@@ -1009,6 +1015,39 @@ mod tests {
             fake.calls()
         );
         assert!(fake.calls().contains(&"delete volume vol-US-KS-2".to_string()));
+        let books = s.ledger.lock().unwrap();
+        assert!(books.working_pods().unwrap().is_empty() && books.owned_volumes().unwrap().is_empty());
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn an_interrupt_between_rounds_releases_what_the_search_made() {
+        let fake = Fake::default();
+        let settings = crate::settings::Settings::from_pairs(&[("QW_API_KEY", &"x".repeat(32))]);
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let file = state_file("interrupt");
+        let s = search(
+            &fake,
+            crate::ledger::Ledger::in_memory().unwrap(),
+            &settings,
+            &recipe,
+            &file,
+            json!({}),
+        );
+        let site = Location {
+            id: "US-KS-2".into(),
+            region: "R".into(),
+            volume_types: vec!["STANDARD".into()],
+            gpu_stock: Vec::new(),
+            volume_price: Vec::new(),
+        };
+        s.try_site("qwen4", "qwengine", &site).unwrap();
+        crate::interrupt::raise_for_test();
+        let error = s.pause(Duration::from_secs(60)).unwrap_err();
+        assert!(format!("{error:#}").contains("interrupted"), "{error:#}");
+        let calls = fake.calls();
+        assert!(calls.contains(&"Terminate pod-US-KS-2".to_string()), "{calls:?}");
+        assert!(calls.contains(&"delete volume vol-US-KS-2".to_string()), "{calls:?}");
         let books = s.ledger.lock().unwrap();
         assert!(books.working_pods().unwrap().is_empty() && books.owned_volumes().unwrap().is_empty());
         let _ = fs::remove_file(&file);

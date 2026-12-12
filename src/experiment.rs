@@ -312,28 +312,8 @@ fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Conf
     deployment.requested_at = Some(requested);
     ops.ledger.save_deployment(&deployment)?;
 
-    // A variant that never becomes ready would bill until someone noticed:
-    // stop the Pod (its volume stays) and say so. (EXP-001, COLD-002)
     let (ready, child, instance) =
-        match wait_ready(ops, plan, variant, &deployment, provider.as_ref(), changed, requested) {
-            Ok(found) => found,
-            Err(error) => {
-                let stopped = ops.logged(
-                    Some(&plan.deployment),
-                    "stop",
-                    json!({"resource_id": deployment.resource_id, "reason": "variant never became ready"}),
-                    || {
-                        provider
-                            .act(&deployment.resource_id, crate::provider::Action::Stop, None)
-                            .map(|_| json!({}))
-                    },
-                );
-                return Err(match stopped {
-                    Ok(_) => error.context("the Pod was stopped so it bills no further; its volume stays"),
-                    Err(_) => error.context("stopping the Pod failed too: stop it with `modelpnt stop` now"),
-                });
-            }
-        };
+        ready_or_stop(ops, plan, variant, &deployment, provider.as_ref(), changed, requested)?;
     let result = (|| -> Result<Value> {
         settings_reached(ops, plan, variant, &deployment.resource_id, provider.as_ref(), &env)?;
         endpoint::smoke(ops, &plan.deployment).with_context(|| format!("variant {variant} failed its smoke test"))?;
@@ -433,6 +413,46 @@ pub fn rank(plan: &Plan, measured: &[Value]) -> Value {
 /// Wait for a variant's Pod to answer: its SSH address, then the endpoint
 /// through a fresh tunnel. Returns the seconds from the lifecycle request
 /// and the tunnel it opened.
+/// Wait for the variant, and if it never becomes ready, or the wait is
+/// interrupted, stop the Pod (its volume stays) and say so, so it bills
+/// no further. (EXP-001, COLD-002, OPS-004)
+fn ready_or_stop(
+    ops: &Ops,
+    plan: &Plan,
+    variant: &str,
+    deployment: &crate::ledger::Deployment,
+    provider: &dyn crate::provider::Provider,
+    changed: bool,
+    requested: f64,
+) -> Result<(f64, Option<std::process::Child>, crate::provider::Instance)> {
+    let error = match wait_ready(ops, plan, variant, deployment, provider, changed, requested) {
+        Ok(found) => return Ok(found),
+        Err(error) => error,
+    };
+    let reason = if crate::interrupt::requested() {
+        "interrupted"
+    } else {
+        "variant never became ready"
+    };
+    let stopped = ops.logged(
+        Some(&plan.deployment),
+        "stop",
+        json!({"resource_id": deployment.resource_id, "reason": reason}),
+        || {
+            provider
+                .act(&deployment.resource_id, crate::provider::Action::Stop, None)
+                .map(|_| json!({}))
+        },
+    );
+    Err(match stopped {
+        Ok(_) => error.context("the Pod was stopped so it bills no further; its volume stays"),
+        Err(_) => error.context(format!(
+            "stopping Pod {} failed too: stop it with `modelpnt stop` now",
+            deployment.resource_id
+        )),
+    })
+}
+
 fn wait_ready(
     ops: &Ops,
     plan: &Plan,
@@ -468,7 +488,8 @@ fn wait_ready(
         let left = plan.ready_timeout.saturating_sub(started.elapsed());
         match endpoint::wait(ops, &plan.deployment, left.min(Duration::from_secs(60))) {
             Ok(_) => break ledger::now() - requested,
-            Err(_) if !left.is_zero() => {
+            // An interrupt is not a slow start: it ends the wait at once.
+            Err(_) if !left.is_zero() && !crate::interrupt::requested() => {
                 // SSH may have started before sshd did; try a fresh tunnel.
                 if let Some(mut c) = child.take() {
                     c.kill().ok();
@@ -572,8 +593,16 @@ mod tests {
         assert!(parse(&file("ready_timeout = 1e9")).is_err());
     }
 
-    /// A container that answers `printenv` from a fixed environment.
-    struct Container(BTreeMap<String, String>);
+    /// A container that answers `printenv` from a fixed environment, is
+    /// running but never shows an SSH address, and logs any action taken.
+    struct Container(BTreeMap<String, String>, std::sync::Mutex<Vec<String>>);
+
+    fn container(env: &[(&str, &str)]) -> Container {
+        Container(
+            env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            std::sync::Mutex::new(Vec::new()),
+        )
+    }
 
     impl crate::provider::Provider for Container {
         fn name(&self) -> &'static str {
@@ -586,19 +615,24 @@ mod tests {
         ) -> Result<crate::provider::Instance> {
             unreachable!()
         }
-        fn instance(&self, _: &str) -> Result<crate::provider::Instance> {
-            unreachable!()
+        fn instance(&self, id: &str) -> Result<crate::provider::Instance> {
+            Ok(crate::provider::Instance {
+                id: id.into(),
+                status: "RUNNING".into(),
+                ..Default::default()
+            })
         }
         fn instances(&self) -> Result<Vec<crate::provider::Instance>> {
             unreachable!()
         }
         fn act(
             &self,
-            _: &str,
-            _: crate::provider::Action,
+            id: &str,
+            action: crate::provider::Action,
             _: Option<&str>,
         ) -> Result<Option<crate::provider::Instance>> {
-            unreachable!()
+            self.1.lock().unwrap().push(format!("{action:?} {id}"));
+            Ok(None)
         }
         fn set_image(&self, _: &str, _: &str) -> Result<crate::provider::Instance> {
             unreachable!()
@@ -644,18 +678,45 @@ mod tests {
             ("QW_KV".to_string(), "k8v4".to_string()),
             ("QW_API_KEY".to_string(), "never read back".to_string()),
         ]);
-        let arrived = Container(BTreeMap::from([("QW_KV".to_string(), "k8v4".to_string())]));
+        let arrived = container(&[("QW_KV", "k8v4")]);
         settings_reached(&ops, &plan, "kv4", "pod1", &arrived, &sent).unwrap();
         let event = &ops.ledger.events(None, 1).unwrap()[0];
         assert_eq!(event["kind"], "settings-check");
         assert_eq!(event["detail"]["seen"], json!({"QW_KV": "k8v4"}), "{event}");
 
         // The base variant changes nothing, so nothing is read.
-        settings_reached(&ops, &plan, "base", "pod1", &Container(BTreeMap::new()), &sent).unwrap();
+        settings_reached(&ops, &plan, "base", "pod1", &container(&[]), &sent).unwrap();
 
         // A setting that did not arrive stops the variant before it is measured.
-        let stale = Container(BTreeMap::from([("QW_KV".to_string(), "k8v8".to_string())]));
+        let stale = container(&[("QW_KV", "k8v8")]);
         let error = settings_reached(&ops, &plan, "kv4", "pod1", &stale, &sent).unwrap_err();
         assert!(format!("{error:#}").contains("QW_KV=\"k8v8\""), "{error:#}");
+    }
+
+    #[test]
+    fn an_interrupt_while_a_variant_starts_stops_the_pod() {
+        let ops = Ops {
+            settings: crate::settings::Settings::default(),
+            ledger: crate::ledger::Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-experiment-interrupt.sqlite3"),
+        };
+        let plan = parse(FILE).unwrap();
+        let deployment = crate::ledger::Deployment {
+            name: "qwen4".into(),
+            resource_id: "pod1".into(),
+            ..Default::default()
+        };
+        let pod = container(&[]);
+        crate::interrupt::raise_for_test();
+        let error = ready_or_stop(&ops, &plan, "kv4", &deployment, &pod, true, ledger::now()).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("interrupted") && text.contains("stopped"), "{text}");
+        assert_eq!(*pod.1.lock().unwrap(), ["Stop pod1"], "the Pod bills no further");
+        assert_eq!(
+            ops.ledger.events(None, 1).unwrap()[0]["detail"]["reason"],
+            "interrupted"
+        );
     }
 }
