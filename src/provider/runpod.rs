@@ -189,6 +189,10 @@ pub fn pod_payload(recipe: &Recipe, spec: &InstanceSpec) -> Value {
         if let Some(registry) = &spec.registry {
             payload["registry"] = json!(registry);
         }
+        // The provider's own deadline: it holds even if modelpnt is gone.
+        if let Some(stop_at) = &spec.stop_at {
+            payload["stopAt"] = json!(stop_at);
+        }
         return payload;
     }
     let mut payload = json!({
@@ -521,6 +525,7 @@ mod tests {
         let cpu = InstanceSpec {
             cpu: Some(("cpu3c".into(), 4)),
             command: Some(vec!["/bin/bash".into(), "-c".into(), "fill".into()]),
+            stop_at: Some("2026-12-12T05:00:00Z".into()),
             ..spec
         };
         let payload = pod_payload(&recipe, &cpu);
@@ -529,6 +534,10 @@ mod tests {
         assert_eq!(payload["entrypoint"], json!(["/bin/bash"]));
         assert_eq!(payload["cmd"], json!(["-c", "fill"]));
         assert_eq!(payload["mounts"]["network"][0]["volumeId"], "v1");
+        assert_eq!(
+            payload["stopAt"], "2026-12-12T05:00:00Z",
+            "the provider ends it even if modelpnt is gone"
+        );
     }
 
     #[test]

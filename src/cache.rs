@@ -23,6 +23,9 @@ use crate::{
     recipe::{CacheFill, Recipe},
 };
 
+/// How long the finished fill waits for its exit code to be read.
+const READ_WINDOW_S: u64 = 600;
+
 /// Where the fill writes its exit code, inside the CPU Pod.
 const EXIT: &str = "/tmp/modelpnt-fill.exit";
 
@@ -240,13 +243,26 @@ fn fill_volume(
             "-c".into(),
             // The exit code goes to the container's own disk, so a code
             // from an earlier fill on the volume is never read as this one's.
+            // Then wait long enough for modelpnt to read the code, and exit:
+            // nothing keeps the Pod busy past that, and `stopAt` ends it
+            // even if modelpnt is gone.
             format!(
-                "{}; code=$?; [ $code = 0 ] && touch {marker}; echo $code > {EXIT}; sleep infinity",
+                "{}; code=$?; [ $code = 0 ] && touch {marker}; echo $code > {EXIT}; sleep {READ_WINDOW_S}; exit $code",
                 fill.fill
             ),
         ]),
     };
     let pod = provider.create_instance(recipe, &spec)?;
+    // In the ledger at once: a crash or Ctrl-C from here on still leaves
+    // the Pod in `status`, by ID, until it is confirmed gone.
+    ops.ledger.save_working_pod(&ledger::WorkingPod {
+        pod_id: pod.id.clone(),
+        provider: provider.name().into(),
+        data_center: cache.data_center.clone(),
+        purpose: "cache fill".into(),
+        cost_per_hr: pod.cost_per_hr,
+        teardown_error: None,
+    })?;
     let waited = (|| -> Result<()> {
         let end = Instant::now() + timeout;
         while Instant::now() < end {
@@ -270,11 +286,27 @@ fn fill_volume(
         )
     })();
     let stopped = match provider.act(&pod.id, Action::Terminate, None) {
-        Err(error) if provider::status_of(&error) != Some(404) => Err(error),
-        _ => Ok(()),
+        Err(error) if provider::status_of(&error) != Some(404) => {
+            ops.ledger.teardown_failed(&pod.id, "terminate failed")?;
+            Err(error)
+        }
+        _ => {
+            ops.ledger.forget_working_pod(&pod.id)?;
+            Ok(())
+        }
     };
-    waited?;
-    stopped
+    // Both failures are reported, the teardown's with the Pod's ID.
+    match (waited, stopped) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(error)) => Err(error.context(format!(
+            "terminating cache Pod {} failed: it bills until stopped; it stays in `status`",
+            pod.id
+        ))),
+        (Err(fill), Err(error)) => Err(fill.context(format!(
+            "and terminating cache Pod {} failed ({error:#}): it bills until stopped; it stays in `status`",
+            pod.id
+        ))),
+    }
 }
 
 /// Every cache, with what each costs a month.
@@ -337,6 +369,8 @@ mod tests {
     struct Fake {
         /// The fill's exit code once it ends, or None while it runs.
         fills: Option<&'static str>,
+        /// Terminate answers with a server error.
+        terminate_fails: bool,
         calls: Mutex<Vec<String>>,
     }
 
@@ -344,6 +378,7 @@ mod tests {
         fn new(fills: Option<&'static str>) -> Fake {
             Fake {
                 fills,
+                terminate_fails: false,
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -377,6 +412,9 @@ mod tests {
         }
         fn act(&self, id: &str, action: Action, _: Option<&str>) -> Result<Option<Instance>> {
             self.log(format!("{action:?} {id}"));
+            if self.terminate_fails {
+                bail!("HTTP 500");
+            }
             Ok(None)
         }
         fn set_image(&self, _: &str, _: &str) -> Result<Instance> {
@@ -531,6 +569,50 @@ mod tests {
             "its Pod is terminated"
         );
         assert_eq!(ops.ledger.caches().unwrap()[0].state, "partial");
+    }
+
+    #[test]
+    fn a_failed_teardown_names_the_pod_and_stays_in_status() {
+        let ops = ops();
+        let mut fake = Fake::new(None);
+        fake.terminate_fails = true;
+        let error = add_with(
+            &ops,
+            &fake,
+            "qwen4-35b-a3b",
+            &["EU-RO-1".into()],
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("did not fill"), "{text}");
+        assert!(
+            text.contains("terminating cache Pod cpupod failed"),
+            "both failures, with the ID: {text}"
+        );
+        let left = ops.ledger.working_pods().unwrap();
+        assert_eq!(left[0].pod_id, "cpupod");
+        assert_eq!(left[0].teardown_error.as_deref(), Some("terminate failed"));
+        assert!(ops.status().unwrap()["working_pods"][0]["pod_id"] == "cpupod");
+    }
+
+    #[test]
+    fn a_fill_pod_is_in_the_ledger_until_it_is_gone() {
+        let (ops, fake) = (ops(), Fake::new(Some("0")));
+        add_with(
+            &ops,
+            &fake,
+            "qwen4-35b-a3b",
+            &["EU-RO-1".into()],
+            Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(
+            ops.ledger.working_pods().unwrap().is_empty(),
+            "forgotten once terminated"
+        );
     }
 
     #[test]
