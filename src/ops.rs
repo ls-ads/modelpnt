@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::{
@@ -144,42 +144,67 @@ impl Ops {
 
     /// Every Pod the account has, so a teardown can be checked against the
     /// provider rather than the ledger alone.
+    /// The providers whose accounts the lists cover: Runpod, and Google
+    /// once a project is configured. A configured provider that cannot be
+    /// listed is an error, never a quiet gap in what is billing.
+    fn listed_providers(&self) -> Result<Vec<Box<dyn Provider>>> {
+        let mut providers = vec![self.runpod()?];
+        if self.settings.get("GOOGLE_PROJECT").is_some() {
+            providers.push(self.provider("google")?);
+        }
+        Ok(providers)
+    }
+
     pub fn instances(&self) -> Result<Value> {
         self.logged(None, "instances", json!({}), || {
-            Ok(json!(
-                self.runpod()?
-                    .instances()?
-                    .iter()
-                    .map(|i| i.summary())
-                    .collect::<Vec<_>>()
-            ))
+            let mut rows = Vec::new();
+            for provider in self.listed_providers()? {
+                let listed = provider
+                    .instances()
+                    .with_context(|| format!("cannot list {}'s instances", provider.name()))?;
+                for instance in listed {
+                    let mut row = instance.summary();
+                    row["provider"] = json!(provider.name());
+                    if provider.name() == "google" && instance.cost_per_hr.is_some() {
+                        row["price_source"] = json!(format!("your {}", crate::provider::google::PRICE_SETTING));
+                    }
+                    rows.push(row);
+                }
+            }
+            Ok(json!(rows))
         })
     }
 
     pub fn volumes(&self) -> Result<Value> {
         self.logged(None, "volumes", json!({}), || {
-            let runpod = self.runpod()?;
-            // Each volume bills monthly until deleted, so each shows what it
-            // costs, at its data center's price where the provider gives one.
-            let sites = runpod.locations()?;
-            Ok(json!(
-                runpod
-                    .volumes()?
-                    .iter()
-                    .map(|v| {
-                        let price = sites
-                            .iter()
-                            .find(|l| Some(&l.id) == v.data_center.as_ref())
-                            .and_then(|l| l.volume_price(v.kind.as_deref().unwrap_or("STANDARD")));
-                        let mut row = v.summary();
-                        if let (Some(price), Some(size)) = (price, v.size_gb) {
-                            row["monthly_usd"] = json!((price * size as f64 * 100.0).round() / 100.0);
-                            row["bills"] = json!("every month until removed");
-                        }
-                        row
-                    })
-                    .collect::<Vec<_>>()
-            ))
+            let mut rows = Vec::new();
+            for provider in self.listed_providers()? {
+                // Each volume bills monthly until deleted, so each shows what
+                // it costs, at its data center's price where the provider
+                // gives one (Runpod does; Google does not).
+                let sites = if provider.name() == "runpod" {
+                    provider.locations()?
+                } else {
+                    Vec::new()
+                };
+                let listed = provider
+                    .volumes()
+                    .with_context(|| format!("cannot list {}'s volumes", provider.name()))?;
+                for v in listed {
+                    let price = sites
+                        .iter()
+                        .find(|l| Some(&l.id) == v.data_center.as_ref())
+                        .and_then(|l| l.volume_price(v.kind.as_deref().unwrap_or("STANDARD")));
+                    let mut row = v.summary();
+                    row["provider"] = json!(provider.name());
+                    if let (Some(price), Some(size)) = (price, v.size_gb) {
+                        row["monthly_usd"] = json!((price * size as f64 * 100.0).round() / 100.0);
+                    }
+                    row["bills"] = json!("every month until removed");
+                    rows.push(row);
+                }
+            }
+            Ok(json!(rows))
         })
     }
 
@@ -442,8 +467,26 @@ impl Ops {
             .ledger
             .deployments()?
             .into_iter()
-            .filter(|d| d.recipe == recipe.name)
+            .filter(|d| d.recipe == recipe.name && d.provider == provider)
             .find_map(|d| d.cost_per_hr);
+        // Google names no price: the plan shows the person's own figure and
+        // says it is theirs. (PROV-002)
+        if provider == "google" {
+            let figure = crate::provider::google::price(&self.settings)?;
+            let setting = crate::provider::google::PRICE_SETTING;
+            return Ok(json!({
+                "deployment": name, "provider": provider, "preset_id": id, "preset_text": config.to_text(), "preset_added": added,
+                "recipe": recipe.name, "runtime": runtime, "image": spec.image,
+                "gpu": recipe.compute.gpu, "gpu_count": recipe.compute.gpu_count,
+                "data_center": data_center, "volume_id": volume,
+                "price_per_hr": figure,
+                "price_note": match figure {
+                    Some(_) => format!("your own figure ({setting} in your settings): Google Cloud names no price, so check it against Google's pricing; billing is the source of truth"),
+                    None => format!("Google Cloud names no price: set {setting} in your settings to your hourly figure, so the ledger can record what this VM costs"),
+                },
+                "confirm": "deploy with --yes, or confirm: true over MCP, once the person agrees",
+            }));
+        }
         Ok(json!({
             "deployment": name, "provider": provider, "preset_id": id, "preset_text": config.to_text(), "preset_added": added,
             "recipe": recipe.name, "runtime": runtime, "image": spec.image,

@@ -46,7 +46,13 @@ pub struct Google {
     ssh_user: String,
     ssh_public_key: Option<String>,
     image: String,
+    /// The person's own hourly figure for a VM: Compute Engine's API names
+    /// no price, and the ledger needs one to say what a VM costs.
+    usd_per_hr: Option<f64>,
 }
+
+/// The setting that holds the person's hourly figure for a Google VM.
+pub const PRICE_SETTING: &str = "GOOGLE_USD_PER_HR";
 
 impl Google {
     pub fn new(settings: &Settings) -> Result<Google> {
@@ -99,6 +105,7 @@ impl Google {
             ssh_user: settings.get_or("GOOGLE_SSH_USER", "modelpnt").to_string(),
             ssh_public_key,
             image: settings.get_or("GOOGLE_IMAGE", IMAGE).to_string(),
+            usd_per_hr: price(settings)?,
         })
     }
 
@@ -363,7 +370,18 @@ fn status_word(status: &str) -> String {
     .to_string()
 }
 
-fn instance(value: &Value, ssh_user: &str) -> Result<Instance> {
+/// The person's hourly figure, if set: a positive number of dollars.
+pub fn price(settings: &Settings) -> Result<Option<f64>> {
+    match settings.get(PRICE_SETTING) {
+        None => Ok(None),
+        Some(text) => match text.trim().parse::<f64>() {
+            Ok(usd) if usd.is_finite() && usd > 0.0 => Ok(Some(usd)),
+            _ => bail!("{PRICE_SETTING} is your hourly price for a Google VM in dollars, such as 1.20"),
+        },
+    }
+}
+
+fn instance(value: &Value, ssh_user: &str, usd_per_hr: Option<f64>) -> Result<Instance> {
     let name = value["name"]
         .as_str()
         .ok_or_else(|| anyhow!("Google Cloud returned an instance without a name"))?;
@@ -397,8 +415,9 @@ fn instance(value: &Value, ssh_user: &str) -> Result<Instance> {
         status: status_word(value["status"].as_str().unwrap_or("UNKNOWN")),
         data_center: Some(zone.to_string()),
         image: item("modelpnt-image"),
-        // Compute Engine's API does not price an instance.
-        cost_per_hr: None,
+        // Compute Engine's API does not price an instance: the person's
+        // own figure, if they set one.
+        cost_per_hr: usd_per_hr,
         ssh,
         mounts,
     })
@@ -467,6 +486,7 @@ impl Provider for Google {
         instance(
             &self.call("GET", &format!("/zones/{zone}/instances/{name}"), None)?,
             &self.ssh_user,
+            self.usd_per_hr,
         )
     }
 
@@ -477,7 +497,7 @@ impl Provider for Google {
             None,
         )?;
         aggregated(&listing, "instances")
-            .map(|v| instance(v, &self.ssh_user))
+            .map(|v| instance(v, &self.ssh_user, self.usd_per_hr))
             .collect()
     }
 

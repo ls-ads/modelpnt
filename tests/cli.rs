@@ -751,3 +751,106 @@ fn a_tunnel_waits_for_ssh_and_wait_names_a_missing_tunnel() {
     );
     assert!(err.contains("tunnel open"), "{err}");
 }
+
+/// Answer Google Compute Engine's two aggregated lists, and nothing else.
+fn google_stand_in() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            let body = if path.contains("/aggregated/instances") {
+                json!({"items": {"zones/us-central1-a": {"instances": [
+                    {"name": "modelpnt-qwen4-1a2b3c", "zone": "zones/us-central1-a", "status": "RUNNING"}]}}})
+            } else if path.contains("/aggregated/disks") {
+                json!({"items": {"zones/us-central1-a": {"disks": [
+                    {"name": "modelpnt-cache", "zone": "zones/us-central1-a", "sizeGb": "100", "type": "zones/us-central1-a/diskTypes/pd-balanced"}]}}})
+            } else {
+                json!({"error": {"code": 404, "status": "NOT_FOUND"}})
+            };
+            let text = body.to_string();
+            let status = if text.contains("NOT_FOUND") {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{text}",
+                    text.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    base
+}
+
+#[test]
+fn google_vms_and_disks_are_listed_with_the_persons_price() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "google-lists");
+    let settings = std::fs::read_to_string(&run.env_file).unwrap();
+    std::fs::write(
+        &run.env_file,
+        format!(
+            "{settings}GOOGLE_PROJECT=my-project\nGOOGLE_ACCESS_TOKEN=token\nMODELPNT_GOOGLE_API={}\nGOOGLE_USD_PER_HR=1.25\n",
+            google_stand_in()
+        ),
+    )
+    .unwrap();
+    // Both accounts in one list, so a teardown can be checked everywhere.
+    let (ok, out, err) = run.modelpnt(&["instance", "list"]);
+    assert!(ok, "{err}");
+    let pods: Value = serde_json::from_str(&out).unwrap();
+    let google = pods["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "google")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(google["resource_id"], "us-central1-a/modelpnt-qwen4-1a2b3c");
+    assert_eq!(google["cost_per_hr"], 1.25, "the person's figure: {out}");
+    assert_eq!(google["price_source"], "your GOOGLE_USD_PER_HR");
+    assert!(
+        pods["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["provider"] == "runpod"),
+        "{out}"
+    );
+
+    let (ok, out, err) = run.modelpnt(&["volume", "list"]);
+    assert!(ok, "{err}");
+    let disks: Value = serde_json::from_str(&out).unwrap();
+    let disk = disks["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["provider"] == "google")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(disk["volume_id"], "us-central1-a/modelpnt-cache");
+    assert_eq!(disk["bills"], "every month until removed");
+
+    // A figure that is not a price is refused rather than recorded.
+    let settings = std::fs::read_to_string(&run.env_file).unwrap();
+    std::fs::write(
+        &run.env_file,
+        settings.replace("GOOGLE_USD_PER_HR=1.25", "GOOGLE_USD_PER_HR=cheap"),
+    )
+    .unwrap();
+    let (ok, _, err) = run.modelpnt(&["instance", "list"]);
+    assert!(!ok && err.contains("GOOGLE_USD_PER_HR"), "{err}");
+}
