@@ -71,7 +71,7 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         ),
         "list_events" => page(ops.ledger.events(args["name"].as_str(), enough()?)?),
         "list_benchmarks" => page(ops.ledger.benchmarks(enough()?)?),
-        "import_benchmark" => {
+        "import_benchmarks" => {
             let mut reports = Vec::new();
             for dir in arg("dirs").as_array().into_iter().flatten().filter_map(Value::as_str) {
                 let folder = match reader {

@@ -570,7 +570,10 @@ mod tests {
         let mut s = server(Powers::default());
         let elsewhere = env!("CARGO_MANIFEST_DIR");
         for dir in [elsewhere, "..", "../.."] {
-            let reply = call(&mut s, "import_benchmark", json!({"dirs": [dir]}));
+            let reply = call(&mut s, "import_benchmarks", json!({"dirs": [dir]}));
+            // The old singular name is gone, not aliased. (A13, A7)
+            let old = call(&mut s, "import_benchmark", json!({"dirs": [dir]}));
+            assert_eq!(old["error"]["message"], "there is no tool `import_benchmark`", "{old}");
             assert_eq!(reply["result"]["isError"], true, "{dir}: {reply}");
         }
     }

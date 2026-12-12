@@ -101,12 +101,10 @@ fn cli_path(op: &str) -> Vec<String> {
     if op == "plan_deploy" {
         return vec!["deploy".to_string()];
     }
+    // A tool acting on a set takes the plural; the command keeps the
+    // singular noun, as `benchmark list` is list_benchmarks. (A13)
     let (verb, noun) = op.split_once('_').unwrap_or((op, ""));
-    let noun = if verb == "list" {
-        noun.strip_suffix('s').unwrap_or(noun)
-    } else {
-        noun
-    };
+    let noun = noun.strip_suffix('s').unwrap_or(noun);
     vec![noun.to_string(), verb.to_string()]
 }
 
@@ -789,7 +787,7 @@ fn run() -> Result<u8> {
             ),
         )?),
         Command::Benchmark(BenchmarkCommand::Import { dirs }) => print(&call(
-            "import_benchmark",
+            "import_benchmarks",
             json!({"dirs": dirs.iter().map(|d| d.to_string_lossy()).collect::<Vec<_>>()}),
         )?),
         Command::Benchmark(BenchmarkCommand::List(page)) => print(&call("list_benchmarks", page.args())?),

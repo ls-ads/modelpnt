@@ -243,7 +243,7 @@ pub const OPS: &[Op] = &[
         hints: LOCAL,
     },
     Op {
-        name: "import_benchmark",
+        name: "import_benchmarks",
         summary: "Read benchmark report folders (modelpnt's, or GuideLLM 0.9's) into the ledger. \
                   Over MCP, only modelpnt's own reports, by folder name.",
         params: &[must("dirs", Kind::TextList, "Report folders.")],
