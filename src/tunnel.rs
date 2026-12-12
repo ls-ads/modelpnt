@@ -45,7 +45,36 @@ pub fn plan_when_ready(ops: &Ops, name: &str, timeout: std::time::Duration) -> R
         }
         crate::interrupt::sleep(std::time::Duration::from_secs(2).min(timeout))?;
     }
+    // The SSH address is listed before the container can run commands, and
+    // the host key is read by one: the provider answers 409 until it can.
+    let left = timeout.saturating_sub(start.elapsed());
+    while_starting(left, || provider.host_key(&deployment.resource_id))?;
     plan(ops, name)
+}
+
+/// Repeat `read` while the provider answers 409 (the Pod is still
+/// starting), for at most `timeout`; any other answer is returned at once.
+fn while_starting<T>(timeout: std::time::Duration, mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    let pause = if cfg!(test) {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_secs(3)
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match read() {
+            Err(error) if crate::provider::status_of(&error) == Some(409) && start.elapsed() < timeout => {
+                crate::interrupt::sleep(pause)?;
+            }
+            Err(error) if crate::provider::status_of(&error) == Some(409) => {
+                return Err(error.context(format!(
+                    "the Pod could not run commands within {} s of having an SSH address; try `modelpnt tunnel open` again in a minute",
+                    timeout.as_secs()
+                )));
+            }
+            other => return other,
+        }
+    }
 }
 
 pub fn plan(ops: &Ops, name: &str) -> Result<Plan> {
@@ -214,5 +243,37 @@ mod tests {
         assert!(pinned_key("ssh-rsa AAAA").is_err());
         assert!(pinned_key("ssh-ed25519 bad;chars").is_err());
         assert!(pinned_key("").is_err());
+    }
+
+    #[test]
+    fn a_pod_still_starting_is_asked_again_and_only_for_a_while() {
+        let conflict = || -> anyhow::Error {
+            crate::provider::ProviderError {
+                status: 409,
+                code: "conflict".into(),
+                capacity: false,
+            }
+            .into()
+        };
+        // Two 409s, then the key: returned.
+        let mut tries = 0;
+        let key = while_starting(std::time::Duration::from_secs(60), || {
+            tries += 1;
+            if tries < 3 { Err(conflict()) } else { Ok("key") }
+        });
+        assert_eq!((key.unwrap(), tries), ("key", 3));
+        // Any other error ends it at once.
+        let mut tries = 0;
+        let other = while_starting(std::time::Duration::from_secs(60), || -> Result<()> {
+            tries += 1;
+            bail!("HTTP 401")
+        });
+        assert!(other.is_err() && tries == 1);
+        // 409 for good: ends once the time is spent, and says what to do.
+        let error = while_starting(std::time::Duration::ZERO, || -> Result<()> { Err(conflict()) }).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("try `modelpnt tunnel open` again"),
+            "{error:#}"
+        );
     }
 }
