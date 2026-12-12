@@ -94,6 +94,10 @@ fn prefer_cached(groups: &mut [Vec<Location>], caches: &[crate::ledger::Cache]) 
 struct Search<'a> {
     settings: &'a crate::settings::Settings,
     provider: &'a dyn Provider,
+    /// Every Pod and volume the search makes is recorded here at creation,
+    /// so `status` shows it whatever happens to this process. The search's
+    /// own connection, since its workers record from their threads.
+    ledger: Mutex<ledger::Ledger>,
     recipe: &'a Recipe,
     file: PathBuf,
     data: Mutex<Value>,
@@ -160,14 +164,78 @@ impl Search<'_> {
                     .map(|i| i.id)
                     .collect()
             };
-            if found.len() != 1 {
-                bail!(
-                    "unconfirmed {pending} request for {name}: check Runpod before clearing it in {}",
-                    self.file.display()
-                );
+            // Nothing by that name: the request made nothing, so the search
+            // and its cleanup go on rather than stopping here for good.
+            let Some((first, extra)) = found.split_first() else {
+                eprintln!("{dc}: no {pending} named {name} was made.");
+                self.record(dc, json!({"pending": null}))?;
+                continue;
+            };
+            self.owned(dc, pending, first, None)?;
+            self.record(dc, json!({pending: first, "pending": null}))?;
+            // A retried request can make two: the extras go at once.
+            for id in extra {
+                self.owned(dc, pending, id, None)?;
+                self.release(pending, id)?;
             }
-            self.record(dc, json!({pending: found[0], "pending": null}))?;
         }
+        Ok(())
+    }
+
+    /// Put a Pod or volume the search made in the ledger.
+    fn owned(&self, dc: &str, kind: &str, id: &str, cost_per_hr: Option<f64>) -> Result<()> {
+        if kind == "pod" {
+            self.ledger
+                .lock()
+                .expect("ledger")
+                .save_working_pod(&ledger::WorkingPod {
+                    pod_id: id.to_string(),
+                    provider: self.provider.name().into(),
+                    data_center: dc.to_string(),
+                    purpose: "capacity search".into(),
+                    cost_per_hr,
+                    teardown_error: None,
+                })
+        } else {
+            let volume_type = self.get("/volume_type").as_str().unwrap_or("STANDARD").to_string();
+            self.ledger.lock().expect("ledger").save_volume(&ledger::OwnedVolume {
+                volume_id: id.to_string(),
+                provider: self.provider.name().into(),
+                data_center: dc.to_string(),
+                size_gb: self.get("/volume_size").as_u64().unwrap_or(75) as u32,
+                price_gb_month: self.get(&format!("/prices/{dc}")).as_f64(),
+                volume_type,
+            })
+        }
+    }
+
+    /// Terminate a Pod or delete a volume the search made, and forget it
+    /// once the provider confirms. A failure keeps it in `status`.
+    fn release(&self, kind: &str, id: &str) -> Result<()> {
+        if kind == "pod" {
+            match self.provider.act(id, provider::Action::Terminate, None) {
+                Err(error) if provider::status_of(&error) != Some(404) => {
+                    self.ledger
+                        .lock()
+                        .expect("ledger")
+                        .teardown_failed(id, "terminate failed")?;
+                    return Err(error.context(format!("terminating search Pod {id} failed")));
+                }
+                _ => self.ledger.lock().expect("ledger").forget_working_pod(id)?,
+            };
+            return Ok(());
+        }
+        for attempt in 0..6 {
+            match self.provider.delete_volume(id) {
+                Ok(()) => break,
+                Err(error) => match provider::status_of(&error) {
+                    Some(404) => break,
+                    Some(409 | 429 | 500 | 502 | 503 | 504) if attempt < 5 => thread::sleep(Duration::from_secs(5)),
+                    _ => return Err(error.context(format!("deleting search volume {id} failed"))),
+                },
+            }
+        }
+        self.ledger.lock().expect("ledger").forget_volume(id)?;
         Ok(())
     }
 
@@ -205,8 +273,14 @@ impl Search<'_> {
                     self.get("/volume_type"),
                 );
                 let kind = kind.as_str().unwrap_or("STANDARD").to_string();
+                if let Some(price) = site.volume_price(&kind) {
+                    let mut data = self.data.lock().expect("search state");
+                    data["prices"][dc] = json!(price);
+                }
                 match self.create(dc, "volume", || {
-                    Ok(self.provider.create_volume(&name, dc, size, &kind)?.id)
+                    let id = self.provider.create_volume(&name, dc, size, &kind)?.id;
+                    self.owned(dc, "volume", &id, None)?;
+                    Ok(id)
                 })? {
                     Some(id) => id,
                     None => return Ok(None),
@@ -219,7 +293,11 @@ impl Search<'_> {
             "{dc}: trying {} × {}.",
             self.recipe.compute.gpu_count, self.recipe.compute.gpu
         );
-        self.create(dc, "pod", || Ok(self.provider.create_instance(self.recipe, &spec)?.id))
+        self.create(dc, "pod", || {
+            let made = self.provider.create_instance(self.recipe, &spec)?;
+            self.owned(dc, "pod", &made.id, made.cost_per_hr)?;
+            Ok(made.id)
+        })
     }
 
     fn select_winner(&self, ledger: &crate::ledger::Ledger, name: &str, dc: &str) -> Result<()> {
@@ -249,63 +327,83 @@ impl Search<'_> {
             requested_at: Some(ledger::now()),
             config_id: None,
         })?;
-        // A volume the search made outlives it and bills monthly: record it
-        // so `status` shows it until `volume remove`.
-        if let Some(id) = &volume
-            && self.get(&format!("/entries/{dc}/created_volume")) != false
-        {
-            let kind = self.get("/volume_type").as_str().unwrap_or("STANDARD").to_string();
-            let price = self
-                .provider
-                .locations()
-                .ok()
-                .and_then(|sites| sites.into_iter().find(|l| l.id == dc))
-                .and_then(|l| l.volume_price(&kind));
-            ledger.save_volume(&crate::ledger::OwnedVolume {
-                volume_id: id.clone(),
-                provider: self.provider.name().into(),
-                data_center: dc.to_string(),
-                size_gb: self.get("/volume_size").as_u64().unwrap_or(75) as u32,
-                volume_type: kind,
-                price_gb_month: price,
-            })?;
-        }
+        // The winner is a deployment now; its volume stays recorded, since
+        // it outlives the search and bills monthly until `volume remove`.
+        self.ledger.lock().expect("ledger").forget_working_pod(&pod)?;
         eprintln!("Keeping {dc}: Pod {pod} with volume {}.", volume.unwrap_or_default());
         Ok(())
+    }
+
+    /// Act on one round's answers. Every site's answer is read before any
+    /// error is acted on, so a failure at one never strands a Pod made at
+    /// another: with a winner it is kept and the rest released; with only
+    /// errors, everything the search made is released before reporting.
+    fn settle(
+        &self,
+        deployments: &crate::ledger::Ledger,
+        name: &str,
+        sites: &[&Location],
+        results: Vec<Result<Option<String>>>,
+    ) -> Result<Option<String>> {
+        let mut winner = None;
+        let mut errors = Vec::new();
+        for (site, result) in sites.iter().zip(results) {
+            match result {
+                Ok(Some(_)) if winner.is_none() => winner = Some(site.id.clone()),
+                Ok(_) => {}
+                Err(error) => errors.push(format!("{}: {error:#}", site.id)),
+            }
+        }
+        if let Some(dc) = winner {
+            for error in &errors {
+                eprintln!("{error}");
+            }
+            self.select_winner(deployments, name, &dc)?;
+            self.cleanup()?;
+            return Ok(Some(dc));
+        }
+        if errors.is_empty() {
+            return Ok(None);
+        }
+        let released = self.cleanup();
+        let mut error = anyhow::anyhow!("the search stopped: {}", errors.join("; "));
+        if let Err(left) = released {
+            error = error.context(format!("{left:#}"));
+        }
+        Err(error)
     }
 
     fn cleanup(&self) -> Result<()> {
         self.reconcile()?;
         let winner = self.get("/winner");
         let entries = self.get("/entries");
+        let mut failed = Vec::new();
         for (dc, entry) in entries.as_object().into_iter().flatten() {
             if winner.as_str() == Some(dc) {
                 continue;
             }
+            // Release everything, then report every failure with its ID.
             if let Some(pod) = entry["pod"].as_str() {
-                if let Err(error) = self.provider.act(pod, provider::Action::Terminate, None)
-                    && provider::status_of(&error) != Some(404)
-                {
-                    return Err(error);
+                match self.release("pod", pod) {
+                    Ok(()) => self.record(dc, json!({"pod": null}))?,
+                    Err(error) => failed.push(format!("{error:#}")),
                 }
-                self.record(dc, json!({"pod": null}))?;
             }
             if let Some(volume) = entry["volume"].as_str().filter(|_| entry["created_volume"] != false) {
-                for attempt in 0..6 {
-                    match self.provider.delete_volume(volume) {
-                        Ok(()) => break,
-                        Err(error) => match provider::status_of(&error) {
-                            Some(404) => break,
-                            Some(409 | 429 | 500 | 502 | 503 | 504) if attempt < 5 => {
-                                thread::sleep(Duration::from_secs(5))
-                            }
-                            _ => return Err(error),
-                        },
+                match self.release("volume", volume) {
+                    Ok(()) => {
+                        eprintln!("{dc}: cleaned up temporary volume {volume}.");
+                        self.record(dc, json!({"volume": null}))?;
                     }
+                    Err(error) => failed.push(format!("{error:#}")),
                 }
-                eprintln!("{dc}: cleaned up temporary volume {volume}.");
-                self.record(dc, json!({"volume": null}))?;
             }
+        }
+        if !failed.is_empty() {
+            bail!(
+                "cleanup left resources billing; they stay in `status`, and `fanout --cleanup` retries: {}",
+                failed.join("; ")
+            );
         }
         fs::remove_file(&self.file).ok();
         Ok(())
@@ -390,6 +488,7 @@ pub fn search(ops: &Ops, request: Request) -> Result<Value> {
     let search = Search {
         settings: &ops.settings,
         provider: provider.as_ref(),
+        ledger: Mutex::new(ops.ledger.reopen()?),
         recipe: &recipe,
         file: file.clone(),
         data: Mutex::new(data),
@@ -407,15 +506,8 @@ pub fn search(ops: &Ops, request: Request) -> Result<Value> {
             return Ok(json!({"winner": dc, "resumed": true}));
         }
         if request.cleanup {
-            let entries = search.get("/entries");
-            if entries
-                .as_object()
-                .into_iter()
-                .flatten()
-                .any(|(_, e)| e["pod"].is_string())
-            {
-                bail!("a search Pod exists: resume the search to choose the winner");
-            }
+            // With no winner chosen, every Pod the search made is released
+            // too: a Pod nobody chose only bills.
             search.cleanup()?;
             return Ok(json!({"cleaned": true}));
         }
@@ -504,15 +596,7 @@ pub fn search(ops: &Ops, request: Request) -> Result<Value> {
                         .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a worker panicked"))))
                         .collect()
                 });
-                let mut winner = None;
-                for (site, result) in sites.iter().zip(results) {
-                    if result?.is_some() && winner.is_none() {
-                        winner = Some(site.id.clone());
-                    }
-                }
-                if let Some(dc) = winner {
-                    search.select_winner(&ops.ledger, request.name, &dc)?;
-                    search.cleanup()?;
+                if let Some(dc) = search.settle(&ops.ledger, request.name, &sites, results)? {
                     return Ok(json!({"winner": dc}));
                 }
             }
@@ -707,6 +791,7 @@ mod tests {
 
     fn search<'a>(
         provider: &'a Fake,
+        ledger: crate::ledger::Ledger,
         settings: &'a crate::settings::Settings,
         recipe: &'a Recipe,
         file: &Path,
@@ -715,6 +800,7 @@ mod tests {
         Search {
             settings,
             provider,
+            ledger: Mutex::new(ledger),
             recipe,
             file: file.to_path_buf(),
             data: Mutex::new(json!({"search_id": "t1", "runtime": "qwengine", "entries": entries})),
@@ -734,9 +820,11 @@ mod tests {
         let settings = crate::settings::Settings::from_pairs(&[("QW_API_KEY", &"x".repeat(32))]);
         let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
         let file = state_file("winner");
+        let ledger = crate::ledger::Ledger::in_memory().unwrap();
         // The configured cache volume in EUR-NO-1 is not ours to delete.
         let s = search(
             &fake,
+            crate::ledger::Ledger::in_memory().unwrap(),
             &settings,
             &recipe,
             &file,
@@ -755,7 +843,6 @@ mod tests {
         assert!(s.try_site("qwen4", "qwengine", &site("CA-MTL-1")).unwrap().is_none());
         assert!(s.get("/entries/CA-MTL-1/pending").is_null());
 
-        let ledger = crate::ledger::Ledger::in_memory().unwrap();
         s.select_winner(&ledger, "qwen4", "EUR-NO-1").unwrap();
         s.cleanup().unwrap();
         let calls = fake.calls();
@@ -781,6 +868,15 @@ mod tests {
             ("pod-EUR-NO-1", Some("vol-cache"))
         );
         assert!(!file.exists(), "a finished search leaves no state");
+        let books = s.ledger.lock().unwrap();
+        assert!(
+            books.working_pods().unwrap().is_empty(),
+            "the winner is a deployment now"
+        );
+        assert!(
+            books.owned_volumes().unwrap().is_empty(),
+            "deleted volumes are forgotten"
+        );
     }
 
     #[test]
@@ -793,6 +889,7 @@ mod tests {
         // found by its name and recorded.
         let s = search(
             &fake,
+            crate::ledger::Ledger::in_memory().unwrap(),
             &settings,
             &recipe,
             &file,
@@ -809,16 +906,16 @@ mod tests {
         // A pending volume that cannot be found is not guessed at.
         let lost = search(
             &fake,
+            crate::ledger::Ledger::in_memory().unwrap(),
             &settings,
             &recipe,
             &file,
             json!({"EUR-IS-1": {"pending": "volume"}}),
         );
+        lost.reconcile().unwrap();
         assert!(
-            lost.reconcile()
-                .unwrap_err()
-                .to_string()
-                .contains("unconfirmed volume request")
+            lost.get("/entries/EUR-IS-1/pending").is_null(),
+            "a request that made nothing no longer stops the search or its cleanup"
         );
         // Cleaning up with no winner releases everything the search made.
         s.cleanup().unwrap();
@@ -827,6 +924,87 @@ mod tests {
             calls.contains(&"Terminate pod-found".to_string())
                 && calls.contains(&"delete volume vol-US-KS-2".to_string())
         );
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_failure_at_one_site_releases_a_pod_made_at_another() {
+        let fake = Fake::default();
+        let settings = crate::settings::Settings::from_pairs(&[("QW_API_KEY", &"x".repeat(32))]);
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let file = state_file("broken");
+        let s = search(
+            &fake,
+            crate::ledger::Ledger::in_memory().unwrap(),
+            &settings,
+            &recipe,
+            &file,
+            json!({}),
+        );
+        let site = |id: &str| Location {
+            id: id.into(),
+            region: "R".into(),
+            volume_types: vec!["STANDARD".into()],
+            gpu_stock: Vec::new(),
+            volume_price: vec![("STANDARD".into(), 0.07)],
+        };
+        // US-KS-2 made a Pod; EUR-IS-1 failed with something other than
+        // capacity, and is ranked first, so it would have been preferred.
+        assert!(s.try_site("qwen4", "qwengine", &site("US-KS-2")).unwrap().is_some());
+        {
+            let books = s.ledger.lock().unwrap();
+            assert_eq!(
+                books.working_pods().unwrap()[0].pod_id,
+                "pod-US-KS-2",
+                "recorded at creation"
+            );
+            assert_eq!(books.owned_volumes().unwrap()[0].price_gb_month, Some(0.07));
+        }
+        let (broken, made) = (site("EUR-IS-1"), site("US-KS-2"));
+        let error = s
+            .settle(
+                &crate::ledger::Ledger::in_memory().unwrap(),
+                "qwen4",
+                &[&broken, &made],
+                vec![Err(anyhow::anyhow!("HTTP 400")), Ok(Some("pod-US-KS-2".into()))],
+            )
+            .unwrap();
+        assert_eq!(
+            error.as_deref(),
+            Some("US-KS-2"),
+            "a Pod that exists is kept, not stranded"
+        );
+
+        // With only errors, what the search made is released before it stops.
+        let file = state_file("broken2");
+        let fake = Fake::default();
+        let s = search(
+            &fake,
+            crate::ledger::Ledger::in_memory().unwrap(),
+            &settings,
+            &recipe,
+            &file,
+            json!({}),
+        );
+        s.try_site("qwen4", "qwengine", &site("US-KS-2")).unwrap();
+        let only = site("EUR-IS-1");
+        let error = s
+            .settle(
+                &crate::ledger::Ledger::in_memory().unwrap(),
+                "qwen4",
+                &[&only],
+                vec![Err(anyhow::anyhow!("HTTP 400"))],
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("HTTP 400"));
+        assert!(
+            fake.calls().contains(&"Terminate pod-US-KS-2".to_string()),
+            "{:?}",
+            fake.calls()
+        );
+        assert!(fake.calls().contains(&"delete volume vol-US-KS-2".to_string()));
+        let books = s.ledger.lock().unwrap();
+        assert!(books.working_pods().unwrap().is_empty() && books.owned_volumes().unwrap().is_empty());
         let _ = fs::remove_file(&file);
     }
 }

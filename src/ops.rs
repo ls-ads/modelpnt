@@ -107,6 +107,7 @@ impl Ops {
             "presets": self.ledger.configs()?.len(),
             // Each bills every month until removed, so it is always shown,
             // from the ledger, without asking the provider.
+            "working_pods": self.ledger.working_pods()?.iter().map(crate::ledger::WorkingPod::summary).collect::<Vec<_>>(),
             "volumes": self.ledger.owned_volumes()?.iter().map(crate::ledger::OwnedVolume::summary).collect::<Vec<_>>(),
             "caches": self.ledger.caches()?.iter().map(crate::ledger::Cache::summary).collect::<Vec<_>>(),
             "latest_benchmark": latest(self.ledger.benchmarks(1)?),

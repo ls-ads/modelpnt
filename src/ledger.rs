@@ -78,6 +78,15 @@ CREATE TABLE IF NOT EXISTS volumes (
     price_gb_month REAL,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS working_pods (
+    pod_id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    data_center TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    cost_per_hr REAL,
+    created_at REAL NOT NULL,
+    teardown_error TEXT
+);
 CREATE TABLE IF NOT EXISTS caches (
     volume_id TEXT PRIMARY KEY,
     recipe TEXT NOT NULL,
@@ -110,6 +119,31 @@ CREATE TABLE IF NOT EXISTS experiment_runs (
 
 pub struct Ledger {
     db: Connection,
+}
+
+/// A Pod a running command made for its own work. It bills by the hour,
+/// so it is in the ledger from creation until the provider confirms it gone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkingPod {
+    pub pod_id: String,
+    pub provider: String,
+    pub data_center: String,
+    pub purpose: String,
+    pub cost_per_hr: Option<f64>,
+    pub teardown_error: Option<String>,
+}
+
+impl WorkingPod {
+    pub fn summary(&self) -> Value {
+        let mut row = json!({"pod_id": self.pod_id, "provider": self.provider, "data_center": self.data_center,
+                             "purpose": self.purpose, "cost_per_hr": self.cost_per_hr,
+                             "bills": "every hour until terminated",
+                             "next": format!("modelpnt pod terminate {} --yes, if no command is still using it", self.pod_id)});
+        if let Some(error) = &self.teardown_error {
+            row["teardown_failed"] = json!(error);
+        }
+        row
+    }
 }
 
 /// A volume modelpnt made for a deployment. It bills every month until
@@ -300,6 +334,15 @@ impl Ledger {
         db.execute_batch(SCHEMA)?;
         upgrade(&db)?;
         Ok(Ledger { db })
+    }
+
+    /// A second connection to the same ledger, for work on other threads.
+    /// An in-memory ledger cannot be shared, so it gets a fresh one.
+    pub fn reopen(&self) -> Result<Ledger> {
+        match self.db.path().filter(|p| !p.is_empty()) {
+            Some(path) => Ledger::open(Path::new(path)),
+            None => Ledger::in_memory(),
+        }
     }
 
     pub fn in_memory() -> Result<Ledger> {
@@ -626,6 +669,61 @@ impl Ledger {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Record a Pod a command made for its own work (a search's candidate,
+    /// a cache fill) the moment the provider names it, so a crash or an
+    /// interrupt never leaves a billing Pod that `status` cannot show.
+    pub fn save_working_pod(&self, pod: &WorkingPod) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO working_pods (pod_id, provider, data_center, purpose, cost_per_hr, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                pod.pod_id,
+                pod.provider,
+                pod.data_center,
+                pod.purpose,
+                pod.cost_per_hr,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn working_pods(&self) -> Result<Vec<WorkingPod>> {
+        let mut statement = self.db.prepare(
+            "SELECT pod_id, provider, data_center, purpose, cost_per_hr, teardown_error
+             FROM working_pods ORDER BY created_at",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok(WorkingPod {
+                pod_id: r.get(0)?,
+                provider: r.get(1)?,
+                data_center: r.get(2)?,
+                purpose: r.get(3)?,
+                cost_per_hr: r.get(4)?,
+                teardown_error: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forget a working Pod once the provider confirms it is gone, or once
+    /// it becomes a deployment, which the ledger tracks on its own.
+    pub fn forget_working_pod(&self, pod_id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .execute("DELETE FROM working_pods WHERE pod_id = ?1", [pod_id])?
+            > 0)
+    }
+
+    /// Keep a Pod whose teardown failed in `status`, with a safe reason.
+    pub fn teardown_failed(&self, pod_id: &str, reason: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE working_pods SET teardown_error = ?2 WHERE pod_id = ?1",
+            [pod_id, reason],
+        )?;
+        Ok(())
     }
 
     pub fn forget_volume(&self, volume_id: &str) -> Result<bool> {
