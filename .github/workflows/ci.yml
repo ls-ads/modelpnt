@@ -16,19 +16,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: The pin check refuses what it should
+      # The family step, from datapnt-convention ci/actions-are-pinned.yml (a0188bb).
+      - name: actions are pinned
         run: |
-          sha=d23441a48e516b6c34aea4fa41551a30e30af803
-          for line in "uses: x/y@v6 # @$sha" "uses: x/y@${sha%?}" "uses: x/y@${sha}abc" "uses: x/y@main" "uses: x/y/.github/workflows/w.yml@v1 # $sha"; do
-            printf '      - %s\n' "$line" > "$RUNNER_TEMP/bad.yaml"
-            if sh .github/scripts/check-pins.sh "$RUNNER_TEMP/bad.yaml" > /dev/null; then echo "passed: $line"; exit 1; fi
-          done
-          for line in "uses: x/y@$sha # v6" "uses: 'x/y@$sha'" "uses: \"x/y@$sha\"  # v6" "uses: ./local"; do
-            printf '      - %s\n' "$line" > "$RUNNER_TEMP/good.yaml"
-            sh .github/scripts/check-pins.sh "$RUNNER_TEMP/good.yaml" || { echo "refused: $line"; exit 1; }
-          done
-      - name: Actions are pinned to commits
-        run: sh .github/scripts/check-pins.sh .github/workflows/*.yml .github/workflows/*.yaml
+          python3 - <<'PY'
+          import glob, re, sys
+          key = re.compile(r"""(?:^|[\s{,-])(["']?)uses\1\s*:\s*(.*)$""")
+          ref = re.compile(r"""^(["']?)(?:\./[^"'\s,}#]*|[\w.-]+/[\w./-]+@[0-9a-f]{40})\1(?=$|[\s,}])""")
+          files = glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml")
+          bad = [f"{name}:{number}: {line.rstrip()}"
+                 for name in sorted(files)
+                 for number, line in enumerate(open(name, encoding="utf-8"), 1)
+                 if (found := key.search(line)) and not ref.match(found.group(2))]
+          if bad:
+              print("\n".join(bad))
+              sys.exit("pin every action to a full commit SHA")
+          PY
 
   test:
     name: test (${{ matrix.os }})
