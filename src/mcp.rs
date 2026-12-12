@@ -490,10 +490,13 @@ mod tests {
     fn spending_needs_confirm_even_with_the_power() {
         let mut s = server(Powers {
             deploy: true,
+            lifecycle: true,
             ..Powers::default()
         });
         for (tool, args) in [
             ("deploy", json!({})),
+            // Starting a stopped Pod resumes billing. (IFACE-019)
+            ("start", json!({"name": "qwen4"})),
             ("fanout", json!({"regions": ["US"], "confirm": false})),
             ("terminate", json!({"confirm": false})),
         ] {

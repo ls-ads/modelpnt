@@ -201,8 +201,13 @@ enum Command {
         #[arg(long)]
         resource_id: String,
     },
-    /// Start a stopped Pod.
-    Start(Target),
+    /// Start a stopped Pod; billing resumes. Needs --yes.
+    Start {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
     /// Stop the Pod, keeping its volume.
     Stop(Target),
     /// Restart the container.
@@ -653,7 +658,7 @@ fn run() -> Result<u8> {
             "adopt",
             with_name(&target.name, json!({"resource_id": resource_id, "recipe": recipe_name})),
         )?),
-        Command::Start(t) => print(&call("start", with_name(&t.name, json!({})))?),
+        Command::Start { target, yes } => print(&call("start", with_name(&target.name, json!({"confirm": yes})))?),
         Command::Stop(t) => print(&call("stop", with_name(&t.name, json!({})))?),
         Command::Restart(t) => print(&call("restart", with_name(&t.name, json!({})))?),
         Command::Terminate { target, yes } => {

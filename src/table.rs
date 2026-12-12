@@ -400,8 +400,8 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "start",
-        summary: "Start a stopped Pod.",
-        params: &[NAME],
+        summary: "Start a stopped Pod. Billing resumes. (IFACE-019)",
+        params: &[NAME, CONFIRM],
         powers: &[Power::Lifecycle],
         hints: acts(false, true, true),
     },
