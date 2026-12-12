@@ -732,7 +732,8 @@ impl Ledger {
         Ok(self
             .benchmarks(10_000)?
             .into_iter()
-            .filter(|b| b["experiment_run"] == run)
+            // Rows name the run `run_id`, as every other run reference does.
+            .filter(|b| b["run_id"] == run)
             .collect())
     }
 }
@@ -910,5 +911,27 @@ mod tests {
             "running",
             "another Pod's run is left alone"
         );
+    }
+
+    #[test]
+    fn an_experiment_finds_its_own_benchmarks() {
+        let ledger = Ledger::in_memory().unwrap();
+        let row = |run, started, report: &str| Benchmark {
+            profile: "short".into(),
+            streams: Some(1),
+            started_at: Some(started),
+            report: report.into(),
+            output_tps: Some(226.0),
+            experiment_run: run,
+            variant: Some("kv4".into()),
+            ..Default::default()
+        };
+        ledger.add_benchmark(&row(Some(2), 1.0, "mine")).unwrap();
+        ledger.add_benchmark(&row(Some(1), 2.0, "older run")).unwrap();
+        ledger.add_benchmark(&row(None, 3.0, "no run")).unwrap();
+        let found = ledger.experiment_benchmarks(2).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["report"], "mine");
+        assert_eq!(found[0]["output_tps"], 226.0);
     }
 }
