@@ -80,8 +80,12 @@ Only the newest release gets security fixes.
   its input from a pipe or a file, it is a script (`cli:script`): like an
   agent, a script can terminate only Pods and remove only volumes the ledger
   shows modelpnt made, and the person removes anything else at a terminal.
-  That is the whole of the limit: a script otherwise has every power of the
-  CLI, and an agent that can run `modelpnt` in a shell, or can give it a
+  Nor can a script set or change a key command (`config set ... --key-command`):
+  modelpnt runs that command later, the MCP server's start included, so a
+  sandboxed shell could otherwise plant one that runs outside its sandbox.
+  Reading or removing one needs no terminal. Editing the config file directly
+  is outside what modelpnt can stop. That is the whole of the limit: a
+  script otherwise has every power of the CLI, and an agent that can run `modelpnt` in a shell, or can give it a
   terminal, has every power, which modelpnt does not try to stop.
 - **Only a command-line run sets up or upgrades the ledger.** Any one does,
   a script's included; the MCP server never does. It opens the ledger

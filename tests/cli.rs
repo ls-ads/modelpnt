@@ -1728,6 +1728,15 @@ fn config_sets_the_ssh_key_port_and_volume_and_the_environment_wins() {
         None,
     );
     assert!(ok, "{err}");
+    // A script may not set or change a key command, which modelpnt runs
+    // later; it may still name a variable, and the config is left as it
+    // was. (A16)
+    let before = std::fs::read_to_string(run.home.join("os/modelpnt/config.ini")).unwrap_or_default();
+    let (ok, _, err) = cli(&["config", "set", "runpod", "--key-command", "echo planted"], None);
+    assert!(!ok && err.contains("needs the person at a terminal"), "{err}");
+    let after = std::fs::read_to_string(run.home.join("os/modelpnt/config.ini")).unwrap_or_default();
+    assert_eq!(before, after, "nothing was written");
+    assert!(!after.contains("planted"));
     let (ok, _, err) = cli(&["config", "set", "endpoint", "--local-port", "80"], None);
     assert!(!ok && err.contains("1024-65535"), "a privileged port is refused: {err}");
     let (ok, _, err) = cli(&["config", "set", "endpoint", "--local-port", &free.to_string()], None);

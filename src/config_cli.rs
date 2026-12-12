@@ -169,6 +169,16 @@ pub fn run(command: ConfigCommand, db: &Path, print: impl Fn(&Value)) -> Result<
             if !name.starts_with("ledger ") && pairs.iter().any(|(k, _)| k == "allow") {
                 bail!("--allow goes on the ledger entry: `modelpnt config set ledger --allow ...`");
             }
+            // A key command is run by modelpnt later, the MCP server's start
+            // included, outside any sandbox the setter had: setting or
+            // changing one is the person's act at a terminal. Reading or
+            // removing one is not. (A16, datapnt-convention ruling)
+            if pairs.iter().any(|(k, _)| k == "key-command") && !io::stdin().is_terminal() {
+                bail!(
+                    "setting a key command needs the person at a terminal: modelpnt runs it later, so a script may not \
+                     choose it; run this at a terminal"
+                );
+            }
             let mut entries = machine::load()?;
             // Only a widening grants trust and asks for the typed path.
             if let Some((_, powers)) = pairs.iter().find(|(k, _)| k == "allow") {
