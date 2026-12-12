@@ -144,11 +144,30 @@ impl Search<'_> {
     /// Settle requests whose answer was lost: find the resource by name.
     fn reconcile(&self) -> Result<()> {
         let entries = self.get("/entries");
+        let mut unsettled = Vec::new();
         for (dc, entry) in entries.as_object().into_iter().flatten() {
             let Some(pending) = entry["pending"].as_str() else {
                 continue;
             };
             let name = self.resource_name(dc);
+            // One site that cannot be settled does not stop the others, and
+            // is named so its resource can be found by hand. (OPS-003)
+            if let Err(error) = self.settle_pending(dc, pending, &name) {
+                unsettled.push(format!(
+                    "{dc}: a {pending} named {name} may exist but could not be settled ({error:#}); check `modelpnt instance list` and `modelpnt volume list`"
+                ));
+            }
+        }
+        if !unsettled.is_empty() {
+            bail!("{}", unsettled.join("; "));
+        }
+        Ok(())
+    }
+
+    /// Find a pending request's resource by name and record it, or clear
+    /// the request once a minute of looking finds nothing.
+    fn settle_pending(&self, dc: &str, pending: &str, name: &str) -> Result<()> {
+        {
             let look = || -> Result<Vec<String>> {
                 Ok(if pending == "volume" {
                     self.provider
@@ -166,22 +185,34 @@ impl Search<'_> {
                         .collect()
                 })
             };
-            // A provider may list a new resource a little after making it:
-            // look again before deciding the request made nothing.
-            let mut found = look()?;
-            for _ in 1..3 {
-                if !found.is_empty() {
-                    break;
+            // A provider may list a new resource well after making it, and
+            // a listing can fail: look for about a minute, and decide the
+            // request made nothing only if a listing worked and never
+            // showed it.
+            let (mut found, mut listed, mut last) = (Vec::new(), false, None);
+            for attempt in 0..provider::LOOKUPS {
+                if attempt > 0 {
+                    thread::sleep(provider::lookup_pause());
                 }
-                thread::sleep(provider::retry_pause());
-                found = look()?;
+                match look() {
+                    Ok(ids) => {
+                        listed = true;
+                        found = ids;
+                        if !found.is_empty() {
+                            break;
+                        }
+                    }
+                    Err(error) => last = Some(error),
+                }
+            }
+            if !listed && let Some(error) = last {
+                return Err(error);
             }
             // Nothing by that name: the request made nothing, so the search
             // and its cleanup go on rather than stopping here for good.
             let Some((first, extra)) = found.split_first() else {
                 eprintln!("{dc}: no {pending} named {name} was made.");
-                self.record(dc, json!({"pending": null}))?;
-                continue;
+                return self.record(dc, json!({"pending": null}));
             };
             self.owned(dc, pending, first, None)?;
             self.record(dc, json!({pending: first, "pending": null}))?;
@@ -443,10 +474,11 @@ impl Search<'_> {
     }
 
     fn cleanup(&self) -> Result<()> {
-        self.reconcile()?;
+        // What is known is released even when a pending request cannot be
+        // settled; the unsettled one is reported by name. (OPS-003)
+        let mut failed: Vec<String> = self.reconcile().err().map(|e| format!("{e:#}")).into_iter().collect();
         let winner = self.get("/winner");
         let entries = self.get("/entries");
-        let mut failed = Vec::new();
         for (dc, entry) in entries.as_object().into_iter().flatten() {
             if winner.as_str() == Some(dc) {
                 continue;
@@ -458,7 +490,13 @@ impl Search<'_> {
                     Err(error) => failed.push(format!("{error:#}")),
                 }
             }
-            if let Some(volume) = entry["volume"].as_str().filter(|_| entry["created_volume"] != false) {
+            // A Pod request still unsettled may have a Pod on this volume:
+            // keep the volume until it is settled.
+            let unsettled = entry["pending"] == "pod";
+            if let Some(volume) = entry["volume"]
+                .as_str()
+                .filter(|_| entry["created_volume"] != false && !unsettled)
+            {
                 match self.release("volume", volume) {
                     Ok(()) => {
                         eprintln!("{dc}: cleaned up temporary volume {volume}.");
@@ -811,6 +849,8 @@ mod tests {
         instances: Mutex<Vec<provider::Instance>>,
         /// Reading one Pod fails, as a dropped connection would.
         instance_fails: bool,
+        /// Every listing fails.
+        listing_fails: bool,
         /// The listing leaves out new Pods this many times, as a provider
         /// slow to list them would.
         listed_late: std::sync::atomic::AtomicU32,
@@ -861,6 +901,9 @@ mod tests {
         }
         fn instances(&self) -> Result<Vec<provider::Instance>> {
             use std::sync::atomic::Ordering;
+            if self.listing_fails {
+                anyhow::bail!("HTTP 503");
+            }
             if self.listed_late.load(Ordering::SeqCst) > 0 {
                 self.listed_late.fetch_sub(1, Ordering::SeqCst);
                 return Ok(Vec::new());
@@ -1317,7 +1360,11 @@ mod tests {
         crate::interrupt::raise_for_test();
         // No new Pod once interrupted.
         assert!(s.try_site("qwen4", "qwengine", &eu("EU-SE-1")).is_err());
-        assert!(fake.calls().iter().all(|c| !c.ends_with("EU-SE-1")), "{:?}", fake.calls());
+        assert!(
+            fake.calls().iter().all(|c| !c.ends_with("EU-SE-1")),
+            "{:?}",
+            fake.calls()
+        );
         let deployments = crate::ledger::Ledger::in_memory().unwrap();
         let site = eu("EU-RO-1");
         let error = s
@@ -1326,6 +1373,42 @@ mod tests {
         assert!(format!("{error:#}").contains("interrupted"), "{error:#}");
         assert!(deployments.deployment("qwen4").unwrap().is_none(), "nothing kept");
         assert!(fake.calls().contains(&"Terminate pod-EU-RO-1".to_string()));
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_failed_listing_still_releases_what_is_known() {
+        let fake = Fake {
+            listing_fails: true,
+            ..Default::default()
+        };
+        let (settings, recipe, file) = (
+            settings(),
+            crate::recipe::load("qwen4-35b-a3b").unwrap(),
+            state_file("nolist"),
+        );
+        let s = search(
+            &fake,
+            crate::ledger::Ledger::in_memory().unwrap(),
+            &settings,
+            &recipe,
+            &file,
+            json!({
+                "EU-RO-1": {"pod": "pod-known", "volume": "vol-EU-RO-1"},
+                "EU-SE-1": {"volume": "vol-EU-SE-1", "pending": "pod"},
+            }),
+        );
+        let error = format!("{:#}", s.cleanup().unwrap_err());
+        let calls = fake.calls();
+        assert!(calls.contains(&"Terminate pod-known".to_string()), "{calls:?}");
+        assert!(calls.contains(&"delete volume vol-EU-RO-1".to_string()), "{calls:?}");
+        // The unsettled site is named, and its volume kept for its Pod.
+        assert!(
+            error.contains("EU-SE-1: a pod named modelpnt-t1-eu-se-1 may exist"),
+            "{error}"
+        );
+        assert!(!calls.contains(&"delete volume vol-EU-SE-1".to_string()), "{calls:?}");
+        assert!(file.exists(), "kept, so --cleanup can settle it later");
         let _ = fs::remove_file(&file);
     }
 }

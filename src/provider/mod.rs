@@ -348,9 +348,10 @@ fn keep_recorded(
 
 /// How many times a lost Pod is looked for, a pause apart: about a minute
 /// in all, since a provider may list a new Pod well after making it.
-const LOOKUPS: u32 = 7;
+pub const LOOKUPS: u32 = 7;
 
-fn lookup_pause() -> std::time::Duration {
+/// The pause between looks for a resource whose answer was lost.
+pub fn lookup_pause() -> std::time::Duration {
     std::time::Duration::from_secs(if cfg!(test) { 0 } else { 10 })
 }
 
