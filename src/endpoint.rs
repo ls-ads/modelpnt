@@ -127,7 +127,7 @@ fn deployment_endpoint(ops: &Ops, name: &str) -> Result<(Endpoint, Recipe, bool)
 pub fn wait(ops: &Ops, name: &str, timeout: Duration) -> Result<Value> {
     let (endpoint, _, _) = deployment_endpoint(ops, name)?;
     let requested = ops.ledger.require(name)?.requested_at;
-    ops.logged(Some(name), "wait", json!({"timeout_s": timeout.as_secs()}), || {
+    let ready = ops.logged(Some(name), "wait", json!({"timeout_s": timeout.as_secs()}), || {
         let end = Instant::now() + timeout;
         while Instant::now() < end {
             if let Ok(reply) = endpoint.send("/v1/models", None, true, Duration::from_secs(3)) {
@@ -145,7 +145,14 @@ pub fn wait(ops: &Ops, name: &str, timeout: Duration) -> Result<Value> {
             thread::sleep(Duration::from_secs(1));
         }
         bail!("timed out waiting for the endpoint: check the tunnel and the Pod logs")
-    })
+    })?;
+    // The startup time is kept, so each deployment's cold start can be
+    // compared later. (COLD-002)
+    if let Some(seconds) = ready["seconds_since_last_lifecycle_request"].as_f64() {
+        ops.ledger
+            .record(&ops.actor, Some(name), "ready", "ok", json!({"startup_s": seconds}))?;
+    }
+    Ok(ready)
 }
 
 /// Run the checks that fit the deployment's runtime.
@@ -394,5 +401,63 @@ mod tests {
     fn answers_are_read_as_upper_case_words() {
         assert_eq!(upper_words("Green, red."), "GREEN RED");
         assert_eq!(upper_words(" ready\n"), "READY");
+    }
+
+    #[test]
+    fn a_ready_endpoint_records_its_startup_time() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let model = recipe.model_id.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let body = json!({"data": [{"id": model}]}).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let port = port.to_string();
+        let ops = crate::ops::Ops {
+            settings: crate::settings::Settings::from_pairs(&[("QW_API_KEY", &"x".repeat(32)), ("LOCAL_PORT", &port)]),
+            ledger: crate::ledger::Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-ready-test.sqlite3"),
+        };
+        ops.ledger
+            .save_deployment(&crate::ledger::Deployment {
+                name: "qwen4".into(),
+                provider: "runpod".into(),
+                recipe: recipe.name.clone(),
+                runtime: recipe.default_runtime.clone(),
+                resource_id: "pod1".into(),
+                data_center: None,
+                volume_id: None,
+                status: Some("RUNNING".into()),
+                image: None,
+                cost_per_hr: None,
+                requested_at: Some(crate::ledger::now() - 90.0),
+                config_id: None,
+            })
+            .unwrap();
+        let ready = wait(&ops, "qwen4", Duration::from_secs(10)).unwrap();
+        assert_eq!(ready["ready"], true);
+        let events = ops.ledger.events(Some("qwen4"), 10).unwrap();
+        let recorded = events.iter().find(|e| e["kind"] == "ready").expect("a ready event");
+        let startup = recorded["detail"]["startup_s"].as_f64().unwrap();
+        assert!((90.0..120.0).contains(&startup), "{startup}");
     }
 }
