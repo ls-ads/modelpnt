@@ -611,7 +611,7 @@ impl Ops {
                     Action::Terminate => provider::terminate(provider.as_ref(), &deployment.resource_id).map(|()| None),
                     // The same path as every stop: retried, and a refused
                     // certificate says at once that the Pod still bills.
-                    Action::Stop => provider::stop(provider.as_ref(), &deployment.resource_id).map(|()| None),
+                    Action::Stop => provider::stop(provider.as_ref(), &deployment.resource_id),
                     _ => provider.act(&deployment.resource_id, action, stop_at),
                 } {
                     // Already gone, deleted outside modelpnt or by its stop

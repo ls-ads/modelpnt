@@ -1405,15 +1405,12 @@ fn a_cache_volume_stays_in_status_with_its_monthly_cost() {
     );
 }
 
-/// Run at a real terminal, modelpnt acts as the person: stdin here is a
-/// pseudo-terminal that `script` gives it, with no test hook. Unix only,
-/// where `script` makes one. (IFACE-024, A16)
+/// Run modelpnt as `Run::command` would, but at a pseudo-terminal, as
+/// the person at a keyboard: `script` gives it one. `script` itself starts
+/// from the same empty environment `bare` gives the binary.
 #[cfg(unix)]
-#[test]
-fn at_a_pseudo_terminal_the_actor_is_the_person() {
-    let (api, _) = stand_in();
-    let run = Run::new(api, "pty");
-    let inner = run.command(&["--json", "deploy", "--yes"]);
+fn at_a_terminal(run: &Run, args: &[&str]) -> std::process::Output {
+    let inner = run.command(args);
     let words: Vec<String> = std::iter::once(inner.get_program())
         .chain(inner.get_args())
         .map(|w| w.to_string_lossy().into_owned())
@@ -1429,13 +1426,24 @@ fn at_a_pseudo_terminal_the_actor_is_the_person() {
     } else {
         script.args(["-q", "/dev/null"]).args(&words);
     }
+    // get_envs does not carry bare's env_clear, so clear here too.
+    script.env_clear().env("SHELL", "/bin/sh");
     for (name, value) in inner.get_envs() {
-        match value {
-            Some(value) => script.env(name, value),
-            None => script.env_remove(name),
-        };
+        if let Some(value) = value {
+            script.env(name, value);
+        }
     }
-    let out = script.stdin(std::process::Stdio::null()).output().expect("script runs");
+    script.stdin(std::process::Stdio::null()).output().expect("script runs")
+}
+
+/// At a pseudo-terminal, as at a keyboard, the actor is the person.
+/// (A16)
+#[cfg(unix)]
+#[test]
+fn at_a_pseudo_terminal_the_actor_is_the_person() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "pty");
+    let out = at_a_terminal(&run, &["--json", "deploy", "--yes"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     let events = run.events();
     let deploy = events
@@ -1443,6 +1451,21 @@ fn at_a_pseudo_terminal_the_actor_is_the_person() {
         .find(|e| e["kind"] == "deploy")
         .expect("deploy is recorded");
     assert_eq!(deploy["actor"], "cli:terminal", "{deploy}");
+
+    // The person at a terminal may set a key command, which a script may
+    // not; a script may still remove it. (A16, review 6)
+    let config = run.home.join("os/modelpnt/config.ini");
+    let out = at_a_terminal(
+        &run,
+        &["config", "set", "runpod", "--key-command", "echo from-the-person"],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let written = std::fs::read_to_string(&config).unwrap();
+    assert!(written.contains("echo from-the-person"), "{written}");
+    let (ok, _, err) = run.modelpnt(&["config", "remove", "runpod", "--yes"]);
+    assert!(ok, "a script removes a key command: {err}");
+    let written = std::fs::read_to_string(&config).unwrap();
+    assert!(!written.contains("from-the-person"), "{written}");
 }
 
 /// A Pod's automatic stop time is shown as the provider reports it, not
@@ -1478,6 +1501,14 @@ fn a_pods_stop_time_is_read_back_from_the_provider() {
     assert!(ok, "{err}");
     assert_eq!(
         serde_json::from_str::<Value>(&out).unwrap()["items"][0]["stop_at"],
+        "2099-01-01T00:00:00Z",
+        "{out}"
+    );
+    // A deployment shows its Pod's stop time too. (review 6)
+    let (ok, out, err) = run.modelpnt(&["deployment", "show"]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["instance"]["stop_at"],
         "2099-01-01T00:00:00Z",
         "{out}"
     );
@@ -1965,7 +1996,7 @@ fn install_filepnt_run_runs_the_printed_command() {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n/usr/bin/env > '{}'\n",
                 seen.display(),
                 run.home.join("filepnt-env").display()
             ),

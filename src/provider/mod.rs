@@ -27,8 +27,9 @@ pub struct Instance {
     /// Volume ID and mount path.
     pub mounts: Vec<(String, String)>,
     /// When the provider will stop it by itself, as the provider reports
-    /// it: `None` where the provider does not say (Google),
-    /// `Some(None)` where it says none is scheduled. A stop time sent with
+    /// it (Runpod's stopAt, Compute Engine's terminationTime): `None` where
+    /// the provider does not say, `Some(None)` where it says none is
+    /// scheduled. A stop time sent with
     /// a create is shown as it took, never as it was asked for.
     pub stop_at: Option<Option<String>>,
 }
@@ -365,14 +366,15 @@ pub fn terminate(provider: &dyn Provider, id: &str) -> Result<()> {
 
 /// Stop a Pod, trying a few times like `terminate`; the last error names
 /// it. (OPS-004)
-pub fn stop(provider: &dyn Provider, id: &str) -> Result<()> {
+pub fn stop(provider: &dyn Provider, id: &str) -> Result<Option<Instance>> {
     let mut last = None;
     for attempt in 0..3 {
         if attempt > 0 {
             std::thread::sleep(retry_pause());
         }
         match provider.act(id, Action::Stop, None) {
-            Ok(_) => return Ok(()),
+            // What the provider answered, so a caller can record it.
+            Ok(answer) => return Ok(answer),
             Err(error) if refused_certificate(&error) => return Err(error.context(unreachable(id, "stopped"))),
             Err(error) => last = Some(error),
         }
@@ -392,9 +394,17 @@ fn unreachable(id: &str, done: &str) -> String {
     )
 }
 
-/// The pause between tries of a request worth repeating.
+/// The pause between tries of a request worth repeating, outside tests.
+pub const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The pause between tries of a request worth repeating: none in tests,
+/// which would otherwise wait for nothing.
 pub fn retry_pause() -> std::time::Duration {
-    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 5 })
+    if cfg!(test) {
+        std::time::Duration::ZERO
+    } else {
+        RETRY_PAUSE
+    }
 }
 
 /// Create a Pod so it can never bill unseen. `record` puts it in the
@@ -716,7 +726,7 @@ mod tests {
     fn a_teardown_refused_a_certificate_says_the_pod_still_bills() {
         for (name, teardown) in [
             ("terminated", terminate as fn(&dyn Provider, &str) -> Result<()>),
-            ("stopped", stop),
+            ("stopped", |p: &dyn Provider, id: &str| stop(p, id).map(|_| ())),
         ] {
             let api = Lossy {
                 refuses_certificate: true,
@@ -727,6 +737,11 @@ mod tests {
             assert!(text.contains("could not be reached securely"), "{text}");
             assert!(text.contains("still billing until its stop time"), "{text}");
             assert!(text.contains("modelpnt instance terminate pod7 --yes"), "{text}");
+            // A deployment's Pod is ended through its deployment. (a64d99d)
+            assert!(
+                text.contains("or `modelpnt terminate NAME --yes` if it is a deployment's"),
+                "{text}"
+            );
             assert_eq!(*api.acts.lock().unwrap(), 1, "asked once");
         }
     }

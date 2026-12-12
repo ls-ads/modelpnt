@@ -106,7 +106,14 @@ Only the newest release gets security fixes.
   connection the same way. If the ledger is missing, older than this
   version, corrupt or locked, the server still starts, and every tool,
   `status` included, answers with one sentence asking for
-  `modelpnt status` at a terminal.
+  `modelpnt status` at a terminal. While any connection is open, the
+  server's included, SQLite keeps the ledger's write-ahead log and shared
+  memory beside it (`modelpnt.sqlite3-wal`, `-shm`), as it does for every
+  WAL database, even one only read. They hold only ledger data, and a clean
+  close folds them back and removes them. The server's tools record each
+  call as an event, and a call that reads a Pod (`show_deployment`, for
+  example) saves the status it read onto the deployment; neither changes
+  the ledger's tables.
 - **Agents get an operation's own products, nothing more.** Over MCP a
   result never carries the Pod's SSH address or host key alias, local report
   folders, the ledger's path or a preset file it names, and spending or irreversible calls (deploy, fanout,

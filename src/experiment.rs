@@ -281,7 +281,7 @@ fn pod_after(ops: &Ops, plan: &Plan, provider: &dyn crate::provider::Provider, p
         Some(&plan.deployment),
         "stop",
         json!({"resource_id": pod, "reason": reason}),
-        || crate::provider::stop(provider, pod).map(|()| json!({})),
+        || crate::provider::stop(provider, pod).map(|_| json!({})),
     );
     read(stopped.err().map(|e| format!("{e:#}")))
 }
@@ -531,7 +531,7 @@ fn ready_or_stop(
         Some(&plan.deployment),
         "stop",
         json!({"resource_id": deployment.resource_id, "reason": reason}),
-        || crate::provider::stop(provider, &deployment.resource_id).map(|()| json!({})),
+        || crate::provider::stop(provider, &deployment.resource_id).map(|_| json!({})),
     );
     Err(match stopped {
         Ok(_) => error.context("the Pod was stopped so it bills no further; its volume stays"),

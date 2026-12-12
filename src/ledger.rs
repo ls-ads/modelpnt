@@ -1311,4 +1311,50 @@ mod tests {
         assert!(crate::experiment::run(&runner, &plan).is_err());
         check(&runner.ledger, &variant.id(), "mcp:runner");
     }
+
+    /// An existing ledger opened as is (the MCP server's way) makes the
+    /// write-ahead log and shared-memory files beside it while it is open,
+    /// as SQLite does for any WAL ledger, even only reading; they hold no
+    /// more than the ledger does, and a clean close folds them back and
+    /// removes them. The ledger's own schema is untouched. (A17, review 7)
+    #[test]
+    fn opening_as_is_makes_only_the_wal_files_and_a_clean_close_removes_them() {
+        let path = std::env::temp_dir().join(format!("modelpnt-ledger-wal-{}.sqlite3", std::process::id()));
+        let side = |suffix: &str| std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(side(suffix)).ok();
+        }
+        drop(Ledger::open(&path).unwrap());
+        assert!(
+            !side("-wal").exists() && !side("-shm").exists(),
+            "set up and closed cleanly"
+        );
+        let version = |db: &Connection| {
+            db.query_row("SELECT group_concat(sql, ';') FROM sqlite_master", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        let before = version(&Connection::open(&path).unwrap());
+
+        let ledger = Ledger::open_existing(&path).unwrap();
+        ledger.events(None, 1).unwrap();
+        assert!(
+            side("-wal").exists() && side("-shm").exists(),
+            "a read opens the WAL files"
+        );
+        drop(ledger);
+        assert!(
+            !side("-wal").exists() && !side("-shm").exists(),
+            "a clean close removes them"
+        );
+        assert_eq!(
+            version(&Connection::open(&path).unwrap()),
+            before,
+            "the schema is untouched"
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(side(suffix)).ok();
+        }
+    }
 }

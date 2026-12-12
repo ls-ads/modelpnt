@@ -54,6 +54,17 @@ pub struct Google {
 /// The setting that holds the person's hourly figure for a Google VM.
 pub const PRICE_SETTING: &str = "GOOGLE_USD_PER_HR";
 
+/// Whether two listings, `pause` apart, both worked and both lack the
+/// resource. A listing that fails, or one that shows it, means it may
+/// exist. (OPS-003)
+fn absent_twice(listed: &impl Fn() -> Result<bool>, pause: Duration) -> bool {
+    if !matches!(listed(), Ok(false)) {
+        return false;
+    }
+    std::thread::sleep(pause);
+    matches!(listed(), Ok(false))
+}
+
 impl Google {
     pub fn new(settings: &Settings) -> Result<Google> {
         // Operations are waited on inside the request, up to two minutes.
@@ -190,13 +201,7 @@ impl Google {
             Ok(operation) => match self.finish(operation) {
                 Ok(Ok(())) => read().map_err(|e| e.context(may_exist())),
                 Ok(Err(failed)) => {
-                    let absent = (0..2).all(|attempt| {
-                        if attempt > 0 {
-                            std::thread::sleep(super::retry_pause());
-                        }
-                        matches!(listed(), Ok(false))
-                    });
-                    if absent {
+                    if absent_twice(&listed, super::retry_pause()) {
                         Err(failed.into())
                     } else {
                         Err(anyhow::Error::from(failed).context(may_exist()))
@@ -536,8 +541,8 @@ impl Provider for Google {
         // Once the insert is accepted, no later answer (the operation's
         // wait, the read back) can show that nothing was made. Even the
         // operation's own finished failure counts as nothing made only once
-        // a lookup by name lists no VM: one call, so a stockout still moves
-        // fanout on at once.
+        // two listings, a pause apart, both work and both lack the VM
+        // (`absent_twice`).
         let wanted = vm_name(&spec.name);
         self.inserted(
             &format!("VM {id}"),
@@ -1128,14 +1133,14 @@ mod tests {
             .unwrap_err();
         assert!(!super::super::made_nothing(&error), "a disk is listed: {error:#}");
 
-        // The operation failed and two listings lack the disk: nothing made.
+        // The operation failed and two listings lack the disk, naming only
+        // another: nothing made. The route is the one the listed case
+        // uses, so that case's answer was read, not a failed listing.
+        let other = json!({"items": {"zones/us-east1-b": {"disks": [
+            {"name": "modelpnt-other", "zone": "zones/us-east1-b", "sizeGb": "75"}]}}});
         let (url, seen) = stand_in(vec![
             ("POST", "/zones/us-east1-b/disks", failed),
-            (
-                "GET",
-                "/aggregated/disks?filter=labels.modelpnt%3Dyes",
-                json!({"items": {}}),
-            ),
+            ("GET", "/aggregated/disks?filter=labels.modelpnt%3Dyes", other),
         ]);
         let error = google(&url)
             .create_volume("cache", "us-east1-b", 75, "STANDARD")
@@ -1175,5 +1180,44 @@ mod tests {
             zones.contains(&"asia-east1-a".to_string()),
             "the second page: {zones:?}"
         );
+    }
+
+    /// The two listings are a pause apart, and absence needs both to have
+    /// worked: a failed listing is never taken for an empty one. Outside
+    /// tests the pause is five seconds. (OPS-003, review 6)
+    #[test]
+    fn absence_needs_two_working_listings_a_pause_apart() {
+        use std::cell::{Cell, RefCell};
+        let times = RefCell::new(Vec::new());
+        let empty = || {
+            times.borrow_mut().push(std::time::Instant::now());
+            Ok(false)
+        };
+        assert!(absent_twice(&empty, Duration::from_millis(80)));
+        let times = times.into_inner();
+        assert_eq!(times.len(), 2);
+        assert!(times[1] - times[0] >= Duration::from_millis(80), "a pause apart");
+        assert_eq!(super::super::RETRY_PAUSE, Duration::from_secs(5));
+
+        let failing = || -> Result<bool> { Err(anyhow::anyhow!("HTTP 403")) };
+        assert!(
+            !absent_twice(&failing, Duration::ZERO),
+            "a failed listing is not an empty one"
+        );
+        let calls = Cell::new(0);
+        let late = || {
+            calls.set(calls.get() + 1);
+            Ok(calls.get() == 2)
+        };
+        assert!(!absent_twice(&late, Duration::ZERO), "shown by the second listing");
+        let flaky = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 4 {
+                Err(anyhow::anyhow!("HTTP 503"))
+            } else {
+                Ok(false)
+            }
+        };
+        assert!(!absent_twice(&flaky, Duration::ZERO), "the second listing failed");
     }
 }
