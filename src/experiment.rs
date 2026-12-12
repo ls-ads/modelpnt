@@ -245,42 +245,28 @@ fn run_variant(ops: &Ops, plan: &Plan, run_id: i64, variant: &str, config: &Conf
     deployment.requested_at = Some(requested);
     ops.ledger.save_deployment(&deployment)?;
 
-    // The SSH address can change with the container: wait for it, then
-    // reopen the tunnel for this variant only.
-    let started = Instant::now();
-    let instance = loop {
-        let instance = provider.instance(&deployment.resource_id)?;
-        if instance.status == "RUNNING"
-            && instance.ssh.is_some()
-            && (!changed || started.elapsed() > Duration::from_secs(10))
-        {
-            break instance;
-        }
-        if started.elapsed() > plan.ready_timeout {
-            bail!("variant {variant}: the Pod did not come back within the ready timeout");
-        }
-        thread::sleep(Duration::from_secs(5));
-    };
-    let mut child = None;
-    let ready = loop {
-        if child.is_none()
-            && let Ok(tunnel_plan) = tunnel::plan(ops, &plan.deployment)
-        {
-            child = tunnel::spawn(&tunnel_plan).ok();
-        }
-        let left = plan.ready_timeout.saturating_sub(started.elapsed());
-        match endpoint::wait(ops, &plan.deployment, left.min(Duration::from_secs(60))) {
-            Ok(_) => break ledger::now() - requested,
-            Err(_) if !left.is_zero() => {
-                // SSH may have started before sshd did; try a fresh tunnel.
-                if let Some(mut c) = child.take() {
-                    c.kill().ok();
-                    c.wait().ok();
-                }
+    // A variant that never becomes ready would bill until someone noticed:
+    // stop the Pod (its volume stays) and say so. (EXP-001, COLD-002)
+    let (ready, child, instance) =
+        match wait_ready(ops, plan, variant, &deployment, provider.as_ref(), changed, requested) {
+            Ok(found) => found,
+            Err(error) => {
+                let stopped = ops.logged(
+                    Some(&plan.deployment),
+                    "stop",
+                    json!({"resource_id": deployment.resource_id, "reason": "variant never became ready"}),
+                    || {
+                        provider
+                            .act(&deployment.resource_id, crate::provider::Action::Stop, None)
+                            .map(|_| json!({}))
+                    },
+                );
+                return Err(match stopped {
+                    Ok(_) => error.context("the Pod was stopped so it bills no further; its volume stays"),
+                    Err(_) => error.context("stopping the Pod failed too: stop it with `modelpnt stop` now"),
+                });
             }
-            Err(error) => return Err(error.context(format!("variant {variant} never became ready"))),
-        }
-    };
+        };
     let result = (|| -> Result<Value> {
         endpoint::smoke(ops, &plan.deployment).with_context(|| format!("variant {variant} failed its smoke test"))?;
         for profile in &plan.profiles {
@@ -374,6 +360,64 @@ pub fn rank(plan: &Plan, measured: &[Value]) -> Value {
         return json!([{"variant": null}]);
     }
     json!(scored)
+}
+
+/// Wait for a variant's Pod to answer: its SSH address, then the endpoint
+/// through a fresh tunnel. Returns the seconds from the lifecycle request
+/// and the tunnel it opened.
+fn wait_ready(
+    ops: &Ops,
+    plan: &Plan,
+    variant: &str,
+    deployment: &crate::ledger::Deployment,
+    provider: &dyn crate::provider::Provider,
+    changed: bool,
+    requested: f64,
+) -> Result<(f64, Option<std::process::Child>, crate::provider::Instance)> {
+    // The SSH address can change with the container: wait for it, then
+    // reopen the tunnel for this variant only.
+    let started = Instant::now();
+    let instance = loop {
+        let instance = provider.instance(&deployment.resource_id)?;
+        if instance.status == "RUNNING"
+            && instance.ssh.is_some()
+            && (!changed || started.elapsed() > Duration::from_secs(10))
+        {
+            break instance;
+        }
+        if started.elapsed() > plan.ready_timeout {
+            bail!("variant {variant}: the Pod did not come back within the ready timeout");
+        }
+        thread::sleep(Duration::from_secs(5));
+    };
+    let mut child = None;
+    let ready = loop {
+        if child.is_none()
+            && let Ok(tunnel_plan) = tunnel::plan(ops, &plan.deployment)
+        {
+            child = tunnel::spawn(&tunnel_plan).ok();
+        }
+        let left = plan.ready_timeout.saturating_sub(started.elapsed());
+        match endpoint::wait(ops, &plan.deployment, left.min(Duration::from_secs(60))) {
+            Ok(_) => break ledger::now() - requested,
+            Err(_) if !left.is_zero() => {
+                // SSH may have started before sshd did; try a fresh tunnel.
+                if let Some(mut c) = child.take() {
+                    c.kill().ok();
+                    c.wait().ok();
+                }
+            }
+            Err(error) => {
+                // Close this variant's tunnel too, so no ssh outlives it.
+                if let Some(mut c) = child.take() {
+                    c.kill().ok();
+                    c.wait().ok();
+                }
+                return Err(error.context(format!("variant {variant} never became ready")));
+            }
+        }
+    };
+    Ok((ready, child, instance))
 }
 
 #[cfg(test)]

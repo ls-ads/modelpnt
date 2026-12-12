@@ -534,3 +534,45 @@ fn lists_page_and_writes_report_what_changed() {
     let (ok, _, err) = run.modelpnt(&["preset", "list", "--cursor", "made-up"]);
     assert!(!ok && err.contains("cursor"), "{err}");
 }
+
+#[test]
+fn a_variant_that_never_becomes_ready_stops_the_pod() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "never-ready");
+    // The tunnel's key: a settings change must carry its public half.
+    let key = run.home.join("id_test");
+    std::fs::write(key.with_extension("pub"), "ssh-ed25519 AAAAtest me\n").unwrap();
+    let mut env = std::fs::read_to_string(&run.env_file).unwrap();
+    env.push_str(&format!("SSH_KEY_PATH={}\n", key.display()));
+    std::fs::write(&run.env_file, env).unwrap();
+
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    // The stand-in's Pod never shows an SSH address, so it never becomes ready.
+    let file = run.home.join("kv.ini");
+    std::fs::write(
+        &file,
+        "[experiment]\nname = never ready\nprofiles = short\nseconds = 1\nready_timeout = 1\n\n[variant.kv4]\nQW_KV = k8v4\n",
+    )
+    .unwrap();
+    let (ok, _, err) = run.modelpnt(&["experiment", "run", file.to_str().unwrap(), "--yes"]);
+    assert!(!ok, "the experiment fails");
+    assert!(err.contains("stopped"), "and says the Pod was stopped: {err}");
+
+    let requests = seen.lock().unwrap();
+    let patch = requests
+        .iter()
+        .find(|(m, _, _)| m == "PATCH")
+        .expect("the variant changes the Pod");
+    assert_eq!(
+        patch.2["env"]["PUBLIC_KEY"], "ssh-ed25519 AAAAtest me",
+        "the image needs it to restart"
+    );
+    assert_eq!(patch.2["env"]["QW_KV"], "k8v4");
+    assert!(
+        requests
+            .iter()
+            .any(|(m, p, b)| m == "POST" && p == "/pods/pod123/action" && b["action"] == "stop"),
+        "the Pod is stopped so it bills no further"
+    );
+}

@@ -17,6 +17,8 @@ pub struct Runpod {
     base: String,
     key: String,
     agent: Agent,
+    /// The public half of the SSH key the tunnel uses, if it can be read.
+    ssh_public_key: Option<String>,
 }
 
 impl Runpod {
@@ -28,10 +30,15 @@ impl Runpod {
             // this machine may receive it, and never through a proxy.
             Some(url) => (loopback_base(url, "MODELPNT_RUNPOD_API")?, http::loopback(timeout)),
         };
+        let key_path = crate::tunnel::expand_home(settings.get_or("SSH_KEY_PATH", "~/.ssh/id_ed25519"));
         Ok(Runpod {
             base,
             key: settings.required("RUNPOD_API_KEY")?.to_string(),
             agent,
+            ssh_public_key: std::fs::read_to_string(format!("{}.pub", key_path.display()))
+                .ok()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty()),
         })
     }
 
@@ -250,11 +257,8 @@ impl Provider for Runpod {
     }
 
     fn reconfigure(&self, id: &str, image: &str, env: &std::collections::BTreeMap<String, String>) -> Result<Instance> {
-        instance(&self.call(
-            "PATCH",
-            &format!("/pods/{}", quote(id)?),
-            Some(&json!({"image": image, "env": env})),
-        )?)
+        let body = reconfigure_body(image, env, self.ssh_public_key.as_deref())?;
+        instance(&self.call("PATCH", &format!("/pods/{}", quote(id)?), Some(&body))?)
     }
 
     fn exec(&self, id: &str, command: &[&str]) -> Result<String> {
@@ -341,6 +345,26 @@ impl Provider for Runpod {
         let catalog = self.call("GET", "/catalog/cpus?include=AVAILABILITY&product=POD", None)?;
         Ok(cpu_flavors(&catalog))
     }
+}
+
+/// A PATCH that changes the image and environment. Runpod replaces the
+/// whole environment with the one sent, and it adds PUBLIC_KEY only when it
+/// creates a Pod; the recipe images stop at once without it, so the Pod
+/// never comes back. It is sent again here, from the key the tunnel uses,
+/// and the change is refused rather than sent without it.
+fn reconfigure_body(
+    image: &str,
+    env: &std::collections::BTreeMap<String, String>,
+    public_key: Option<&str>,
+) -> Result<Value> {
+    let mut env = env.clone();
+    if !env.contains_key("PUBLIC_KEY") {
+        let key = public_key.ok_or_else(|| {
+            anyhow!("cannot change the Pod's settings without the SSH public key (SSH_KEY_PATH plus .pub): it would not restart")
+        })?;
+        env.insert("PUBLIC_KEY".into(), key.to_string());
+    }
+    Ok(json!({"image": image, "env": env}))
 }
 
 /// CPU flavors from the catalog: the flavor ID, its vCPU range, the
@@ -505,6 +529,18 @@ mod tests {
         assert_eq!(payload["entrypoint"], json!(["/bin/bash"]));
         assert_eq!(payload["cmd"], json!(["-c", "fill"]));
         assert_eq!(payload["mounts"]["network"][0]["volumeId"], "v1");
+    }
+
+    #[test]
+    fn a_settings_change_keeps_the_ssh_key_the_image_needs() {
+        let env = std::collections::BTreeMap::from([("QW_KV".to_string(), "k8v4".to_string())]);
+        let body = reconfigure_body("img", &env, Some("ssh-ed25519 AAAA me")).unwrap();
+        assert_eq!(body["env"]["PUBLIC_KEY"], "ssh-ed25519 AAAA me");
+        assert_eq!(body["env"]["QW_KV"], "k8v4");
+        assert!(
+            reconfigure_body("img", &env, None).is_err(),
+            "without the key the change is refused, not sent"
+        );
     }
 
     #[test]
