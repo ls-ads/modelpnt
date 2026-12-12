@@ -276,6 +276,30 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
         "a page always has items and next_cursor (A1, A3)"
     );
 
+    // A Pod deleted outside modelpnt is terminated by forgetting it, so
+    // its name can be deployed again.
+    modelpnt::ledger::Ledger::open(&run.home.join("modelpnt.sqlite3"))
+        .unwrap()
+        .save_deployment(&modelpnt::ledger::Deployment {
+            name: "qwen4".into(),
+            provider: "runpod".into(),
+            recipe: "qwen4-35b-a3b".into(),
+            runtime: "qwengine".into(),
+            resource_id: "podgone".into(),
+            data_center: None,
+            volume_id: None,
+            status: Some("RUNNING".into()),
+            image: None,
+            cost_per_hr: None,
+            requested_at: None,
+            config_id: None,
+        })
+        .unwrap();
+    let (ok, _, err) = run.modelpnt(&["terminate", "--yes"]);
+    assert!(ok, "a Pod already gone is terminated: {err}");
+    let (_, out, _) = run.modelpnt(&["deployment", "list"]);
+    assert_eq!(out.trim(), r#"{"items":[],"next_cursor":null}"#);
+
     let (_, out, _) = run.modelpnt(&["event", "list"]);
     let events: Value = serde_json::from_str(&out).unwrap();
     let kinds: Vec<&str> = events["items"]

@@ -415,9 +415,15 @@ impl Ops {
             || {
                 let stop_at = self.settings.get("RUNPOD_STOP_AT");
                 let requested = ledger::now();
-                let result = self
+                let result = match self
                     .provider(&deployment.provider)?
-                    .act(&deployment.resource_id, action, stop_at)?;
+                    .act(&deployment.resource_id, action, stop_at)
+                {
+                    // Already gone, deleted outside modelpnt or by its stop
+                    // time: terminating it is done, so the record goes too.
+                    Err(error) if action == Action::Terminate && provider::status_of(&error) == Some(404) => None,
+                    other => other?,
+                };
                 if action == Action::Terminate {
                     self.ledger.forget_deployment(name)?;
                     return Ok(
