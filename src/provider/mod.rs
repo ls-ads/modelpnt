@@ -257,6 +257,24 @@ pub fn terminate(provider: &dyn Provider, id: &str) -> Result<()> {
         .context(format!("terminating Pod {id} failed three times")))
 }
 
+/// Stop a Pod, trying a few times like `terminate`; the last error names
+/// it. (OPS-004)
+pub fn stop(provider: &dyn Provider, id: &str) -> Result<()> {
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(retry_pause());
+        }
+        match provider.act(id, Action::Stop, None) {
+            Ok(_) => return Ok(()),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last
+        .expect("three attempts")
+        .context(format!("stopping Pod {id} failed three times")))
+}
+
 /// The pause between tries of a request worth repeating.
 pub fn retry_pause() -> std::time::Duration {
     std::time::Duration::from_secs(if cfg!(test) { 0 } else { 5 })

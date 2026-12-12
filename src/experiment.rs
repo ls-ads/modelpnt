@@ -223,18 +223,35 @@ pub fn run(ops: &Ops, plan: &Plan) -> Result<Value> {
         Err(error) => json!({"state": "unknown", "error": format!("{error:#}")}),
     };
     let status = if outcome.is_ok() { "done" } else { "failed" };
-    ops.ledger.finish_experiment(run_id, status, &ranking)?;
-    ops.ledger.record(
-        &ops.actor,
-        Some(&plan.deployment),
-        "experiment",
-        status,
-        json!({"run_id": run_id, "name": plan.name, "text_id": plan.version, "winner": ranking[0]["variant"]}),
-    )?;
-    if let Err(error) = outcome {
-        return Err(error.context(pod_sentence(&pod)));
-    }
+    let booked = (|| -> Result<()> {
+        ops.ledger.finish_experiment(run_id, status, &ranking)?;
+        ops.ledger.record(
+            &ops.actor,
+            Some(&plan.deployment),
+            "experiment",
+            status,
+            json!({"run_id": run_id, "name": plan.name, "text_id": plan.version, "winner": ranking[0]["variant"]}),
+        )?;
+        Ok(())
+    })();
+    finish(outcome, booked, &pod)?;
     Ok(json!({"run_id": run_id, "text_id": plan.version, "ranking": ranking, "pod": pod}))
+}
+
+/// End an experiment: any error, the run's own or the ledger's, ends with
+/// the sentence on what the Pod is doing, so no exit leaves it unsaid.
+/// (OPS-004)
+fn finish(outcome: Result<()>, booked: Result<()>, pod: &Value) -> Result<()> {
+    match (outcome, booked) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error.context(pod_sentence(pod))),
+        (Ok(()), Err(books)) => Err(books
+            .context("the experiment ran, but recording its end failed")
+            .context(pod_sentence(pod))),
+        (Err(error), Err(books)) => Err(error
+            .context(format!("recording its end failed too ({books:#})"))
+            .context(pod_sentence(pod))),
+    }
 }
 
 /// After an experiment: a finished one leaves its Pod serving the last
@@ -262,11 +279,7 @@ fn pod_after(ops: &Ops, plan: &Plan, provider: &dyn crate::provider::Provider, p
         Some(&plan.deployment),
         "stop",
         json!({"resource_id": pod, "reason": reason}),
-        || {
-            provider
-                .act(pod, crate::provider::Action::Stop, None)
-                .map(|_| json!({}))
-        },
+        || crate::provider::stop(provider, pod).map(|()| json!({})),
     );
     read(stopped.err().map(|e| format!("{e:#}")))
 }
@@ -497,11 +510,7 @@ fn ready_or_stop(
         Some(&plan.deployment),
         "stop",
         json!({"resource_id": deployment.resource_id, "reason": reason}),
-        || {
-            provider
-                .act(&deployment.resource_id, crate::provider::Action::Stop, None)
-                .map(|_| json!({}))
-        },
+        || crate::provider::stop(provider, &deployment.resource_id).map(|()| json!({})),
     );
     Err(match stopped {
         Ok(_) => error.context("the Pod was stopped so it bills no further; its volume stays"),
@@ -654,12 +663,18 @@ mod tests {
 
     /// A container that answers `printenv` from a fixed environment, is
     /// running but never shows an SSH address, and logs any action taken.
-    struct Container(BTreeMap<String, String>, std::sync::Mutex<Vec<String>>);
+    struct Container(
+        BTreeMap<String, String>,
+        std::sync::Mutex<Vec<String>>,
+        /// How many stops fail before one works.
+        std::sync::Mutex<u32>,
+    );
 
     fn container(env: &[(&str, &str)]) -> Container {
         Container(
             env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             std::sync::Mutex::new(Vec::new()),
+            std::sync::Mutex::new(0),
         )
     }
 
@@ -691,6 +706,11 @@ mod tests {
             action: crate::provider::Action,
             _: Option<&str>,
         ) -> Result<Option<crate::provider::Instance>> {
+            let mut failing = self.2.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                anyhow::bail!("HTTP 502");
+            }
             self.1.lock().unwrap().push(format!("{action:?} {id}"));
             Ok(None)
         }
@@ -826,5 +846,38 @@ mod tests {
 
         // A state nobody could read is said to be unknown.
         assert!(pod_sentence(&json!({"resource_id": "pod1", "state": "unknown"})).contains("instance list"));
+    }
+
+    #[test]
+    fn a_stop_is_retried_and_every_exit_names_the_pod() {
+        let ops = Ops {
+            settings: crate::settings::Settings::default(),
+            ledger: crate::ledger::Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-experiment-retry.sqlite3"),
+        };
+        let plan = parse(FILE).unwrap();
+
+        // Two failed stops, then one that works: the Pod is stopped.
+        let pod = container(&[]);
+        *pod.2.lock().unwrap() = 2;
+        let after = pod_after(&ops, &plan, &pod, "pod1", true);
+        assert_eq!(after["state"], "EXITED", "{after}");
+
+        // Three failed stops: said to be billing, with what to do.
+        let pod = container(&[]);
+        *pod.2.lock().unwrap() = 3;
+        let after = pod_after(&ops, &plan, &pod, "pod1", true);
+        assert!(pod_sentence(&after).contains("could not be stopped"), "{after}");
+
+        // Whatever fails at the end, the Pod's state is the error's last word.
+        let state = json!({"resource_id": "pod1", "state": "RUNNING"});
+        let said = |r: Result<()>| format!("{}", r.unwrap_err());
+        let books = || Err(anyhow!("the ledger is locked"));
+        assert!(said(finish(Err(anyhow!("smoke failed")), Ok(()), &state)).contains("Pod pod1 is running"));
+        assert!(said(finish(Ok(()), books(), &state)).contains("Pod pod1 is running"));
+        assert!(said(finish(Err(anyhow!("smoke failed")), books(), &state)).contains("Pod pod1 is running"));
+        assert!(finish(Ok(()), Ok(()), &state).is_ok());
     }
 }
