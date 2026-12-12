@@ -35,8 +35,10 @@ Only the newest release gets security fixes.
 - **Agents get only what you grant.** `modelpnt mcp` offers reading, the
   tunnel and the checks. Starting, stopping, deploying, terminating and
   benchmarking need `--allow-lifecycle`, `--allow-deploy` and
-  `--allow-bench` when you start it, and engine logs, which can echo
-  prompts, need `--allow-content`. Each power also needs an allowance for
+  `--allow-bench` when you start it. Engine logs, which can echo prompts,
+  and text you wrote (preset labels, experiment and variant names,
+  experiment text) need `--allow-content`; without it an agent sees ids,
+  statuses and numbers, and with it such text comes marked as data. Each power also needs an allowance for
   the ledger in your per-user config, given only by typing the ledger's full path
   in a terminal (`modelpnt config set ledger --allow ...`). The file's folder
   is asked of the operating system (the registry's Shell Folders on Windows,

@@ -87,7 +87,7 @@ Every lifecycle action records when it was requested, and `wait` and experiments
 modelpnt mcp                                  # reading, tunnel, wait, smoke, presets, plans
 modelpnt mcp --allow-lifecycle --allow-bench  # + start/stop/switch, benchmarks, experiments
 modelpnt mcp --allow-deploy                   # + deploy, fanout, terminate, volume add (spends money)
-modelpnt mcp --allow-content                  # + engine logs, which can echo prompts
+modelpnt mcp --allow-content                  # + engine logs and the labels and text you wrote
 modelpnt install mcp-claude-code              # prints the registration command
 modelpnt install mcp-claude-code --allow bench  # ... with the flag, and the allowance to give
 modelpnt tools                                # every operation and the power it needs
