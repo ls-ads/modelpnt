@@ -606,11 +606,13 @@ impl Ops {
                 let stop_at = self.settings.get("RUNPOD_STOP_AT");
                 let requested = ledger::now();
                 let provider = self.provider(&deployment.provider)?;
-                let result = match if action == Action::Terminate {
+                let result = match match action {
                     // Retried, and a Pod already gone counts as done. (OPS-003)
-                    provider::terminate(provider.as_ref(), &deployment.resource_id).map(|()| None)
-                } else {
-                    provider.act(&deployment.resource_id, action, stop_at)
+                    Action::Terminate => provider::terminate(provider.as_ref(), &deployment.resource_id).map(|()| None),
+                    // The same path as every stop: retried, and a refused
+                    // certificate says at once that the Pod still bills.
+                    Action::Stop => provider::stop(provider.as_ref(), &deployment.resource_id).map(|()| None),
+                    _ => provider.act(&deployment.resource_id, action, stop_at),
                 } {
                     // Already gone, deleted outside modelpnt or by its stop
                     // time: terminating it is done, so the record goes too.
@@ -769,6 +771,46 @@ mod tests {
         // qwengine has no such setting and gains none.
         let spec = instance_spec(&set, &recipe, "qwen4", "qwengine", "EU-RO-1", "vol1").unwrap();
         assert!(!spec.env.contains_key(&name));
+    }
+
+    /// `stop` on a deployment takes the shared stop path: a failing answer
+    /// is tried again, as every stop is, and a refused certificate gets
+    /// that path's sentence. (OPS-003, review 5)
+    #[test]
+    fn stopping_a_deployment_takes_the_shared_stop_path() {
+        let refusals = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let count = refusals.clone();
+        let (api, _) = crate::fanout::stand_in::serve(move |method, path, body| match (method, path) {
+            ("POST", "/pods/pod7/action") if body["action"] == "stop" => {
+                let mut n = count.lock().unwrap();
+                *n += 1;
+                if *n < 3 {
+                    (500, json!({"code": "internal"}))
+                } else {
+                    (200, json!({}))
+                }
+            }
+            _ => (404, json!({"code": "not_found"})),
+        });
+        let ops = Ops {
+            settings: Settings::from_pairs(&[("RUNPOD_API_KEY", "rpa_test"), ("MODELPNT_RUNPOD_API", api.as_str())]),
+            ledger: Ledger::in_memory().unwrap(),
+            actor: PERSON.into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-ops-stop.sqlite3"),
+        };
+        ops.ledger
+            .save_deployment(&crate::ledger::Deployment {
+                name: "qwen4".into(),
+                provider: "runpod".into(),
+                recipe: "qwen4-35b-a3b".into(),
+                runtime: "qwengine".into(),
+                resource_id: "pod7".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        ops.act("qwen4", Action::Stop).unwrap();
+        assert_eq!(*refusals.lock().unwrap(), 3, "tried until it was taken");
     }
 
     #[test]

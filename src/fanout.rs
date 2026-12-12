@@ -1533,6 +1533,64 @@ mod tests {
         }
     }
 
+    /// A search records each volume it makes, and a volume whose create
+    /// answer was lost is found by its name, recorded and used rather than
+    /// made again or left billing unseen. (OPS-002, OPS-003, review 4)
+    #[test]
+    fn a_search_records_its_volume_and_recovers_one_whose_answer_was_lost() {
+        let made: std::sync::Arc<Mutex<Option<Value>>> = std::sync::Arc::new(Mutex::new(None));
+        let volume = made.clone();
+        let (api, seen) = stand_in::serve(move |method, path, body| match (method, path) {
+            ("GET", "/catalog/datacenters?include=GPU_AVAILABILITY") => (200, catalog()),
+            ("POST", "/network-volumes") => {
+                // Made, but the answer is lost on the way back.
+                *volume.lock().unwrap() = Some(json!({"id": "vol-lost", "name": body["name"],
+                    "dataCenterId": body["dataCenter"], "size": 75, "type": "STANDARD"}));
+                (502, json!({"code": "bad_gateway"}))
+            }
+            ("GET", "/network-volumes") => (200, json!(volume.lock().unwrap().iter().cloned().collect::<Vec<_>>())),
+            ("POST", "/pods") => {
+                let dc = body["dataCenterIds"][0].as_str().unwrap().to_string();
+                (
+                    200,
+                    runpod_pod(&format!("pod-{dc}"), body["name"].as_str().unwrap(), &dc),
+                )
+            }
+            ("GET", p) if p.starts_with("/pods/pod-") => {
+                let dc = p.trim_start_matches("/pods/pod-");
+                (200, runpod_pod(&format!("pod-{dc}"), "w", dc))
+            }
+            ("GET", "/pods") => (200, json!([])),
+            ("POST", p) if p.ends_with("/action") => (200, json!({})),
+            ("DELETE", _) => (200, json!({})),
+            _ => (404, json!({"code": "not_found"})),
+        });
+        let ops = ops_on(&api, "lost-volume");
+        super::search(&ops, request(&["EUROPE"])).unwrap();
+        let creates = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/network-volumes")
+            .count();
+        assert_eq!(creates, 1, "the lost volume was found, not made again");
+        let kept = ops.ledger.deployment("qwen4").unwrap().unwrap();
+        assert_eq!(
+            kept.volume_id.as_deref(),
+            Some("vol-lost"),
+            "the found volume is the one used"
+        );
+        assert!(
+            ops.ledger
+                .owned_volumes()
+                .unwrap()
+                .iter()
+                .any(|v| v.volume_id == "vol-lost"),
+            "the found volume is recorded"
+        );
+        let _ = fs::remove_dir_all(ops.db_path.parent().unwrap());
+    }
+
     /// A search creates as every create does: it lists the account first
     /// and makes nothing under a name already in use. (OPS-003, review 3)
     #[test]

@@ -1156,6 +1156,9 @@ fn over_mcp_the_ledger_is_never_created_or_upgraded() {
         calls("status", 2),
         calls("list_instances", 3),
         calls("terminate", 4),
+        // A fanout, confirmed: it would open a second connection to the
+        // ledger, which must be refused as the first was. (review 4)
+        tool_call(5, "fanout", json!({"confirm": true})),
     ];
     let said = |replies: &[Value], id: u32| {
         let reply = replies
@@ -1171,7 +1174,7 @@ fn over_mcp_the_ledger_is_never_created_or_upgraded() {
     // No ledger yet: every tool, read or write, answers the one sentence,
     // and no file is made.
     let replies = run.serve(&session);
-    for id in [2, 3, 4] {
+    for id in [2, 3, 4, 5] {
         let (failed, text) = said(&replies, id);
         assert!(failed && text == modelpnt::ledger::NOT_READY, "{id}: {text}");
     }
