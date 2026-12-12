@@ -23,6 +23,31 @@ pub struct Plan {
 }
 
 /// Read and pin the host key, and build the `ssh` arguments.
+/// Wait for the Pod's SSH address, then plan the tunnel: a Pod still
+/// starting has none yet, and a tunnel opened then would quit at once,
+/// leaving `wait` with nothing to reach.
+pub fn plan_when_ready(ops: &Ops, name: &str, timeout: std::time::Duration) -> Result<Plan> {
+    let deployment = ops.ledger.require(name)?;
+    let provider = ops.provider(&deployment.provider)?;
+    let start = std::time::Instant::now();
+    let mut told = false;
+    while provider.instance(&deployment.resource_id)?.ssh.is_none() {
+        if start.elapsed() >= timeout {
+            bail!(
+                "Pod {} had no SSH address within {} s: check `modelpnt deployment show {name}` and the Pod's startup logs",
+                deployment.resource_id,
+                timeout.as_secs()
+            );
+        }
+        if !told {
+            eprintln!("Waiting for Pod {}'s SSH address…", deployment.resource_id);
+            told = true;
+        }
+        crate::interrupt::sleep(std::time::Duration::from_secs(2).min(timeout))?;
+    }
+    plan(ops, name)
+}
+
 pub fn plan(ops: &Ops, name: &str) -> Result<Plan> {
     let deployment = ops.ledger.require(name)?;
     let recipe = ops.recipe_for(&deployment)?;

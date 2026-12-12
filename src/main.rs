@@ -391,8 +391,14 @@ enum LogCommand {
 
 #[derive(Subcommand)]
 enum TunnelCommand {
-    /// Hold the tunnel open until interrupted.
-    Open(Target),
+    /// Hold the tunnel open until interrupted, first waiting for the Pod's SSH address.
+    Open {
+        #[command(flatten)]
+        target: Target,
+        /// Seconds to wait for the Pod's SSH address; 0 to not wait.
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(0..=900))]
+        ssh_timeout_s: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -871,8 +877,11 @@ fn run() -> Result<u8> {
             let log = call("show_log", with_name(&target.name, json!({"lines": lines})))?;
             print_as(&log, log["log"].as_str());
         }
-        Command::Tunnel(TunnelCommand::Open(t)) => {
-            let plan = tunnel::plan(&ops, &t.name)?;
+        Command::Tunnel(TunnelCommand::Open {
+            target: t,
+            ssh_timeout_s,
+        }) => {
+            let plan = tunnel::plan_when_ready(&ops, &t.name, std::time::Duration::from_secs(ssh_timeout_s))?;
             return child("ssh", tunnel::run(&ops, &t.name, &plan)?);
         }
         Command::Volume(VolumeCommand::List(page)) => print(&call("list_volumes", page.args())?),

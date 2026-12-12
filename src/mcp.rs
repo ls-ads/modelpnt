@@ -134,7 +134,8 @@ impl Server {
                 {
                     return Ok(json!({"open": true, "already": true}));
                 }
-                let plan = tunnel::plan(&self.ops, &name)?;
+                let wait = op.arg(args, "ssh_timeout_s").as_u64().unwrap_or(300);
+                let plan = tunnel::plan_when_ready(&self.ops, &name, std::time::Duration::from_secs(wait))?;
                 let child = tunnel::spawn(&plan)?;
                 self.tunnels.retain(|(n, _)| *n != name);
                 self.tunnels.push((name, child));

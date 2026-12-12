@@ -414,7 +414,10 @@ fn status_needs_no_provider() {
     assert!(overview.get("deployments").is_none(), "{overview}");
     // It says it is the ledger's view, and names what asks the provider. (OPS-003)
     let note = overview["note"].as_str().unwrap();
-    assert!(note.contains("ledger's view") && note.contains("instance list"), "{note}");
+    assert!(
+        note.contains("ledger's view") && note.contains("instance list"),
+        "{note}"
+    );
 }
 
 /// Text for people by default, the MCP result with --json, and exits 0, 1
@@ -703,4 +706,39 @@ fn the_env_file_is_not_named_by_the_environment() {
     // Named with --env-file, the same file is read.
     let (ok, _, err) = run.modelpnt(&["volume", "list"]);
     assert!(ok, "{err}");
+}
+
+/// A tunnel opened before the Pod has an SSH address waits for one rather
+/// than quitting, and `wait` with no tunnel says so rather than timing out
+/// in silence. (OPS-003, third live window)
+#[test]
+fn a_tunnel_waits_for_ssh_and_wait_names_a_missing_tunnel() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "tunnel");
+    // A local port nothing listens on.
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let settings = std::fs::read_to_string(&run.env_file).unwrap();
+    std::fs::write(&run.env_file, format!("{settings}LOCAL_PORT={free}\n")).unwrap();
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+
+    // The stand-in's Pod never gets an SSH address.
+    let before = seen.lock().unwrap().len();
+    let (ok, _, err) = run.modelpnt(&["tunnel", "open", "--ssh-timeout-s", "3"]);
+    assert!(!ok);
+    assert!(err.contains("Waiting for Pod pod123's SSH address"), "{err}");
+    assert!(err.contains("no SSH address within 3 s"), "{err}");
+    let polls = seen.lock().unwrap()[before..]
+        .iter()
+        .filter(|(m, p, _)| m == "GET" && p == "/pods/pod123")
+        .count();
+    assert!(polls >= 2, "it kept asking: {polls}");
+
+    let (ok, _, err) = run.modelpnt(&["wait", "--timeout-s", "2"]);
+    assert!(!ok);
+    assert!(
+        err.contains(&format!("nothing ever listened on 127.0.0.1:{free}")),
+        "{err}"
+    );
+    assert!(err.contains("tunnel open"), "{err}");
 }

@@ -28,6 +28,18 @@ pub struct Reply {
 }
 
 impl Endpoint {
+    /// The local address the tunnel forwards, as host:port.
+    pub fn address(&self) -> &str {
+        self.base.trim_start_matches("http://")
+    }
+
+    /// Whether anything accepts connections on the local address.
+    pub fn listening(&self) -> bool {
+        self.address()
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|at| std::net::TcpStream::connect_timeout(&at, Duration::from_millis(500)).is_ok())
+    }
+
     pub fn new(ops: &Ops, recipe: &Recipe) -> Result<Endpoint> {
         Ok(Endpoint {
             base: format!("http://127.0.0.1:{}", ops.settings.local_port()?),
@@ -127,8 +139,20 @@ pub fn wait(ops: &Ops, name: &str, timeout: Duration) -> Result<Value> {
     let (endpoint, _, _) = deployment_endpoint(ops, name)?;
     let requested = ops.ledger.require(name)?.requested_at;
     let ready = ops.logged(Some(name), "wait", json!({"timeout_s": timeout.as_secs()}), || {
-        let end = Instant::now() + timeout;
+        let (start, end) = (Instant::now(), Instant::now() + timeout);
+        let (mut ever_listened, mut told) = (false, false);
         while Instant::now() < end {
+            // Nothing listening locally means no tunnel: say so rather than
+            // wait out the timeout in silence.
+            if endpoint.listening() {
+                ever_listened = true;
+            } else if !told && start.elapsed() >= Duration::from_secs(10) {
+                eprintln!(
+                    "Nothing is listening on {}: open the tunnel with `modelpnt tunnel open {name}` in another terminal.",
+                    endpoint.address()
+                );
+                told = true;
+            }
             if let Ok(reply) = endpoint.send("/v1/models", None, true, Duration::from_secs(3)) {
                 match reply.status {
                     200 => {
@@ -142,6 +166,12 @@ pub fn wait(ops: &Ops, name: &str, timeout: Duration) -> Result<Value> {
                 }
             }
             crate::interrupt::sleep(Duration::from_secs(1))?;
+        }
+        if !ever_listened {
+            bail!(
+                "timed out: nothing ever listened on {}, so no tunnel was open; run `modelpnt tunnel open {name}` and wait again",
+                endpoint.address()
+            );
         }
         bail!("timed out waiting for the endpoint: check the tunnel and the Pod logs")
     })?;

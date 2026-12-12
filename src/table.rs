@@ -436,8 +436,16 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "open_tunnel",
-        summary: "Open the SSH tunnel to the endpoint for as long as this server runs.",
-        params: &[NAME],
+        summary: "Open the SSH tunnel to the endpoint for as long as this server runs, first waiting for the Pod's SSH address.",
+        params: &[
+            NAME,
+            or(
+                "ssh_timeout_s",
+                Kind::Int { min: 0, max: 900 },
+                Default::Int(300),
+                "Seconds to wait for the Pod's SSH address; 0 to not wait.",
+            ),
+        ],
         powers: &[],
         hints: acts(false, true, true),
     },
