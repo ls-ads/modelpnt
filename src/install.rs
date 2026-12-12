@@ -15,7 +15,14 @@ use serde_json::{Value, json};
 
 use crate::{ops::Ops, settings::PROVIDER_SECRETS, table::Power};
 
-pub const TARGETS: &[&str] = &["opencode", "filepnt", "mcp-claude-code", "mcp-opencode", "openai"];
+pub const TARGETS: &[&str] = &[
+    "opencode",
+    "filepnt",
+    "storypnt",
+    "mcp-claude-code",
+    "mcp-opencode",
+    "openai",
+];
 
 struct Target {
     base_url: String,
@@ -151,6 +158,14 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power]) 
                           re-run this for you. Then annotate in batches: `filepnt file annotate DIR --model modelpnt-{name}`"),
                    "command": args})
         }
+        "storypnt" => json!({
+            // storypnt's own setup command in the family form. (A9, INST-003)
+            "how": "run this, with QW_API_KEY set in the environment storypnt runs in (storypnt reads the \
+                            variable; it is never written down), while `modelpnt tunnel open` runs; then \
+                            `storypnt config check`",
+            "command": ["storypnt", "config", "set", format!("modelpnt-{name}"), "--api", "compatible",
+                        "--model", t.model, "--endpoint", t.base_url, "--key-env", "QW_API_KEY"],
+        }),
         "mcp-claude-code" => {
             let mut args = vec![
                 "claude".to_string(),
@@ -294,5 +309,48 @@ mod tests {
             );
         }
         assert!(envs.contains(&("QW_API_KEY".to_string(), Some("test-key".to_string()))));
+    }
+
+    #[test]
+    fn storypnt_is_registered_in_the_family_form_without_the_key() {
+        let ops = Ops {
+            settings: crate::settings::Settings::default(),
+            ledger: crate::ledger::Ledger::in_memory().unwrap(),
+            actor: "cli".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-install-test.sqlite3"),
+        };
+        ops.ledger
+            .save_deployment(&crate::ledger::Deployment {
+                name: "qwen4".into(),
+                provider: "runpod".into(),
+                recipe: "qwen4-35b-a3b".into(),
+                runtime: "qwengine".into(),
+                resource_id: "pod1".into(),
+                data_center: None,
+                volume_id: None,
+                status: None,
+                image: None,
+                cost_per_hr: None,
+                requested_at: None,
+                config_id: None,
+            })
+            .unwrap();
+        let plan = snippet(&ops, "qwen4", "storypnt", For::Agent, &[]).unwrap();
+        let command: Vec<&str> = plan["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(command[..4], ["storypnt", "config", "set", "modelpnt-qwen4"]);
+        let flag = |f: &str| command[command.iter().position(|c| *c == f).unwrap() + 1];
+        assert_eq!(flag("--api"), "compatible");
+        assert!(
+            flag("--endpoint").starts_with("http://127.0.0.1:"),
+            "a loopback endpoint"
+        );
+        assert_eq!(flag("--key-env"), "QW_API_KEY", "the variable's name, never its value");
+        assert!(!flag("--model").is_empty());
     }
 }
