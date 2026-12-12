@@ -674,3 +674,30 @@ fn the_config_folder_comes_from_the_os_not_the_environment() {
         "the decoy is never the config folder: {text}"
     );
 }
+
+/// The env file is named on the command line only: a variable cannot point
+/// modelpnt at a file of keys. (A14)
+#[test]
+fn the_env_file_is_not_named_by_the_environment() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "env-file-var");
+    let out = Command::new(env!("CARGO_BIN_EXE_modelpnt"))
+        .args(["volume", "list"])
+        .env("MODELPNT_HOME", &run.home)
+        .env("MODELPNT_TEST_OS_HOME", run.home.join("os"))
+        .env("MODELPNT_KEYRING", "off")
+        .env("MODELPNT_RUNPOD_API", &run.api)
+        .env_remove("RUNPOD_API_KEY")
+        .env("MODELPNT_ENV_FILE", &run.env_file)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("RUNPOD_API_KEY"),
+        "the file the variable names was not read: {err}"
+    );
+    // Named with --env-file, the same file is read.
+    let (ok, _, err) = run.modelpnt(&["volume", "list"]);
+    assert!(ok, "{err}");
+}
