@@ -720,8 +720,23 @@ mod tests {
             ledger: Ledger::in_memory().unwrap(),
             actor: "cli".into(),
             recipe: None,
-            db_path: std::env::temp_dir().join("modelpnt-cache-test.sqlite3"),
+            db_path: own_folder().join("modelpnt.sqlite3"),
         }
+    }
+
+    /// A folder for one test's saved fill logs: tests run at once, and one
+    /// test's `cache remove` clears its data center's logs, so a shared
+    /// folder let it delete another test's log before that test read it.
+    fn own_folder() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "modelpnt-cache-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
     }
 
     #[test]
