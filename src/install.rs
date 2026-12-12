@@ -95,6 +95,41 @@ fn modelpnt_command(ops: &Ops, reader: For) -> Vec<String> {
     command
 }
 
+/// Whether a person's MCP server, launched with no keys file, can find a
+/// provider key: in the credential store, or from a key command or stored
+/// key named in the per-user config.
+fn key_without_env_file() -> bool {
+    let stored = crate::secrets::enabled() && matches!(crate::secrets::get("RUNPOD_API_KEY"), Ok(Some(_)));
+    let configured = crate::machine::load().is_ok_and(|entries| {
+        ["runpod", "google"].iter().any(|name| {
+            crate::machine::find(&entries, name)
+                .is_some_and(|e| e.values.contains_key("key-command") || e.values.contains_key("key-store"))
+        })
+    });
+    stored || configured
+}
+
+/// For a person's MCP snippet: what the launch relies on for keys. An
+/// agent host's config is often readable by the agents in it, so the
+/// keys file is named only when asked for, and then said so.
+/// (SAFE-003, datapnt-convention ruling)
+fn keys_note(reader: For) -> Option<String> {
+    match reader {
+        For::Agent => None,
+        For::Person { env_file: Some(file) } => Some(format!(
+            "--with-env-file puts the path of your keys file ({}) in the host's config, where agents in that host \
+             may read it",
+            file.display()
+        )),
+        For::Person { env_file: None } if key_without_env_file() => None,
+        For::Person { env_file: None } => Some(
+            "the server finds no provider key without a keys file: store one with `modelpnt secret set \
+             RUNPOD_API_KEY`, or name a command that prints it with `modelpnt config set runpod --key-command ...`"
+                .into(),
+        ),
+    }
+}
+
 /// The launch flags for the powers asked for, and the per-ledger allowance
 /// that must also be given: an agent gets a power only with both, and only
 /// a person at a terminal gives the allowance. (IFACE-009, IFACE-015)
@@ -173,12 +208,13 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power]) 
             ];
             args.extend(server());
             json!({"how": "run this to let Claude Code manage deployments; install again with --allow to grant powers",
-                   "command": args, "allowance": allowance})
+                   "command": args, "allowance": allowance, "keys": keys_note(reader)})
         }
         "mcp-opencode" => json!({
             "how": "merge into opencode.json; install again with --allow to grant powers",
             "config": {"mcp": {"modelpnt": {"type": "local", "command": server(), "enabled": true}}},
             "allowance": allowance,
+            "keys": keys_note(reader),
         }),
         "openai" => json!({
             "how": "any OpenAI-compatible client, while `modelpnt tunnel open` runs",
@@ -599,5 +635,44 @@ mod tests {
         // Powers go only to a target that starts the MCP server.
         assert!(snippet(&ops, "qwen4", "opencode", For::Agent, &allow).is_err());
         assert!(!granted.to_string().contains(KEY));
+    }
+
+    /// A person's MCP snippet names no keys file unless they ask for one,
+    /// and says how to give the server a key without it; asked for, it
+    /// says in one line what that puts in the host's config.
+    /// (SAFE-003, datapnt-convention ruling)
+    #[test]
+    fn a_persons_mcp_snippet_names_the_keys_file_only_when_asked() {
+        let ops = ops_with(Settings::from_pairs(&[("QW_API_KEY", KEY)]));
+        let env_file = std::env::temp_dir().join("modelpnt-install-mcp-keys.env");
+        let file = env_file.to_string_lossy().into_owned();
+        for target in ["mcp-claude-code", "mcp-opencode"] {
+            // Unit tests have no key command or stored key (the sandbox).
+            let plain = snippet(&ops, "qwen4", target, For::Person { env_file: None }, &[]).unwrap();
+            let text = plain.to_string();
+            assert!(
+                !text.contains("--env-file") && !text.contains(&file),
+                "{target}: {text}"
+            );
+            let keys = plain["keys"].as_str().unwrap_or_else(|| panic!("{target}: {plain}"));
+            assert!(
+                keys.contains("modelpnt secret set RUNPOD_API_KEY") && keys.contains("--key-command"),
+                "{keys}"
+            );
+
+            let asked = snippet(
+                &ops,
+                "qwen4",
+                target,
+                For::Person {
+                    env_file: Some(&env_file),
+                },
+                &[],
+            )
+            .unwrap();
+            assert!(asked.to_string().contains("--env-file"), "{target}: {asked}");
+            let note = asked["keys"].as_str().unwrap();
+            assert!(note.contains("puts the path of your keys file"), "{note}");
+        }
     }
 }

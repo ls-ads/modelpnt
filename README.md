@@ -128,8 +128,16 @@ modelpnt mcp --allow-deploy                   # + deploy, fanout, terminate, vol
 modelpnt mcp --allow-content                  # + engine logs and the labels and text you wrote
 modelpnt install mcp-claude-code              # prints the registration command
 modelpnt install mcp-claude-code --allow bench  # ... with the flag, and the allowance to give
+modelpnt install mcp-claude-code --with-env-file  # names your keys file in its launch (terminal only)
 modelpnt tools                                # every operation and the power it needs
 ```
+
+The printed launch names no keys file: an agent host's config is often
+readable by its agents. The server then finds the provider key in the
+credential store (`modelpnt secret set RUNPOD_API_KEY`) or through a key
+command (`modelpnt config set runpod --key-command ...`), and `install` says
+so when neither is set up. `--with-env-file`, at a terminal, names the file
+instead and says what that puts in the host's config.
 
 Every tool is always listed. A call without its power is refused with the
 flag that grants it, and arguments outside a tool's schema are refused rather

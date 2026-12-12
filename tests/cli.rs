@@ -2040,6 +2040,60 @@ fn install_filepnt_never_points_filepnt_at_the_keys_file() {
     assert!(!err.contains("filepnt config exited"), "filepnt was started: {err}");
 }
 
+/// A person's MCP snippet launches the server without naming the keys
+/// file, and says how to give it a key instead. `--with-env-file` names it,
+/// only at a terminal, and says in one line what that puts in the agent
+/// host's config. (SAFE-003, datapnt-convention ruling)
+#[test]
+fn an_mcp_snippet_names_the_keys_file_only_when_asked_at_a_terminal() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "mcp-keys");
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    let env_file = run.env_file.to_string_lossy().into_owned();
+    for target in ["mcp-claude-code", "mcp-opencode"] {
+        let (ok, out, err) = run.modelpnt(&["install", target]);
+        assert!(ok, "{err}");
+        assert!(
+            !out.contains("--env-file") && !out.contains(&env_file),
+            "{target}: {out}"
+        );
+        let plain: Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            plain["keys"]
+                .as_str()
+                .is_some_and(|k| k.contains("modelpnt secret set")),
+            "{target}: {out}"
+        );
+
+        // From a script the old form is refused.
+        let (ok, _, err) = run.modelpnt(&["install", target, "--with-env-file"]);
+        assert!(!ok && err.contains("at a terminal"), "{target}: {err}");
+
+        // At a terminal, the person gets it, told what it places where.
+        let out = run
+            .command(&["--json", "install", target, "--with-env-file"])
+            .env("MODELPNT_TEST_TERMINAL", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let asked: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let text = asked.to_string();
+        assert!(
+            text.contains("--env-file") && text.contains(&env_file.replace('\\', "\\\\")),
+            "{target}: {text}"
+        );
+        assert!(
+            asked["keys"]
+                .as_str()
+                .unwrap()
+                .contains("puts the path of your keys file"),
+            "{text}"
+        );
+    }
+}
+
 /// `restart` and `switch` ask at a terminal: a yes goes ahead, anything
 /// else refuses and changes nothing. The debug build's test hook stands in
 /// for the terminal. (IFACE-023)

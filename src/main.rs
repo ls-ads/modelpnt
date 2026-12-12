@@ -76,15 +76,19 @@ fn at(cli: clap::Command, path: &[String], change: &dyn Fn(clap::Command) -> cla
     }
 }
 
-/// Ask a yes-or-no question at a terminal; anywhere else the answer is no.
-fn ask_yes(question: &str) -> Result<bool> {
+/// Whether the person is at a terminal. Debug builds alone let a test
+/// answer as if at one, so the commands that ask are driven end to end; a
+/// release binary compiles this out. (IFACE-023)
+fn at_terminal() -> bool {
     let at_terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
-    // Debug builds alone let a test answer as if at a terminal, so the
-    // commands that ask are driven end to end; a release binary compiles
-    // this out. (IFACE-023)
     #[cfg(debug_assertions)]
     let at_terminal = at_terminal || std::env::var_os("MODELPNT_TEST_TERMINAL").is_some();
-    ask_yes_at(at_terminal, &mut io::stdin().lock(), &mut io::stderr(), question)
+    at_terminal
+}
+
+/// Ask a yes-or-no question at a terminal; anywhere else the answer is no.
+fn ask_yes(question: &str) -> Result<bool> {
+    ask_yes_at(at_terminal(), &mut io::stdin().lock(), &mut io::stderr(), question)
 }
 
 /// `ask_yes` with its terminal check, input and output given, so the
@@ -354,6 +358,10 @@ enum Command {
         /// modelpnt has a file holding only the endpoint key).
         #[arg(long)]
         run: bool,
+        /// Name the --env-file in an MCP server's launch, putting the path of
+        /// your keys file in the agent host's config. At a terminal only.
+        #[arg(long)]
+        with_env_file: bool,
     },
     /// Start OpenCode against the private endpoint.
     // CLI only: it starts an interactive program in the person's terminal
@@ -750,9 +758,9 @@ fn run() -> Result<u8> {
     };
     // The CLI is the person: every operation runs through the same table
     // and dispatcher as MCP, so `--json` is the MCP result. (IFACE-001)
-    let person = install::For::Person {
-        env_file: env_file.as_deref(),
-    };
+    // No result names the keys file unless the person asks, at a terminal,
+    // with `install --with-env-file`. (SAFE-003, datapnt-convention ruling)
+    let person = install::For::Person { env_file: None };
     // A flag left out is an argument left out, not a null.
     let call = |tool: &str, args: Value| {
         let args = match args {
@@ -1047,9 +1055,33 @@ fn run() -> Result<u8> {
             deployment,
             allow,
             run,
+            with_env_file,
         } => {
             let name = &deployment.name;
-            if run && target == "filepnt" {
+            if with_env_file {
+                if !target.starts_with("mcp-") {
+                    bail!("--with-env-file is for an MCP server's launch: mcp-claude-code or mcp-opencode");
+                }
+                let Some(file) = env_file.as_deref() else {
+                    bail!("--with-env-file names the file given with --env-file; give one");
+                };
+                if !at_terminal() {
+                    bail!(
+                        "--with-env-file puts the path of your keys file in an agent host's config: run it yourself \
+                         at a terminal"
+                    );
+                }
+                let mut args = json!({"target": target, "name": name});
+                if !allow.is_empty() {
+                    args["allow"] = json!(allow);
+                }
+                print(&dispatch::call(
+                    &ops,
+                    "install",
+                    &args,
+                    install::For::Person { env_file: Some(file) },
+                )?)
+            } else if run && target == "filepnt" {
                 print(&install::run_filepnt(&ops, name)?)
             } else if run {
                 bail!("--run works for filepnt; for {target}, follow the printed steps");
@@ -1178,14 +1210,15 @@ mod tests {
             let has_text = op.params.iter().any(|p| p.name == "text");
             // Words only one face has, each for a reason: --yes is confirm;
             // a person may give a file where an agent gives text; install
-            // --run registers with filepnt on this machine; the recipe is a
-            // global flag on the CLI.
+            // --run registers with filepnt on this machine; --with-env-file
+            // names the person's keys file, never an agent's to ask for; the
+            // recipe is a global flag on the CLI.
             let cli_args: BTreeSet<&str> = sub
                 .get_arguments()
                 .map(|a| a.get_id().as_str())
                 .filter(|id| !["help", "yes"].contains(id))
                 .filter(|id| !(*id == "file" && has_text))
-                .filter(|id| !(*id == "run" && op.name == "install"))
+                .filter(|id| !(["run", "with_env_file"].contains(id) && op.name == "install"))
                 .collect();
             let table_args: BTreeSet<&str> = op
                 .params
