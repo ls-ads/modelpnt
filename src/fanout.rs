@@ -202,6 +202,8 @@ impl Search<'_> {
                             break;
                         }
                     }
+                    // Every listing would meet the same certificate.
+                    Err(error) if provider::refused_certificate(&error) && !listed => return Err(error),
                     Err(error) => last = Some(error),
                 }
             }
@@ -386,7 +388,7 @@ impl Search<'_> {
         // One failed read should not lose the winner: try it a few times.
         let mut read = self.provider.instance(&pod);
         for _ in 1..3 {
-            if read.is_ok() {
+            if read.as_ref().is_ok() || read.as_ref().is_err_and(provider::refused_certificate) {
                 break;
             }
             thread::sleep(provider::retry_pause());

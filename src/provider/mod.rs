@@ -179,6 +179,34 @@ pub fn status_of(error: &anyhow::Error) -> Option<u16> {
     error.downcast_ref::<ProviderError>().map(|e| e.status)
 }
 
+/// Whether the provider's certificate was refused. That happens in the
+/// TLS handshake, before any request is written, so nothing was sent:
+/// a create made nothing, and asking again meets the same certificate.
+/// ureq hands it back as an I/O error wrapping rustls's error, not as its
+/// own TLS error. (convention finding, from storypnt)
+pub fn refused_certificate(error: &anyhow::Error) -> bool {
+    let is_certificate = |e: &(dyn std::error::Error + 'static)| {
+        matches!(
+            e.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::InvalidCertificate(_))
+        )
+    };
+    error.chain().any(|cause| {
+        if is_certificate(cause) {
+            return true;
+        }
+        let io = match cause.downcast_ref::<ureq::Error>() {
+            Some(ureq::Error::Rustls(rustls::Error::InvalidCertificate(_))) => return true,
+            Some(ureq::Error::Io(io)) => io,
+            _ => match cause.downcast_ref::<std::io::Error>() {
+                Some(io) => io,
+                None => return false,
+            },
+        };
+        io.get_ref().is_some_and(|inner| is_certificate(inner))
+    })
+}
+
 pub fn is_capacity(error: &anyhow::Error) -> bool {
     error.downcast_ref::<MayExist>().is_none()
         && error
@@ -287,15 +315,16 @@ pub fn unique_name(base: &str) -> String {
 }
 
 /// Whether an error is a clear answer that nothing was made: a refusal
-/// below 500 other than a timeout. A 5xx, a timeout or a lost connection
-/// may have made the resource anyway.
+/// below 500 other than a timeout, or a refused certificate (nothing was
+/// sent). A 5xx, a timeout or a lost connection may have made the resource
+/// anyway.
 pub fn made_nothing(error: &anyhow::Error) -> bool {
     // A refusal for capacity made nothing, whatever its status: Google
     // reports a finished, failed stockout as 503.
     if error.downcast_ref::<MayExist>().is_some() {
         return false;
     }
-    status_of(error).is_some_and(|s| s < 500 && s != 408) || is_capacity(error)
+    status_of(error).is_some_and(|s| s < 500 && s != 408) || is_capacity(error) || refused_certificate(error)
 }
 
 /// Terminate a Pod, trying a few times: one failed request should not
@@ -311,6 +340,10 @@ pub fn terminate(provider: &dyn Provider, id: &str) -> Result<()> {
             Ok(_) => return Ok(()),
             // Already gone: terminating it is done.
             Err(error) if status_of(&error) == Some(404) => return Ok(()),
+            // The same certificate would be refused again.
+            Err(error) if refused_certificate(&error) => {
+                return Err(error.context(format!("terminating Pod {id} failed")));
+            }
             Err(error) => last = Some(error),
         }
     }
@@ -329,6 +362,7 @@ pub fn stop(provider: &dyn Provider, id: &str) -> Result<()> {
         }
         match provider.act(id, Action::Stop, None) {
             Ok(_) => return Ok(()),
+            Err(error) if refused_certificate(&error) => return Err(error.context(format!("stopping Pod {id} failed"))),
             Err(error) => last = Some(error),
         }
     }
@@ -451,6 +485,7 @@ fn listed<T>(list: impl Fn() -> Result<Vec<T>>) -> Result<Vec<T>> {
         }
         match list() {
             Ok(all) => return Ok(all),
+            Err(error) if refused_certificate(&error) => return Err(error),
             Err(error) => last = Some(error),
         }
     }
@@ -479,6 +514,8 @@ fn find_named<T>(list: impl Fn() -> Result<Vec<T>>, wanted: impl Fn(&T) -> bool)
                     return Ok(found);
                 }
             }
+            // Every listing would meet the same certificate.
+            Err(error) if refused_certificate(&error) && !listed => return Err(error),
             Err(error) => last = Some(error),
         }
     }
@@ -570,12 +607,87 @@ fn keep_volume(provider: &dyn Provider, made: Volume, record: impl FnOnce(&Volum
 mod tests {
     use std::sync::Mutex;
 
-    use anyhow::bail;
+    use anyhow::{anyhow, bail};
 
     use super::*;
 
     /// A provider whose create can fail after making its Pod, and whose
     /// listing can fail, logging every terminate.
+    /// A real refusal: the remote agent, with the platform's verifier,
+    /// meets a self-signed certificate on loopback. Says too whether the
+    /// server received any request bytes. (convention finding, from storypnt)
+    fn refused_certificate_from_a_real_handshake() -> (anyhow::Error, bool) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::io::Read;
+        let cert = CertificateDer::from(include_bytes!("../../tests/fixtures/self-signed-cert.der").to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../../tests/fixtures/self-signed-key.der").to_vec(),
+        ));
+        let config = std::sync::Arc::new(
+            rustls::ServerConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let connection = rustls::ServerConnection::new(config).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, tcp);
+            let mut buf = [0u8; 64];
+            // Any byte read here is request data the client sent.
+            matches!(stream.read(&mut buf), Ok(n) if n > 0)
+        });
+        let agent = crate::http::remote(std::time::Duration::from_secs(10));
+        let error = agent
+            .post(&format!("https://localhost:{port}/v1/pods"))
+            .send_json(json!({"name": "x"}))
+            .map(|_| ())
+            .context("cannot reach Runpod (POST /pods)")
+            .unwrap_err();
+        (error, server.join().unwrap())
+    }
+
+    #[test]
+    fn a_refused_certificate_made_nothing_and_is_not_asked_again() {
+        let (error, sent) = refused_certificate_from_a_real_handshake();
+        assert!(!sent, "the request reached the server");
+        assert!(refused_certificate(&error), "{error:#}");
+        assert!(made_nothing(&error), "{error:#}");
+        // Once a create was accepted, nothing later says it made nothing.
+        let (later, _) = refused_certificate_from_a_real_handshake();
+        assert!(!made_nothing(&later.context(MayExist("Pod x".into()))));
+        // Not retried: one listing, not three.
+        let tries = Mutex::new(0);
+        let (refusal, _) = refused_certificate_from_a_real_handshake();
+        let refusal = Mutex::new(Some(refusal));
+        let listing: Result<Vec<()>> = listed(|| {
+            *tries.lock().unwrap() += 1;
+            Err(refusal.lock().unwrap().take().unwrap_or_else(|| anyhow!("HTTP 503")))
+        });
+        assert!(listing.is_err());
+        assert_eq!(*tries.lock().unwrap(), 1);
+        // Nor looked for, as a lost answer would be.
+        let tries = Mutex::new(0);
+        let (refusal, _) = refused_certificate_from_a_real_handshake();
+        let refusal = Mutex::new(Some(refusal));
+        let found: Result<Vec<()>> = find_named(
+            || {
+                *tries.lock().unwrap() += 1;
+                Err(refusal.lock().unwrap().take().unwrap_or_else(|| anyhow!("HTTP 503")))
+            },
+            |_| true,
+        );
+        assert!(found.is_err());
+        assert_eq!(*tries.lock().unwrap(), 1);
+        // A plain lost connection still may have made something.
+        assert!(!made_nothing(&anyhow!("connection reset")));
+        assert!(!refused_certificate(&anyhow!("connection reset")));
+    }
+
     #[derive(Default)]
     struct Lossy {
         /// What the create answers: Ok, a 502 after making the Pod, a

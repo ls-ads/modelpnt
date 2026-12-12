@@ -19,6 +19,13 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
 sha2 = "0.10"
 ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier", "json"] }
+# Already built inside ureq; named for its error type, to tell a refused
+# certificate (nothing sent) from a lost connection.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# Serves a self-signed certificate on loopback in tests.
+rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs"] }
 
 [lints.rust]
 unsafe_code = "forbid"
