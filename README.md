@@ -70,7 +70,7 @@ modelpnt volume add --provider google --yes      # a persistent disk; put its ZO
 modelpnt deploy --provider google                # the plan; add --yes to create it
 ```
 
-The access token is fetched by the command on each run and never stored. The VM's environment, the endpoint key included, is kept in its instance metadata, which anyone who can view instances in the project can read: use a project only you control. Google gives no GPU stock signal, so fanout learns of a stockout only by trying, and modelpnt fills caches in advance on Runpod only. The VM's price is not in Compute Engine's API, so the ledger records none.
+The access token comes only from that command, never from the environment or an env file: it is fetched at the start of a run and again before it expires, and never stored. The VM's environment, the endpoint key included, is kept in its instance metadata, which anyone who can view instances in the project can read: use a project only you control. Google gives no GPU stock signal, so fanout learns of a stockout only by trying, and modelpnt fills caches in advance on Runpod only. The VM's price is not in Compute Engine's API, so the ledger records none.
 
 ## Warm caches
 

@@ -10,9 +10,10 @@
 //! IDs are `ZONE/NAME`, for instances and disks alike: Compute Engine
 //! names are unique only within a zone, and the zone is the data center.
 //!
-//! The access token comes from settings, so `config set google
-//! --key-command "gcloud auth print-access-token"` supplies it fresh on
-//! each run and modelpnt never stores it. Like the Runpod key, it goes
+//! The access token comes only from `config set google --key-command
+//! "gcloud auth print-access-token"`, run at the start and again before the
+//! hour-long token expires, so a long run can still terminate what it made;
+//! modelpnt never stores it. Like the Runpod key, it goes
 //! only to Google, or to a stand-in on this machine.
 
 use std::{collections::BTreeMap, time::Duration};
@@ -34,7 +35,11 @@ const MOUNT: &str = "/mnt/model-cache";
 
 pub struct Google {
     base: String,
-    token: String,
+    /// The access token and when it was fetched. A token lasts an hour, so
+    /// it is fetched again from the key command before then.
+    token: std::sync::Mutex<(String, std::time::Instant)>,
+    /// Where the token comes from; None only for the local stand-in.
+    key_command: Option<String>,
     agent: Agent,
     machine_type: String,
     accelerator: String,
@@ -66,9 +71,28 @@ impl Google {
         let ssh_public_key = std::fs::read_to_string(format!("{}.pub", key_path.display()))
             .ok()
             .map(|k| k.trim().to_string());
+        // The token is short-lived, so it comes only from the config's key
+        // command, run again before it expires: never from the environment
+        // or an env file, where it would go stale mid-run and leave a VM
+        // that cannot be terminated. The local stand-in takes any token.
+        let stand_in = settings.get("MODELPNT_GOOGLE_API").is_some();
+        let key_command = settings.key_command("GOOGLE_ACCESS_TOKEN").map(str::to_string);
+        let token = match (&key_command, stand_in) {
+            (Some(command), _) => crate::machine::run_key_command(command)?,
+            (None, true) => settings.required("GOOGLE_ACCESS_TOKEN")?.to_string(),
+            (None, false) => {
+                return Err(crate::settings::KeyProblem(
+                    "the Google Cloud token comes only from `modelpnt config set google --key-command \"gcloud auth \
+                     print-access-token\"`, so it can be fetched again before it expires"
+                        .into(),
+                )
+                .into());
+            }
+        };
         Ok(Google {
             base: format!("{api}/projects/{project}"),
-            token: settings.required("GOOGLE_ACCESS_TOKEN")?.to_string(),
+            token: std::sync::Mutex::new((token, std::time::Instant::now())),
+            key_command,
             agent,
             machine_type: settings.get_or("GOOGLE_MACHINE_TYPE", "g2-standard-8").to_string(),
             accelerator: settings.get_or("GOOGLE_ACCELERATOR", "nvidia-l4").to_string(),
@@ -80,7 +104,7 @@ impl Google {
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         let url = format!("{}{}", self.base, path);
-        let auth = format!("Bearer {}", self.token);
+        let auth = format!("Bearer {}", self.fresh_token()?);
         let result = match (method, body) {
             ("GET", _) => self.agent.get(&url).header("Authorization", &auth).call(),
             ("DELETE", _) => self.agent.delete(&url).header("Authorization", &auth).call(),
@@ -103,8 +127,26 @@ impl Google {
 
     /// Send a request that starts an operation, and wait for it to end.
     /// A failed operation is refused like a failed request.
+    /// The token, fetched again from the key command once it is 45
+    /// minutes old, so a long run can still terminate what it made.
+    fn fresh_token(&self) -> Result<String> {
+        let mut held = self.token.lock().expect("token");
+        if let Some(command) = &self.key_command
+            && held.1.elapsed() > Duration::from_secs(45 * 60)
+        {
+            *held = (crate::machine::run_key_command(command)?, std::time::Instant::now());
+        }
+        Ok(held.0.clone())
+    }
+
     fn operate(&self, method: &str, path: &str, body: Option<&Value>) -> Result<()> {
-        let mut operation = self.call(method, path, body)?;
+        let operation = self.call(method, path, body)?;
+        self.finish(operation)?.map_err(Into::into)
+    }
+
+    /// Wait on an operation. The outer error means its end is unknown; the
+    /// inner one that it finished and failed, so it made nothing.
+    fn finish(&self, mut operation: Value) -> Result<std::result::Result<(), ProviderError>> {
         for _ in 0..10 {
             if operation["status"] == "DONE" {
                 break;
@@ -123,9 +165,9 @@ impl Google {
             bail!("a Google Cloud operation did not finish: `status` shows where it stands");
         }
         if !operation["error"].is_null() {
-            return Err(failed(&operation["error"]).into());
+            return Ok(Err(failed(&operation["error"])));
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     fn metadata(&self, image: &str, env: &BTreeMap<String, String>, volume_path: &str) -> Vec<Value> {
@@ -399,8 +441,26 @@ impl Provider for Google {
         }
         let payload = instance_payload(self, recipe, spec)?;
         let zone = checked(&spec.data_center)?;
-        self.operate("POST", &format!("/zones/{zone}/instances"), Some(&payload))?;
-        self.instance(&format!("{zone}/{}", vm_name(&spec.name)))
+        let id = format!("{zone}/{}", vm_name(&spec.name));
+        // A refused request or a finished operation that failed made
+        // nothing. A request whose answer was lost, or an operation that
+        // did not finish, may have made the VM: delete it rather than leave
+        // it billing, and if that fails too, name it.
+        let unknown = match self.call("POST", &format!("/zones/{zone}/instances"), Some(&payload)) {
+            Err(error) if super::status_of(&error).is_some_and(|s| s < 500 && s != 408) => return Err(error),
+            Err(error) => error,
+            Ok(operation) => match self.finish(operation) {
+                Ok(Ok(())) => return self.instance(&id),
+                Ok(Err(failed)) => return Err(failed.into()),
+                Err(error) => error,
+            },
+        };
+        Err(match self.act(&id, Action::Terminate, None) {
+            Err(left) if super::status_of(&left) != Some(404) => unknown.context(format!(
+                "VM {id} may exist and deleting it failed too ({left:#}): delete it in the Google Cloud console"
+            )),
+            _ => unknown.context(format!("VM {id} was deleted, in case the request had made it")),
+        })
     }
 
     fn instance(&self, id: &str) -> Result<Instance> {
@@ -712,6 +772,57 @@ mod tests {
         let error = g.create_instance(&recipe, &spec).unwrap_err();
         assert!(super::super::is_capacity(&error), "{error:#}");
         assert!(!format!("{error:#}").contains("secret"), "the message is dropped");
+    }
+
+    #[test]
+    fn a_vm_whose_creation_never_finishes_is_deleted() {
+        let running = json!({"name": "op3", "zone": "zones/us-east1-b", "status": "RUNNING"});
+        let (url, seen) = stand_in(vec![
+            ("POST", "/zones/us-east1-b/instances", running.clone()),
+            ("POST", "/zones/us-east1-b/operations/op3/wait", running),
+            (
+                "DELETE",
+                "/zones/us-east1-b/instances/modelpnt-qwen4",
+                json!({"name": "op4", "zone": "zones/us-east1-b", "status": "DONE"}),
+            ),
+        ]);
+        let g = google(&url);
+        let recipe = recipe::load("qwen4-35b-a3b").unwrap();
+        let spec = InstanceSpec {
+            name: "modelpnt-qwen4".into(),
+            image: "img".into(),
+            data_center: "us-east1-b".into(),
+            volume_id: "us-east1-b/cache".into(),
+            env: BTreeMap::new(),
+            stop_at: None,
+            registry: None,
+            cpu: None,
+            command: None,
+        };
+        let error = g.create_instance(&recipe, &spec).unwrap_err();
+        assert!(format!("{error:#}").contains("was deleted"), "{error:#}");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(r, _)| r == "DELETE /projects/my-project/zones/us-east1-b/instances/modelpnt-qwen4"),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn the_token_comes_only_from_a_key_command() {
+        // Outside the stand-in, a token from the environment or a file is
+        // refused: it would go stale within the hour.
+        let error = Google::new(&Settings::from_pairs(&[
+            ("GOOGLE_PROJECT", "my-project"),
+            ("GOOGLE_ACCESS_TOKEN", "token"),
+        ]))
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains("--key-command"), "{error:#}");
+        assert!(error.chain().any(|e| e.is::<crate::settings::KeyProblem>()));
     }
 
     #[test]

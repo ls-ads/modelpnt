@@ -35,8 +35,8 @@ Only the newest release gets security fixes.
   through the provider's API, from the guest attributes. And the container's
   environment, the endpoint key included, sits in the VM's instance
   metadata, readable by anyone allowed to view instances in the project, so
-  use a project only you control. The access token comes from a key
-  command on each run and is never stored.
+  use a project only you control. The access token comes only from a key
+  command, run again before it expires, and is never stored.
 - **Tools get only what they need.** OpenCode gets the endpoint key and
   never the provider key or HF token. Benchmarks run inside modelpnt, so the
   key is never handed to another program or written to disk.

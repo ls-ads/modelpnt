@@ -37,6 +37,8 @@ pub struct Settings {
     origins: BTreeMap<String, &'static str>,
     /// Why a key the config names could not be read, by entry.
     problems: Vec<String>,
+    /// The config's key command per key variable. Never printed.
+    key_commands: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for Settings {
@@ -82,7 +84,13 @@ impl Settings {
         problems.extend(unreadable);
         let mut settings = Settings::load_with(env_file, base, std::env::vars().collect(), store)?;
         settings.problems = problems;
+        settings.key_commands = crate::machine::key_commands(&entries);
         Ok(settings)
+    }
+
+    /// The config's key command for a key variable, if it names one.
+    pub fn key_command(&self, name: &str) -> Option<&str> {
+        self.key_commands.get(name).map(String::as_str)
     }
 
     fn load_with(

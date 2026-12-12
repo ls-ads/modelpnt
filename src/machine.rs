@@ -440,6 +440,21 @@ pub fn allowed(entries: &[Entry], db: &Path) -> Vec<String> {
 /// The values this file contributes to settings, by variable name, below
 /// the environment and `--env-file`. Keys are resolved from their named
 /// source; a source that fails leaves the key unset with the reason.
+/// The key command each key variable comes from, for a key that must be
+/// fetched fresh rather than read once, such as a short-lived token.
+pub fn key_commands(entries: &[Entry]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .filter(|e| e.ledger().is_none())
+        .filter_map(|e| {
+            Some((
+                variable(&e.name, "key")?.to_string(),
+                e.values.get("key-command")?.clone(),
+            ))
+        })
+        .collect()
+}
+
 pub fn settings_values(entries: &[Entry]) -> (BTreeMap<String, String>, Vec<String>) {
     let mut values = BTreeMap::new();
     let mut problems = Vec::new();
@@ -482,7 +497,7 @@ pub fn resolve_key(entry: &Entry) -> Result<Option<String>> {
 
 /// Run a key command through the shell and take its first line. Neither
 /// its output nor its error text is ever shown: only the exit code.
-fn run_key_command(command: &str) -> Result<String> {
+pub fn run_key_command(command: &str) -> Result<String> {
     let output = if cfg!(windows) {
         Command::new("cmd").args(["/C", command]).output()
     } else {
