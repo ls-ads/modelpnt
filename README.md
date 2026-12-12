@@ -36,7 +36,7 @@ modelpnt config check                         # every key readable, every file t
 
 # An existing .env from the Runpod Qwen4 project still works and wins over config.
 # `modelpnt secret import` moves its keys into the store; then delete them there.
-export MODELPNT_ENV_FILE=~/path/to/.env      # PowerShell: $env:MODELPNT_ENV_FILE = "..."
+modelpnt --env-file ~/path/to/.env status     # name it with --env-file on each command
 
 modelpnt recipe list
 modelpnt volume add --data-center EUR-NO-1 --yes  # once; then `config set runpod --volume-id ID`

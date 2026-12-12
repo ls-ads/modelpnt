@@ -33,7 +33,7 @@ struct Args {
     /// The ledger (default: modelpnt.sqlite3 in the per-user data folder).
     #[arg(long, global = true)]
     db: Option<PathBuf>,
-    /// A dotenv file with RUNPOD_API_KEY, QW_API_KEY, SSH_KEY_PATH, ... (or MODELPNT_ENV_FILE).
+    /// A dotenv file with RUNPOD_API_KEY, QW_API_KEY, SSH_KEY_PATH, ...
     #[arg(long, global = true)]
     env_file: Option<PathBuf>,
     /// A recipe by name or path, instead of the one a deployment records.
@@ -642,10 +642,9 @@ fn child(program: &str, code: i32) -> Result<u8> {
 fn run() -> Result<u8> {
     let args = Args::from_arg_matches(&cli().get_matches()).unwrap_or_else(|e| e.exit());
     JSON.set(args.json).ok();
-    let env_file = args
-        .env_file
-        .clone()
-        .or_else(|| std::env::var_os("MODELPNT_ENV_FILE").map(PathBuf::from));
+    // The file is named on the command line only, never by the
+    // environment, so nothing inherited can point modelpnt at keys. (A14)
+    let env_file = args.env_file.clone();
     let db_path = match args.db.clone() {
         Some(path) => path,
         None => folders::data_dir()
@@ -1072,7 +1071,7 @@ fn secret_command(ops: &Ops, command: SecretCommand, env_file: Option<&std::path
         }
         SecretCommand::Import => {
             store_off()?;
-            let path = env_file.context("name the file with --env-file or MODELPNT_ENV_FILE")?;
+            let path = env_file.context("name the file with --env-file")?;
             let file = Settings::load_file(path)?;
             let mut imported = Vec::new();
             for name in secrets::NAMES {

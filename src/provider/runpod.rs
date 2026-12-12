@@ -364,7 +364,10 @@ fn reconfigure_body(
     let mut env = env.clone();
     if !env.contains_key("PUBLIC_KEY") {
         let key = public_key.ok_or_else(|| {
-            anyhow!("cannot change the Pod's settings without the SSH public key (SSH_KEY_PATH plus .pub): it would not restart")
+            anyhow::Error::new(crate::settings::KeyProblem(
+                "cannot change the Pod's settings without the SSH public key (SSH_KEY_PATH plus .pub): it would not restart"
+                    .into(),
+            ))
         })?;
         env.insert("PUBLIC_KEY".into(), key.to_string());
     }

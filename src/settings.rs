@@ -3,8 +3,7 @@
 //! secrets kept there (SAFE-004).
 //!
 //! The variable names are the ones the Runpod Qwen4 Python CLI used, so an
-//! existing `.env` works as it is: point `--env-file` (or
-//! `MODELPNT_ENV_FILE`) at it. (MIG-002)
+//! existing `.env` works as it is: point `--env-file` at it. (MIG-002)
 //!
 //! Values are secrets more often than not. Nothing here prints one, and
 //! `Debug` shows names only. (SAFE-001)
@@ -12,6 +11,24 @@
 use std::{collections::BTreeMap, fmt, fs, path::Path};
 
 use anyhow::{Context, Result, bail};
+
+/// A missing or malformed key. The CLI shows the person which variable;
+/// an agent is told only that a key needs the person, since even a key's
+/// name is machine setup it does not get. (A14, IFACE-012)
+#[derive(Debug)]
+pub struct KeyProblem(pub String);
+
+impl fmt::Display for KeyProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KeyProblem {}
+
+/// What an agent is told instead of a [`KeyProblem`].
+pub const KEY_PROBLEM_FOR_AGENT: &str =
+    "a key this needs is missing or not valid: the person running modelpnt can see which with `modelpnt config check`";
 
 #[derive(Clone, Default)]
 pub struct Settings {
@@ -156,9 +173,15 @@ impl Settings {
                 if let Some(problem) =
                     entry.and_then(|e| self.problems.iter().find(|p| p.starts_with(&format!("[{e}]"))))
                 {
-                    bail!("{name} is not set: {problem}; check it with `modelpnt config check`");
+                    return Err(KeyProblem(format!(
+                        "{name} is not set: {problem}; check it with `modelpnt config check`"
+                    ))
+                    .into());
                 }
-                bail!("set {name} with `modelpnt secret set {name}`, in the environment, or in the --env-file")
+                Err(KeyProblem(format!(
+                    "set {name} with `modelpnt secret set {name}`, in the environment, or in the --env-file"
+                ))
+                .into())
             }
         }
     }
@@ -195,7 +218,7 @@ impl Settings {
     pub fn endpoint_key(&self) -> Result<&str> {
         let key = self.required("QW_API_KEY")?;
         if key.len() < 32 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-            bail!("QW_API_KEY must be a URL-safe token of at least 32 characters");
+            return Err(KeyProblem("QW_API_KEY must be a URL-safe token of at least 32 characters".into()).into());
         }
         Ok(key)
     }

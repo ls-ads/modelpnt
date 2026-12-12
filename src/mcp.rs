@@ -286,6 +286,11 @@ impl Server {
                         (serde_json::to_string(&table::shape(value)).unwrap_or_default(), false)
                     }
                     // The sentence the CLI prints, on one line. (convention 7.7)
+                    // A key problem names variables: the agent gets one fixed
+                    // sentence instead. (A14)
+                    Err(error) if error.chain().any(|e| e.is::<crate::settings::KeyProblem>()) => {
+                        (crate::settings::KEY_PROBLEM_FOR_AGENT.to_string(), true)
+                    }
                     Err(error) => (
                         format!("{error:#}").split_whitespace().collect::<Vec<_>>().join(" "),
                         true,
@@ -564,6 +569,21 @@ mod tests {
             if tool == "run_benchmark" {
                 assert!(text.contains("about 5 minutes"), "the refusal says how long: {text}");
             }
+        }
+    }
+
+    /// A missing key is reported to an agent without naming any variable.
+    #[test]
+    fn an_agent_is_not_told_which_key_is_missing() {
+        let mut s = server(Powers {
+            deploy: true,
+            ..Powers::default()
+        });
+        let reply = call(&mut s, "deploy", json!({"confirm": true}));
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, crate::settings::KEY_PROBLEM_FOR_AGENT, "{reply}");
+        for name in ["QW_API_KEY", "RUNPOD_API_KEY", "SSH_KEY_PATH", "HF_TOKEN", "_KEY"] {
+            assert!(!text.contains(name), "{text}");
         }
     }
 
