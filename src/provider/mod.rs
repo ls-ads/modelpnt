@@ -379,7 +379,7 @@ fn unreachable(id: &str, done: &str) -> String {
     format!(
         "Pod {id} could not be {done}: the provider could not be reached securely (its certificate was refused), \
          so Pod {id} is still billing until its stop time, if it has one; once the connection is trusted, end it \
-         with `modelpnt instance terminate {id} --yes`"
+         with `modelpnt instance terminate {id} --yes`, or `modelpnt terminate NAME --yes` if it is a deployment's"
     )
 }
 
