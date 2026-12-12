@@ -350,7 +350,8 @@ enum Command {
         deployment: Target,
         #[arg(long, value_delimiter = ',', value_parser = clap::builder::PossibleValuesParser::new(Power::WORDS))]
         allow: Vec<String>,
-        /// Run the registration instead of printing it (filepnt).
+        /// Run the registration instead of printing it (filepnt; refused until
+        /// modelpnt has a file holding only the endpoint key).
         #[arg(long)]
         run: bool,
     },
@@ -1049,7 +1050,7 @@ fn run() -> Result<u8> {
         } => {
             let name = &deployment.name;
             if run && target == "filepnt" {
-                print(&install::run_filepnt(&ops, name, env_file.as_deref())?)
+                print(&install::run_filepnt(&ops, name)?)
             } else if run {
                 bail!("--run works for filepnt; for {target}, follow the printed steps");
             } else {

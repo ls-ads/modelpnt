@@ -16,7 +16,7 @@ It is a sibling of [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](http
 - **Benchmarks, built in.** `bench run` drives the endpoint itself: seeded synthetic prompts calibrated to the endpoint's own token count, synchronous or concurrent streams over a fixed window, and a report with every request. Nothing else to install. `bench import` reads those reports and older GuideLLM 0.9 ones. Each summary records TTFT, latency, throughput, error counts and **compute cost per million output tokens**.
 - **Shares configurations.** A configuration is a short text file: recipe, runtime, image digest, engine settings, compute shape, and a section per provider. Its ID is the hash of its content, so every change is a new version and the same file always deploys the same thing. It never holds a secret, so you can commit it or send it.
 - **Runs experiments.** An experiment lists variants of a configuration. `experiment run` applies each one to the same deployment, measures its cold start, smoke-tests it, benchmarks it, and ranks the variants by cost, latency, throughput or cold start within limits you set. The experiment's text, version and results stay in the ledger, and `experiment rerun N` repeats a run exactly.
-- **Connects your tools.** `install` prints the setup for OpenCode, filepnt, storypnt, Claude Code or OpenCode over MCP, or any OpenAI-compatible client. `install filepnt --run` registers the endpoint with filepnt directly.
+- **Connects your tools.** `install` prints the setup for OpenCode, filepnt, storypnt, Claude Code or OpenCode over MCP, or any OpenAI-compatible client. `install filepnt --run` refuses for now: it would need a file holding only the endpoint key, so run the printed command yourself.
 
 ## Quick start
 

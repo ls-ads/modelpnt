@@ -1966,91 +1966,33 @@ fn a_failed_ssh_is_named_not_passed_on() {
     assert_eq!(tunnel["detail"]["exit"], 255);
 }
 
-/// `install filepnt --run` runs the very command it prints, and a failure
-/// of filepnt's is named. A stand-in filepnt records its arguments where a
-/// shell script can (Unix); everywhere, a filepnt that fails is reported.
-/// (IFACE-015)
+/// The printed filepnt command names the endpoint key's variable only,
+/// never the file holding the provider keys, and `install filepnt --run`
+/// refuses until a file holding the endpoint key alone exists: no filepnt
+/// is started. (SAFE-003, INST-003, family rule)
 #[test]
-fn install_filepnt_run_runs_the_printed_command() {
+fn install_filepnt_never_points_filepnt_at_the_keys_file() {
     let (api, _) = stand_in();
     let run = Run::new(api, "filepnt-run");
     let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
     assert!(ok, "{err}");
     let (ok, out, err) = run.modelpnt(&["install", "filepnt"]);
     assert!(ok, "{err}");
-    let printed: Vec<String> = serde_json::from_str::<Value>(&out).unwrap()["command"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|w| w.as_str().map(str::to_string))
-        .collect();
-    assert_eq!(printed[0], "filepnt");
-    let bin = run.home.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    let env_file = run.env_file.to_string_lossy().into_owned();
+    assert!(!out.contains("--env-file") && !out.contains(&env_file), "{out}");
+    let printed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(printed["command"][0], "filepnt");
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let seen = run.home.join("filepnt-args");
-        let script = bin.join("filepnt");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n/usr/bin/env > '{}'\n",
-                seen.display(),
-                run.home.join("filepnt-env").display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Provider keys exported in modelpnt's own environment, one under
-        // a name of the person's choosing: filepnt gets none of them.
-        // (SAFE-003, family rule)
-        let out = {
-            let mut tries = 0;
-            loop {
-                let out = run
-                    .command(&["--json", "install", "filepnt", "--run"])
-                    .env("PATH", &bin)
-                    .env("RUNPOD_API_KEY", "rpa_test")
-                    .env("HF_TOKEN", "hf_exported_token_value")
-                    .env("MY_RUNPOD_KEY", "rpa_test")
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    .unwrap();
-                tries += 1;
-                if tries >= 20 || !String::from_utf8_lossy(&out.stderr).contains("Text file busy") {
-                    break out;
-                }
-                thread::sleep(std::time::Duration::from_millis(100));
-            }
-        };
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let given = std::fs::read_to_string(run.home.join("filepnt-env")).unwrap();
-        for secret in [
-            "rpa_test",
-            "hf_exported_token_value",
-            "RUNPOD_API_KEY",
-            "HF_TOKEN",
-            "MY_RUNPOD_KEY",
-        ] {
-            assert!(!given.contains(secret), "filepnt was given {secret}");
-        }
-        let args: Vec<String> = std::fs::read_to_string(&seen)
-            .unwrap()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        assert_eq!(args, printed[1..], "filepnt got the printed command's arguments");
-    }
-
-    // A filepnt that fails (modelpnt itself, which knows no such flags).
+    // A filepnt that would succeed (modelpnt itself, which knows no such
+    // flags, fails; either way it must not be started).
+    let bin = run.bin();
     let name = if cfg!(windows) { "filepnt.exe" } else { "filepnt" };
     std::fs::copy(env!("CARGO_BIN_EXE_modelpnt"), bin.join(name)).unwrap();
-    let out = run.output_placed(&["install", "filepnt", "--run"], bin.as_os_str());
+    let out = run.output_placed(&["--json", "install", "filepnt", "--run"], bin.as_os_str());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
-    assert!(err.contains("filepnt config exited with"), "{err}");
+    assert!(err.contains("needs a file holding only the endpoint key"), "{err}");
+    assert!(!err.contains("filepnt config exited"), "filepnt was started: {err}");
 }
 
 /// `restart` and `switch` ask at a terminal: a yes goes ahead, anything

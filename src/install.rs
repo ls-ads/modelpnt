@@ -125,10 +125,6 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power]) 
         command.extend(flags.iter().cloned());
         command
     };
-    let env_file = match reader {
-        For::Person { env_file } => env_file,
-        For::Agent => None,
-    };
     let t = target(ops, name, None)?;
     Ok(match what {
         "opencode" => json!({
@@ -137,7 +133,7 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power]) 
         }),
         "filepnt" => {
             // filepnt's own setup command. (family convention 4, IFACE-015)
-            let mut args = vec![
+            let args = vec![
                 "filepnt".to_string(),
                 "config".into(),
                 "set".into(),
@@ -149,10 +145,11 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power]) 
                 "--key-env".into(),
                 "QW_API_KEY".into(),
             ];
-            if let Some(file) = env_file {
-                args.extend(["--env-file".into(), file.to_string_lossy().into_owned()]);
-            }
-            json!({"how": format!("run this, or `modelpnt install filepnt --run`; re-running it updates the profile and keeps its privacy. \
+            // By the variable's name only: never the file that holds the
+            // provider keys, which filepnt has no business reading.
+            // (SAFE-003, family rule)
+            json!({"how": format!("run this with QW_API_KEY set in the environment filepnt runs in (filepnt reads the \
+                          variable; it is never written down); re-running it updates the profile and keeps its privacy. \
                           modelpnt never grants --private: to let the profile read private folders, run the command \
                           yourself with --private in your own terminal, where filepnt asks you to confirm. Once a \
                           profile is private, filepnt also asks again when its endpoint changes, so a harness cannot \
@@ -193,23 +190,16 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power]) 
     })
 }
 
-/// Register the deployment with filepnt by running its own command.
-pub fn run_filepnt(ops: &Ops, name: &str, env_file: Option<&Path>) -> Result<Value> {
-    let plan = snippet(ops, name, "filepnt", For::Person { env_file }, &[])?;
-    let args: Vec<String> = serde_json::from_value(plan["command"].clone())?;
-    ops.logged(Some(name), "install-filepnt", json!({"profile": args[3]}), || {
-        let status = crate::child::task(&args[0], &ops.settings)
-            .args(&args[1..])
-            .status()
-            .context("cannot run filepnt: is it on PATH?")?;
-        if !status.success() {
-            bail!(
-                "filepnt config exited with {status}; if the profile is private, run the printed command yourself \
-                 in a terminal: `modelpnt install filepnt`"
-            );
-        }
-        Ok(json!({"registered": args[3]}))
-    })
+/// `install filepnt --run` would have to hand filepnt the endpoint's key,
+/// and the only file modelpnt has holds the provider keys too. Until there
+/// is a file holding the endpoint key alone, it refuses. (SAFE-003,
+/// INST-003, family rule)
+pub fn run_filepnt(ops: &Ops, name: &str) -> Result<Value> {
+    ops.ledger.require(name)?;
+    bail!(
+        "`install filepnt --run` needs a file holding only the endpoint key, which modelpnt does not make yet: \
+         run the command `modelpnt install filepnt` prints yourself, with QW_API_KEY set"
+    )
 }
 
 /// Start OpenCode against the private endpoint, from the folder the person
@@ -538,12 +528,34 @@ mod tests {
             assert_eq!(flag("--key-env"), Some("QW_API_KEY"), "the variable's name");
             assert!(!command.contains(&"--private"), "modelpnt never grants it");
             assert!(!plan.to_string().contains(KEY), "never the key's value");
-            match reader {
-                For::Person { env_file: Some(file) } => {
-                    assert_eq!(flag("--env-file"), Some(file.to_str().unwrap()));
-                }
-                _ => assert_eq!(flag("--env-file"), None),
-            }
+            assert_eq!(flag("--env-file"), None, "filepnt is never pointed at the keys file");
+        }
+    }
+
+    /// No program modelpnt sets up is pointed at the file holding the
+    /// provider keys: a driven program gets the endpoint and the
+    /// endpoint's key by name only. The MCP server's own launch is
+    /// modelpnt itself. (SAFE-003, family rule)
+    #[test]
+    fn no_install_target_names_the_keys_file() {
+        let ops = ops_with(Settings::from_pairs(&[("QW_API_KEY", KEY)]));
+        let env_file = std::env::temp_dir().join("modelpnt-install-keys.env");
+        for target in TARGETS.iter().filter(|t| !t.starts_with("mcp-")) {
+            let plan = snippet(
+                &ops,
+                "qwen4",
+                target,
+                For::Person {
+                    env_file: Some(&env_file),
+                },
+                &[],
+            )
+            .unwrap();
+            let text = plan.to_string();
+            assert!(
+                !text.contains("modelpnt-install-keys") && !text.contains("--env-file"),
+                "{target} names the keys file: {text}"
+            );
         }
     }
 
