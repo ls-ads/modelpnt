@@ -9,7 +9,7 @@ pub mod runpod;
 
 use std::fmt;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::{recipe::Recipe, settings::Settings};
@@ -273,31 +273,67 @@ pub fn create_recorded(
     spec: &InstanceSpec,
     record: impl FnOnce(&Instance) -> Result<()>,
 ) -> Result<Instance> {
+    // The name must be unused, so a Pod found by it later is this one.
+    let taken = provider
+        .instances()
+        .context("cannot list the provider's Pods to check the new Pod's name is unused")?
+        .into_iter()
+        .any(|i| i.name == spec.name);
+    if taken {
+        bail!(
+            "a Pod named {} already exists: nothing was created; try again",
+            spec.name
+        );
+    }
     let made = match provider.create_instance(recipe, spec) {
         Ok(made) => made,
         Err(error) if made_nothing(&error) => return Err(error),
         Err(error) => match find_lost(provider, &spec.name) {
-            Ok(Some(found)) => {
+            Ok(mut found) if !found.is_empty() => {
+                let first = found.remove(0);
                 eprintln!(
                     "The create's answer was lost, but Pod {} named {} exists: it is kept and recorded.",
-                    found.id, spec.name
+                    first.id, spec.name
                 );
-                found
+                // Record the one kept first; then end any extras a retried
+                // request made, naming each that will not end.
+                let made = keep_recorded(provider, first, record)?;
+                let left: Vec<String> = found
+                    .iter()
+                    .filter_map(|extra| terminate(provider, &extra.id).err().map(|e| format!("{e:#}")))
+                    .collect();
+                if !left.is_empty() {
+                    bail!(
+                        "Pod {} was kept and recorded, but extra Pods by the same name could not be ended: {}",
+                        made.id,
+                        left.join("; ")
+                    );
+                }
+                return Ok(made);
             }
-            Ok(None) => {
+            Ok(_) => {
                 return Err(error.context(format!(
-                    "the create failed and no Pod named {} is on the provider",
+                    "no Pod named {} was listed within a minute of the failed create; it may still appear: check `modelpnt instance list` in a few minutes before creating again",
                     spec.name
                 )));
             }
             Err(lookup) => {
                 return Err(error.context(format!(
-                    "the create's answer was lost and the provider could not be listed ({lookup:#}): a Pod named {} may be billing; check `modelpnt instance list`",
+                    "the create's answer was lost and the provider could not be listed for a minute ({lookup:#}): a Pod named {} may be billing; check `modelpnt instance list`",
                     spec.name
                 )));
             }
         },
     };
+    keep_recorded(provider, made, record)
+}
+
+/// Record a Pod, or terminate it if it cannot be recorded, naming it.
+fn keep_recorded(
+    provider: &dyn Provider,
+    made: Instance,
+    record: impl FnOnce(&Instance) -> Result<()>,
+) -> Result<Instance> {
     if let Err(error) = record(&made) {
         return Err(match terminate(provider, &made.id) {
             Ok(()) => error.context(format!("Pod {} could not be recorded, so it was terminated", made.id)),
@@ -310,25 +346,37 @@ pub fn create_recorded(
     Ok(made)
 }
 
-/// Look for a Pod by name after a lost answer, a few times, since a
-/// provider may list a new Pod a little after making it. Extras made by
-/// a retried request are terminated.
-fn find_lost(provider: &dyn Provider, name: &str) -> Result<Option<Instance>> {
-    for attempt in 0..3 {
+/// How many times a lost Pod is looked for, a pause apart: about a minute
+/// in all, since a provider may list a new Pod well after making it.
+const LOOKUPS: u32 = 7;
+
+fn lookup_pause() -> std::time::Duration {
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 10 })
+}
+
+/// Look for Pods by name after a lost answer, for about a minute. A failed
+/// listing is tried again; it is an error only if every one failed.
+fn find_lost(provider: &dyn Provider, name: &str) -> Result<Vec<Instance>> {
+    let (mut listed, mut last) = (false, None);
+    for attempt in 0..LOOKUPS {
         if attempt > 0 {
-            std::thread::sleep(retry_pause());
+            std::thread::sleep(lookup_pause());
         }
-        let mut found: Vec<Instance> = provider.instances()?.into_iter().filter(|i| i.name == name).collect();
-        if found.is_empty() {
-            continue;
+        match provider.instances() {
+            Ok(all) => {
+                listed = true;
+                let found: Vec<Instance> = all.into_iter().filter(|i| i.name == name).collect();
+                if !found.is_empty() {
+                    return Ok(found);
+                }
+            }
+            Err(error) => last = Some(error),
         }
-        let first = found.remove(0);
-        for extra in found {
-            terminate(provider, &extra.id)?;
-        }
-        return Ok(Some(first));
     }
-    Ok(None)
+    match (listed, last) {
+        (false, Some(error)) => Err(error),
+        _ => Ok(Vec::new()),
+    }
 }
 
 #[cfg(test)]
@@ -346,7 +394,17 @@ mod tests {
         /// What the create answers: Ok, a 502 after making the Pod, a
         /// 502 having made nothing, or a 400 refusal.
         answer: &'static str,
+        /// After the create, every listing fails.
         listing_fails: bool,
+        /// After the create, this many listings fail, then they work.
+        listings_failing: Mutex<u32>,
+        /// After the create, this many listings leave the new Pod out.
+        listed_late: Mutex<u32>,
+        /// A second Pod by the same name, as a retried request may make.
+        twin: bool,
+        /// Terminating this Pod fails.
+        stuck: Option<&'static str>,
+        created: std::sync::atomic::AtomicBool,
         pods: Mutex<Vec<Instance>>,
         terminated: Mutex<Vec<String>>,
     }
@@ -371,6 +429,13 @@ mod tests {
                 status: "RUNNING".into(),
                 ..Default::default()
             };
+            self.created.store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.twin {
+                self.pods.lock().unwrap().push(Instance {
+                    id: "pod2".into(),
+                    ..made.clone()
+                });
+            }
             match self.answer {
                 "ok" => {
                     self.pods.lock().unwrap().push(made.clone());
@@ -393,13 +458,29 @@ mod tests {
             unreachable!()
         }
         fn instances(&self) -> Result<Vec<Instance>> {
-            if self.listing_fails {
-                bail!("HTTP 503");
+            use std::sync::atomic::Ordering;
+            // Count one down; true while any were left.
+            let take = |n: &Mutex<u32>| {
+                let mut left = n.lock().unwrap();
+                let any = *left > 0;
+                *left = left.saturating_sub(1);
+                any
+            };
+            if self.created.load(Ordering::SeqCst) {
+                if self.listing_fails || take(&self.listings_failing) {
+                    bail!("HTTP 503");
+                }
+                if take(&self.listed_late) {
+                    return Ok(Vec::new());
+                }
             }
             Ok(self.pods.lock().unwrap().clone())
         }
         fn act(&self, id: &str, action: Action, _: Option<&str>) -> Result<Option<Instance>> {
             assert_eq!(action, Action::Terminate);
+            if self.stuck == Some(id) {
+                bail!("HTTP 500");
+            }
             self.terminated.lock().unwrap().push(id.to_string());
             Ok(None)
         }
@@ -499,9 +580,10 @@ mod tests {
             ..Default::default()
         };
         let error = create_recorded(&nothing, &recipe, &spec(), never).unwrap_err();
+        let text = format!("{error:#}");
         assert!(
-            format!("{error:#}").contains("no Pod named modelpnt-qwen4-"),
-            "{error:#}"
+            text.contains("no Pod named modelpnt-qwen4-") && text.contains("may still appear"),
+            "{text}"
         );
 
         // A clear refusal is believed without a listing.
@@ -528,5 +610,72 @@ mod tests {
             text.contains(&format!("a Pod named {} may be billing", spec.name)) && text.contains("instance list"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_lost_pod_is_looked_for_through_slow_and_failed_listings() {
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        // Listed only on the fifth look: still found within the minute.
+        let late = Lossy {
+            answer: "lost",
+            listed_late: Mutex::new(4),
+            ..Default::default()
+        };
+        assert_eq!(create_recorded(&late, &recipe, &spec(), |_| Ok(())).unwrap().id, "pod1");
+        // Two listings fail before one works: found, not given up on.
+        let flaky = Lossy {
+            answer: "lost",
+            listings_failing: Mutex::new(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            create_recorded(&flaky, &recipe, &spec(), |_| Ok(())).unwrap().id,
+            "pod1"
+        );
+    }
+
+    #[test]
+    fn an_extra_that_will_not_end_does_not_lose_the_kept_pod() {
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let twins = Lossy {
+            answer: "lost",
+            twin: true,
+            stuck: Some("pod1"),
+            ..Default::default()
+        };
+        let mut recorded = Vec::new();
+        let error = create_recorded(&twins, &recipe, &spec(), |pod| {
+            recorded.push(pod.id.clone());
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(recorded, ["pod2"], "the first listed is kept and recorded");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("Pod pod2 was kept") && text.contains("Pod pod1"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_name_already_in_use_is_never_created_again() {
+        let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
+        let spec = spec();
+        let taken = Lossy {
+            answer: "ok",
+            ..Default::default()
+        };
+        taken.pods.lock().unwrap().push(Instance {
+            id: "theirs".into(),
+            name: spec.name.clone(),
+            ..Default::default()
+        });
+        let error = create_recorded(&taken, &recipe, &spec, |_| Ok(())).unwrap_err();
+        assert!(
+            error.to_string().contains("already exists: nothing was created"),
+            "{error:#}"
+        );
+        assert!(!taken.created.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(taken.terminated.lock().unwrap().is_empty(), "never theirs");
     }
 }

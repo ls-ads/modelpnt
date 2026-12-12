@@ -195,7 +195,16 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
 
     // The create body carries the engine settings and the key, but the key
     // never reaches our output or the ledger.
-    let create = seen.lock().unwrap()[0].2.clone();
+    // The name is checked against the provider's listing first. (OPS-003)
+    let create = {
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("GET", "/pods"));
+        seen.iter()
+            .find(|(m, p, _)| m == "POST" && p == "/pods")
+            .unwrap()
+            .2
+            .clone()
+    };
     assert_eq!(create["env"]["QW_KV"], "k8v8");
     assert_eq!(create["gpu"]["id"], "NVIDIA GeForce RTX 5090");
     assert!(!out.contains("abcdefghijklmnopqrstuvwxyz0123456789"));
