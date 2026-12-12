@@ -773,6 +773,69 @@ mod tests {
         assert!(!spec.env.contains_key(&name));
     }
 
+    /// A read over MCP may refresh what the provider reported, but never
+    /// what modelpnt believes it made or owns: whatever the provider
+    /// answers (an empty answer, an error, a gone Pod, another Pod), the
+    /// deployment stays, with its id, provider, volume and configuration.
+    /// (A17, datapnt-convention ruling)
+    #[test]
+    fn a_read_over_mcp_never_changes_what_a_deployment_is() {
+        let answers = [
+            (200, json!({})),
+            (500, json!({"code": "internal"})),
+            (404, json!({"code": "not_found"})),
+            (
+                200,
+                json!({"id": "other", "name": "someone-else", "status": "EXITED", "dataCenterId": "US-KS-2"}),
+            ),
+        ];
+        for (code, body) in answers {
+            let answer = body.clone();
+            let (api, _) = crate::fanout::stand_in::serve(move |method, path, _| match (method, path) {
+                ("GET", "/pods/pod7") => (code, answer.clone()),
+                _ => (404, json!({"code": "not_found"})),
+            });
+            let ops = Ops {
+                settings: Settings::from_pairs(&[
+                    ("RUNPOD_API_KEY", "rpa_test"),
+                    ("MODELPNT_RUNPOD_API", api.as_str()),
+                ]),
+                ledger: Ledger::in_memory().unwrap(),
+                actor: "mcp:agent".into(),
+                recipe: None,
+                db_path: std::env::temp_dir().join("modelpnt-ops-read.sqlite3"),
+            };
+            let made = crate::ledger::Deployment {
+                name: "qwen4".into(),
+                provider: "runpod".into(),
+                recipe: "qwen4-35b-a3b".into(),
+                runtime: "qwengine".into(),
+                resource_id: "pod7".into(),
+                data_center: Some("EU-RO-1".into()),
+                volume_id: Some("vol1".into()),
+                config_id: Some("cfg1".into()),
+                ..Default::default()
+            };
+            ops.ledger.save_deployment(&made).unwrap();
+            let _ = ops.show_deployment("qwen4");
+            let kept = ops
+                .ledger
+                .require("qwen4")
+                .unwrap_or_else(|e| panic!("{code} {body}: the row went: {e:#}"));
+            let identity = |d: &crate::ledger::Deployment| {
+                (
+                    d.name.clone(),
+                    d.provider.clone(),
+                    d.resource_id.clone(),
+                    d.volume_id.clone(),
+                    d.config_id.clone(),
+                )
+            };
+            assert_eq!(identity(&kept), identity(&made), "{code} {body}");
+            assert_eq!(ops.ledger.deployments().unwrap().len(), 1, "{code} {body}: no row made");
+        }
+    }
+
     /// `stop` on a deployment takes the shared stop path: a failing answer
     /// is tried again, as every stop is, and a refused certificate gets
     /// that path's sentence. (OPS-003, review 5)

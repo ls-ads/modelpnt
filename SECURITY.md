@@ -112,8 +112,12 @@ Only the newest release gets security fixes.
   WAL database, even one only read. They hold only ledger data, and a clean
   close folds them back and removes them. The server's tools record each
   call as an event, and a call that reads a Pod (`show_deployment`, for
-  example) saves the status it read onto the deployment; neither changes
-  the ledger's tables.
+  example) saves what the provider reported onto the deployment (status,
+  image, cost, data centre, runtime); neither changes the ledger's tables.
+  A read never changes what modelpnt believes it made or owns: whatever
+  the provider answers, it creates or removes no row, changes no id, name,
+  owner or volume, and never marks a deployment ended because a listing
+  did not show it.
 - **Agents get an operation's own products, nothing more.** Over MCP a
   result never carries the Pod's SSH address or host key alias, local report
   folders, the ledger's path or a preset file it names, and spending or irreversible calls (deploy, fanout,
