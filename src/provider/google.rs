@@ -482,15 +482,23 @@ impl Provider for Google {
         // name and records or ends it (`create_recorded`, fanout's pending
         // entries), so it is not deleted here behind their back. (OPS-003)
         // Once the insert is accepted, no later answer (the operation's
-        // wait, the read back) can show that nothing was made; only the
-        // operation's own finished failure can.
+        // wait, the read back) can show that nothing was made. Even the
+        // operation's own finished failure counts as nothing made only once
+        // a lookup by name lists no VM: one call, so a stockout still moves
+        // fanout on at once.
         let may_exist = || super::MayExist(format!("VM {id}"));
         match self.call("POST", &format!("/zones/{zone}/instances"), Some(&payload)) {
             Err(error) if super::made_nothing(&error) => Err(error),
             Err(error) => Err(error.context(may_exist())),
             Ok(operation) => match self.finish(operation) {
                 Ok(Ok(())) => self.instance(&id).map_err(|e| e.context(may_exist())),
-                Ok(Err(failed)) => Err(failed.into()),
+                Ok(Err(failed)) => {
+                    let wanted = vm_name(&spec.name);
+                    match self.instances() {
+                        Ok(all) if !all.iter().any(|vm| vm.name == wanted) => Err(failed.into()),
+                        _ => Err(anyhow::Error::from(failed).context(may_exist())),
+                    }
+                }
                 Err(error) => Err(error.context(may_exist())),
             },
         }
@@ -783,13 +791,21 @@ mod tests {
 
     #[test]
     fn a_stockout_is_a_capacity_refusal_so_fanout_moves_on() {
-        let (url, _) = stand_in(vec![(
-            "POST",
-            "/zones/us-east1-b/instances",
-            json!({"name": "op2", "zone": "zones/us-east1-b", "status": "DONE",
-                   "error": {"errors": [{"code": "ZONE_RESOURCE_POOL_EXHAUSTED",
-                                         "message": "echoes QW_API_KEY=secret"}]}}),
-        )]);
+        let (url, seen) = stand_in(vec![
+            (
+                "POST",
+                "/zones/us-east1-b/instances",
+                json!({"name": "op2", "zone": "zones/us-east1-b", "status": "DONE",
+                       "error": {"errors": [{"code": "ZONE_RESOURCE_POOL_EXHAUSTED",
+                                             "message": "echoes QW_API_KEY=secret"}]}}),
+            ),
+            // One lookup confirms the failed operation left no VM.
+            (
+                "GET",
+                "/aggregated/instances?filter=labels.modelpnt%3Dyes",
+                json!({"items": {}}),
+            ),
+        ]);
         let g = google(&url);
         let recipe = recipe::load("qwen4-35b-a3b").unwrap();
         let spec = InstanceSpec {
@@ -806,6 +822,14 @@ mod tests {
         let error = g.create_instance(&recipe, &spec).unwrap_err();
         assert!(super::super::is_capacity(&error), "{error:#}");
         assert!(!format!("{error:#}").contains("secret"), "the message is dropped");
+        assert!(super::super::made_nothing(&error));
+        let looked = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, _)| r.starts_with("GET "))
+            .count();
+        assert_eq!(looked, 1, "one lookup, then on to the next site");
     }
 
     #[test]
@@ -990,5 +1014,36 @@ mod tests {
         let error = google(&url).create_instance(&recipe, &spec).unwrap_err();
         assert!(!super::super::made_nothing(&error), "the VM was made: {error:#}");
         assert!(!super::super::is_capacity(&error));
+    }
+
+    #[test]
+    fn a_failed_operation_that_left_a_vm_is_not_taken_as_nothing_made() {
+        let recipe = recipe::load("qwen4-35b-a3b").unwrap();
+        let spec = InstanceSpec {
+            name: "modelpnt-qwen4".into(),
+            image: "img".into(),
+            data_center: "us-east1-b".into(),
+            volume_id: "us-east1-b/cache".into(),
+            env: BTreeMap::new(),
+            stop_at: None,
+            registry: None,
+            cpu: None,
+            command: None,
+        };
+        let failed = json!({"name": "op7", "zone": "zones/us-east1-b", "status": "DONE",
+                            "error": {"errors": [{"code": "ZONE_RESOURCE_POOL_EXHAUSTED"}]}});
+        let listed = json!({"items": {"zones/us-east1-b": {"instances": [
+            {"name": "modelpnt-qwen4", "zone": "zones/us-east1-b", "status": "STOPPING"}]}}});
+        let (url, _) = stand_in(vec![
+            ("POST", "/zones/us-east1-b/instances", failed.clone()),
+            ("GET", "/aggregated/instances?filter=labels.modelpnt%3Dyes", listed),
+        ]);
+        let error = google(&url).create_instance(&recipe, &spec).unwrap_err();
+        assert!(!super::super::made_nothing(&error), "a VM is listed: {error:#}");
+        assert!(!super::super::is_capacity(&error), "so fanout settles it, not skips it");
+        // A lookup that cannot be read proves nothing either.
+        let (url, _) = stand_in(vec![("POST", "/zones/us-east1-b/instances", failed)]);
+        let error = google(&url).create_instance(&recipe, &spec).unwrap_err();
+        assert!(!super::super::made_nothing(&error), "{error:#}");
     }
 }
