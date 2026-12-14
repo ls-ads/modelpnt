@@ -2,7 +2,7 @@
 
 modelpnt runs open-weight models on GPUs you rent, reaches them privately, and measures them to find the cheapest, fastest way to serve them, from your terminal or through your agent.
 
-Status: early, no release yet.
+Status: alpha. The [v0.1.0-alpha release](https://github.com/ls-ads/modelpnt/releases/tag/v0.1.0-alpha) is rebuilt on every passing change.
 
 Part of datapnt, with [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](https://github.com/ls-ads/storypnt), [filepnt](https://github.com/ls-ads/filepnt) and [specpnt](https://github.com/ls-ads/specpnt).
 
@@ -60,20 +60,27 @@ Full tables and method: [Measured](docs/measured.md).
 
 ## For agents
 
+Run this once; the MCP server it prints then works from any session, in any project:
+
 ```sh
-modelpnt install mcp-claude-code              # register once, for every session and project
+modelpnt install mcp-claude-code              # prints the `claude mcp add --scope user ...` line to run
 ```
 
-- lifecycle: start, stop, restart and switch. On; `--deny-lifecycle` turns it off.
-- bench: benchmarks and experiments. On; `--deny-bench` turns it off.
-- deploy: deploy, fanout, terminate and volumes; spends money. On, each spend confirmed; `--deny-deploy` turns it off, and `--deny-spend` all three.
+From the start an agent holds these powers:
+
+- lifecycle: start, stop, restart and switch.
+- deploy: deploy, fanout, terminate and volumes. This spends money; each spend needs `confirm: true`.
+- bench: benchmarks and experiments.
+
+modelpnt has no spending budget yet, so nothing caps what an agent spends; `modelpnt config set runpod --stop-at ...` stops each Pod at a set time. Deny spending with `--deny-spend` (or `--deny-lifecycle`, `--deny-deploy`, `--deny-bench`) at launch, or `modelpnt config set ledger --deny spend`.
+
 - content: engine logs and the text the person wrote. Off until granted with `--allow-content` and `modelpnt config set ledger --allow content` at a terminal.
 
-The person can also deny powers for a ledger with `modelpnt config set ledger --deny ...`. The command line and the MCP server offer the same operations. See [For agents](docs/agents.md).
+The command line and the MCP server offer the same operations. See [For agents](docs/agents.md).
 
 ## Security and privacy
 
-Secrets live in the OS credential store and never reach output, the ledger, a configuration or a log. The endpoint is reachable only through your SSH tunnel and refuses requests without its key. Programs modelpnt starts get no provider key, and an agent can spend unless the person denies it, and reads content only when granted. On Windows, files beside the ledger take its folder's permissions. See [SECURITY.md](SECURITY.md).
+Secrets live in the OS credential store and never reach output, the ledger, a configuration or a log. The endpoint is reachable only through your SSH tunnel and refuses requests without its key. Programs modelpnt starts get no provider key. An agent may spend from the start, and with no budget in modelpnt there is no ceiling on what it spends until the person denies spending; it reads content only when granted. On Windows, files beside the ledger take its folder's permissions. See [SECURITY.md](SECURITY.md).
 
 ## Documentation
 

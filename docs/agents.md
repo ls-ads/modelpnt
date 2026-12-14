@@ -31,7 +31,9 @@ line that turns it on, and arguments outside a tool's schema are refused
 rather than adjusted. The server's instructions say which powers are on.
 
 Lifecycle, deploy and bench are on by default: an agent may start, stop,
-deploy and benchmark, and each spend still needs `confirm: true`. You narrow
+deploy and benchmark, and each spend still needs `confirm: true`. modelpnt
+has no spending budget yet, so nothing caps what an agent spends;
+`modelpnt config set runpod --stop-at ...` stops each Pod at a set time. You narrow
 that at launch with `--deny-...`, or for a ledger in your per-user config:
 
 ```sh
