@@ -366,6 +366,10 @@ enum Command {
         /// your keys file in the agent host's config. At a terminal only.
         #[arg(long)]
         with_env_file: bool,
+        /// For the MCP targets: register for the person, once for every
+        /// project (user), or for one project.
+        #[arg(long, default_value = "user", value_parser = clap::builder::PossibleValuesParser::new(install::SCOPES))]
+        scope: String,
     },
     /// Start OpenCode against the private endpoint.
     // CLI only: it starts an interactive program in the person's terminal
@@ -691,6 +695,8 @@ fn run() -> Result<u8> {
     // The file is named on the command line only, never by the
     // environment, so nothing inherited can point modelpnt at keys. (A14)
     let env_file = args.env_file.clone();
+    // A ledger the person names pins an MCP launch that install prints.
+    let db_given = args.db.is_some();
     let db_path = match args.db.clone() {
         Some(path) => path,
         None => folders::data_dir()
@@ -764,7 +770,10 @@ fn run() -> Result<u8> {
     // and dispatcher as MCP, so `--json` is the MCP result. (IFACE-001)
     // No result names the keys file unless the person asks, at a terminal,
     // with `install --with-env-file`. (SAFE-003, datapnt-convention ruling)
-    let person = install::For::Person { env_file: None };
+    let person = install::For::Person {
+        env_file: None,
+        db: db_given.then_some(ops.db_path.as_path()),
+    };
     // A flag left out is an argument left out, not a null.
     let call = |tool: &str, args: Value| {
         let args = match args {
@@ -1060,6 +1069,7 @@ fn run() -> Result<u8> {
             allow,
             run,
             with_env_file,
+            scope,
         } => {
             let name = &deployment.name;
             if with_env_file {
@@ -1075,7 +1085,7 @@ fn run() -> Result<u8> {
                          at a terminal"
                     );
                 }
-                let mut args = json!({"target": target, "name": name});
+                let mut args = json!({"target": target, "name": name, "scope": scope});
                 if !allow.is_empty() {
                     args["allow"] = json!(allow);
                 }
@@ -1083,7 +1093,10 @@ fn run() -> Result<u8> {
                     &ops,
                     "install",
                     &args,
-                    install::For::Person { env_file: Some(file) },
+                    install::For::Person {
+                        env_file: Some(file),
+                        db: db_given.then_some(ops.db_path.as_path()),
+                    },
                 )?)
             } else if run && target == "filepnt" {
                 print(&install::run_filepnt(&ops, name)?)
@@ -1093,7 +1106,7 @@ fn run() -> Result<u8> {
                 let allow = (!allow.is_empty()).then_some(allow);
                 print(&call(
                     "install",
-                    with_name(name, json!({"target": target, "allow": allow})),
+                    with_name(name, json!({"target": target, "allow": allow, "scope": scope})),
                 )?)
             }
         }
@@ -1347,9 +1360,17 @@ mod tests {
     /// What the CLI prints for the same call: `--json`, or the one-line
     /// error `main` prints.
     fn on_cli(ops: &Ops, tool: &str, args: &Value) -> Result<Value, String> {
-        dispatch::call(ops, tool, args, For::Person { env_file: None })
-            .map(modelpnt::table::shape)
-            .map_err(|e| format!("{e:#}").split_whitespace().collect::<Vec<_>>().join(" "))
+        dispatch::call(
+            ops,
+            tool,
+            args,
+            For::Person {
+                env_file: None,
+                db: None,
+            },
+        )
+        .map(modelpnt::table::shape)
+        .map_err(|e| format!("{e:#}").split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
     /// A value the table accepts for a parameter.

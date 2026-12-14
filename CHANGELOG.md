@@ -4,6 +4,12 @@
 
 ### Changed
 
+- `install mcp-claude-code` and `install mcp-opencode` register the MCP
+  server once for you, for every session and project (`claude mcp add
+  --scope user`, or your own OpenCode config), and the launch no longer
+  names the ledger. `--scope project` gives the per-project form, `--db`
+  given to `install` pins the launch to that ledger, and registrations that
+  already name one keep working.
 - Version 0.1.0-alpha, published as the one pre-release `v0.1.0-alpha` and
   rebuilt from `main` each time its checks pass. `modelpnt --version` names
   the commit and its date.

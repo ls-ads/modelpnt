@@ -909,7 +909,16 @@ mod tests {
         let theme = Theme::catppuccin_mocha();
         let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
         for (view, (tool, fields)) in views.iter().enumerate() {
-            let listed = crate::dispatch::call(&ops, tool, &json!({}), For::Person { env_file: None }).unwrap();
+            let listed = crate::dispatch::call(
+                &ops,
+                tool,
+                &json!({}),
+                For::Person {
+                    env_file: None,
+                    db: None,
+                },
+            )
+            .unwrap();
             let item = &listed["items"][0];
             let mut app = App::new(None);
             app.view = view;

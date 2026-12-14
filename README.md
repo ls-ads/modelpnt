@@ -61,7 +61,7 @@ Full tables and method: [Measured](docs/measured.md).
 ## For agents
 
 ```sh
-modelpnt install mcp-claude-code              # registers the MCP server with Claude Code
+modelpnt install mcp-claude-code              # register once, for every session and project
 ```
 
 - `--allow-lifecycle`: start, stop, restart and switch.

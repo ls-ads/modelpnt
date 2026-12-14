@@ -74,14 +74,24 @@ fn opencode_profile(t: &Target) -> Value {
 
 /// Who a snippet is for. A person gets the full command, paths included; an
 /// agent gets only the operation's own product, so no file paths. (IFACE-012)
+/// `db` is the ledger the person named with `--db`, which then pins the
+/// MCP launch to it; without one the launch names no ledger. (IFACE-025)
 #[derive(Clone, Copy)]
 pub enum For<'a> {
-    Person { env_file: Option<&'a Path> },
+    Person {
+        env_file: Option<&'a Path>,
+        db: Option<&'a Path>,
+    },
     Agent,
 }
 
-fn modelpnt_command(ops: &Ops, reader: For) -> Vec<String> {
-    let For::Person { env_file } = reader else {
+/// Where an MCP registration applies. One registration for the person
+/// serves every session and project; a project's own is there for those
+/// who want it. (IFACE-025, A19)
+pub const SCOPES: &[&str] = &["user", "project"];
+
+fn modelpnt_command(reader: For) -> Vec<String> {
+    let For::Person { env_file, db } = reader else {
         return vec!["modelpnt".into(), "mcp".into()];
     };
     let exe = std::env::current_exe()
@@ -91,7 +101,10 @@ fn modelpnt_command(ops: &Ops, reader: For) -> Vec<String> {
     if let Some(file) = env_file {
         command.extend(["--env-file".into(), file.to_string_lossy().into_owned()]);
     }
-    command.extend(["--db".into(), ops.db_path.to_string_lossy().into_owned(), "mcp".into()]);
+    if let Some(db) = db {
+        command.extend(["--db".into(), db.to_string_lossy().into_owned()]);
+    }
+    command.push("mcp".into());
     command
 }
 
@@ -116,13 +129,15 @@ fn key_without_env_file() -> bool {
 fn keys_note(reader: For) -> Option<String> {
     match reader {
         For::Agent => None,
-        For::Person { env_file: Some(file) } => Some(format!(
+        For::Person {
+            env_file: Some(file), ..
+        } => Some(format!(
             "--with-env-file puts the path of your keys file ({}) in the host's config, where agents in that host \
              may read it",
             file.display()
         )),
-        For::Person { env_file: None } if key_without_env_file() => None,
-        For::Person { env_file: None } => Some(
+        For::Person { env_file: None, .. } if key_without_env_file() => None,
+        For::Person { env_file: None, .. } => Some(
             "the server finds no provider key without a keys file: store one with `modelpnt secret set \
              RUNPOD_API_KEY`, or name a command that prints it with `modelpnt config set runpod --key-command ...`"
                 .into(),
@@ -149,13 +164,17 @@ fn grant(allow: &[Power]) -> (Vec<String>, Option<Value>) {
 
 /// What to add, and where, for one harness or tool. `allow` grants powers
 /// to the MCP server the snippet starts.
-pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power]) -> Result<Value> {
+/// `scope` is `user` or `project`, for the MCP targets.
+pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power], scope: &str) -> Result<Value> {
     if !allow.is_empty() && !what.starts_with("mcp-") {
         bail!("powers are for the MCP server: install mcp-claude-code or mcp-opencode with them");
     }
+    if !SCOPES.contains(&scope) {
+        bail!("scope is user or project, not `{scope}`");
+    }
     let (flags, allowance) = grant(allow);
     let server = || {
-        let mut command = modelpnt_command(ops, reader);
+        let mut command = modelpnt_command(reader);
         command.extend(flags.iter().cloned());
         command
     };
@@ -203,19 +222,44 @@ pub fn snippet(ops: &Ops, name: &str, what: &str, reader: For, allow: &[Power]) 
                 "claude".to_string(),
                 "mcp".into(),
                 "add".into(),
+                "--scope".into(),
+                scope.into(),
                 "modelpnt".into(),
                 "--".into(),
             ];
             args.extend(server());
-            json!({"how": "run this to let Claude Code manage deployments; install again with --allow to grant powers",
-                   "command": args, "allowance": allowance, "keys": keys_note(reader)})
+            let how = if scope == "user" {
+                "run this once to let Claude Code manage deployments in every session and project; install again \
+                 with --allow to grant powers"
+            } else {
+                "run this in the project to let Claude Code manage deployments there; install again with --allow to \
+                 grant powers"
+            };
+            json!({"how": how, "command": args, "allowance": allowance, "keys": keys_note(reader)})
         }
-        "mcp-opencode" => json!({
-            "how": "merge into opencode.json; install again with --allow to grant powers",
-            "config": {"mcp": {"modelpnt": {"type": "local", "command": server(), "enabled": true}}},
-            "allowance": allowance,
-            "keys": keys_note(reader),
-        }),
+        "mcp-opencode" => {
+            // OpenCode reads the person's own config in every project, and
+            // a project's opencode.json on top of it.
+            let (file, how) = if scope == "user" {
+                (
+                    "~/.config/opencode/opencode.json",
+                    "merge into your own OpenCode config, once, for every project; install again with --allow to \
+                     grant powers",
+                )
+            } else {
+                (
+                    "opencode.json",
+                    "merge into the project's opencode.json; install again with --allow to grant powers",
+                )
+            };
+            json!({
+                "how": how,
+                "file": file,
+                "config": {"mcp": {"modelpnt": {"type": "local", "command": server(), "enabled": true}}},
+                "allowance": allowance,
+                "keys": keys_note(reader),
+            })
+        }
         "openai" => json!({
             "how": "any OpenAI-compatible client, while `modelpnt tunnel open` runs",
             "base_url": t.base_url, "model": t.model, "api_key_env": "QW_API_KEY",
@@ -367,7 +411,7 @@ mod tests {
                 config_id: None,
             })
             .unwrap();
-        let plan = snippet(&ops, "qwen4", "storypnt", For::Agent, &[]).unwrap();
+        let plan = snippet(&ops, "qwen4", "storypnt", For::Agent, &[], "user").unwrap();
         let command: Vec<&str> = plan["command"]
             .as_array()
             .unwrap()
@@ -496,7 +540,7 @@ mod tests {
             ),
         ] {
             let ops = ops_with(settings);
-            let plan = snippet(&ops, "qwen4", "opencode", For::Agent, &[]).unwrap();
+            let plan = snippet(&ops, "qwen4", "opencode", For::Agent, &[], "user").unwrap();
             let options = &plan["config"]["provider"]["modelpnt"]["options"];
             assert_eq!(options["baseURL"], url);
             assert_eq!(options["apiKey"], "{env:QW_API_KEY}");
@@ -524,7 +568,7 @@ mod tests {
     #[test]
     fn the_openai_snippet_names_the_loopback_url_model_and_key_variable() {
         let ops = ops_with(Settings::from_pairs(&[("QW_API_KEY", KEY), ("LOCAL_PORT", "9124")]));
-        let plan = snippet(&ops, "qwen4", "openai", For::Agent, &[]).unwrap();
+        let plan = snippet(&ops, "qwen4", "openai", For::Agent, &[], "user").unwrap();
         let recipe = crate::recipe::load("qwen4-35b-a3b").unwrap();
         let runtime = recipe.runtime("qwengine").unwrap();
         assert_eq!(plan["base_url"], "http://127.0.0.1:9124/v1");
@@ -535,7 +579,7 @@ mod tests {
         assert!(plan["how"].as_str().unwrap().contains("tunnel open"));
         assert!(!plan.to_string().contains(KEY), "never the key's value: {plan}");
         // A target that does not exist is named with the ones that do.
-        let error = snippet(&ops, "qwen4", "emacs", For::Agent, &[])
+        let error = snippet(&ops, "qwen4", "emacs", For::Agent, &[], "user")
             .unwrap_err()
             .to_string();
         assert!(error.contains("openai") && error.contains("opencode"), "{error}");
@@ -547,12 +591,16 @@ mod tests {
         let env_file = std::env::temp_dir().join("modelpnt-install-filepnt.env");
         for reader in [
             For::Agent,
-            For::Person { env_file: None },
+            For::Person {
+                env_file: None,
+                db: None,
+            },
             For::Person {
                 env_file: Some(&env_file),
+                db: None,
             },
         ] {
-            let plan = snippet(&ops, "qwen4", "filepnt", reader, &[]).unwrap();
+            let plan = snippet(&ops, "qwen4", "filepnt", reader, &[], "user").unwrap();
             let command: Vec<&str> = plan["command"]
                 .as_array()
                 .unwrap()
@@ -585,8 +633,10 @@ mod tests {
                 target,
                 For::Person {
                     env_file: Some(&env_file),
+                    db: None,
                 },
                 &[],
+                "user",
             )
             .unwrap();
             let text = plan.to_string();
@@ -605,14 +655,14 @@ mod tests {
         };
 
         // Without powers: the server starts with none, and no allowance is asked.
-        let plain = snippet(&ops, "qwen4", "mcp-opencode", For::Agent, &[]).unwrap();
+        let plain = snippet(&ops, "qwen4", "mcp-opencode", For::Agent, &[], "user").unwrap();
         assert_eq!(server(&plain), ["modelpnt", "mcp"]);
         assert_eq!(plain["config"]["mcp"]["modelpnt"]["type"], "local");
         assert!(plain["allowance"].is_null());
 
         // With powers: both halves, the launch flags and the allowance.
         let allow = [Power::Lifecycle, Power::Bench];
-        let granted = snippet(&ops, "qwen4", "mcp-opencode", For::Agent, &allow).unwrap();
+        let granted = snippet(&ops, "qwen4", "mcp-opencode", For::Agent, &allow, "user").unwrap();
         assert_eq!(
             server(&granted),
             ["modelpnt", "mcp", "--allow-lifecycle", "--allow-bench"]
@@ -622,18 +672,38 @@ mod tests {
             json!(["modelpnt", "config", "set", "ledger", "--allow", "lifecycle,bench"])
         );
 
-        // A person's snippet starts this binary on this ledger, flags last.
-        let person = snippet(&ops, "qwen4", "mcp-opencode", For::Person { env_file: None }, &allow).unwrap();
+        // A person's snippet starts this binary on the person's own ledger,
+        // named nowhere, flags last; a ledger the person named pins it.
+        // (IFACE-025)
+        let person = snippet(
+            &ops,
+            "qwen4",
+            "mcp-opencode",
+            For::Person {
+                env_file: None,
+                db: None,
+            },
+            &allow,
+            "user",
+        )
+        .unwrap();
         let command = server(&person);
+        assert_eq!(command[1..], ["mcp", "--allow-lifecycle", "--allow-bench"]);
+        let pinned = For::Person {
+            env_file: None,
+            db: Some(&ops.db_path),
+        };
+        let command = server(&snippet(&ops, "qwen4", "mcp-opencode", pinned, &allow, "user").unwrap());
         let db = ops.db_path.to_string_lossy().into_owned();
         assert_eq!(
-            command[command.len() - 5..],
+            command[1..],
             ["--db", db.as_str(), "mcp", "--allow-lifecycle", "--allow-bench"]
         );
+        assert!(snippet(&ops, "qwen4", "mcp-opencode", For::Agent, &[], "team").is_err());
         assert_eq!(person["allowance"], granted["allowance"]);
 
         // Powers go only to a target that starts the MCP server.
-        assert!(snippet(&ops, "qwen4", "opencode", For::Agent, &allow).is_err());
+        assert!(snippet(&ops, "qwen4", "opencode", For::Agent, &allow, "user").is_err());
         assert!(!granted.to_string().contains(KEY));
     }
 
@@ -648,7 +718,18 @@ mod tests {
         let file = env_file.to_string_lossy().into_owned();
         for target in ["mcp-claude-code", "mcp-opencode"] {
             // Unit tests have no key command or stored key (the sandbox).
-            let plain = snippet(&ops, "qwen4", target, For::Person { env_file: None }, &[]).unwrap();
+            let plain = snippet(
+                &ops,
+                "qwen4",
+                target,
+                For::Person {
+                    env_file: None,
+                    db: None,
+                },
+                &[],
+                "user",
+            )
+            .unwrap();
             let text = plain.to_string();
             assert!(
                 !text.contains("--env-file") && !text.contains(&file),
@@ -666,8 +747,10 @@ mod tests {
                 target,
                 For::Person {
                     env_file: Some(&env_file),
+                    db: None,
                 },
                 &[],
+                "user",
             )
             .unwrap();
             assert!(asked.to_string().contains("--env-file"), "{target}: {asked}");

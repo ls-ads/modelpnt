@@ -430,6 +430,12 @@ pub const OPS: &[Op] = &[
                 "Powers to grant the MCP server (lifecycle, deploy, bench, content); \
                  the snippet then also gives the ledger allowance to set.",
             ),
+            or(
+                "scope",
+                Kind::Choice(install::SCOPES),
+                Default::Text("user"),
+                "For the MCP targets: register for the person, once for every project (user), or for one project.",
+            ),
         ],
         powers: &[],
         hints: LOCAL,

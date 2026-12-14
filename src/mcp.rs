@@ -1225,7 +1225,10 @@ mod tests {
             &s.ops,
             "show_deployment",
             &json!({}),
-            install::For::Person { env_file: None },
+            install::For::Person {
+                env_file: None,
+                db: None,
+            },
         );
         assert!(person.unwrap().to_string().contains("root@203.0.113.9:40022"));
 
@@ -1370,7 +1373,10 @@ mod tests {
             db_path: std::env::temp_dir().join("modelpnt-test.sqlite3"),
         };
         let at_terminal = person(crate::ops::PERSON);
-        let face = install::For::Person { env_file: None };
+        let face = install::For::Person {
+            env_file: None,
+            db: None,
+        };
         let pod_other = json!({"pod_id": "pod-other", "confirm": true});
         let vol_other = json!({"volume_id": "vol-other", "confirm": true});
         dispatch::call(&at_terminal, "terminate_instance", &pod_other, face).unwrap();

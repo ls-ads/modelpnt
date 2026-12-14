@@ -175,7 +175,8 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
                         .ok_or_else(|| anyhow!("`allow` takes {}, not `{word}`", Power::WORDS.join(", ")))?,
                 );
             }
-            install::snippet(ops, &name, &text("target").unwrap_or_default(), reader, &allow)
+            let scope = text("scope").unwrap_or_else(|| "user".into());
+            install::snippet(ops, &name, &text("target").unwrap_or_default(), reader, &allow, &scope)
         }
         "wait" => endpoint::wait(ops, &name, Duration::from_secs(int("timeout_s") as u64)),
         "smoke" => endpoint::smoke(ops, &name),

@@ -2155,6 +2155,93 @@ fn opencode_gets_the_endpoint_key_and_no_provider_key() {
     assert!(given.contains("OPENCODE_CONFIG_CONTENT="), "{given}");
 }
 
+/// One registration serves every session: the person's MCP launch names
+/// no ledger and no keys file, and registers for the person, not the
+/// project, unless asked. `--db` given to install pins the launch to that
+/// ledger, and a launch that names one still serves it. (IFACE-025, A19)
+#[test]
+fn the_mcp_server_is_registered_once_per_person() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "mcp-once");
+    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
+    assert!(ok, "{err}");
+    let words = |out: &str, pointer: &str| -> Vec<String> {
+        let plan: Value = serde_json::from_str(out).unwrap();
+        serde_json::from_value(plan.pointer(pointer).cloned().unwrap_or_else(|| panic!("{out}"))).unwrap()
+    };
+
+    // Claude Code: user scope, `modelpnt mcp` with no ledger, then powers.
+    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--allow", "bench"]);
+    assert!(ok, "{err}");
+    let command = words(&out, "/command");
+    assert_eq!(
+        command[..6],
+        ["claude", "mcp", "add", "--scope", "user", "modelpnt"],
+        "{out}"
+    );
+    let launch = &command[command.iter().position(|w| w == "--").unwrap() + 1..];
+    assert_eq!(launch[1..], ["mcp", "--allow-bench"], "{out}");
+    assert!(!out.contains("--db") && !out.contains("modelpnt.sqlite3"), "{out}");
+
+    // Asked for, the per-project form.
+    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--scope", "project"]);
+    assert!(ok, "{err}");
+    assert_eq!(words(&out, "/command")[3..5], ["--scope", "project"], "{out}");
+
+    // OpenCode: the person's own config by default, the project's if asked.
+    let (ok, out, err) = run.modelpnt(&["install", "mcp-opencode"]);
+    assert!(ok, "{err}");
+    let plan: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(plan["file"], "~/.config/opencode/opencode.json", "{out}");
+    assert_eq!(words(&out, "/config/mcp/modelpnt/command")[1..], ["mcp"], "{out}");
+    let (ok, out, err) = run.modelpnt(&["install", "mcp-opencode", "--scope", "project"]);
+    assert!(ok, "{err}");
+    let plan: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(plan["file"], "opencode.json", "{out}");
+
+    // `--db` given to install pins the launch to that ledger, and such a
+    // launch still serves it while the per-user one does not exist: the
+    // ledger, deployment and all, is moved away from the per-user place.
+    let other = run.home.join("elsewhere.sqlite3");
+    let other_text = other.to_string_lossy().into_owned();
+    for end in ["", "-wal", "-shm"] {
+        let from = run.home.join(format!("modelpnt.sqlite3{end}"));
+        if from.exists() {
+            std::fs::rename(from, run.home.join(format!("elsewhere.sqlite3{end}"))).unwrap();
+        }
+    }
+    let (ok, out, err) = run.modelpnt(&["--db", &other_text, "install", "mcp-claude-code"]);
+    assert!(ok, "{err}");
+    let command = words(&out, "/command");
+    let launch = &command[command.iter().position(|w| w == "--").unwrap() + 1..];
+    assert_eq!(launch[1..], ["--db", other_text.as_str(), "mcp"], "{out}");
+    assert!(!run.home.join("modelpnt.sqlite3").exists());
+    let session = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}),
+        tool_call(2, "status", json!({})),
+    ];
+    let mut child = run
+        .command(&["--db", &other_text, "mcp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        for line in &session {
+            writeln!(input, "{line}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    let reply: Value = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|r| r["id"] == 2)
+        .unwrap();
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+}
+
 /// `restart` and `switch` ask at a terminal: a yes goes ahead, anything
 /// else refuses and changes nothing. The debug build's test hook stands in
 /// for the terminal. (IFACE-023)

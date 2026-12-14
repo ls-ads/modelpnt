@@ -5,11 +5,19 @@ modelpnt mcp                                  # reading, tunnel, wait, smoke, pr
 modelpnt mcp --allow-lifecycle --allow-bench  # + start/stop/switch, benchmarks, experiments
 modelpnt mcp --allow-deploy                   # + deploy, fanout, terminate, volume add (spends money)
 modelpnt mcp --allow-content                  # + engine logs and the labels and text you wrote
-modelpnt install mcp-claude-code              # prints the registration command
+modelpnt install mcp-claude-code              # prints the registration command, once for every project
+modelpnt install mcp-claude-code --scope project  # ... for one project instead
 modelpnt install mcp-claude-code --allow bench  # ... with the flag, and the allowance to give
 modelpnt install mcp-claude-code --with-env-file  # names your keys file in its launch (terminal only)
 modelpnt tools                                # every operation and the power it needs
 ```
+
+One registration serves every session: `install` registers the server for
+you, not for a project (`claude mcp add --scope user`, or your own OpenCode
+config), and its launch names no ledger. The server uses your own ledger
+from the per-user data folder; `--db` given to `install` pins the launch to
+another, and launches that already name one keep working. With nothing set
+up yet, the server still starts and each tool says what to run.
 
 The printed launch names no keys file: an agent host's config is often
 readable by its agents. The server then finds the provider key in the
