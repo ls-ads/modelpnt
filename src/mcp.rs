@@ -45,7 +45,8 @@ const UNSUPPORTED_VERSION: i64 = -32022;
 const INSTRUCTIONS: &str = "modelpnt manages private model endpoints on rented GPUs. Deployments are named \
 (default `qwen4`). Call status first. To use an endpoint: open_tunnel, then wait, then smoke. \
 Presets are content-addressed and hold no secrets; experiments try variants on one deployment and rank \
-them. Every tool is listed; one that needs a power the person did not grant is refused, naming the power. \
+them. Every tool is listed; one that needs a power this server does not hold is refused, naming the power and what \
+turns it on. Each spend still needs confirm: true. \
 Without the content power, text the person wrote (preset labels, experiment and variant names, experiment text) \
 is left out of results; presets and variants are known by preset_id.";
 
@@ -55,6 +56,23 @@ pub struct Powers {
     pub deploy: bool,
     pub bench: bool,
     pub content: bool,
+    /// Why each power that is off is off, in `Power::ALL` order, so a
+    /// refusal names the line that turns it on. (IFACE-026)
+    pub why: [Why; 4],
+}
+
+/// Why a power is off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Why {
+    /// Content not asked for at launch.
+    #[default]
+    NotGranted,
+    /// Content asked for at launch, but not allowed for this ledger.
+    NotAllowed,
+    /// Denied at launch, by `--deny-spend` or the power's own flag.
+    DeniedAtLaunch { spend: bool },
+    /// Denied for this ledger in the per-user config.
+    DeniedForLedger,
 }
 
 impl Powers {
@@ -67,16 +85,105 @@ impl Powers {
         }
     }
 
-    /// The instructions, saying which powers this server holds.
+    fn set(&mut self, power: Power, on: bool) {
+        match power {
+            Power::Lifecycle => self.lifecycle = on,
+            Power::Deploy => self.deploy = on,
+            Power::Bench => self.bench = on,
+            Power::Content => self.content = on,
+        }
+    }
+
+    /// What a server holds: every default-on power the launch and the
+    /// ledger do not deny, and content only with both halves of its grant.
+    /// An `--allow-` flag for a power already on changes nothing.
+    /// (IFACE-026, A20)
+    pub fn effective(
+        asked: &[Power],
+        denied_at_launch: &[Power],
+        deny_spend: bool,
+        allowed: &[String],
+        denied: &[String],
+    ) -> Powers {
+        let denied_words: Vec<&str> = denied.iter().map(String::as_str).collect();
+        let denied_for_ledger = Power::denied_by(&denied_words);
+        let mut powers = Powers::default();
+        for (i, power) in Power::ALL.into_iter().enumerate() {
+            let why = if power.on_by_default() {
+                if deny_spend || denied_at_launch.contains(&power) {
+                    Some(Why::DeniedAtLaunch { spend: deny_spend })
+                } else if denied_for_ledger.contains(&power) {
+                    Some(Why::DeniedForLedger)
+                } else {
+                    None
+                }
+            } else if !asked.contains(&power) {
+                Some(Why::NotGranted)
+            } else if !allowed.iter().any(|a| a == power.word()) {
+                Some(Why::NotAllowed)
+            } else {
+                None
+            };
+            powers.set(power, why.is_none());
+            powers.why[i] = why.unwrap_or_default();
+        }
+        powers
+    }
+
+    /// The end of a refusal: why this power is off and what turns it on.
+    fn fix(&self, power: Power) -> String {
+        let word = power.word();
+        let index = Power::ALL.iter().position(|p| *p == power).unwrap_or(0);
+        match self.why[index] {
+            Why::NotGranted => format!(
+                "which the person grants by starting `modelpnt mcp` with {} and running `modelpnt config set ledger \
+                 --allow {word}` at a terminal",
+                power.flag()
+            ),
+            Why::NotAllowed => format!(
+                "which this ledger does not allow: the person runs `modelpnt config set ledger --allow {word}` at a \
+                 terminal"
+            ),
+            Why::DeniedAtLaunch { spend } => format!(
+                "which this server was started without ({}): the person starts `modelpnt mcp` without that flag",
+                if spend {
+                    "--deny-spend".to_string()
+                } else {
+                    format!("--deny-{word}")
+                }
+            ),
+            Why::DeniedForLedger => format!(
+                "which the person denied for this ledger: they lift it at a terminal with `modelpnt config set ledger \
+                 --deny ...`, leaving {word} out"
+            ),
+        }
+    }
+
+    /// The instructions, saying which powers are on and which withheld.
     fn instructions(&self) -> String {
-        let granted: Vec<&str> = Power::ALL.iter().filter(|p| self.has(**p)).map(|p| p.word()).collect();
-        let all: Vec<&str> = Power::ALL.iter().map(|p| p.word()).collect();
-        let granted = if granted.is_empty() {
-            "none".to_string()
-        } else {
-            granted.join(", ")
+        let list = |on: bool| {
+            let words: Vec<&str> = Power::ALL
+                .iter()
+                .filter(|p| self.has(**p) == on)
+                .map(|p| p.word())
+                .collect();
+            if words.is_empty() {
+                "none".to_string()
+            } else {
+                words.join(", ")
+            }
         };
-        format!("{INSTRUCTIONS} Powers: {}. Granted: {granted}.", all.join(", "))
+        let withheld: Vec<String> = Power::ALL
+            .iter()
+            .filter(|p| !self.has(**p))
+            .map(|p| format!("{} ({})", p.word(), self.fix(*p)))
+            .collect();
+        let detail = if withheld.is_empty() {
+            String::new()
+        } else {
+            format!(" {}.", withheld.join("; "))
+        };
+        format!("{INSTRUCTIONS} On: {}. Withheld: {}.{detail}", list(true), list(false))
     }
 }
 
@@ -129,12 +236,9 @@ impl Server {
             op.check(args).map_err(|e| anyhow!(e))?;
         }
         if let Some(missing) = op.powers.iter().find(|p| !self.powers.has(**p)) {
-            // The family's one refusal sentence. (A6)
-            bail!(
-                "`{tool}` needs {}, which the person grants when starting `modelpnt mcp` and allows for this ledger \
-                 with `modelpnt config set`",
-                missing.flag()
-            );
+            // The family's one refusal sentence, naming the line that
+            // turns the power on. (A6, IFACE-026)
+            bail!("`{tool}` needs {}, {}", missing.word(), self.powers.fix(*missing));
         }
         // The confirm refusal is the dispatcher's, the same on both faces.
         let name = op.arg(args, "name").as_str().unwrap_or(DEFAULT_NAME).to_string();
@@ -514,15 +618,24 @@ mod tests {
 
     #[test]
     fn an_ungranted_call_is_refused_by_naming_its_power() {
-        let mut s = server(Powers::default());
+        // Denied at launch: the refusal names the flag to leave out.
+        let mut s = server(Powers::effective(&[], &[Power::Deploy], false, &[], &[]));
         let reply = call(&mut s, "terminate", json!({"confirm": true}));
         assert_eq!(reply["result"]["isError"], true);
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert_eq!(
             text,
-            "`terminate` needs --allow-deploy, which the person grants when starting `modelpnt mcp` and allows for \
-             this ledger with `modelpnt config set`",
+            "`terminate` needs deploy, which this server was started without (--deny-deploy): the person starts \
+             `modelpnt mcp` without that flag",
             "the family's one refusal sentence (A6)"
+        );
+        // Content not granted: it names both halves of the grant.
+        let mut s = server(Powers::effective(&[], &[], false, &[], &[]));
+        let reply = call(&mut s, "show_log", json!({}));
+        assert_eq!(
+            reply_text(&reply),
+            "`show_log` needs content, which the person grants by starting `modelpnt mcp` with --allow-content and \
+             running `modelpnt config set ledger --allow content` at a terminal"
         );
         let logs = call(&mut s, "show_log", json!({}));
         assert!(
@@ -697,15 +810,28 @@ mod tests {
 
     #[test]
     fn instructions_say_which_powers_are_granted() {
-        let mut s = server(Powers {
-            bench: true,
-            ..Powers::default()
-        });
+        // By default: all on but content, which is named with its grant.
+        let mut s = server(Powers::effective(&[], &[], false, &[], &[]));
         let init = s
             .answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
             .unwrap();
         let text = init["result"]["instructions"].as_str().unwrap();
-        assert!(text.ends_with("Granted: bench."), "{text}");
+        assert!(
+            text.contains("On: lifecycle, deploy, bench. Withheld: content. content (which the person grants"),
+            "{text}"
+        );
+        // Denied for the ledger, and content granted in full.
+        let both = Powers::effective(&[Power::Content], &[], false, &["content".into()], &["spend".into()]);
+        let mut s = server(both);
+        let init = s
+            .answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+            .unwrap();
+        let text = init["result"]["instructions"].as_str().unwrap();
+        assert!(
+            text.contains("On: content. Withheld: lifecycle, deploy, bench."),
+            "{text}"
+        );
+        assert!(text.contains("denied for this ledger"), "{text}");
     }
 
     #[test]
@@ -959,6 +1085,7 @@ mod tests {
             deploy: true,
             bench: true,
             content: true,
+            ..Powers::default()
         }
     }
 
@@ -1007,25 +1134,22 @@ mod tests {
                 );
             }
             for missing in op.powers {
-                let mut powers = all_powers();
-                match missing {
-                    Power::Lifecycle => powers.lifecycle = false,
-                    Power::Deploy => powers.deploy = false,
-                    Power::Bench => powers.bench = false,
-                    Power::Content => powers.content = false,
-                }
+                // Every power on but this one: content not granted, or the
+                // others denied at launch.
+                let (asked, denied): (&[Power], &[Power]) = if *missing == Power::Content {
+                    (&[], &[])
+                } else {
+                    (&[Power::Content], std::slice::from_ref(missing))
+                };
+                let powers = Powers::effective(asked, denied, false, &["content".into()], &[]);
+                assert!(Power::ALL.iter().all(|p| powers.has(*p) == (p != missing)));
                 let mut s = server(powers);
                 let before = s.ops.ledger.last_event_id().unwrap();
                 let reply = call(&mut s, op.name, valid_args(op));
                 assert_eq!(reply["result"]["isError"], true, "{}: {reply}", op.name);
                 assert_eq!(
                     reply_text(&reply),
-                    format!(
-                        "`{}` needs {}, which the person grants when starting `modelpnt mcp` and allows for this \
-                         ledger with `modelpnt config set`",
-                        op.name,
-                        missing.flag()
-                    ),
+                    format!("`{}` needs {}, {}", op.name, missing.word(), powers.fix(*missing)),
                 );
                 // Refused before anything ran: nothing was recorded.
                 assert_eq!(s.ops.ledger.last_event_id().unwrap(), before, "{}", op.name);

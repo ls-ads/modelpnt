@@ -213,18 +213,31 @@ enum Command {
     Tools,
     /// Serve MCP on stdio for an agent harness.
     Mcp {
-        /// Allow start, stop, restart and switch.
+        /// Accepted; lifecycle is on unless denied.
         #[arg(long)]
         allow_lifecycle: bool,
-        /// Allow deploy, fanout, terminate and volume add (they spend money).
+        /// Accepted; deploy is on unless denied.
         #[arg(long)]
         allow_deploy: bool,
-        /// Allow benchmark runs (and experiments with --allow-lifecycle).
+        /// Accepted; bench is on unless denied.
         #[arg(long)]
         allow_bench: bool,
-        /// Allow content: engine logs, which can echo prompts.
+        /// Allow content: engine logs, which can echo prompts. Also needs
+        /// `config set ledger --allow content`.
         #[arg(long)]
         allow_content: bool,
+        /// Deny start, stop, restart and switch.
+        #[arg(long)]
+        deny_lifecycle: bool,
+        /// Deny deploy, fanout, terminate and volume add (they spend money).
+        #[arg(long)]
+        deny_deploy: bool,
+        /// Deny benchmark runs and experiments.
+        #[arg(long)]
+        deny_bench: bool,
+        /// Deny lifecycle, deploy and bench: everything that spends.
+        #[arg(long)]
+        deny_spend: bool,
     },
     /// Create a Pod from a recipe or a preset. Billed from allocation: needs --yes.
     Deploy {
@@ -815,34 +828,32 @@ fn run() -> Result<u8> {
             allow_deploy,
             allow_bench,
             allow_content,
+            deny_lifecycle,
+            deny_deploy,
+            deny_bench,
+            deny_spend,
         } => {
-            let powers = Powers {
-                lifecycle: allow_lifecycle,
-                deploy: allow_deploy,
-                bench: allow_bench,
-                content: allow_content,
+            // Every power but content is on unless denied; content needs
+            // its flag and the ledger's allowance. A power withheld never
+            // stops the server: it says what turns the power on. (IFACE-026)
+            let pick = |flags: [bool; 4]| -> Vec<Power> {
+                Power::ALL
+                    .into_iter()
+                    .zip(flags)
+                    .filter(|(_, on)| *on)
+                    .map(|(p, _)| p)
+                    .collect()
             };
-            // Both halves of a grant, or the server does not start. (IFACE-009)
-            let granted: Vec<Power> = Power::ALL.into_iter().filter(|p| powers.has(*p)).collect();
-            let (file, allowed, missing) = config_cli::missing_allowances(&ops.db_path, &granted)?;
-            if !missing.is_empty() {
-                let words: Vec<&str> = missing.iter().map(|p| p.word()).collect();
-                // `--allow` states the whole list, so the fix keeps what is
-                // already allowed. (A4)
-                let whole: Vec<&str> = allowed
-                    .iter()
-                    .map(String::as_str)
-                    .chain(words.iter().copied())
-                    .collect();
-                bail!(
-                    "{} granted at launch, but {} does not allow {} for this ledger: run `modelpnt config set ledger --allow {}` \
-                     in a terminal (it asks you to type the ledger's full path)",
-                    missing.iter().map(|p| p.flag()).collect::<Vec<_>>().join(" "),
-                    file.display(),
-                    words.join(", "),
-                    whole.join(",")
-                );
-            }
+            let asked = pick([allow_lifecycle, allow_deploy, allow_bench, allow_content]);
+            let denied_at_launch = pick([deny_lifecycle, deny_deploy, deny_bench, false]);
+            let entries = modelpnt::machine::load()?;
+            let powers = Powers::effective(
+                &asked,
+                &denied_at_launch,
+                deny_spend,
+                &modelpnt::machine::allowed(&entries, &ops.db_path),
+                &modelpnt::machine::denied(&entries, &ops.db_path),
+            );
             let mut server = if ledger_ready {
                 mcp::Server::new(ops, powers)
             } else {
@@ -1341,6 +1352,7 @@ mod tests {
             deploy: true,
             bench: true,
             content: true,
+            ..Powers::default()
         }
     }
 

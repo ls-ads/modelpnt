@@ -45,6 +45,29 @@ impl Power {
     pub fn flag(self) -> String {
         format!("--allow-{}", self.word())
     }
+
+    /// On for every agent unless the person denies it: all but content,
+    /// where privacy is the point. Spending is on too; each spend still
+    /// takes `confirm: true`. (IFACE-026, A20)
+    pub fn on_by_default(self) -> bool {
+        self != Power::Content
+    }
+
+    /// The powers that spend or keep paid resources, denied together by
+    /// `--deny-spend` or `deny = spend`.
+    pub const SPEND: [Power; 3] = [Power::Lifecycle, Power::Deploy, Power::Bench];
+
+    /// The words a denial takes: each default-on power, and `spend` for
+    /// all of them.
+    pub const DENY_WORDS: &[&str] = &["lifecycle", "deploy", "bench", "spend"];
+
+    /// The powers a denial's words name, `spend` opened up.
+    pub fn denied_by(words: &[&str]) -> Vec<Power> {
+        Power::SPEND
+            .into_iter()
+            .filter(|p| words.iter().any(|w| *w == p.word() || *w == "spend"))
+            .collect()
+    }
 }
 
 /// A parameter's type, with its limits where it has them.

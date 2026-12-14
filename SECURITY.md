@@ -81,15 +81,20 @@ Only the newest release gets security fixes.
   provider keys, so `install filepnt --run` refuses until modelpnt has a
   file holding the endpoint key alone. Benchmarks run inside modelpnt, so
   the key is never handed to another program or written to disk.
-- **Agents get only what you grant.** `modelpnt mcp` offers reading, the
-  tunnel and the checks. Starting, stopping, deploying, terminating and
-  benchmarking need `--allow-lifecycle`, `--allow-deploy` and
-  `--allow-bench` when you start it. Engine logs, which can echo prompts,
-  and text you wrote (preset labels, experiment and variant names,
-  experiment text) need `--allow-content`; without it an agent sees ids,
-  statuses and numbers, and with it such text comes marked as data. Each power also needs an allowance for
-  the ledger in your per-user config, given only by typing the ledger's full path
-  in a terminal (`modelpnt config set ledger --allow ...`). The file's folder
+- **Agents may spend; content you grant.** `modelpnt mcp` lets an agent
+  start, stop, deploy, terminate and benchmark with no flag: these spend
+  money, and each spend still needs `confirm: true` and is recorded. There
+  is no spending budget yet, and a Pod stops on its own only if you set
+  `modelpnt config set runpod --stop-at ...`. Turn spending off with
+  `--deny-spend` (or `--deny-lifecycle`, `--deny-deploy`, `--deny-bench`)
+  at launch, or for a ledger with `modelpnt config set ledger --deny
+  spend`; lifting a ledger's denial asks you to type its full path at a
+  terminal. Engine logs, which can echo prompts, and text you wrote (preset
+  labels, experiment and variant names, experiment text) need
+  `--allow-content`; without it an agent sees ids, statuses and numbers, and
+  with it such text comes marked as data. Content also needs an allowance
+  for the ledger in your per-user config, given only by typing the ledger's
+  full path in a terminal (`modelpnt config set ledger --allow content`). The file's folder
   is asked of the operating system (the registry's Shell Folders on Windows,
   the user database on Linux and macOS), never taken from `APPDATA`, `HOME`,
   `XDG_CONFIG_HOME` or `MODELPNT_HOME`; if the OS cannot be asked, no

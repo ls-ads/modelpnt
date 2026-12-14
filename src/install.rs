@@ -146,9 +146,11 @@ fn keys_note(reader: For) -> Option<String> {
 }
 
 /// The launch flags for the powers asked for, and the per-ledger allowance
-/// that must also be given: an agent gets a power only with both, and only
-/// a person at a terminal gives the allowance. (IFACE-009, IFACE-015)
+/// that must also be given: content needs both, and only a person at a
+/// terminal gives the allowance. Every other power is on already, so asking
+/// for it adds nothing. (IFACE-009, IFACE-015, IFACE-026)
 fn grant(allow: &[Power]) -> (Vec<String>, Option<Value>) {
+    let allow: Vec<Power> = allow.iter().copied().filter(|p| !p.on_by_default()).collect();
     if allow.is_empty() {
         return (Vec::new(), None);
     }
@@ -661,15 +663,24 @@ mod tests {
         assert!(plain["allowance"].is_null());
 
         // With powers: both halves, the launch flags and the allowance.
-        let allow = [Power::Lifecycle, Power::Bench];
+        // Powers on already add nothing; content gets both halves.
+        let on = snippet(
+            &ops,
+            "qwen4",
+            "mcp-opencode",
+            For::Agent,
+            &[Power::Lifecycle, Power::Bench],
+            "user",
+        )
+        .unwrap();
+        assert_eq!(server(&on), ["modelpnt", "mcp"]);
+        assert!(on["allowance"].is_null());
+        let allow = [Power::Bench, Power::Content];
         let granted = snippet(&ops, "qwen4", "mcp-opencode", For::Agent, &allow, "user").unwrap();
-        assert_eq!(
-            server(&granted),
-            ["modelpnt", "mcp", "--allow-lifecycle", "--allow-bench"]
-        );
+        assert_eq!(server(&granted), ["modelpnt", "mcp", "--allow-content"]);
         assert_eq!(
             granted["allowance"]["command"],
-            json!(["modelpnt", "config", "set", "ledger", "--allow", "lifecycle,bench"])
+            json!(["modelpnt", "config", "set", "ledger", "--allow", "content"])
         );
 
         // A person's snippet starts this binary on the person's own ledger,
@@ -688,17 +699,14 @@ mod tests {
         )
         .unwrap();
         let command = server(&person);
-        assert_eq!(command[1..], ["mcp", "--allow-lifecycle", "--allow-bench"]);
+        assert_eq!(command[1..], ["mcp", "--allow-content"]);
         let pinned = For::Person {
             env_file: None,
             db: Some(&ops.db_path),
         };
         let command = server(&snippet(&ops, "qwen4", "mcp-opencode", pinned, &allow, "user").unwrap());
         let db = ops.db_path.to_string_lossy().into_owned();
-        assert_eq!(
-            command[1..],
-            ["--db", db.as_str(), "mcp", "--allow-lifecycle", "--allow-bench"]
-        );
+        assert_eq!(command[1..], ["--db", db.as_str(), "mcp", "--allow-content"]);
         assert!(snippet(&ops, "qwen4", "mcp-opencode", For::Agent, &[], "team").is_err());
         assert_eq!(person["allowance"], granted["allowance"]);
 

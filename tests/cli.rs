@@ -514,17 +514,21 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
         filepnt["how"].as_str().unwrap().contains("--model modelpnt-qwen4"),
         "{filepnt}"
     );
-    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--allow", "lifecycle,bench"]);
+    // lifecycle and bench are on already; only content takes both halves.
+    // (IFACE-026)
+    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--allow", "lifecycle,bench,content"]);
     assert!(ok, "{err}");
     let mcp: Value = serde_json::from_str(&out).unwrap();
     let command = mcp["command"].to_string();
     assert!(
-        command.contains("--allow-lifecycle") && command.contains("--allow-bench"),
+        command.contains("--allow-content")
+            && !command.contains("--allow-lifecycle")
+            && !command.contains("--allow-bench"),
         "{mcp}"
     );
     assert_eq!(
         mcp["allowance"]["command"],
-        serde_json::json!(["modelpnt", "config", "set", "ledger", "--allow", "lifecycle,bench"])
+        serde_json::json!(["modelpnt", "config", "set", "ledger", "--allow", "content"])
     );
     let (ok, _, err) = run.modelpnt(&["install", "filepnt", "--allow", "deploy"]);
     assert!(!ok && err.contains("MCP server"), "{err}");
@@ -777,8 +781,9 @@ fn output_and_exits_follow_the_family() {
     assert_eq!(run.raw(&["status", "--bogus"]).status.code(), Some(2));
 }
 
-/// Machine setup names keys and never holds them; agent powers need both
-/// halves, the launch flag and this ledger's allowance. (IFACE-004, IFACE-009)
+/// Machine setup names keys and never holds them; content needs both
+/// halves, the launch flag and this ledger's allowance. (IFACE-004, IFACE-009,
+/// IFACE-026)
 #[test]
 fn config_names_keys_and_powers_need_both_halves() {
     let run = Run::new("http://127.0.0.1:9".into(), "config");
@@ -817,19 +822,20 @@ fn config_names_keys_and_powers_need_both_halves() {
         "{problems}"
     );
 
-    // Off a terminal, nothing grants an allowance.
-    let (ok, _, err) = run.modelpnt(&["config", "set", "ledger", "--allow", "bench"]);
+    // Off a terminal, nothing grants an allowance; asked for at launch
+    // without one, content is withheld and the server still starts, naming
+    // the line that allows it. (IFACE-026)
+    let (ok, _, err) = run.modelpnt(&["config", "set", "ledger", "--allow", "content"]);
     assert!(!ok && err.contains("type the ledger's name"), "{err}");
-    let refused = run.raw(&["mcp", "--allow-bench"]);
-    assert_eq!(refused.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&refused.stderr);
-    assert!(
-        err.contains("--allow-bench") && err.contains("config set ledger --allow bench"),
-        "{err}"
-    );
+    let logs = [initialize(), tool_call(1, "show_log", json!({}))];
+    let withheld = |replies: &[Value]| {
+        let (failed, text) = tool_text(replies, 1);
+        failed && text.contains("needs content") && text.contains("config set ledger --allow content")
+    };
+    assert!(withheld(&run.serve_with(&["--allow-content"], &logs)));
 
     // An allowance planted where APPDATA, HOME or XDG_CONFIG_HOME point
-    // is not honoured, and the refusal names the file that was read. (A12)
+    // is not honoured. (A12)
     let ledger = run.home.join("modelpnt.sqlite3");
     let key = std::fs::canonicalize(&ledger)
         .unwrap()
@@ -843,28 +849,24 @@ fn config_names_keys_and_powers_need_both_halves() {
         decoy.join("Library/Application Support/modelpnt"),
     ] {
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.ini"), format!("[ledger {key}]\nallow = bench\n")).unwrap();
+        std::fs::write(dir.join("config.ini"), format!("[ledger {key}]\nallow = content\n")).unwrap();
     }
-    let refused = run.raw(&["mcp", "--allow-bench"]);
-    assert_eq!(refused.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&refused.stderr);
-    let real = run.home.join("os").join("modelpnt").join("config.ini");
     assert!(
-        err.contains(&real.display().to_string()),
-        "the refusal names the file read: {err}"
+        withheld(&run.serve_with(&["--allow-content"], &logs)),
+        "a planted allowance was honoured"
     );
 
-    // The person's own file can allow it; then the server starts.
+    // The person's own file can allow it; then content is held.
     let (_, path, _) = run.modelpnt(&["config", "path"]);
     let dir = serde_json::from_str::<Value>(&path).unwrap()["path"]
         .as_str()
         .unwrap()
         .to_string();
     let file = std::path::Path::new(&dir).join("config.ini");
-    let text = std::fs::read_to_string(&file).unwrap() + &format!("\n[ledger {key}]\nallow = bench\n");
+    let text = std::fs::read_to_string(&file).unwrap() + &format!("\n[ledger {key}]\nallow = content\n");
     std::fs::write(&file, text).unwrap();
-    let started = run.raw(&["mcp", "--allow-bench"]);
-    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+    let (_, text) = tool_text(&run.serve_with(&["--allow-content"], &logs), 1);
+    assert!(!text.contains("needs content"), "{text}");
 }
 
 /// The CLI runs the same operations as MCP: lists page with a cursor and a
@@ -2171,7 +2173,7 @@ fn the_mcp_server_is_registered_once_per_person() {
     };
 
     // Claude Code: user scope, `modelpnt mcp` with no ledger, then powers.
-    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--allow", "bench"]);
+    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--allow", "content"]);
     assert!(ok, "{err}");
     let command = words(&out, "/command");
     assert_eq!(
@@ -2180,7 +2182,7 @@ fn the_mcp_server_is_registered_once_per_person() {
         "{out}"
     );
     let launch = &command[command.iter().position(|w| w == "--").unwrap() + 1..];
-    assert_eq!(launch[1..], ["mcp", "--allow-bench"], "{out}");
+    assert_eq!(launch[1..], ["mcp", "--allow-content"], "{out}");
     assert!(!out.contains("--db") && !out.contains("modelpnt.sqlite3"), "{out}");
 
     // Asked for, the per-project form.
@@ -2240,6 +2242,87 @@ fn the_mcp_server_is_registered_once_per_person() {
         .find(|r| r["id"] == 2)
         .unwrap();
     assert_ne!(reply["result"]["isError"], true, "{reply}");
+}
+
+/// Powers are on by default but content: a freshly registered server may
+/// spend (each spend still confirmed), and is narrowed by `--deny-...` at
+/// launch or `config set ledger --deny` at a terminal, which no script can
+/// lift. A withheld power never stops the server: the refusal names the
+/// line that grants it. (IFACE-026, A20)
+#[test]
+fn powers_are_on_by_default_except_content() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "mcp-defaults");
+    let (ok, _, err) = run.modelpnt(&["status"]);
+    assert!(ok, "{err}");
+    let session = |calls: &[(&str, Value)]| {
+        let mut lines = vec![initialize()];
+        for (n, (tool, args)) in calls.iter().enumerate() {
+            lines.push(tool_call(n as u32 + 1, tool, args.clone()));
+        }
+        lines
+    };
+    let deploy = ("deploy", json!({"confirm": true}));
+    let logs = ("show_log", json!({}));
+
+    // No flag, no allowance: deploy runs, confirmed; content is refused
+    // with what grants it; the instructions say which is which.
+    let replies = run.serve_with(&[], &session(&[deploy.clone(), logs.clone()]));
+    let (failed, text) = tool_text(&replies, 1);
+    assert!(!failed, "a fresh server may deploy: {text}");
+    let (failed, text) = tool_text(&replies, 2);
+    assert!(
+        failed && text.contains("--allow-content") && text.contains("modelpnt config set ledger --allow content"),
+        "{text}"
+    );
+    let init = replies.iter().find(|r| r["id"] == 0).unwrap();
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("On: lifecycle, deploy, bench") && instructions.contains("Withheld: content"),
+        "{instructions}"
+    );
+
+    // An already-on power asked for is accepted and changes nothing;
+    // content asked for at launch but not allowed: the server still starts.
+    let replies = run.serve_with(
+        &["--allow-bench", "--allow-content"],
+        &session(std::slice::from_ref(&logs)),
+    );
+    let (failed, text) = tool_text(&replies, 1);
+    assert!(
+        failed && text.contains("modelpnt config set ledger --allow content"),
+        "{text}"
+    );
+
+    // Denied at launch: every spend is refused, naming the flag.
+    let replies = run.serve_with(
+        &["--deny-spend"],
+        &session(&[
+            deploy.clone(),
+            ("start", json!({})),
+            ("run_benchmark", json!({"profile": "short", "confirm": true})),
+        ]),
+    );
+    for id in 1..=3 {
+        let (failed, text) = tool_text(&replies, id);
+        assert!(failed && text.contains("--deny-spend"), "{id}: {text}");
+    }
+    let replies = run.serve_with(&["--deny-deploy"], &session(std::slice::from_ref(&deploy)));
+    let (failed, text) = tool_text(&replies, 1);
+    assert!(failed && text.contains("--deny-deploy"), "{text}");
+
+    // Denied for the ledger, from a script: narrowing needs no terminal.
+    let (ok, _, err) = run.modelpnt(&["config", "set", "ledger", "--deny", "deploy"]);
+    assert!(ok, "{err}");
+    let replies = run.serve_with(&[], &session(std::slice::from_ref(&deploy)));
+    let (failed, text) = tool_text(&replies, 1);
+    assert!(failed && text.contains("config set ledger --deny"), "{text}");
+    // Lifting it is a widening: not from a script.
+    let (ok, _, err) = run.modelpnt(&["config", "set", "ledger", "--deny", "none"]);
+    assert!(!ok && err.contains("terminal"), "{err}");
+    let replies = run.serve_with(&["--allow-deploy"], &session(&[deploy]));
+    let (failed, _) = tool_text(&replies, 1);
+    assert!(failed, "a launch flag does not lift the person's denial");
 }
 
 /// `restart` and `switch` ask at a terminal: a yes goes ahead, anything

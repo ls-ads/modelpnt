@@ -1,13 +1,13 @@
 # For agents
 
 ```sh
-modelpnt mcp                                  # reading, tunnel, wait, smoke, presets, plans
-modelpnt mcp --allow-lifecycle --allow-bench  # + start/stop/switch, benchmarks, experiments
-modelpnt mcp --allow-deploy                   # + deploy, fanout, terminate, volume add (spends money)
+modelpnt mcp                                  # every power but content: lifecycle, deploy, bench
+modelpnt mcp --deny-spend                     # - start/stop/switch, deploy, benchmarks (all spending)
+modelpnt mcp --deny-deploy                    # - deploy, fanout, terminate, volume add only
 modelpnt mcp --allow-content                  # + engine logs and the labels and text you wrote
 modelpnt install mcp-claude-code              # prints the registration command, once for every project
 modelpnt install mcp-claude-code --scope project  # ... for one project instead
-modelpnt install mcp-claude-code --allow bench  # ... with the flag, and the allowance to give
+modelpnt install mcp-claude-code --allow content  # ... with the flag, and the allowance to give
 modelpnt install mcp-claude-code --with-env-file  # names your keys file in its launch (terminal only)
 modelpnt tools                                # every operation and the power it needs
 ```
@@ -27,17 +27,26 @@ so when neither is set up. `--with-env-file`, at a terminal, names the file
 instead and says what that puts in the host's config.
 
 Every tool is always listed. A call without its power is refused with the
-flag that grants it, and arguments outside a tool's schema are refused rather
-than adjusted.
+line that turns it on, and arguments outside a tool's schema are refused
+rather than adjusted. The server's instructions say which powers are on.
 
-A power takes two halves: the launch flag, and an allowance for the ledger in
-your per-user config. You give the allowance in a terminal, where it asks you
-to type the ledger's full path, so no agent or project file can do it for you:
+Lifecycle, deploy and bench are on by default: an agent may start, stop,
+deploy and benchmark, and each spend still needs `confirm: true`. You narrow
+that at launch with `--deny-...`, or for a ledger in your per-user config:
 
 ```sh
-modelpnt config set ledger --allow lifecycle,bench
+modelpnt config set ledger --deny spend      # or lifecycle, deploy, bench
 ```
 
-Without the allowance, `modelpnt mcp --allow-bench` refuses to start and says
-what is missing. Give an agent the MCP server, not a shell: the CLI is you and
+Narrowing needs nobody's confirmation; lifting a denial asks you to type the
+ledger's full path at a terminal, and no launch flag lifts it. Content takes
+two halves: `--allow-content` at launch, and an allowance for the ledger,
+given the same way:
+
+```sh
+modelpnt config set ledger --allow content
+```
+
+A power withheld never stops the server: it starts, and says what is
+missing. Give an agent the MCP server, not a shell: the CLI is you and
 is not gated.

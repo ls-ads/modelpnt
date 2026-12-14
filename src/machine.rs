@@ -93,11 +93,39 @@ impl Entry {
     }
 
     pub fn allowed(&self) -> Vec<&str> {
+        self.words("allow")
+    }
+
+    /// The words of this ledger's denial, `spend` kept as written.
+    pub fn denied(&self) -> Vec<&str> {
+        self.words("deny")
+    }
+
+    fn words(&self, key: &str) -> Vec<&str> {
         self.values
-            .get("allow")
+            .get(key)
             .map(|a| a.split([' ', ',']).filter(|p| !p.is_empty()).collect())
             .unwrap_or_default()
     }
+}
+
+/// What an agent may do on a ledger with this entry (or none): every
+/// default-on power it does not deny, and content if it allows it. A change
+/// that adds to this widens trust and asks the person. (IFACE-026)
+pub fn permits(entry: Option<&Entry>) -> Vec<&'static str> {
+    let allowed = entry.map(Entry::allowed).unwrap_or_default();
+    let denied = Power::denied_by(&entry.map(Entry::denied).unwrap_or_default());
+    Power::ALL
+        .into_iter()
+        .filter(|p| {
+            if p.on_by_default() {
+                !denied.contains(p)
+            } else {
+                allowed.contains(&p.word())
+            }
+        })
+        .map(Power::word)
+        .collect()
 }
 
 /// The per-user config folder for modelpnt, asked of the operating system.
@@ -302,15 +330,18 @@ pub fn parse(text: &str) -> Result<Vec<Entry>> {
 /// convention 5.1)
 fn check_value(entry: &Entry, key: &str, value: &str) -> Result<()> {
     if let Some(_ledger) = entry.ledger() {
-        if key != "allow" {
-            bail!("a ledger entry holds only `allow`");
+        if key != "allow" && key != "deny" {
+            bail!("a ledger entry holds only `allow` and `deny`");
         }
         let powers: Vec<&str> = value.split([' ', ',']).filter(|p| !p.is_empty()).collect();
         if powers.contains(&"none") && powers.len() > 1 {
-            bail!("`none` stands alone: it allows no power");
+            bail!("`none` stands alone: it names no power");
         }
         for power in powers.into_iter().filter(|p| *p != "none") {
-            if !Power::ALL.iter().any(|p| p.word() == power) {
+            if key == "deny" && !Power::DENY_WORDS.contains(&power) {
+                bail!("`deny` takes {}, not `{power}`", Power::DENY_WORDS.join(", "));
+            }
+            if !Power::ALL.iter().any(|p| p.word() == power) && power != "spend" {
                 bail!("`{power}` is not a power: {}", power_words());
             }
         }
@@ -415,14 +446,14 @@ pub fn set(entries: &mut Vec<Entry>, name: &str, values: &[(String, String)]) ->
         if KEY_SOURCES.contains(&key.as_str()) {
             entry.values.retain(|k, _| !KEY_SOURCES.contains(&k.as_str()));
         }
-        if key == "allow" {
-            // `--allow` states the whole list; `none` clears it. (A4)
+        if key == "allow" || key == "deny" {
+            // `--allow` and `--deny` state the whole list; `none` clears it. (A4)
             let allowed: Vec<&str> = value
                 .split([' ', ','])
                 .filter(|p| !p.is_empty() && *p != "none")
                 .collect();
             if allowed.is_empty() {
-                entry.values.remove("allow");
+                entry.values.remove(key);
             } else {
                 entry.values.insert(key.clone(), allowed.join(" "));
             }
@@ -442,6 +473,13 @@ pub fn find<'a>(entries: &'a [Entry], name: &str) -> Option<&'a Entry> {
 pub fn allowed(entries: &[Entry], db: &Path) -> Vec<String> {
     find(entries, &format!("ledger {}", ledger_key(db)))
         .map(|e| e.allowed().into_iter().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The words of this ledger's denial, as the person wrote them.
+pub fn denied(entries: &[Entry], db: &Path) -> Vec<String> {
+    find(entries, &format!("ledger {}", ledger_key(db)))
+        .map(|e| e.denied().into_iter().map(str::to_string).collect())
         .unwrap_or_default()
 }
 

@@ -64,16 +64,16 @@ Full tables and method: [Measured](docs/measured.md).
 modelpnt install mcp-claude-code              # register once, for every session and project
 ```
 
-- `--allow-lifecycle`: start, stop, restart and switch.
-- `--allow-bench`: benchmarks and experiments.
-- `--allow-deploy`: deploy, fanout, terminate and volumes; spends money.
-- `--allow-content`: engine logs and the text the person wrote.
+- lifecycle: start, stop, restart and switch. On; `--deny-lifecycle` turns it off.
+- bench: benchmarks and experiments. On; `--deny-bench` turns it off.
+- deploy: deploy, fanout, terminate and volumes; spends money. On, each spend confirmed; `--deny-deploy` turns it off, and `--deny-spend` all three.
+- content: engine logs and the text the person wrote. Off until granted with `--allow-content` and `modelpnt config set ledger --allow content` at a terminal.
 
-Each power also needs an allowance the person gives at a terminal with `modelpnt config set ledger --allow ...`. The command line and the MCP server offer the same operations. See [For agents](docs/agents.md).
+The person can also deny powers for a ledger with `modelpnt config set ledger --deny ...`. The command line and the MCP server offer the same operations. See [For agents](docs/agents.md).
 
 ## Security and privacy
 
-Secrets live in the OS credential store and never reach output, the ledger, a configuration or a log. The endpoint is reachable only through your SSH tunnel and refuses requests without its key. Programs modelpnt starts get no provider key, and an agent gets only the powers the person grants. On Windows, files beside the ledger take its folder's permissions. See [SECURITY.md](SECURITY.md).
+Secrets live in the OS credential store and never reach output, the ledger, a configuration or a log. The endpoint is reachable only through your SSH tunnel and refuses requests without its key. Programs modelpnt starts get no provider key, and an agent can spend unless the person denies it, and reads content only when granted. On Windows, files beside the ledger take its folder's permissions. See [SECURITY.md](SECURITY.md).
 
 ## Documentation
 

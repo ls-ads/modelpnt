@@ -14,10 +14,7 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use serde_json::{Value, json};
 
-use modelpnt::{
-    machine::{self, Entry},
-    table::Power,
-};
+use modelpnt::machine::{self, Entry};
 
 #[derive(Subcommand)]
 pub enum ConfigCommand {
@@ -89,9 +86,13 @@ pub struct SetFlags {
     /// endpoint: the local end of the SSH tunnel.
     #[arg(long)]
     local_port: Option<u16>,
-    /// ledger: every agent power this ledger allows (lifecycle, deploy, bench, content), or none.
+    /// ledger: content to let agents read it (lifecycle, deploy and bench are on already), or none.
     #[arg(long, value_delimiter = ',', value_parser = ["lifecycle", "deploy", "bench", "content", "none"])]
     allow: Vec<String>,
+    /// ledger: every default-on power agents may not use here (lifecycle, deploy, bench, or spend for all
+    /// three), or none.
+    #[arg(long, value_delimiter = ',', value_parser = ["lifecycle", "deploy", "bench", "spend", "none"])]
+    deny: Vec<String>,
 }
 
 impl SetFlags {
@@ -115,6 +116,9 @@ impl SetFlags {
         add("local-port", &self.local_port.map(|p| p.to_string()));
         if !self.allow.is_empty() {
             pairs.push(("allow".into(), self.allow.join(" ")));
+        }
+        if !self.deny.is_empty() {
+            pairs.push(("deny".into(), self.deny.join(" ")));
         }
         pairs
     }
@@ -162,11 +166,12 @@ pub fn run(command: ConfigCommand, db: &Path, print: impl Fn(&Value)) -> Result<
             if pairs.is_empty() {
                 pairs = ask_for_settings(&name)?;
             }
-            if name.starts_with("ledger ") && pairs.iter().any(|(k, _)| k != "allow") {
-                bail!("a ledger entry takes only --allow");
+            let powers_key = |k: &str| k == "allow" || k == "deny";
+            if name.starts_with("ledger ") && pairs.iter().any(|(k, _)| !powers_key(k)) {
+                bail!("a ledger entry takes only --allow and --deny");
             }
-            if !name.starts_with("ledger ") && pairs.iter().any(|(k, _)| k == "allow") {
-                bail!("--allow goes on the ledger entry: `modelpnt config set ledger --allow ...`");
+            if !name.starts_with("ledger ") && pairs.iter().any(|(k, _)| powers_key(k)) {
+                bail!("--allow and --deny go on the ledger entry: `modelpnt config set ledger --deny ...`");
             }
             // A key command is run by modelpnt later, the MCP server's start
             // included, outside any sandbox the setter had: setting or
@@ -179,14 +184,16 @@ pub fn run(command: ConfigCommand, db: &Path, print: impl Fn(&Value)) -> Result<
                 );
             }
             let mut entries = machine::load()?;
-            // Only a widening grants trust and asks for the typed path.
-            if let Some((_, powers)) = pairs.iter().find(|(k, _)| k == "allow") {
-                let current: Vec<String> = machine::find(&entries, &name)
-                    .map(|e| e.allowed().into_iter().map(str::to_string).collect())
-                    .unwrap_or_default();
-                let added: Vec<&str> = powers
-                    .split(' ')
-                    .filter(|p| *p != "none" && !current.iter().any(|c| c == p))
+            // Only a widening grants trust and asks for the typed path: an
+            // allowance added, or a denial lifted. Narrowing needs no one.
+            // (IFACE-026)
+            if name.starts_with("ledger ") {
+                let before = machine::permits(machine::find(&entries, &name));
+                let mut after = entries.clone();
+                machine::set(&mut after, &name, &pairs)?;
+                let added: Vec<&str> = machine::permits(machine::find(&after, &name))
+                    .into_iter()
+                    .filter(|p| !before.contains(p))
                     .collect();
                 if !added.is_empty() {
                     confirm_allowance(db, &added)?;
@@ -281,8 +288,7 @@ fn confirm_allowance(db: &Path, powers: &[&str]) -> Result<()> {
         })
         .collect();
     eprintln!(
-        "Agents started with --allow-{} on the ledger {} will be able to {}.",
-        powers.join(" --allow-"),
+        "Agents on the ledger {} will be able to {}.",
         db.display(),
         effects.join("; ")
     );
@@ -407,18 +413,18 @@ fn edit(print: &impl Fn(&Value)) -> Result<()> {
     if fs::read_to_string(&path).unwrap_or_default() != before {
         bail!("the config changed while you edited it; nothing saved, edit again");
     }
+    // A widening: an allowance added or a denial lifted. (IFACE-026)
     let widened: Vec<(String, String)> = entries
         .iter()
-        .filter_map(|e| e.ledger().map(|l| (l, e.allowed())))
-        .flat_map(|(ledger, allowed)| {
-            let was = old
-                .iter()
-                .find(|o| o.ledger().is_some_and(|ol| ol.eq_ignore_ascii_case(ledger)))
-                .map(|o| o.allowed().into_iter().map(str::to_string).collect::<Vec<_>>())
-                .unwrap_or_default();
-            allowed
+        .filter_map(|e| e.ledger().map(|l| (l, machine::permits(Some(e)))))
+        .flat_map(|(ledger, permits)| {
+            let was = machine::permits(
+                old.iter()
+                    .find(|o| o.ledger().is_some_and(|ol| ol.eq_ignore_ascii_case(ledger))),
+            );
+            permits
                 .into_iter()
-                .filter(move |p| !was.iter().any(|w| w == p))
+                .filter(move |p| !was.contains(p))
                 .map(move |p| (ledger.to_string(), p.to_string()))
         })
         .collect();
@@ -438,22 +444,6 @@ fn edit(print: &impl Fn(&Value)) -> Result<()> {
     machine::write(&entries)?;
     print(&json!({"saved": path.display().to_string(), "entries": entries.len()}));
     Ok(())
-}
-
-/// The launch half of a grant meets the per-user half: every power granted
-/// at `mcp` launch must be allowed for this ledger. (family convention 8.3)
-/// The allowance file that was read, which a refusal names (A12); the
-/// powers the ledger allows now; and those granted at launch that it lacks.
-pub fn missing_allowances(db: &Path, granted: &[Power]) -> Result<(PathBuf, Vec<String>, Vec<Power>)> {
-    let path = machine::path()?;
-    let entries = machine::load()?;
-    let allowed = machine::allowed(&entries, db);
-    let missing = granted
-        .iter()
-        .copied()
-        .filter(|p| !allowed.iter().any(|a| a == p.word()))
-        .collect();
-    Ok((path, allowed, missing))
 }
 
 #[cfg(test)]

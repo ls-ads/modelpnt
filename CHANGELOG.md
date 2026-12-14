@@ -4,6 +4,15 @@
 
 ### Changed
 
+- Agents get every power but content by default: an MCP server may start,
+  stop, deploy and benchmark with no flag or allowance, each spend still
+  confirmed. `--deny-spend`, `--deny-lifecycle`, `--deny-deploy` and
+  `--deny-bench` at launch, or `config set ledger --deny ...`, turn them
+  off; lifting a ledger's denial needs the typed path at a terminal.
+  Content still needs `--allow-content` and the ledger's allowance. A power
+  withheld no longer stops the server: it starts and says what turns it on.
+  `--allow-lifecycle`, `--allow-deploy` and `--allow-bench` are accepted and
+  change nothing.
 - `install mcp-claude-code` and `install mcp-opencode` register the MCP
   server once for you, for every session and project (`claude mcp add
   --scope user`, or your own OpenCode config), and the launch no longer
