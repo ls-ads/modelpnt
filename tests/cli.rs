@@ -2325,16 +2325,65 @@ fn powers_are_on_by_default_except_content() {
     assert!(failed, "a launch flag does not lift the person's denial");
 }
 
-/// A stand-in `claude` in the test's own bin folder: it records each call,
-/// answers `mcp get` from a state file the test writes, and does nothing
-/// else. No test reaches the person's real `claude`. (IFACE-027, A21)
+/// Registering the MCP server needs no deployment, recipe or ledger entry:
+/// the launch line names none. From an empty folder, with no ledger, and
+/// with a ledger whose deployments do not include the default name (the
+/// state the earlier tests never had, since each deployed `qwen4` first),
+/// both MCP targets print, with and without launch flags. The endpoint
+/// targets still need the deployment. (IFACE-025, IFACE-027, A17, A19)
+#[test]
+fn registering_the_mcp_server_needs_no_deployment() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "mcp-no-deployment");
+    let empty = run.home.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let install = |args: &[&str]| {
+        let mut all = vec!["--json", "install"];
+        all.extend_from_slice(args);
+        let out = run
+            .command(&all)
+            .current_dir(&empty)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let check = |when: &str| {
+        for args in [
+            &["mcp-claude-code"][..],
+            &["mcp-claude-code", "--allow-content"],
+            &["mcp-claude-code", "--deny-spend"],
+            &["mcp-opencode"],
+        ] {
+            let (ok, out, err) = install(args);
+            assert!(ok, "{when}, {args:?}: {err}");
+            assert!(out.contains("\"mcp\""), "{when}, {args:?}: {out}");
+        }
+        let (ok, _, err) = install(&["opencode"]);
+        assert!(
+            !ok && err.contains("no deployment"),
+            "{when}: the endpoint target needs one: {err}"
+        );
+    };
+    check("no ledger");
+    // Andrew's state: a ledger with a deployment, none named qwen4.
+    let (ok, _, err) = run.modelpnt(&["deploy", "other", "--yes"]);
+    assert!(ok, "{err}");
+    check("no qwen4");
+}
+
+/// A stand-in `claude` in the test's own bin folder: it records each call
+/// and does nothing else. No test reaches the person's real `claude`.
+/// (IFACE-027, A21)
 fn stand_in_claude(bin: &std::path::Path) {
     if cfg!(windows) {
         std::fs::write(
             bin.join("claude.cmd"),
-            "@echo off\r\necho %*>>\"%~dp0claude-calls.txt\"\r\nif \"%1\"==\"mcp\" if \"%2\"==\"get\" goto get\r\nexit /b 0\r\n\
-             :get\r\nif exist \"%~dp0claude-state.txt\" (type \"%~dp0claude-state.txt\" & exit /b 0)\r\n\
-             echo No MCP server found with name: %3 1>&2\r\nexit /b 1\r\n",
+            "@echo off\r\necho %*>>\"%~dp0claude-calls.txt\"\r\nexit /b 0\r\n",
         )
         .unwrap();
     } else {
@@ -2344,9 +2393,7 @@ fn stand_in_claude(bin: &std::path::Path) {
             let script = bin.join("claude");
             std::fs::write(
                 &script,
-                "#!/bin/sh\nd=\"${0%/*}\"\necho \"$*\" >> \"$d/claude-calls.txt\"\nif [ \"$1 $2\" = \"mcp get\" ]; then\n  \
-                 if [ -f \"$d/claude-state.txt\" ]; then /bin/cat \"$d/claude-state.txt\"; exit 0; fi\n  \
-                 echo \"No MCP server found with name: $3\" >&2; exit 1\nfi\nexit 0\n",
+                "#!/bin/sh\necho \"$*\" >> \"${0%/*}/claude-calls.txt\"\nexit 0\n",
             )
             .unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2356,28 +2403,46 @@ fn stand_in_claude(bin: &std::path::Path) {
 
 /// One install command: it prints the `claude mcp add` line, and with
 /// --run performs exactly that line at that scope, launch flags passed
-/// through as `modelpnt mcp` spells them. A registration already there is
-/// left alone if identical and refused if different, unless --replace; one
-/// at a narrower scope is named. Nothing else is written. (IFACE-027, A21)
+/// through as `modelpnt mcp` spells them. What is registered already is
+/// read from Claude Code's own files (the sandbox home's .claude.json, or
+/// $CLAUDE_CONFIG_DIR's, and the folder's .mcp.json), never by asking
+/// `claude`: identical is left alone, different refused unless --replace,
+/// a narrower scope named. Nothing else is written. (IFACE-027, A21)
 #[test]
 fn install_mcp_claude_code_run_registers_exactly_the_printed_line() {
     let (api, _) = stand_in();
     let run = Run::new(api, "claude-run");
-    let (ok, _, err) = run.modelpnt(&["deploy", "--yes"]);
-    assert!(ok, "{err}");
     let bin = run.bin();
+    let folder = run.home.join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let user_config = run.home.join("decoy").join(".claude.json");
+    std::fs::create_dir_all(user_config.parent().unwrap()).unwrap();
     let calls_file = bin.join("claude-calls.txt");
-    let state_file = bin.join("claude-state.txt");
-    let install = |args: &[&str]| {
+    let install_with = |args: &[&str], env: &[(&str, &std::path::Path)]| {
         let mut all = vec!["--json", "install", "mcp-claude-code"];
         all.extend_from_slice(args);
-        let out = run.output_placed_with(&all, bin.as_os_str(), &[]);
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
+        for _ in 0..20 {
+            let out = run
+                .command(&all)
+                .env("PATH", &bin)
+                .envs(env.iter().map(|(k, v)| (*k, *v)))
+                .current_dir(&folder)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            if !err.contains("Text file busy") {
+                return (
+                    out.status.success(),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    err,
+                );
+            }
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("the stand-in stayed busy");
     };
+    let install = |args: &[&str]| install_with(args, &[]);
     let calls = || {
         let text = std::fs::read_to_string(&calls_file).unwrap_or_default();
         std::fs::remove_file(&calls_file).ok();
@@ -2411,7 +2476,7 @@ fn install_mcp_claude_code_run_registers_exactly_the_printed_line() {
     assert!(calls().is_empty(), "printing ran claude");
     let exe = line[7].clone();
 
-    // Run: asks what is there, then adds exactly the printed line.
+    // Run: adds exactly the printed line, and asks `claude` nothing else.
     let (ok, out, err) = install(&["--deny-spend", "--run"]);
     assert!(ok, "{err}");
     let done: Value = serde_json::from_str(&out).unwrap();
@@ -2422,73 +2487,77 @@ fn install_mcp_claude_code_run_registers_exactly_the_printed_line() {
     );
     assert_eq!(
         calls(),
-        [
-            "mcp get modelpnt".to_string(),
-            format!("mcp add --scope user modelpnt -- {exe} mcp --deny-spend")
-        ]
+        [format!("mcp add --scope user modelpnt -- {exe} mcp --deny-spend")]
     );
     assert!(
         !run.home.join("os").join("modelpnt").join("config.ini").exists(),
         "--run wrote modelpnt's own config"
     );
 
-    // The same registration already there: unchanged, exit 0.
-    let registered = |scope: &str, args: &str| {
-        std::fs::write(
-            &state_file,
-            format!("modelpnt:\n  Scope: {scope}\n  Status: Connected\n  Type: stdio\n  Command: {exe}\n  Args: {args}\n  Environment:\n"),
-        )
-        .unwrap();
-    };
-    registered("User config (available in all your projects)", "mcp --deny-spend");
+    // Claude Code's files, as it writes them.
+    let server = |args: &[&str]| json!({"modelpnt": {"type": "stdio", "command": exe, "args": args, "env": {}}});
+    let write = |path: &std::path::Path, value: Value| std::fs::write(path, value.to_string()).unwrap();
+
+    // The same registration already there: unchanged, exit 0, no call.
+    write(&user_config, json!({"mcpServers": server(&["mcp", "--deny-spend"])}));
     let (ok, out, err) = install(&["--deny-spend", "--run"]);
     assert!(ok, "{err}");
     assert!(out.contains("already registered"), "{out}");
-    assert_eq!(calls(), ["mcp get modelpnt"]);
+    assert!(calls().is_empty());
+
+    // In $CLAUDE_CONFIG_DIR when that is set.
+    let elsewhere = run.home.join("claude-config");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    write(&elsewhere.join(".claude.json"), json!({"mcpServers": server(&["mcp"])}));
+    let (ok, out, err) = install_with(&["--run"], &[("CLAUDE_CONFIG_DIR", &elsewhere)]);
+    assert!(ok && out.contains("already registered"), "{out}{err}");
+    assert!(calls().is_empty());
 
     // A different one: both shown, refused; --replace removes and adds.
-    registered("User config (available in all your projects)", "mcp");
+    write(&user_config, json!({"mcpServers": server(&["mcp"])}));
     let (ok, _, err) = install(&["--deny-spend", "--run"]);
     assert!(
         !ok && err.contains("--replace") && err.contains("--deny-spend"),
         "{err}"
     );
-    assert_eq!(calls(), ["mcp get modelpnt"]);
+    assert!(calls().is_empty());
     let (ok, _, err) = install(&["--deny-spend", "--run", "--replace"]);
     assert!(ok, "{err}");
     assert_eq!(
         calls(),
         [
-            "mcp get modelpnt".to_string(),
             "mcp remove modelpnt --scope user".to_string(),
             format!("mcp add --scope user modelpnt -- {exe} mcp --deny-spend")
         ]
     );
 
-    // One at a narrower scope takes precedence here: named, left alone.
-    registered("Local config (private to you in this project)", "mcp");
+    // A local registration for this folder takes precedence: named, left
+    // alone; the user registration is still added.
+    std::fs::remove_file(&user_config).unwrap();
+    let key = folder.to_string_lossy().replace('\\', "/");
+    write(
+        &user_config,
+        json!({"projects": {key: {"mcpServers": server(&["mcp"])}}}),
+    );
     let (ok, out, err) = install(&["--run"]);
     assert!(ok, "{err}");
     assert!(out.contains("local scope") && out.contains("takes precedence"), "{out}");
-    assert_eq!(
-        calls(),
-        [
-            "mcp get modelpnt".to_string(),
-            format!("mcp add --scope user modelpnt -- {exe} mcp")
-        ]
-    );
+    assert_eq!(calls(), [format!("mcp add --scope user modelpnt -- {exe} mcp")]);
+    std::fs::remove_file(&user_config).unwrap();
 
-    // The per-project form, run.
-    std::fs::remove_file(&state_file).unwrap();
+    // The per-project form reads the folder's .mcp.json.
     let (ok, _, err) = install(&["--scope", "project", "--run"]);
     assert!(ok, "{err}");
-    assert_eq!(
-        calls(),
-        [
-            "mcp get modelpnt".to_string(),
-            format!("mcp add --scope project modelpnt -- {exe} mcp")
-        ]
+    assert_eq!(calls(), [format!("mcp add --scope project modelpnt -- {exe} mcp")]);
+    write(&folder.join(".mcp.json"), json!({"mcpServers": server(&["mcp"])}));
+    let (ok, out, err) = install(&["--scope", "project", "--run"]);
+    assert!(ok && out.contains("already registered"), "{out}{err}");
+    let (ok, out, err) = install(&["--run"]);
+    assert!(
+        ok && out.contains("project scope") && out.contains("takes precedence"),
+        "{out}{err}"
     );
+    assert_eq!(calls(), [format!("mcp add --scope user modelpnt -- {exe} mcp")]);
 }
 
 /// `restart` and `switch` ask at a terminal: a yes goes ahead, anything

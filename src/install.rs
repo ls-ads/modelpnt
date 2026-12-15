@@ -199,13 +199,17 @@ pub fn snippet(
         command.extend(flags.iter().cloned());
         command
     };
-    let t = target(ops, name, None)?;
+    // Only the endpoint targets need the deployment: the MCP server's
+    // launch line names none, so registering it needs no deployment,
+    // recipe or ledger entry. (IFACE-025, IFACE-027)
+    let target = || target(ops, name, None);
     Ok(match what {
         "opencode" => json!({
             "how": "save as opencode.json in a workspace, or run `modelpnt opencode`; open the tunnel first",
-            "config": opencode_profile(&t),
+            "config": opencode_profile(&target()?),
         }),
         "filepnt" => {
+            let t = target()?;
             // filepnt's own setup command. (family convention 4, IFACE-015)
             let args = vec![
                 "filepnt".to_string(),
@@ -230,14 +234,17 @@ pub fn snippet(
                           re-run this for you. Then annotate in batches: `filepnt file annotate DIR --model modelpnt-{name}`"),
                    "command": args})
         }
-        "storypnt" => json!({
+        "storypnt" => {
+            let t = target()?;
+            json!({
             // storypnt's own setup command in the family form. (A9, INST-003)
             "how": "run this, with QW_API_KEY set in the environment storypnt runs in (storypnt reads the \
                             variable; it is never written down), while `modelpnt tunnel open` runs; then \
                             `storypnt config check`",
             "command": ["storypnt", "config", "set", format!("modelpnt-{name}"), "--api", "compatible",
                         "--model", t.model, "--endpoint", t.base_url, "--key-env", "QW_API_KEY"],
-        }),
+            })
+        }
         "mcp-claude-code" => {
             let mut args = vec![
                 "claude".to_string(),
@@ -282,11 +289,14 @@ pub fn snippet(
                 "keys": keys_note(reader),
             })
         }
-        "openai" => json!({
-            "how": "any OpenAI-compatible client, while `modelpnt tunnel open` runs",
-            "base_url": t.base_url, "model": t.model, "api_key_env": "QW_API_KEY",
-            "context": t.context, "vision": t.vision,
-        }),
+        "openai" => {
+            let t = target()?;
+            json!({
+                "how": "any OpenAI-compatible client, while `modelpnt tunnel open` runs",
+                "base_url": t.base_url, "model": t.model, "api_key_env": "QW_API_KEY",
+                "context": t.context, "vision": t.vision,
+            })
+        }
         other => bail!("install targets: {} (not `{other}`)", TARGETS.join(", ")),
     })
 }
@@ -308,33 +318,53 @@ fn claude_program() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// What `claude mcp get modelpnt` reports: the scope it is registered at
-/// (user, project or local) and its launch line.
-struct Registered {
-    scope: String,
-    command: String,
-    args: String,
+/// Claude Code's own config file, where user and local registrations
+/// live: in $CLAUDE_CONFIG_DIR if set, else in the home folder.
+fn claude_config() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir).join(".claude.json"));
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    Some(PathBuf::from(home).join(".claude.json"))
 }
 
-fn registered(text: &str) -> Option<Registered> {
-    let field = |name: &str| {
-        text.lines()
-            .find_map(|l| l.trim().strip_prefix(name).map(|v| v.trim().to_string()))
-    };
-    let scope = field("Scope:")?.split_whitespace().next()?.to_lowercase();
-    Some(Registered {
-        scope,
-        command: field("Command:")?,
-        args: field("Args:").unwrap_or_default(),
-    })
+fn read_json(path: &std::path::Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-/// How narrow a Claude Code scope is: a narrower one takes precedence.
-fn narrowness(scope: &str) -> u8 {
+/// The `modelpnt` entry of an `mcpServers` object: its command and args.
+fn entry(holder: &Value) -> Option<Vec<String>> {
+    let server = holder.get("mcpServers")?.get("modelpnt")?;
+    let mut line = vec![server.get("command")?.as_str()?.to_string()];
+    line.extend(
+        server
+            .get("args")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from)),
+    );
+    Some(line)
+}
+
+/// What is registered as `modelpnt` at a scope (user, project or local),
+/// read from the files Claude Code keeps, never by asking `claude`, which
+/// would start the server to check it. Read only. (IFACE-027)
+fn registered(scope: &str, folder: &std::path::Path) -> Option<Vec<String>> {
     match scope {
-        "local" => 3,
-        "project" => 2,
-        _ => 1,
+        "user" => entry(&read_json(&claude_config()?)?),
+        "project" => entry(&read_json(&folder.join(".mcp.json"))?),
+        _ => {
+            let config = read_json(&claude_config()?)?;
+            let here = folder.to_string_lossy().into_owned();
+            let forms = [here.clone(), here.replace('\\', "/")];
+            let (_, project) = config
+                .get("projects")?
+                .as_object()?
+                .iter()
+                .find(|(k, _)| forms.iter().any(|f| f.eq_ignore_ascii_case(k)))?;
+            entry(project)
+        }
     }
 }
 
@@ -367,49 +397,45 @@ pub fn run_mcp_claude_code(
             .with_context(|| format!("cannot run {}", claude.display()))
     };
     let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    // The launch line after `--`: the program, then its arguments.
+    // The launch line after `--`: the program and its arguments.
     let launch = &line[line.iter().position(|w| w == "--").map_or(line.len(), |i| i + 1)..];
-    let (program, arguments) = launch.split_first().context("the launch line is empty")?;
-    let arguments = arguments.join(" ");
+    let folder = std::env::current_dir().context("cannot read the current folder")?;
 
-    let found = claude_with(&words(&["mcp", "get", "modelpnt"]))?;
-    let found = found
-        .status
-        .success()
-        .then(|| registered(&String::from_utf8_lossy(&found.stdout)))
-        .flatten();
-    let mut shadow = None;
-    if let Some(found) = found {
-        if found.scope == scope {
-            if found.command == *program && found.args == arguments {
-                return Ok(json!({
-                    "note": format!("modelpnt is already registered for Claude Code at {scope} scope with this line; nothing changed"),
-                    "command": line,
-                    "allowance": plan["allowance"],
-                }));
-            }
-            if !replace {
-                bail!(
-                    "a different modelpnt is registered for Claude Code at {scope} scope (`{} {}`); this would register \
-                     `{program} {arguments}`: pass --replace to replace it",
-                    found.command,
-                    found.args
-                );
-            }
-            let removed = claude_with(&words(&["mcp", "remove", "modelpnt", "--scope", scope]))?;
-            if !removed.status.success() {
-                bail!(
-                    "`claude mcp remove` failed (exit {})",
-                    removed.status.code().unwrap_or(1)
-                );
-            }
-        } else if narrowness(&found.scope) > narrowness(scope) {
-            shadow = Some(format!(
-                " A modelpnt registration at {} scope takes precedence in this folder and was left alone.",
-                found.scope
-            ));
+    if let Some(found) = registered(scope, &folder) {
+        if found == launch {
+            return Ok(json!({
+                "note": format!("modelpnt is already registered for Claude Code at {scope} scope with this line; nothing changed"),
+                "command": line,
+                "allowance": plan["allowance"],
+            }));
+        }
+        if !replace {
+            bail!(
+                "a different modelpnt is registered for Claude Code at {scope} scope (`{}`); this would register \
+                 `{}`: pass --replace to replace it",
+                found.join(" "),
+                launch.join(" ")
+            );
+        }
+        let removed = claude_with(&words(&["mcp", "remove", "modelpnt", "--scope", scope]))?;
+        if !removed.status.success() {
+            bail!(
+                "`claude mcp remove` failed (exit {})",
+                removed.status.code().unwrap_or(1)
+            );
         }
     }
+    // A narrower scope takes precedence in this folder: local over
+    // project over user.
+    let narrower: &[&str] = if scope == "user" {
+        &["local", "project"]
+    } else {
+        &["local"]
+    };
+    let shadow = narrower
+        .iter()
+        .find(|s| registered(s, &folder).is_some())
+        .map(|s| format!(" A modelpnt registration at {s} scope takes precedence in this folder and was left alone."));
     let added = claude_with(&line[1..])?;
     if !added.status.success() {
         bail!(

@@ -9,6 +9,10 @@
   registrations are left alone, different ones refused unless `--replace`.
   Launch flags go on the install line as `modelpnt mcp` spells them
   (`--allow-content`, `--deny-spend`, ...); `--allow LIST` still works.
+- Registering the MCP server (`install mcp-claude-code`, `mcp-opencode`)
+  needs no deployment: it no longer fails when the default name is not
+  deployed. `--run` reads existing registrations from Claude Code's own
+  files instead of `claude mcp get`, which starts the server.
 - Agents get every power but content by default: an MCP server may start,
   stop, deploy and benchmark with no flag or allowance, each spend still
   confirmed. `--deny-spend`, `--deny-lifecycle`, `--deny-deploy` and
