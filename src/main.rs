@@ -397,12 +397,16 @@ enum Command {
         /// Launch flag: deny everything that spends.
         #[arg(long)]
         deny_spend: bool,
-        /// Perform the printed registration: `claude mcp add` for
-        /// mcp-claude-code; filepnt is refused until modelpnt has a file
-        /// holding only the endpoint key.
+        /// Show what install would do and change nothing.
+        #[arg(long)]
+        print: bool,
+        /// filepnt: run its setup line; refused until modelpnt has a file
+        /// holding only the endpoint key. For mcp-claude-code it changes
+        /// nothing, as install registers already.
         #[arg(long)]
         run: bool,
-        /// With --run: replace a different modelpnt registration at this scope.
+        /// mcp-claude-code: replace a different modelpnt registration at this
+        /// scope.
         #[arg(long)]
         replace: bool,
         /// Name the --env-file in an MCP server's launch, putting the path of
@@ -1116,6 +1120,7 @@ fn run() -> Result<u8> {
             deny_deploy,
             deny_bench,
             deny_spend,
+            print: print_only,
             run,
             replace,
             with_env_file,
@@ -1145,8 +1150,37 @@ fn run() -> Result<u8> {
             .filter(|(on, _)| *on)
             .map(|(_, word)| word)
             .collect();
-            if replace && !run {
-                bail!("--replace goes with --run");
+            if target == "mcp-claude-code" {
+                // Bare, it registers; --print shows it; --run, from the
+                // first form, changes nothing. (IFACE-027, A21)
+                if with_env_file && !at_terminal() {
+                    bail!(
+                        "--with-env-file puts the path of your keys file in an agent host's config: run it yourself \
+                         at a terminal"
+                    );
+                }
+                let file = if with_env_file {
+                    Some(
+                        env_file
+                            .as_deref()
+                            .context("--with-env-file names the file given with --env-file; give one")?,
+                    )
+                } else {
+                    None
+                };
+                let reader = install::For::Person {
+                    env_file: file,
+                    db: db_given.then_some(ops.db_path.as_path()),
+                };
+                let powers: Vec<Power> = allow.iter().filter_map(|w| Power::named(w)).collect();
+                let done = install::mcp_claude_code(&ops, name, reader, &powers, &deny, &scope, replace, print_only)?;
+                // The family's shape keeps its nulls. (A21)
+                if *JSON.get().unwrap_or(&false) {
+                    println!("{}", serde_json::to_string(&done).unwrap_or_default());
+                } else {
+                    print!("{}", install::as_text(&done));
+                }
+                return Ok(u8::from(done["status"] == "refused"));
             }
             if with_env_file {
                 if !target.starts_with("mcp-") {
@@ -1176,13 +1210,8 @@ fn run() -> Result<u8> {
                 )?)
             } else if run && target == "filepnt" {
                 print(&install::run_filepnt(&ops, name)?)
-            } else if run && target == "mcp-claude-code" {
-                let powers: Vec<Power> = allow.iter().filter_map(|w| Power::named(w)).collect();
-                print(&install::run_mcp_claude_code(
-                    &ops, name, person, &powers, &deny, &scope, replace,
-                )?)
-            } else if run {
-                bail!("--run works for mcp-claude-code and filepnt; for {target}, follow the printed steps");
+            } else if run && !target.starts_with("mcp-") {
+                bail!("--run works for filepnt; for {target}, follow the printed steps");
             } else {
                 let allow = (!allow.is_empty()).then_some(allow);
                 let deny = (!deny.is_empty()).then_some(deny);
@@ -1321,7 +1350,7 @@ mod tests {
                 .map(|a| a.get_id().as_str())
                 .filter(|id| !["help", "yes"].contains(id))
                 .filter(|id| !(*id == "file" && has_text))
-                .filter(|id| !(["run", "replace", "with_env_file"].contains(id) && op.name == "install"))
+                .filter(|id| !(["print", "run", "replace", "with_env_file"].contains(id) && op.name == "install"))
                 // install's launch flags are spelled as `mcp` spells them:
                 // --allow-X and --deny-X are the table's allow and deny.
                 .map(|id| match (op.name, id) {

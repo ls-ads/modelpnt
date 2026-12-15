@@ -516,7 +516,13 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
     );
     // The older `--allow LIST` is still accepted; its flags pass through,
     // and only content takes the ledger's allowance. (IFACE-026, IFACE-027)
-    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--allow", "lifecycle,bench,content"]);
+    let (ok, out, err) = run.modelpnt(&[
+        "install",
+        "mcp-claude-code",
+        "--print",
+        "--allow",
+        "lifecycle,bench,content",
+    ]);
     assert!(ok, "{err}");
     let mcp: Value = serde_json::from_str(&out).unwrap();
     let command = mcp["command"].to_string();
@@ -526,10 +532,7 @@ fn a_deployment_lives_and_dies_in_the_ledger() {
             && command.contains("--allow-bench"),
         "{mcp}"
     );
-    assert_eq!(
-        mcp["allowance"]["command"],
-        serde_json::json!(["modelpnt", "config", "set", "ledger", "--allow", "content"])
-    );
+    assert_eq!(mcp["allowance"], "modelpnt config set ledger --allow content");
     let (ok, _, err) = run.modelpnt(&["install", "filepnt", "--allow", "deploy"]);
     assert!(!ok && err.contains("MCP server"), "{err}");
 
@@ -2054,7 +2057,7 @@ fn an_mcp_snippet_names_the_keys_file_only_when_asked_at_a_terminal() {
     assert!(ok, "{err}");
     let env_file = run.env_file.to_string_lossy().into_owned();
     for target in ["mcp-claude-code", "mcp-opencode"] {
-        let (ok, out, err) = run.modelpnt(&["install", target]);
+        let (ok, out, err) = run.modelpnt(&["install", target, "--print"]);
         assert!(ok, "{err}");
         assert!(
             !out.contains("--env-file") && !out.contains(&env_file),
@@ -2069,12 +2072,12 @@ fn an_mcp_snippet_names_the_keys_file_only_when_asked_at_a_terminal() {
         );
 
         // From a script the old form is refused.
-        let (ok, _, err) = run.modelpnt(&["install", target, "--with-env-file"]);
+        let (ok, _, err) = run.modelpnt(&["install", target, "--print", "--with-env-file"]);
         assert!(!ok && err.contains("at a terminal"), "{target}: {err}");
 
         // At a terminal, the person gets it, told what it places where.
         let out = run
-            .command(&["--json", "install", target, "--with-env-file"])
+            .command(&["--json", "install", target, "--print", "--with-env-file"])
             .env("MODELPNT_TEST_TERMINAL", "1")
             .stdin(std::process::Stdio::null())
             .output()
@@ -2173,7 +2176,7 @@ fn the_mcp_server_is_registered_once_per_person() {
     };
 
     // Claude Code: user scope, `modelpnt mcp` with no ledger, then powers.
-    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--allow", "content"]);
+    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--print", "--allow", "content"]);
     assert!(ok, "{err}");
     let command = words(&out, "/command");
     assert_eq!(
@@ -2186,7 +2189,7 @@ fn the_mcp_server_is_registered_once_per_person() {
     assert!(!out.contains("--db") && !out.contains("modelpnt.sqlite3"), "{out}");
 
     // Asked for, the per-project form.
-    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--scope", "project"]);
+    let (ok, out, err) = run.modelpnt(&["install", "mcp-claude-code", "--print", "--scope", "project"]);
     assert!(ok, "{err}");
     assert_eq!(words(&out, "/command")[3..5], ["--scope", "project"], "{out}");
 
@@ -2212,7 +2215,7 @@ fn the_mcp_server_is_registered_once_per_person() {
             std::fs::rename(from, run.home.join(format!("elsewhere.sqlite3{end}"))).unwrap();
         }
     }
-    let (ok, out, err) = run.modelpnt(&["--db", &other_text, "install", "mcp-claude-code"]);
+    let (ok, out, err) = run.modelpnt(&["--db", &other_text, "install", "mcp-claude-code", "--print"]);
     assert!(ok, "{err}");
     let command = words(&out, "/command");
     let launch = &command[command.iter().position(|w| w == "--").unwrap() + 1..];
@@ -2354,9 +2357,9 @@ fn registering_the_mcp_server_needs_no_deployment() {
     };
     let check = |when: &str| {
         for args in [
-            &["mcp-claude-code"][..],
-            &["mcp-claude-code", "--allow-content"],
-            &["mcp-claude-code", "--deny-spend"],
+            &["mcp-claude-code", "--print"][..],
+            &["mcp-claude-code", "--print", "--allow-content"],
+            &["mcp-claude-code", "--print", "--deny-spend"],
             &["mcp-opencode"],
         ] {
             let (ok, out, err) = install(args);
@@ -2401,15 +2404,18 @@ fn stand_in_claude(bin: &std::path::Path) {
     }
 }
 
-/// One install command: it prints the `claude mcp add` line, and with
-/// --run performs exactly that line at that scope, launch flags passed
-/// through as `modelpnt mcp` spells them. What is registered already is
-/// read from Claude Code's own files (the sandbox home's .claude.json, or
-/// $CLAUDE_CONFIG_DIR's, and the folder's .mcp.json), never by asking
-/// `claude`: identical is left alone, different refused unless --replace,
-/// a narrower scope named. Nothing else is written. (IFACE-027, A21)
+/// One install command: bare, it registers modelpnt with Claude Code,
+/// performing exactly its one line at that scope, launch flags passed
+/// through as `modelpnt mcp` spells them; `--print` shows it and changes
+/// nothing; `--run` is still accepted and changes nothing. What is
+/// registered already is read from Claude Code's own files (the sandbox
+/// home's .claude.json, or $CLAUDE_CONFIG_DIR's, and the folder's
+/// .mcp.json), never by asking `claude`: identical is left alone, different
+/// refused unless --replace (with --print, noted), a narrower scope named.
+/// Plain output is lines to paste and `#` lines; JSON is the family's one
+/// shape. Nothing else is written. (IFACE-027, A21)
 #[test]
-fn install_mcp_claude_code_run_registers_exactly_the_printed_line() {
+fn install_mcp_claude_code_registers_exactly_its_line() {
     let (api, _) = stand_in();
     let run = Run::new(api, "claude-run");
     let bin = run.bin();
@@ -2419,11 +2425,12 @@ fn install_mcp_claude_code_run_registers_exactly_the_printed_line() {
     std::fs::create_dir_all(user_config.parent().unwrap()).unwrap();
     let calls_file = bin.join("claude-calls.txt");
     let install_with = |args: &[&str], env: &[(&str, &std::path::Path)]| {
-        let mut all = vec!["--json", "install", "mcp-claude-code"];
+        let mut all = vec!["install", "mcp-claude-code"];
         all.extend_from_slice(args);
         for _ in 0..20 {
             let out = run
-                .command(&all)
+                .bare()
+                .args(&all)
                 .env("PATH", &bin)
                 .envs(env.iter().map(|(k, v)| (*k, *v)))
                 .current_dir(&folder)
@@ -2442,125 +2449,179 @@ fn install_mcp_claude_code_run_registers_exactly_the_printed_line() {
         }
         panic!("the stand-in stayed busy");
     };
-    let install = |args: &[&str]| install_with(args, &[]);
+    let json_with = |args: &[&str], env: &[(&str, &std::path::Path)]| {
+        let mut all = vec!["--json"];
+        all.extend_from_slice(args);
+        let (ok, out, err) = install_with(&all, env);
+        let value: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+        (ok, value, out, err)
+    };
+    let json = |args: &[&str]| json_with(args, &[]);
     let calls = || {
         let text = std::fs::read_to_string(&calls_file).unwrap_or_default();
         std::fs::remove_file(&calls_file).ok();
         text.lines().map(|l| l.trim().to_string()).collect::<Vec<_>>()
     };
+    let shape = |v: &Value| {
+        for field in [
+            "target",
+            "scope",
+            "line",
+            "command",
+            "allowance",
+            "status",
+            "existing",
+            "said",
+        ] {
+            assert!(v.get(field).is_some(), "no `{field}` in {v}");
+        }
+    };
 
     // No `claude` on PATH: one sentence, the line, a failure.
-    let (ok, _, err) = install(&["--run"]);
+    let (ok, _, err) = install_with(&[], &[]);
     assert!(
-        !ok && err.contains("`claude`") && err.contains("claude mcp add --scope user modelpnt"),
+        !ok && err.contains("`claude`") && err.contains("claude mcp add --scope user modelpnt -- modelpnt mcp"),
         "{err}"
     );
 
-    // Printed: the line, flags passed through, the content allowance
-    // beside it; nothing is run.
+    // --print: the line, the tool named bare, flags passed through, the
+    // content allowance as its own line; nothing run, exit 0.
     stand_in_claude(&bin);
-    let (ok, out, err) = install(&["--allow-content", "--deny-spend"]);
+    let (ok, plan, out, err) = json(&["--print", "--allow-content", "--deny-spend"]);
     assert!(ok, "{err}");
-    let plan: Value = serde_json::from_str(&out).unwrap();
-    let line: Vec<String> = serde_json::from_value(plan["command"].clone()).unwrap();
-    assert_eq!(
-        line[..7],
-        ["claude", "mcp", "add", "--scope", "user", "modelpnt", "--"],
-        "{out}"
-    );
-    assert_eq!(line[8..], ["mcp", "--allow-content", "--deny-spend"], "{out}");
-    assert_eq!(
-        plan["allowance"]["command"],
-        json!(["modelpnt", "config", "set", "ledger", "--allow", "content"])
-    );
-    assert!(calls().is_empty(), "printing ran claude");
-    let exe = line[7].clone();
+    shape(&plan);
+    assert_eq!(plan["target"], "mcp-claude-code");
+    assert_eq!(plan["scope"], "user");
+    assert_eq!(plan["status"], "printed", "{out}");
+    let line = "claude mcp add --scope user modelpnt -- modelpnt mcp --allow-content --deny-spend";
+    assert_eq!(plan["line"], line, "{out}");
+    assert_eq!(plan["command"], json!(line.split(' ').collect::<Vec<_>>()));
+    assert_eq!(plan["allowance"], "modelpnt config set ledger --allow content");
+    assert!(plan["existing"].is_null() && plan["said"].is_null(), "{out}");
+    let (ok, text, err) = install_with(&["--print", "--allow-content", "--deny-spend"], &[]);
+    assert!(ok, "{err}");
+    let pasted: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .collect();
+    assert_eq!(pasted, [line, "modelpnt config set ledger --allow content"], "{text}");
+    assert!(calls().is_empty(), "--print ran claude");
 
-    // Run: adds exactly the printed line, and asks `claude` nothing else.
-    let (ok, out, err) = install(&["--deny-spend", "--run"]);
+    // Bare: registers exactly that line, asks `claude` nothing else, writes
+    // nothing of modelpnt's own; plain output is the line and one sentence.
+    let (ok, done, out, err) = json(&["--deny-spend"]);
     assert!(ok, "{err}");
-    let done: Value = serde_json::from_str(&out).unwrap();
-    let note = done["note"].as_str().unwrap_or_default();
+    shape(&done);
+    assert_eq!(done["status"], "registered", "{out}");
+    let said = done["said"].as_str().unwrap_or_default();
+    assert!(said.contains("modelpnt") && said.contains("user scope"), "{out}");
+    assert_eq!(calls(), ["mcp add --scope user modelpnt -- modelpnt mcp --deny-spend"]);
     assert!(
-        note.contains("registered modelpnt") && note.contains("user scope"),
-        "{out}"
+        !run.home.join("os").join("modelpnt").join("config.ini").exists(),
+        "install wrote modelpnt's own config"
+    );
+    let (ok, text, err) = install_with(&["--run"], &[]);
+    assert!(ok, "{err}");
+    let pasted: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .collect();
+    assert_eq!(
+        pasted,
+        ["claude mcp add --scope user modelpnt -- modelpnt mcp"],
+        "{text}"
     );
     assert_eq!(
         calls(),
-        [format!("mcp add --scope user modelpnt -- {exe} mcp --deny-spend")]
-    );
-    assert!(
-        !run.home.join("os").join("modelpnt").join("config.ini").exists(),
-        "--run wrote modelpnt's own config"
+        ["mcp add --scope user modelpnt -- modelpnt mcp"],
+        "--run changes nothing"
     );
 
     // Claude Code's files, as it writes them.
-    let server = |args: &[&str]| json!({"modelpnt": {"type": "stdio", "command": exe, "args": args, "env": {}}});
+    let server = |args: &[&str]| json!({"modelpnt": {"type": "stdio", "command": "modelpnt", "args": args, "env": {}}});
     let write = |path: &std::path::Path, value: Value| std::fs::write(path, value.to_string()).unwrap();
 
     // The same registration already there: unchanged, exit 0, no call.
     write(&user_config, json!({"mcpServers": server(&["mcp", "--deny-spend"])}));
-    let (ok, out, err) = install(&["--deny-spend", "--run"]);
-    assert!(ok, "{err}");
-    assert!(out.contains("already registered"), "{out}");
+    let (ok, v, out, err) = json(&["--deny-spend"]);
+    assert!(ok && v["status"] == "unchanged", "{out}{err}");
     assert!(calls().is_empty());
 
     // In $CLAUDE_CONFIG_DIR when that is set.
     let elsewhere = run.home.join("claude-config");
     std::fs::create_dir_all(&elsewhere).unwrap();
     write(&elsewhere.join(".claude.json"), json!({"mcpServers": server(&["mcp"])}));
-    let (ok, out, err) = install_with(&["--run"], &[("CLAUDE_CONFIG_DIR", &elsewhere)]);
-    assert!(ok && out.contains("already registered"), "{out}{err}");
+    let (ok, v, out, err) = json_with(&[], &[("CLAUDE_CONFIG_DIR", &elsewhere)]);
+    assert!(ok && v["status"] == "unchanged", "{out}{err}");
     assert!(calls().is_empty());
 
-    // A different one: both shown, refused; --replace removes and adds.
+    // A different one: both shown, refused non-zero; with --print noted,
+    // exit 0; --replace removes and adds.
     write(&user_config, json!({"mcpServers": server(&["mcp"])}));
-    let (ok, _, err) = install(&["--deny-spend", "--run"]);
+    let (ok, v, out, _) = json(&["--deny-spend"]);
+    assert!(!ok, "{out}");
+    shape(&v);
+    assert_eq!(v["status"], "refused", "{out}");
+    assert_eq!(v["existing"], "modelpnt mcp", "{out}");
+    assert!(v["said"].as_str().unwrap_or_default().contains("--replace"), "{out}");
+    let (ok, text, _) = install_with(&["--deny-spend"], &[]);
     assert!(
-        !ok && err.contains("--replace") && err.contains("--deny-spend"),
-        "{err}"
+        !ok && text.contains("modelpnt mcp --deny-spend") && text.contains("# "),
+        "{text}"
+    );
+    let (ok, v, out, err) = json(&["--deny-spend", "--print"]);
+    assert!(
+        ok && v["status"] == "printed" && v["existing"] == "modelpnt mcp",
+        "{out}{err}"
     );
     assert!(calls().is_empty());
-    let (ok, _, err) = install(&["--deny-spend", "--run", "--replace"]);
-    assert!(ok, "{err}");
+    let (ok, v, out, err) = json(&["--deny-spend", "--replace"]);
+    assert!(
+        ok && v["status"] == "replaced" && v["existing"] == "modelpnt mcp",
+        "{out}{err}"
+    );
     assert_eq!(
         calls(),
         [
-            "mcp remove modelpnt --scope user".to_string(),
-            format!("mcp add --scope user modelpnt -- {exe} mcp --deny-spend")
+            "mcp remove modelpnt --scope user",
+            "mcp add --scope user modelpnt -- modelpnt mcp --deny-spend"
         ]
     );
 
     // A local registration for this folder takes precedence: named, left
-    // alone; the user registration is still added.
+    // alone; the user registration is still added. Claude Code keys the
+    // folder by its real path (on macOS the temporary /var is /private/var).
     std::fs::remove_file(&user_config).unwrap();
-    // Claude Code keys the folder by its real path, as the program sees
-    // its current folder: on macOS the temporary /var is /private/var.
     let real = std::fs::canonicalize(&folder).unwrap();
     let key = real.to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/");
     write(
         &user_config,
         json!({"projects": {key: {"mcpServers": server(&["mcp"])}}}),
     );
-    let (ok, out, err) = install(&["--run"]);
-    assert!(ok, "{err}");
-    assert!(out.contains("local scope") && out.contains("takes precedence"), "{out}");
-    assert_eq!(calls(), [format!("mcp add --scope user modelpnt -- {exe} mcp")]);
+    let (ok, v, out, err) = json(&[]);
+    assert!(ok && v["status"] == "registered", "{out}{err}");
+    let said = v["said"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("local scope") && said.contains("takes precedence"),
+        "{out}"
+    );
+    assert_eq!(calls(), ["mcp add --scope user modelpnt -- modelpnt mcp"]);
     std::fs::remove_file(&user_config).unwrap();
 
     // The per-project form reads the folder's .mcp.json.
-    let (ok, _, err) = install(&["--scope", "project", "--run"]);
-    assert!(ok, "{err}");
-    assert_eq!(calls(), [format!("mcp add --scope project modelpnt -- {exe} mcp")]);
+    let (ok, v, out, err) = json(&["--scope", "project"]);
+    assert!(ok && v["scope"] == "project", "{out}{err}");
+    assert_eq!(calls(), ["mcp add --scope project modelpnt -- modelpnt mcp"]);
     write(&folder.join(".mcp.json"), json!({"mcpServers": server(&["mcp"])}));
-    let (ok, out, err) = install(&["--scope", "project", "--run"]);
-    assert!(ok && out.contains("already registered"), "{out}{err}");
-    let (ok, out, err) = install(&["--run"]);
+    let (ok, v, out, err) = json(&["--scope", "project"]);
+    assert!(ok && v["status"] == "unchanged", "{out}{err}");
+    let (ok, v, out, err) = json(&[]);
+    let said = v["said"].as_str().unwrap_or_default();
     assert!(
-        ok && out.contains("project scope") && out.contains("takes precedence"),
+        ok && said.contains("project scope") && said.contains("takes precedence"),
         "{out}{err}"
     );
-    assert_eq!(calls(), [format!("mcp add --scope user modelpnt -- {exe} mcp")]);
+    assert_eq!(calls(), ["mcp add --scope user modelpnt -- modelpnt mcp"]);
 }
 
 /// `restart` and `switch` ask at a terminal: a yes goes ahead, anything

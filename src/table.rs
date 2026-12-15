@@ -443,7 +443,8 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "install",
-        summary: "Print how to point a harness or datapnt tool at the deployment (no secrets in it).",
+        summary: "Register modelpnt with Claude Code, or show how to point a harness or datapnt tool at the \
+                  deployment (no secrets in it).",
         params: &[
             NAME,
             must("target", Kind::Choice(install::TARGETS), "Where to install."),

@@ -94,10 +94,9 @@ fn modelpnt_command(reader: For) -> Vec<String> {
     let For::Person { env_file, db } = reader else {
         return vec!["modelpnt".into(), "mcp".into()];
     };
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "modelpnt".into());
-    let mut command = vec![exe];
+    // Named bare, as the line a person pastes: the host finds modelpnt on
+    // PATH, as the person's own terminal does. (A21)
+    let mut command = vec!["modelpnt".to_string()];
     if let Some(file) = env_file {
         command.extend(["--env-file".into(), file.to_string_lossy().into_owned()]);
     }
@@ -257,14 +256,26 @@ pub fn snippet(
             ];
             args.extend(server());
             let how = if scope == "user" {
-                "run this once, or install again with --run to run it, to let Claude Code manage deployments in \
-                 every session and project; launch flags such as --deny-spend or --allow-content go on the install \
-                 line"
+                "the line `modelpnt install mcp-claude-code` runs, once, to let Claude Code manage deployments in \
+                 every session and project"
             } else {
-                "run this in the project, or install again there with --run, to let Claude Code manage deployments \
-                 there; launch flags such as --deny-spend or --allow-content go on the install line"
+                "the line `modelpnt install mcp-claude-code --scope project` runs in the project, to let Claude Code \
+                 manage deployments there"
             };
-            json!({"how": how, "command": args, "allowance": allowance, "keys": keys_note(reader)})
+            // The family's one shape. (A21)
+            json!({
+                "target": what,
+                "scope": scope,
+                "line": shell_line(&args),
+                "command": args,
+                "allowance": allowance.as_ref().map(|a| shell_line(&words_of(&a["command"]))),
+                "status": "printed",
+                "existing": null,
+                "said": null,
+                "how": how,
+                "allowance_how": allowance.as_ref().map(|a| a["how"].clone()),
+                "keys": keys_note(reader),
+            })
         }
         "mcp-opencode" => {
             // OpenCode reads the person's own config in every project, and
@@ -371,10 +382,41 @@ fn registered(scope: &str, folder: &std::path::Path) -> Option<Vec<String>> {
     }
 }
 
-/// `install mcp-claude-code --run`: perform exactly the line install
-/// prints, at that scope, and nothing else: no allowance, no confirmation,
-/// no config of modelpnt's own. (IFACE-027, A21)
-pub fn run_mcp_claude_code(
+/// A JSON array of words as a list of strings.
+fn words_of(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w.as_str().map(String::from))
+        .collect()
+}
+
+/// Words as one line to paste into a shell: a word with a space or a quote
+/// in it is double-quoted.
+pub fn shell_line(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| {
+            if w.is_empty() || w.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+                format!("\"{}\"", w.replace('"', "\\\""))
+            } else {
+                w.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `install mcp-claude-code`: register modelpnt with Claude Code by exactly
+/// the line it shows, at that scope, and nothing else: no allowance, no
+/// confirmation, no config of modelpnt's own. With `print` it changes
+/// nothing. What is registered already is read from Claude Code's own
+/// files. The result is the family's one shape; `status` is `refused` when
+/// a different registration is there and `replace` was not given.
+/// (IFACE-027, A21)
+#[allow(clippy::too_many_arguments)]
+pub fn mcp_claude_code(
     ops: &Ops,
     name: &str,
     reader: For,
@@ -382,10 +424,73 @@ pub fn run_mcp_claude_code(
     deny: &[&str],
     scope: &str,
     replace: bool,
+    print: bool,
 ) -> Result<Value> {
-    let plan = snippet(ops, name, "mcp-claude-code", reader, allow, scope, deny)?;
-    let line: Vec<String> = serde_json::from_value(plan["command"].clone())?;
-    let shown = line.join(" ");
+    let mut plan = snippet(ops, name, "mcp-claude-code", reader, allow, scope, deny)?;
+    let line = words_of(&plan["command"]);
+    // The launch line after `--`: the program and its arguments.
+    let launch = &line[line.iter().position(|w| w == "--").map_or(line.len(), |i| i + 1)..];
+    let folder = std::env::current_dir().context("cannot read the current folder")?;
+    let found = registered(scope, &folder);
+    let different = found.as_ref().filter(|f| f.as_slice() != launch).map(|f| shell_line(f));
+    plan["existing"] = json!(different);
+    // A narrower scope takes precedence in this folder: local over
+    // project over user.
+    let narrower: &[&str] = if scope == "user" {
+        &["local", "project"]
+    } else {
+        &["local"]
+    };
+    let shadow = narrower
+        .iter()
+        .find(|s| registered(s, &folder).is_some())
+        .map(|s| format!(" A modelpnt registration at {s} scope takes precedence in this folder and was left alone."))
+        .unwrap_or_default();
+    let mut say = |status: &str, sentence: String| {
+        plan["status"] = json!(status);
+        plan["said"] = json!(format!("{sentence}{shadow}").trim());
+    };
+
+    if print {
+        if let Some(existing) = &different {
+            say(
+                "printed",
+                format!(
+                    "A different modelpnt is registered at {scope} scope (`{existing}`): installing would refuse \
+                     unless --replace."
+                ),
+            );
+        } else if found.is_some() {
+            say(
+                "printed",
+                format!("modelpnt is already registered this way at {scope} scope."),
+            );
+        } else if !shadow.is_empty() {
+            say("printed", String::new());
+        }
+        return Ok(plan);
+    }
+    if found.is_some() && different.is_none() {
+        say(
+            "unchanged",
+            format!("modelpnt is already registered with Claude Code at {scope} scope; nothing changed."),
+        );
+        return Ok(plan);
+    }
+    if let Some(existing) = &different
+        && !replace
+    {
+        say(
+            "refused",
+            format!(
+                "A different modelpnt is registered at {scope} scope (`{existing}`); nothing changed: pass --replace \
+                 to replace it with `{}`.",
+                shell_line(launch)
+            ),
+        );
+        return Ok(plan);
+    }
+    let shown = shell_line(&line);
     let Some(claude) = claude_program() else {
         bail!("Claude Code's `claude` is not on PATH, so nothing was registered; once it is, run: {shown}");
     };
@@ -399,28 +504,10 @@ pub fn run_mcp_claude_code(
             .output()
             .with_context(|| format!("cannot run {}", claude.display()))
     };
-    let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    // The launch line after `--`: the program and its arguments.
-    let launch = &line[line.iter().position(|w| w == "--").map_or(line.len(), |i| i + 1)..];
-    let folder = std::env::current_dir().context("cannot read the current folder")?;
-
-    if let Some(found) = registered(scope, &folder) {
-        if found == launch {
-            return Ok(json!({
-                "note": format!("modelpnt is already registered for Claude Code at {scope} scope with this line; nothing changed"),
-                "command": line,
-                "allowance": plan["allowance"],
-            }));
-        }
-        if !replace {
-            bail!(
-                "a different modelpnt is registered for Claude Code at {scope} scope (`{}`); this would register \
-                 `{}`: pass --replace to replace it",
-                found.join(" "),
-                launch.join(" ")
-            );
-        }
-        let removed = claude_with(&words(&["mcp", "remove", "modelpnt", "--scope", scope]))?;
+    let replaced = different.is_some();
+    if replaced {
+        let remove = ["mcp", "remove", "modelpnt", "--scope", scope].map(String::from);
+        let removed = claude_with(&remove)?;
         if !removed.status.success() {
             bail!(
                 "`claude mcp remove` failed (exit {})",
@@ -428,17 +515,6 @@ pub fn run_mcp_claude_code(
             );
         }
     }
-    // A narrower scope takes precedence in this folder: local over
-    // project over user.
-    let narrower: &[&str] = if scope == "user" {
-        &["local", "project"]
-    } else {
-        &["local"]
-    };
-    let shadow = narrower
-        .iter()
-        .find(|s| registered(s, &folder).is_some())
-        .map(|s| format!(" A modelpnt registration at {s} scope takes precedence in this folder and was left alone."));
     let added = claude_with(&line[1..])?;
     if !added.status.success() {
         bail!(
@@ -451,11 +527,39 @@ pub fn run_mcp_claude_code(
     } else {
         "for this project"
     };
-    Ok(json!({
-        "note": format!("registered modelpnt with Claude Code at {scope} scope, {reach}.{}", shadow.unwrap_or_default()),
-        "command": line,
-        "allowance": plan["allowance"],
-    }))
+    let verb = if replaced { "Replaced" } else { "Registered" };
+    say(
+        if replaced { "replaced" } else { "registered" },
+        format!("{verb} modelpnt with Claude Code at {scope} scope, {reach}."),
+    );
+    Ok(plan)
+}
+
+/// The install result as a person reads it: each line to paste, or that
+/// install ran, alone on its own line; everything else after `#`. (A21)
+pub fn as_text(result: &Value) -> String {
+    let text = |key: &str| result[key].as_str().filter(|s| !s.is_empty());
+    let mut out = String::new();
+    if let Some(said) = text("said") {
+        out.push_str(&format!("# {said}\n"));
+    }
+    if let Some(existing) = text("existing") {
+        out.push_str(&format!("# Registered now: {existing}\n"));
+    }
+    if let Some(how) = text("how").filter(|_| result["status"] == "printed") {
+        out.push_str(&format!("# {how}:\n"));
+    }
+    if let Some(line) = text("line") {
+        out.push_str(&format!("{line}\n"));
+    }
+    if let Some(allowance) = text("allowance") {
+        let how = text("allowance_how").unwrap_or("then allow content for the ledger, in your own terminal");
+        out.push_str(&format!("# {how}:\n{allowance}\n"));
+    }
+    if let Some(keys) = text("keys") {
+        out.push_str(&format!("# {keys}\n"));
+    }
+    out
 }
 
 /// `install filepnt --run` would have to hand filepnt the endpoint's key,
