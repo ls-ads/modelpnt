@@ -176,7 +176,22 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
                 );
             }
             let scope = text("scope").unwrap_or_else(|| "user".into());
-            install::snippet(ops, &name, &text("target").unwrap_or_default(), reader, &allow, &scope)
+            let deny = arg("deny");
+            let deny: Vec<&str> = deny
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            install::snippet(
+                ops,
+                &name,
+                &text("target").unwrap_or_default(),
+                reader,
+                &allow,
+                &scope,
+                &deny,
+            )
         }
         "wait" => endpoint::wait(ops, &name, Duration::from_secs(int("timeout_s") as u64)),
         "smoke" => endpoint::smoke(ops, &name),

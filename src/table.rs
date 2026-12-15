@@ -453,6 +453,12 @@ pub const OPS: &[Op] = &[
                 "Powers to grant the MCP server (lifecycle, deploy, bench, content); \
                  the snippet then also gives the ledger allowance to set.",
             ),
+            p(
+                "deny",
+                Kind::TextList,
+                "For the MCP targets: powers the server is started without (lifecycle, deploy, bench, or spend for \
+                 all three).",
+            ),
             or(
                 "scope",
                 Kind::Choice(install::SCOPES),

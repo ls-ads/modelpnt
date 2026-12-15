@@ -5,12 +5,22 @@ modelpnt mcp                                  # every power but content: lifecyc
 modelpnt mcp --deny-spend                     # - start/stop/switch, deploy, benchmarks (all spending)
 modelpnt mcp --deny-deploy                    # - deploy, fanout, terminate, volume add only
 modelpnt mcp --allow-content                  # + engine logs and the labels and text you wrote
-modelpnt install mcp-claude-code              # prints the registration command, once for every project
-modelpnt install mcp-claude-code --scope project  # ... for one project instead
-modelpnt install mcp-claude-code --allow content  # ... with the flag, and the allowance to give
+modelpnt install mcp-claude-code --run        # registers with Claude Code, once per machine
+modelpnt install mcp-claude-code              # prints that `claude mcp add` line and changes nothing
+modelpnt install mcp-claude-code --scope project --run  # ... for one project instead
+modelpnt install mcp-claude-code --run --allow-content  # ... with the flag; prints the allowance to give
+modelpnt install mcp-claude-code --run --deny-spend     # ... launch flags as `modelpnt mcp` spells them
+modelpnt install mcp-claude-code --run --replace        # ... replacing a different registration
 modelpnt install mcp-claude-code --with-env-file  # names your keys file in its launch (terminal only)
 modelpnt tools                                # every operation and the power it needs
 ```
+
+`--run` performs exactly the printed line and nothing else: it sets no
+allowance and writes no modelpnt config. If modelpnt is already registered
+the same way, it says so and changes nothing; if a different registration is
+there it shows both and stops unless you pass `--replace`; a registration
+for this folder that takes precedence is named and left alone. Without
+`claude` on PATH it prints the line for you to run.
 
 One registration serves every session: `install` registers the server for
 you, not for a project (`claude mcp add --scope user`, or your own OpenCode

@@ -369,12 +369,42 @@ enum Command {
         target: String,
         #[command(flatten)]
         deployment: Target,
-        #[arg(long, value_delimiter = ',', value_parser = clap::builder::PossibleValuesParser::new(Power::WORDS))]
+        // The older spelling of the launch flags, still accepted. (A21)
+        #[arg(long, hide = true, value_delimiter = ',', value_parser = clap::builder::PossibleValuesParser::new(Power::WORDS))]
         allow: Vec<String>,
-        /// Run the registration instead of printing it (filepnt; refused until
-        /// modelpnt has a file holding only the endpoint key).
+        /// Launch flag, passed through: lifecycle is on already.
+        #[arg(long)]
+        allow_lifecycle: bool,
+        /// Launch flag, passed through: deploy is on already.
+        #[arg(long)]
+        allow_deploy: bool,
+        /// Launch flag, passed through: bench is on already.
+        #[arg(long)]
+        allow_bench: bool,
+        /// Launch flag: let the server read content. The ledger's allowance is
+        /// your own line at a terminal, which install prints.
+        #[arg(long)]
+        allow_content: bool,
+        /// Launch flag: deny start, stop, restart and switch.
+        #[arg(long)]
+        deny_lifecycle: bool,
+        /// Launch flag: deny deploy, fanout, terminate and volumes.
+        #[arg(long)]
+        deny_deploy: bool,
+        /// Launch flag: deny benchmarks and experiments.
+        #[arg(long)]
+        deny_bench: bool,
+        /// Launch flag: deny everything that spends.
+        #[arg(long)]
+        deny_spend: bool,
+        /// Perform the printed registration: `claude mcp add` for
+        /// mcp-claude-code; filepnt is refused until modelpnt has a file
+        /// holding only the endpoint key.
         #[arg(long)]
         run: bool,
+        /// With --run: replace a different modelpnt registration at this scope.
+        #[arg(long)]
+        replace: bool,
         /// Name the --env-file in an MCP server's launch, putting the path of
         /// your keys file in the agent host's config. At a terminal only.
         #[arg(long)]
@@ -1078,11 +1108,46 @@ fn run() -> Result<u8> {
             target,
             deployment,
             allow,
+            allow_lifecycle,
+            allow_deploy,
+            allow_bench,
+            allow_content,
+            deny_lifecycle,
+            deny_deploy,
+            deny_bench,
+            deny_spend,
             run,
+            replace,
             with_env_file,
             scope,
         } => {
             let name = &deployment.name;
+            // The launch flags, as `modelpnt mcp` spells them, and the older
+            // `--allow LIST`, in one list. (IFACE-027)
+            let mut allow = allow;
+            for (on, word) in [
+                (allow_lifecycle, "lifecycle"),
+                (allow_deploy, "deploy"),
+                (allow_bench, "bench"),
+                (allow_content, "content"),
+            ] {
+                if on && !allow.iter().any(|w| w == word) {
+                    allow.push(word.to_string());
+                }
+            }
+            let deny: Vec<&str> = [
+                (deny_lifecycle, "lifecycle"),
+                (deny_deploy, "deploy"),
+                (deny_bench, "bench"),
+                (deny_spend, "spend"),
+            ]
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, word)| word)
+            .collect();
+            if replace && !run {
+                bail!("--replace goes with --run");
+            }
             if with_env_file {
                 if !target.starts_with("mcp-") {
                     bail!("--with-env-file is for an MCP server's launch: mcp-claude-code or mcp-opencode");
@@ -1096,7 +1161,7 @@ fn run() -> Result<u8> {
                          at a terminal"
                     );
                 }
-                let mut args = json!({"target": target, "name": name, "scope": scope});
+                let mut args = json!({"target": target, "name": name, "scope": scope, "deny": deny});
                 if !allow.is_empty() {
                     args["allow"] = json!(allow);
                 }
@@ -1111,13 +1176,22 @@ fn run() -> Result<u8> {
                 )?)
             } else if run && target == "filepnt" {
                 print(&install::run_filepnt(&ops, name)?)
+            } else if run && target == "mcp-claude-code" {
+                let powers: Vec<Power> = allow.iter().filter_map(|w| Power::named(w)).collect();
+                print(&install::run_mcp_claude_code(
+                    &ops, name, person, &powers, &deny, &scope, replace,
+                )?)
             } else if run {
-                bail!("--run works for filepnt; for {target}, follow the printed steps");
+                bail!("--run works for mcp-claude-code and filepnt; for {target}, follow the printed steps");
             } else {
                 let allow = (!allow.is_empty()).then_some(allow);
+                let deny = (!deny.is_empty()).then_some(deny);
                 print(&call(
                     "install",
-                    with_name(name, json!({"target": target, "allow": allow, "scope": scope})),
+                    with_name(
+                        name,
+                        json!({"target": target, "allow": allow, "scope": scope, "deny": deny}),
+                    ),
                 )?)
             }
         }
@@ -1247,7 +1321,14 @@ mod tests {
                 .map(|a| a.get_id().as_str())
                 .filter(|id| !["help", "yes"].contains(id))
                 .filter(|id| !(*id == "file" && has_text))
-                .filter(|id| !(["run", "with_env_file"].contains(id) && op.name == "install"))
+                .filter(|id| !(["run", "replace", "with_env_file"].contains(id) && op.name == "install"))
+                // install's launch flags are spelled as `mcp` spells them:
+                // --allow-X and --deny-X are the table's allow and deny.
+                .map(|id| match (op.name, id) {
+                    ("install", id) if id.starts_with("allow_") => "allow",
+                    ("install", id) if id.starts_with("deny_") => "deny",
+                    (_, id) => id,
+                })
                 .collect();
             let table_args: BTreeSet<&str> = op
                 .params
@@ -1271,7 +1352,15 @@ mod tests {
                 op.name
             );
             for param in op.params.iter().filter(|p| table_args.contains(p.name)) {
-                let arg = sub.get_arguments().find(|a| a.get_id() == param.name).unwrap();
+                // install's deny is spelled as --deny-X flags, checked above.
+                let Some(arg) = sub.get_arguments().find(|a| a.get_id() == param.name) else {
+                    assert_eq!(
+                        (op.name, param.name),
+                        ("install", "deny"),
+                        "no CLI argument for this parameter"
+                    );
+                    continue;
+                };
                 let defaults: Vec<String> = arg
                     .get_default_values()
                     .iter()

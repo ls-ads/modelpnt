@@ -4,6 +4,11 @@
 
 ### Changed
 
+- `install mcp-claude-code --run` registers the MCP server with Claude Code
+  itself, performing exactly the printed `claude mcp add` line: identical
+  registrations are left alone, different ones refused unless `--replace`.
+  Launch flags go on the install line as `modelpnt mcp` spells them
+  (`--allow-content`, `--deny-spend`, ...); `--allow LIST` still works.
 - Agents get every power but content by default: an MCP server may start,
   stop, deploy and benchmark with no flag or allowance, each spend still
   confirmed. `--deny-spend`, `--deny-lifecycle`, `--deny-deploy` and

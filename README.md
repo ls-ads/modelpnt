@@ -60,11 +60,12 @@ Full tables and method: [Measured](docs/measured.md).
 
 ## For agents
 
-Run this once; the MCP server it prints then works from any session, in any project:
-
 ```sh
-modelpnt install mcp-claude-code              # prints the `claude mcp add --scope user ...` line to run
+modelpnt install mcp-claude-code --run   # once per machine
+modelpnt install mcp-claude-code --run --allow-content   # the same, able to read content
 ```
+
+That registers the MCP server with Claude Code for you, so it works from any session, in any project. Without `--run` it only prints the `claude mcp add` line.
 
 From the start an agent holds these powers:
 

@@ -356,6 +356,7 @@ mod tests {
         ),
         ("fanout.rs", "system", "\"kill\""),
         ("fanout.rs", "system", "\"tasklist\""),
+        ("install.rs", "task", "&claude, &strip"),
         ("install.rs", "task", "program, strip"),
         ("interrupt.rs", "system", "\"kill\""),
         ("interrupt.rs", "system", "std::env::current_exe().unwrap()"),
