@@ -356,13 +356,16 @@ fn registered(scope: &str, folder: &std::path::Path) -> Option<Vec<String>> {
         "project" => entry(&read_json(&folder.join(".mcp.json"))?),
         _ => {
             let config = read_json(&claude_config()?)?;
+            // Claude Code keys a folder by its path, spelled its own way: compare
+            // by spelling and, where both exist, by what the paths resolve to
+            // (a link such as macOS's /var, a short name on Windows).
             let here = folder.to_string_lossy().into_owned();
             let forms = [here.clone(), here.replace('\\', "/")];
-            let (_, project) = config
-                .get("projects")?
-                .as_object()?
-                .iter()
-                .find(|(k, _)| forms.iter().any(|f| f.eq_ignore_ascii_case(k)))?;
+            let real = std::fs::canonicalize(folder).ok();
+            let (_, project) = config.get("projects")?.as_object()?.iter().find(|(k, _)| {
+                forms.iter().any(|f| f.eq_ignore_ascii_case(k))
+                    || real.is_some() && std::fs::canonicalize(k).ok() == real
+            })?;
             entry(project)
         }
     }
