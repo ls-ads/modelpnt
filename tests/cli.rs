@@ -2534,7 +2534,10 @@ fn install_mcp_claude_code_run_registers_exactly_the_printed_line() {
     // A local registration for this folder takes precedence: named, left
     // alone; the user registration is still added.
     std::fs::remove_file(&user_config).unwrap();
-    let key = folder.to_string_lossy().replace('\\', "/");
+    // Claude Code keys the folder by its real path, as the program sees
+    // its current folder: on macOS the temporary /var is /private/var.
+    let real = std::fs::canonicalize(&folder).unwrap();
+    let key = real.to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/");
     write(
         &user_config,
         json!({"projects": {key: {"mcpServers": server(&["mcp"])}}}),
