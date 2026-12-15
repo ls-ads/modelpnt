@@ -8,7 +8,7 @@
   itself, performing exactly its `claude mcp add` line, with modelpnt named
   bare: identical registrations are left alone, different ones refused
   unless `--replace`. `--print` shows the line and changes nothing; `--run`
-  is still accepted and changes nothing. Plain output is the lines to
+  is refused for the MCP targets and kept for filepnt only. Plain output is the lines to
   paste and `#` lines; `--json` has the family's one shape.
   Launch flags go on the install line as `modelpnt mcp` spells them
   (`--allow-content`, `--deny-spend`, ...); `--allow LIST` still works.

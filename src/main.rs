@@ -400,9 +400,8 @@ enum Command {
         /// Show what install would do and change nothing.
         #[arg(long)]
         print: bool,
-        /// filepnt: run its setup line; refused until modelpnt has a file
-        /// holding only the endpoint key. For mcp-claude-code it changes
-        /// nothing, as install registers already.
+        /// filepnt only: run its setup line; refused until modelpnt has a
+        /// file holding only the endpoint key.
         #[arg(long)]
         run: bool,
         /// mcp-claude-code: replace a different modelpnt registration at this
@@ -1150,9 +1149,16 @@ fn run() -> Result<u8> {
             .filter(|(on, _)| *on)
             .map(|(_, word)| word)
             .collect();
+            // --run has no effect on the MCP targets, so it is no flag of
+            // theirs: install registers already. (IFACE-027, A21)
+            if run && target.starts_with("mcp-") {
+                bail!(
+                    "unexpected argument `--run` for install {target}: install registers already, and --print \
+                     shows the line"
+                );
+            }
             if target == "mcp-claude-code" {
-                // Bare, it registers; --print shows it; --run, from the
-                // first form, changes nothing. (IFACE-027, A21)
+                // Bare, it registers; --print shows it. (IFACE-027, A21)
                 if with_env_file && !at_terminal() {
                     bail!(
                         "--with-env-file puts the path of your keys file in an agent host's config: run it yourself \
@@ -1210,7 +1216,7 @@ fn run() -> Result<u8> {
                 )?)
             } else if run && target == "filepnt" {
                 print(&install::run_filepnt(&ops, name)?)
-            } else if run && !target.starts_with("mcp-") {
+            } else if run {
                 bail!("--run works for filepnt; for {target}, follow the printed steps");
             } else {
                 let allow = (!allow.is_empty()).then_some(allow);

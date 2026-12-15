@@ -2520,7 +2520,7 @@ fn install_mcp_claude_code_registers_exactly_its_line() {
         !run.home.join("os").join("modelpnt").join("config.ini").exists(),
         "install wrote modelpnt's own config"
     );
-    let (ok, text, err) = install_with(&["--run"], &[]);
+    let (ok, text, err) = install_with(&[], &[]);
     assert!(ok, "{err}");
     let pasted: Vec<&str> = text
         .lines()
@@ -2531,11 +2531,22 @@ fn install_mcp_claude_code_registers_exactly_its_line() {
         ["claude mcp add --scope user modelpnt -- modelpnt mcp"],
         "{text}"
     );
-    assert_eq!(
-        calls(),
-        ["mcp add --scope user modelpnt -- modelpnt mcp"],
-        "--run changes nothing"
-    );
+    assert_eq!(calls(), ["mcp add --scope user modelpnt -- modelpnt mcp"]);
+
+    // --run is no flag of the MCP targets: refused, nothing run.
+    for target in ["mcp-claude-code", "mcp-opencode"] {
+        let out = run
+            .bare()
+            .args(["install", target, "--run"])
+            .env("PATH", &bin)
+            .current_dir(&folder)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("--run"), "{target}: {err}");
+    }
+    assert!(calls().is_empty(), "--run ran claude");
 
     // Claude Code's files, as it writes them.
     let server = |args: &[&str]| json!({"modelpnt": {"type": "stdio", "command": "modelpnt", "args": args, "env": {}}});
