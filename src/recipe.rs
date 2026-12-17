@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 
 use crate::settings::Settings;
 
-const BUILT_IN: &[(&str, &str)] = &[("qwen4-35b-a3b", include_str!("../recipes/qwen4-35b-a3b/recipe.ini"))];
+const BUILT_IN: &[(&str, &str)] = &[
+    ("qwen4-35b-a3b", include_str!("../recipes/qwen4-35b-a3b/recipe.ini")),
+    ("gemma4-26b-a4b", include_str!("../recipes/gemma4-26b-a4b/recipe.ini")),
+];
 
 #[derive(Clone, Debug)]
 pub struct Recipe {
@@ -324,6 +327,16 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemma_launcher_matches_the_recipe() {
+        let r = load("gemma4-26b-a4b").unwrap();
+        let script = include_str!("../recipes/gemma4-26b-a4b/start.sh");
+        assert!(script.contains(r.checkpoint.as_str()));
+        assert!(script.contains(r.revision.as_str()));
+        assert!(!r.runtime("vllm").unwrap().vision);
+        assert!(script.contains("VLLM_CONTEXT:-96000"));
+    }
 
     #[test]
     fn the_built_in_recipe_parses() {
