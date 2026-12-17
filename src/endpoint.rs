@@ -197,13 +197,32 @@ pub fn smoke(ops: &Ops, name: &str) -> Result<Value> {
     })
 }
 
-fn text_smoke(endpoint: &Endpoint) -> Result<Value> {
-    endpoint.model_entry()?;
+fn smoke_body(model: &str, vllm: bool) -> Value {
     let mut body = json!({
-        "model": endpoint.model, "stream": true, "stream_options": {"include_usage": true},
+        "model": model, "stream": true, "stream_options": {"include_usage": true},
         "messages": [{"role": "user", "content": "Reply with the word READY."}],
-        "temperature": 0, "max_tokens": 32, "reasoning_effort": "off",
+        "temperature": 0, "max_tokens": 32,
     });
+    // vLLM expects "off" as a chat template option, not a top-level enum.
+    if vllm {
+        body["chat_template_kwargs"] = json!({"enable_thinking": false, "reasoning_effort": "off"});
+    } else {
+        body["reasoning_effort"] = json!("off");
+    }
+    body
+}
+
+#[test]
+fn vllm_smoke_disables_thinking_via_the_template() {
+    let body = smoke_body("gemma4-26b-a4b", true);
+    assert!(body.get("reasoning_effort").is_none());
+    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+    assert_eq!(smoke_body("qwen4", false)["reasoning_effort"], "off");
+}
+
+fn text_smoke(endpoint: &Endpoint) -> Result<Value> {
+    let entry = endpoint.model_entry()?;
+    let mut body = smoke_body(&endpoint.model, entry["owned_by"] == "vllm");
     endpoint.refuses_without_key(&body)?;
 
     let started = Instant::now();
