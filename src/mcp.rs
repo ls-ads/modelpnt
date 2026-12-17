@@ -240,6 +240,16 @@ impl Server {
             // turns the power on. (A6, IFACE-026)
             bail!("`{tool}` needs {}, {}", missing.word(), self.powers.fix(*missing));
         }
+        if args["confirm"] == true
+            && op.powers.contains(&Power::Deploy)
+            && !matches!(tool, "deploy" | "terminate" | "remove_cache" | "remove_volume")
+            && !(tool == "fanout" && args["cleanup"] == true)
+            && self.ops.ledger.budget()?["configured"] == true
+        {
+            bail!(
+                "MCP compute budget active: this operation has no bounded reservation; use a single deployment with an existing volume"
+            );
+        }
         // The confirm refusal is the dispatcher's, the same on both faces.
         let name = op.arg(args, "name").as_str().unwrap_or(DEFAULT_NAME).to_string();
         match tool {

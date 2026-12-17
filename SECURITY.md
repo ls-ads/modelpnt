@@ -83,9 +83,9 @@ Only the newest release gets security fixes.
   the key is never handed to another program or written to disk.
 - **Agents may spend; content you grant.** `modelpnt mcp` lets an agent
   start, stop, deploy, terminate and benchmark with no flag: these spend
-  money, and each spend still needs `confirm: true` and is recorded. There
-  is no spending budget yet, and a Pod stops on its own only if you set
-  `modelpnt config set runpod --stop-at ...`. Turn spending off with
+  money, and each spend still needs `confirm: true` and is recorded. MCP starts, restarts and deployments require a provider stop
+  time within 24 hours. The optional ledger budget caps compute reservations
+  only. Read [MCP spending](docs/index.md#mcp-spending) for limits. Turn spending off with
   `--deny-spend` (or `--deny-lifecycle`, `--deny-deploy`, `--deny-bench`)
   at launch, or for a ledger with `modelpnt config set ledger --deny
   spend`; lifting a ledger's denial asks you to type its full path at a

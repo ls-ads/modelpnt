@@ -277,6 +277,11 @@ fn fill_volume(
     };
     // In the ledger at once: a crash or Ctrl-C from here on still leaves
     // the Pod in `status`, by ID, until it is confirmed gone.
+    let lease = if ops.actor.starts_with("mcp") {
+        Some(ops.ledger.reserve(&ops.actor, "cache-fill", spec.stop_at.as_deref())?)
+    } else {
+        None
+    };
     let pod = crate::provider::create_recorded(provider, recipe, &spec, |pod| {
         ops.ledger.save_working_pod(&ledger::WorkingPod {
             pod_id: pod.id.clone(),
@@ -288,6 +293,9 @@ fn fill_volume(
         })
     })?;
     let waited = (|| -> Result<()> {
+        if let Some(lease) = lease {
+            lease.check(&ops.ledger, &provider.instance(&pod.id)?)?;
+        }
         let end = Instant::now() + timeout;
         while Instant::now() < end {
             crate::interrupt::sleep(poll)?;
@@ -691,6 +699,7 @@ mod tests {
 
     /// A provider whose fill finishes on the first check, or never.
     struct Fake {
+        deadline: Mutex<Option<String>>,
         /// The fill's exit code once it ends, or None while it runs.
         fills: Option<&'static str>,
         /// Terminate answers with a server error.
@@ -705,6 +714,7 @@ mod tests {
             Fake {
                 fills,
                 terminate_fails: false,
+                deadline: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
                 listed: Mutex::new(Vec::new()),
             }
@@ -729,14 +739,19 @@ mod tests {
             let command = spec.command.as_ref().unwrap().join(" ");
             assert!(command.contains("| tail -n 100 >"), "{command}");
             assert!(!command.contains("tail -c"), "never a byte cut: {command}");
+            *self.deadline.lock().unwrap() = spec.stop_at.clone();
             self.log(format!("create cpu pod {} on {}", spec.data_center, spec.volume_id));
             Ok(Instance {
                 id: "cpupod".into(),
                 ..Default::default()
             })
         }
-        fn instance(&self, _: &str) -> Result<Instance> {
-            unreachable!()
+        fn instance(&self, id: &str) -> Result<Instance> {
+            Ok(Instance {
+                id: id.into(),
+                stop_at: Some(self.deadline.lock().unwrap().clone()),
+                ..Default::default()
+            })
         }
         fn instances(&self) -> Result<Vec<Instance>> {
             Ok(self.listed.lock().unwrap().clone())

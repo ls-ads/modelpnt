@@ -92,6 +92,7 @@ fn prefer_cached(groups: &mut [Vec<Location>], caches: &[crate::ledger::Cache]) 
 
 /// The saved state of one search.
 struct Search<'a> {
+    agent: bool,
     settings: &'a crate::settings::Settings,
     provider: &'a dyn Provider,
     /// Every Pod and volume the search makes is recorded here at creation,
@@ -346,9 +347,30 @@ impl Search<'_> {
             self.recipe.compute.gpu_count, self.recipe.compute.gpu
         );
         self.create(dc, "pod", || {
+            let lease = if self.agent {
+                Some(
+                    self.ledger
+                        .lock()
+                        .expect("ledger")
+                        .reserve("mcp:fanout", deployment, spec.stop_at.as_deref())?,
+                )
+            } else {
+                None
+            };
             let made = provider::create_recorded(self.provider, self.recipe, &spec, |pod| {
                 self.owned(dc, "pod", &pod.id, pod.cost_per_hr)
             })?;
+            if let Some(lease) = lease {
+                let check = self
+                    .provider
+                    .instance(&made.id)
+                    .and_then(|fresh| lease.check(&self.ledger.lock().expect("ledger"), &fresh));
+                if let Err(error) = check {
+                    provider::terminate(self.provider, &made.id)
+                        .context("fanout deadline unverified and termination failed, check billing now")?;
+                    bail!("fanout deadline unverified: {error}; terminated {}", made.id);
+                }
+            }
             Ok(made.id)
         })
     }
@@ -631,7 +653,11 @@ pub fn search(ops: &Ops, request: Request) -> Result<Value> {
     } else {
         serde_json::from_str(&fs::read_to_string(&file)?).with_context(|| format!("cannot read {}", file.display()))?
     };
+    if ops.actor.starts_with("mcp") && !request.cleanup {
+        ops.ledger.check_deadline(ops.settings.get("RUNPOD_STOP_AT"))?;
+    }
     let search = Search {
+        agent: ops.actor.starts_with("mcp"),
         settings: &ops.settings,
         provider: provider.as_ref(),
         ledger: Mutex::new(ops.ledger.reopen()?),
@@ -1038,6 +1064,7 @@ mod tests {
         entries: Value,
     ) -> Search<'a> {
         Search {
+            agent: false,
             settings,
             provider,
             ledger: Mutex::new(ledger),

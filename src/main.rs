@@ -201,6 +201,15 @@ impl ExperimentText {
 // same word on both faces. (IFACE-002)
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect or set the persistent MCP compute allowance in US cents.
+    Budget {
+        /// Total allocation for this ledger, including previous reservations.
+        #[arg(long, requires = "hourly_cents")]
+        cap_cents: Option<i64>,
+        /// Maximum hourly compute rate to reserve through the stop time.
+        #[arg(long, requires = "cap_cents")]
+        hourly_cents: Option<i64>,
+    },
     /// Open the viewer (the default on a terminal).
     View,
     /// An overview from the ledger, with no provider call.
@@ -833,6 +842,28 @@ fn run() -> Result<u8> {
         extra
     };
     match command {
+        Command::Budget {
+            cap_cents,
+            hourly_cents,
+        } => {
+            if let (Some(cap), Some(rate)) = (cap_cents, hourly_cents) {
+                if !ops.is_person() || !at_terminal() {
+                    bail!("the person must confirm a budget change at a terminal");
+                }
+                eprint!(
+                    "Set MCP compute allowance for {} to {cap} cents total at {rate} cents/hour. Type budget to confirm: ",
+                    ops.db_path.display()
+                );
+                io::stderr().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                if answer.trim() != "budget" {
+                    bail!("budget unchanged");
+                }
+                ops.ledger.set_budget(cap, rate)?;
+            }
+            print(&ops.ledger.budget()?);
+        }
         Command::View => view(&ops.ledger, io::stdout().is_terminal())?,
         Command::Status => print(&call("status", json!({}))?),
         Command::Check => {
@@ -1457,7 +1488,7 @@ mod tests {
     /// setup and the launcher are the person's (reasons at their
     /// definitions), and `tools` and `mcp` are MCP's own tools/list and the
     /// server itself. (IFACE-007)
-    const HUMAN_ONLY: &[&str] = &["view", "check", "opencode", "secret", "config"];
+    const HUMAN_ONLY: &[&str] = &["budget", "view", "check", "opencode", "secret", "config"];
     const FACES: &[&str] = &["tools", "mcp"];
 
     fn ops_on(ledger: Ledger) -> Ops {

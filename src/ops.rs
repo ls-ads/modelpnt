@@ -114,7 +114,8 @@ impl Ops {
     pub fn status(&self) -> Result<Value> {
         let latest = |rows: Vec<Value>| rows.into_iter().next();
         Ok(json!({
-            "deployments": self.deployments()?,
+            "mcp_compute_budget": self.ledger.budget()?,
+              "deployments": self.deployments()?,
             "presets": self.ledger.configs()?.len(),
             // Each bills every month until removed, so it is always shown,
             // from the ledger, without asking the provider.
@@ -420,6 +421,11 @@ impl Ops {
             let requested = ledger::now();
             let mut deployment = None;
             let api = self.provider(&provider)?;
+            let lease = if self.actor.starts_with("mcp") {
+                Some(self.ledger.reserve(&self.actor, name, spec.stop_at.as_deref())?)
+            } else {
+                None
+            };
             let instance = provider::create_recorded(api.as_ref(), &recipe, &spec, |instance| {
                 let made = Deployment {
                     name: name.to_string(),
@@ -440,6 +446,21 @@ impl Ops {
                 Ok(())
             })?;
             let deployment = deployment.expect("recorded");
+            if let Some(lease) = lease {
+                let check = api
+                    .instance(&instance.id)
+                    .and_then(|fresh| lease.check(&self.ledger, &fresh));
+                if let Err(error) = check {
+                    provider::terminate(api.as_ref(), &instance.id).with_context(|| {
+                        format!(
+                            "deadline or rate unverified ({error}); termination failed for {}, check billing now",
+                            instance.id
+                        )
+                    })?;
+                    self.ledger.forget_deployment(name)?;
+                    bail!("MCP deadline or rate unverified: {error}; terminated {}", instance.id);
+                }
+            }
             // Ctrl-C during the create cannot stop the request in flight;
             // it is honoured as soon as the answer is in: the Pod this
             // command made is terminated, not left billing. (OPS-004)
@@ -611,6 +632,11 @@ impl Ops {
                 let requested = ledger::now();
                 let provider = self.provider(&deployment.provider)?;
                 let starts = matches!(action, Action::Start | Action::Restart);
+                let lease = if starts && self.actor.starts_with("mcp") {
+                    Some(self.ledger.reserve(&self.actor, name, stop_at)?)
+                } else {
+                    None
+                };
                 // What to record when a start or restart may have taken but
                 // cannot be confirmed: the billing state and the time, the
                 // conservative record. (OPS-003, datapnt-convention ruling)
@@ -633,6 +659,10 @@ impl Ops {
                     // A start that may have reached the provider may be
                     // billing, whatever came back.
                     Err(error) if starts && !provider::made_nothing(&error) => {
+                        if lease.is_some() {
+                            provider::stop(provider.as_ref(), &deployment.resource_id)
+                                .context("unconfirmed MCP start and failed stop: check billing now")?;
+                        }
                         unconfirmed(&mut deployment)?;
                         return Err(error);
                     }
@@ -648,6 +678,25 @@ impl Ops {
                 if matches!(action, Action::Start | Action::Restart) {
                     deployment.requested_at = Some(requested);
                 }
+                let result = if let Some(lease) = lease {
+                    let check = provider.instance(&deployment.resource_id).and_then(|fresh| {
+                        lease.check(&self.ledger, &fresh)?;
+                        Ok(fresh)
+                    });
+                    match check {
+                        Ok(fresh) => Some(fresh),
+                        Err(error) => {
+                            let stopped = provider::stop(provider.as_ref(), &deployment.resource_id);
+                            unconfirmed(&mut deployment)?;
+                            stopped.with_context(|| {
+                                format!("deadline or rate unverified ({error}); stop failed, check billing now")
+                            })?;
+                            bail!("MCP deadline or rate unverified: {error}; stop requested, verify provider status");
+                        }
+                    }
+                } else {
+                    result
+                };
                 // An answer without the Pod says nothing of how it stands
                 // now: read it back. If that fails too, record what was
                 // asked as unconfirmed, never the old status. (OPS-003)

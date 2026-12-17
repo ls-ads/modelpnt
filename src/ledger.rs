@@ -13,6 +13,8 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
+mod spending;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS deployments (
     name TEXT PRIMARY KEY,
@@ -1210,7 +1212,12 @@ mod tests {
     fn a_preset_first_added_by_deploy_experiment_or_file_keeps_that_author() {
         use crate::{config::Config, ops::Ops, settings::Settings};
         // A Runpod stand-in that makes one Pod per request.
-        let (api, _) = crate::fanout::stand_in::serve(|method, path, body| match (method, path) {
+        let deadline = rfc3339(now() + 3600.0);
+        let returned = deadline.clone();
+        let (api, _) = crate::fanout::stand_in::serve(move |method, path, body| match (method, path) {
+            ("GET", p) if p.starts_with("/pods/pod-") => {
+                (200, json!({"id": &p[6..], "status":"RUNNING", "stopAt":returned}))
+            }
             ("GET", "/pods") => (200, json!([])),
             ("POST", "/pods") => (
                 200,
@@ -1228,6 +1235,7 @@ mod tests {
         };
         let key = "k".repeat(40);
         let with_api = Settings::from_pairs(&[
+            ("RUNPOD_STOP_AT", deadline.as_str()),
             ("QW_API_KEY", key.as_str()),
             ("RUNPOD_API_KEY", "rpa_test"),
             ("MODELPNT_RUNPOD_API", api.as_str()),

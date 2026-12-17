@@ -2268,6 +2268,14 @@ fn powers_are_on_by_default_except_content() {
     let deploy = ("deploy", json!({"confirm": true}));
     let logs = ("show_log", json!({}));
 
+    // No provider deadline means no allocation, even after confirmation.
+    let replies = run.serve_with(&[], &session(std::slice::from_ref(&deploy)));
+    let (failed, text) = tool_text(&replies, 1);
+    assert!(failed && text.contains("stop time"), "{text}");
+    run.set(
+        "RUNPOD_STOP_AT",
+        &modelpnt::ledger::rfc3339(modelpnt::ledger::now() + 3600.0),
+    );
     // No flag, no allowance: deploy runs, confirmed; content is refused
     // with what grants it; the instructions say which is which.
     let replies = run.serve_with(&[], &session(&[deploy.clone(), logs.clone()]));
@@ -2677,4 +2685,37 @@ fn restart_and_switch_ask_at_a_terminal() {
         assert!(err.contains("[y/N]"), "{args:?} asked: {err}");
         assert_eq!(actions(), before + 1, "{args:?}: sent after a yes");
     }
+}
+
+#[test]
+fn guarded_mcp_deploy_releases_expensive_pod_and_keeps_reservation() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "spend-guard");
+    let (ok, _, err) = run.modelpnt(&["budget", "--cap-cents", "50", "--hourly-cents", "50"]);
+    assert!(!ok && err.contains("terminal"), "{err}");
+    let ledger = modelpnt::ledger::Ledger::open(&run.home.join("modelpnt.sqlite3")).unwrap();
+    ledger.set_budget(50, 50).unwrap();
+    run.set(
+        "RUNPOD_STOP_AT",
+        &modelpnt::ledger::rfc3339(modelpnt::ledger::now() + 3600.0),
+    );
+    let call = || run.serve_with(&[], &[initialize(), tool_call(1, "deploy", json!({"confirm":true}))]);
+    let (failed, text) = tool_text(&call(), 1);
+    assert!(failed && text.contains("terminated"), "{text}");
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p, b)| m == "POST" && p == "/pods/pod123/action" && b["action"] == "terminate")
+    );
+    let (failed, text) = tool_text(&call(), 1);
+    assert!(failed && text.contains("reservation"), "{text}");
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/pods")
+            .count(),
+        1
+    );
 }
