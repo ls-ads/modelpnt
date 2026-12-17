@@ -27,6 +27,9 @@ use super::{
 };
 use crate::{http, recipe::Recipe, settings::Settings};
 
+#[path = "../google_quota.rs"]
+pub(super) mod quota;
+
 const API: &str = "https://compute.googleapis.com/compute/v1";
 /// A Deep Learning VM family with the NVIDIA driver and Docker.
 const IMAGE: &str = "projects/deeplearning-platform-release/global/images/family/common-cu124-debian-11-py310";
@@ -43,6 +46,8 @@ pub struct Google {
     /// Where the token comes from; None only for the local stand-in.
     key_command: Option<String>,
     agent: Agent,
+    max_run_seconds: Option<String>,
+    termination_action: Option<String>,
     machine_type: String,
     accelerator: String,
     ssh_user: String,
@@ -68,6 +73,34 @@ fn absent_twice(listed: &impl Fn() -> Result<bool>, pause: Duration) -> bool {
 }
 
 impl Google {
+    // Validate on spending operations only. A bad limit must never prevent
+    // inspecting, stopping or deleting an already allocated resource.
+    fn scheduling(&self, stop_at: Option<&str>) -> Result<Value> {
+        let mut schedule = json!({"onHostMaintenance": "TERMINATE", "automaticRestart": false});
+        if let Some(seconds) = &self.max_run_seconds {
+            if stop_at.is_some() {
+                bail!("GOOGLE_MAX_RUN_SECONDS conflicts with the fixed shutdown deadline (RUNPOD_STOP_AT)");
+            }
+            let seconds = seconds
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (30..=604800).contains(n))
+                .context("GOOGLE_MAX_RUN_SECONDS must be 30 through 604800 seconds")?;
+            let action = self.termination_action.as_deref().unwrap_or("STOP");
+            if !matches!(action, "STOP" | "DELETE") {
+                bail!("GOOGLE_TERMINATION_ACTION must be STOP or DELETE");
+            }
+            schedule["maxRunDuration"] = json!({"seconds": seconds.to_string()});
+            schedule["instanceTerminationAction"] = json!(action);
+        } else if self.termination_action.is_some() {
+            bail!("GOOGLE_TERMINATION_ACTION requires GOOGLE_MAX_RUN_SECONDS");
+        } else if let Some(time) = stop_at {
+            schedule["terminationTime"] = json!(time);
+            schedule["instanceTerminationAction"] = json!("STOP");
+        }
+        Ok(schedule)
+    }
+
     pub fn new(settings: &Settings) -> Result<Google> {
         // Operations are waited on inside the request, up to two minutes.
         let timeout = Duration::from_secs(150);
@@ -113,6 +146,8 @@ impl Google {
             token: std::sync::Mutex::new((token, std::time::Instant::now())),
             key_command,
             agent,
+            max_run_seconds: settings.get("GOOGLE_MAX_RUN_SECONDS").map(str::to_owned),
+            termination_action: settings.get("GOOGLE_TERMINATION_ACTION").map(str::to_owned),
             machine_type: settings.get_or("GOOGLE_MACHINE_TYPE", "g2-standard-8").to_string(),
             accelerator: settings.get_or("GOOGLE_ACCELERATOR", "nvidia-l4").to_string(),
             ssh_user: settings.get_or("GOOGLE_SSH_USER", "modelpnt").to_string(),
@@ -289,12 +324,7 @@ impl Google {
 pub fn instance_payload(google: &Google, recipe: &Recipe, spec: &InstanceSpec) -> Result<Value> {
     let zone = checked(&spec.data_center)?;
     let (_, disk) = split(&spec.volume_id)?;
-    let mut scheduling = json!({"onHostMaintenance": "TERMINATE", "automaticRestart": false});
-    if let Some(stop_at) = &spec.stop_at {
-        // Google stops the VM at this time even if modelpnt is gone.
-        scheduling["terminationTime"] = json!(stop_at);
-        scheduling["instanceTerminationAction"] = json!("STOP");
-    }
+    let scheduling = google.scheduling(spec.stop_at.as_deref())?;
     Ok(json!({
         "name": vm_name(&spec.name),
         "machineType": format!("zones/{zone}/machineTypes/{}", google.machine_type),
@@ -489,7 +519,12 @@ fn instance(value: &Value, ssh_user: &str, usd_per_hr: Option<f64>) -> Result<In
         ssh,
         mounts,
         // The automatic stop the VM holds, as Compute Engine reports it.
-        stop_at: Some(value["scheduling"]["terminationTime"].as_str().map(str::to_string)),
+        stop_at: Some(
+            value["terminationTimestamp"]
+                .as_str()
+                .or_else(|| value["scheduling"]["terminationTime"].as_str())
+                .map(str::to_string),
+        ),
     })
 }
 
@@ -577,10 +612,30 @@ impl Provider for Google {
     fn act(&self, id: &str, action: Action, stop_at: Option<&str>) -> Result<Option<Instance>> {
         let (zone, name) = split(id)?;
         let at = format!("/zones/{zone}/instances/{name}");
-        if let (Some(stop_at), Action::Start | Action::Restart) = (stop_at, action) {
-            let scheduling = json!({"onHostMaintenance": "TERMINATE", "automaticRestart": false,
-                                    "terminationTime": stop_at, "instanceTerminationAction": "STOP"});
-            self.operate("POST", &format!("{at}/setScheduling"), Some(&scheduling))?;
+        if matches!(action, Action::Start | Action::Restart) {
+            let scheduling = self.scheduling(stop_at)?;
+            if self.max_run_seconds.is_some() && matches!(action, Action::Restart) {
+                // Reset keeps the original deadline. Refuse an unguarded VM
+                // instead of extending its lifetime or attempting a live edit.
+                let vm = self.call("GET", &at, None)?;
+                let current = &vm["scheduling"];
+                let seconds = &current["maxRunDuration"]["seconds"];
+                let actual = seconds
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| seconds.as_u64());
+                let expected = scheduling["maxRunDuration"]["seconds"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok());
+                if actual != expected
+                    || current["instanceTerminationAction"] != scheduling["instanceTerminationAction"]
+                    || vm["terminationTimestamp"].as_str().is_none_or(str::is_empty)
+                {
+                    bail!("VM runtime guard does not match. Stop the VM and start it with the configured limit");
+                }
+            } else if stop_at.is_some() || self.max_run_seconds.is_some() {
+                self.operate("POST", &format!("{at}/setScheduling"), Some(&scheduling))?;
+            }
         }
         match action {
             Action::Start => self.operate("POST", &format!("{at}/start"), None)?,
@@ -719,7 +774,7 @@ mod tests {
     /// Each request seen: `METHOD PATH`, and its body.
     type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-    fn stand_in(routes: Vec<(&'static str, &'static str, Value)>) -> (String, Seen) {
+    pub(super) fn stand_in(routes: Vec<(&'static str, &'static str, Value)>) -> (String, Seen) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -802,6 +857,59 @@ mod tests {
     }
 
     #[test]
+    fn runtime_guard_checks_bounds_action_and_deadline_conflicts() {
+        let mut g = google("http://127.0.0.1:1");
+        assert!(g.scheduling(None).unwrap().get("maxRunDuration").is_none());
+        g.termination_action = Some("DELETE".into());
+        assert!(g.scheduling(None).is_err());
+        for invalid in ["0", "29", "604801", "1h", "-60"] {
+            g.max_run_seconds = Some(invalid.into());
+            assert!(g.scheduling(None).is_err());
+        }
+        g.max_run_seconds = Some("604800".into());
+        assert_eq!(g.scheduling(None).unwrap()["instanceTerminationAction"], "DELETE");
+        assert!(g.scheduling(Some("2030-01-01T00:00:00Z")).is_err());
+        g.termination_action = Some("DELET".into());
+        assert!(g.scheduling(None).is_err());
+        g.termination_action = None;
+        g.max_run_seconds = Some("30".into());
+        assert_eq!(g.scheduling(None).unwrap()["instanceTerminationAction"], "STOP");
+    }
+
+    #[test]
+    fn bounded_vm_schedules_before_start_and_refuses_unguarded_reset() {
+        let (url, seen) = stand_in(vec![
+            (
+                "POST",
+                "/zones/us-central1-a/instances/modelpnt-qwen4/setScheduling",
+                done(),
+            ),
+            ("POST", "/zones/us-central1-a/instances/modelpnt-qwen4/start", done()),
+            ("GET", "/zones/us-central1-a/instances/modelpnt-qwen4", vm()),
+        ]);
+        let g = Google::new(&Settings::from_pairs(&[
+            ("GOOGLE_PROJECT", "my-project"),
+            ("GOOGLE_ACCESS_TOKEN", "token"),
+            ("MODELPNT_GOOGLE_API", &url),
+            ("SSH_KEY_PATH", "/nonexistent/key"),
+            ("GOOGLE_MAX_RUN_SECONDS", "900"),
+            ("GOOGLE_TERMINATION_ACTION", "DELETE"),
+        ]))
+        .unwrap();
+        let id = "us-central1-a/modelpnt-qwen4";
+        g.act(id, Action::Start, None).unwrap();
+        assert!(g.act(id, Action::Restart, None).is_err());
+        let requests = seen.lock().unwrap();
+        assert!(requests[0].0.ends_with("/setScheduling"));
+        let body: Value = serde_json::from_str(&requests[0].1).unwrap();
+        assert_eq!(body["maxRunDuration"]["seconds"], "900");
+        assert_eq!(body["instanceTerminationAction"], "DELETE");
+        assert!(body.get("terminationTime").is_none());
+        assert!(requests[1].0.ends_with("/start"));
+        assert!(!requests.iter().any(|r| r.0.ends_with("/reset")));
+    }
+
+    #[test]
     fn a_vm_is_created_with_its_gpu_disk_deadline_and_image() {
         let (url, seen) = stand_in(vec![
             ("POST", "/zones/us-central1-a/instances", done()),
@@ -838,6 +946,7 @@ mod tests {
             "zones/us-central1-a/acceleratorTypes/nvidia-l4"
         );
         assert_eq!(body["scheduling"]["terminationTime"], "2026-12-12T00:00:00Z");
+        assert_eq!(body["disks"][0]["autoDelete"], true, "delete the boot disk with the VM");
         assert_eq!(body["disks"][1]["source"], "zones/us-central1-a/disks/modelpnt-cache");
         assert_eq!(body["disks"][1]["autoDelete"], false, "the cache outlives the VM");
         assert_eq!(body["labels"]["modelpnt"], "yes");

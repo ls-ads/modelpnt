@@ -498,6 +498,76 @@ impl Ledger {
         Ok(self.db.last_insert_rowid())
     }
 
+    /// Reserve a single submission before the remote POST. An ambiguous
+    /// response must not allow a second agent to submit the same work.
+    pub(crate) fn claim_job(&self, actor: &str, key: &str, detail: Value) -> Result<()> {
+        let count = self.db.execute(
+            "INSERT INTO events (time, actor, kind, outcome, detail)
+             SELECT ?1, ?2, 'run_job', 'requested', ?3
+             WHERE NOT EXISTS (SELECT 1 FROM events WHERE kind='run_job'
+               AND outcome='requested' AND json_extract(detail,'$.claim')=?4)",
+            params![now(), actor, detail.to_string(), key],
+        )?;
+        anyhow::ensure!(
+            count == 1,
+            "job already submitted, check job show before planning new work"
+        );
+        Ok(())
+    }
+
+    /// Keep two sessions from allocating for the same Python worker at once.
+    /// An interrupted reservation can age out after the transport deadline,
+    /// but a runtime still present at the provider always keeps its claim.
+    pub(crate) fn claim_colab(&self, actor: &str, detail: &Value, live: &[Value]) -> Result<()> {
+        let names: Vec<&str> = live.iter().filter_map(|r| r["name"].as_str()).collect();
+        let count = self.db.execute(
+            "INSERT INTO events (time, actor, kind, outcome, detail)
+             SELECT ?1, ?2, 'run_colab', 'requested', ?3 WHERE NOT EXISTS (
+               SELECT 1 FROM events e WHERE e.kind='run_colab' AND e.outcome='requested'
+                 AND json_extract(e.detail,'$.claim')=json_extract(?3,'$.claim')
+                 AND (json_extract(e.detail,'$.runtime') IN (SELECT value FROM json_each(?4))
+                   OR (e.time>?1-600 AND NOT EXISTS (
+                     SELECT 1 FROM events t WHERE t.id>e.id AND t.kind='run_colab'
+                     AND t.outcome IN ('ok','failed')
+                     AND json_extract(t.detail,'$.request_id')=json_extract(e.detail,'$.request_id')))))",
+            params![now(), actor, detail.to_string(), serde_json::to_string(&names)?],
+        )?;
+        anyhow::ensure!(
+            count == 1,
+            "matching worker is pending or running, check colab status and event list"
+        );
+        Ok(())
+    }
+
+    /// Include claims not yet visible to builds.list. The single INSERT
+    /// serializes agents using separate connections to this ledger.
+    pub(crate) fn claim_build(&self, actor: &str, detail: &Value, visible: &[String], active: u32) -> Result<()> {
+        let count = self.db.execute(
+            "INSERT INTO events (time,actor,kind,outcome,detail)
+             SELECT ?1,?2,'run_build','requested',?3
+             WHERE NOT EXISTS (SELECT 1 FROM events WHERE kind='run_build'
+               AND outcome='requested' AND json_extract(detail,'$.claim')=json_extract(?3,'$.claim'))
+             AND ?5 + json_extract(?3,'$.slots') + (
+               SELECT COALESCE(SUM(json_extract(detail,'$.slots')),0) FROM events
+               WHERE kind='run_build' AND outcome='requested' AND time>?1-1500
+                 AND json_extract(detail,'$.pool')=json_extract(?3,'$.pool')
+                 AND json_extract(detail,'$.claim') NOT IN (SELECT value FROM json_each(?4))
+             ) <= 2",
+            params![
+                now(),
+                actor,
+                detail.to_string(),
+                serde_json::to_string(visible)?,
+                active
+            ],
+        )?;
+        anyhow::ensure!(
+            count == 1,
+            "build name already claimed or queue full, inspect build list and event list"
+        );
+        Ok(())
+    }
+
     pub fn events(&self, deployment: Option<&str>, limit: u32) -> Result<Vec<Value>> {
         let mut statement = self.db.prepare(
             "SELECT id, time, actor, deployment, kind, outcome, detail FROM events

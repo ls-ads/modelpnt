@@ -22,21 +22,21 @@ pub enum ConfigCommand {
     Path,
     /// Every entry.
     List,
-    /// One entry: runpod, google, endpoint, huggingface or ledger (this ledger's allowances).
+    /// One entry: runpod, google, colab, endpoint, huggingface or ledger (this ledger's allowances).
     Show {
-        /// runpod, google, endpoint, huggingface or ledger.
+        /// runpod, google, colab, endpoint, huggingface or ledger.
         name: String,
     },
     /// Merge settings into an entry. With no flags on a terminal it asks for each.
     Set {
-        /// runpod, google, endpoint, huggingface or ledger.
+        /// runpod, google, colab, endpoint, huggingface or ledger.
         name: String,
         #[command(flatten)]
         flags: Box<SetFlags>,
     },
     /// Remove an entry. Asks on a terminal, or takes --yes.
     Remove {
-        /// runpod, google, endpoint, huggingface or ledger.
+        /// runpod, google, colab, endpoint, huggingface or ledger.
         name: String,
         /// Remove it without asking.
         #[arg(long)]
@@ -74,6 +74,12 @@ pub struct SetFlags {
     /// google: the GPU, such as nvidia-l4.
     #[arg(long)]
     accelerator: Option<String>,
+    /// google: limit each start to 30 through 604800 seconds.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(30..=604800))]
+    max_run_seconds: Option<u64>,
+    /// google: action at the duration limit (default STOP). DELETE removes the VM and boot disk.
+    #[arg(long, value_parser = ["STOP", "DELETE"])]
+    termination_action: Option<String>,
     /// runpod: the model cache volume; google: its persistent disk, ZONE/NAME.
     #[arg(long)]
     volume_id: Option<String>,
@@ -110,6 +116,8 @@ impl SetFlags {
         add("project", &self.project);
         add("machine-type", &self.machine_type);
         add("accelerator", &self.accelerator);
+        add("max-run-seconds", &self.max_run_seconds.map(|n| n.to_string()));
+        add("termination-action", &self.termination_action);
         add("volume-id", &self.volume_id);
         add("ssh-key", &self.ssh_key);
         add("stop-at", &self.stop_at);
@@ -129,7 +137,7 @@ fn entry_name(name: &str, db: &Path) -> Result<String> {
     match name {
         "ledger" => Ok(format!("ledger {}", machine::ledger_key(db))),
         n if machine::ENTRIES.iter().any(|(e, _)| *e == n) => Ok(n.to_string()),
-        n => bail!("`{n}` is not an entry: runpod, google, endpoint, huggingface or ledger"),
+        n => bail!("`{n}` is not an entry: runpod, google, colab, endpoint, huggingface or ledger"),
     }
 }
 

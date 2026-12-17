@@ -48,8 +48,11 @@ pub const ENTRIES: &[(&str, &[&str])] = &[
             "ssh-key",
             "machine-type",
             "accelerator",
+            "max-run-seconds",
+            "termination-action",
         ],
     ),
+    ("colab", &[]),
     ("endpoint", &["local-port"]),
     ("huggingface", &[]),
 ];
@@ -73,6 +76,9 @@ pub fn variable(entry: &str, setting: &str) -> Option<&'static str> {
         ("google", "ssh-key") => "SSH_KEY_PATH",
         ("google", "machine-type") => "GOOGLE_MACHINE_TYPE",
         ("google", "accelerator") => "GOOGLE_ACCELERATOR",
+        ("google", "max-run-seconds") => "GOOGLE_MAX_RUN_SECONDS",
+        ("google", "termination-action") => "GOOGLE_TERMINATION_ACTION",
+        ("colab", "key") => "COLAB_ACCESS_TOKEN",
         ("endpoint", "key") => "QW_API_KEY",
         ("endpoint", "local-port") => "LOCAL_PORT",
         ("huggingface", "key") => "HF_TOKEN",
@@ -665,6 +671,16 @@ mod tests {
 
     /// The key command's shell is pinned, on both platforms: no variable
     /// or PATH entry chooses it. (A12, review)
+    #[test]
+    fn colab_and_compute_have_independent_token_commands() {
+        let entries =
+            parse("[google]\nkey-command = echo compute-test\n[colab]\nkey-command = echo colab-test\n").unwrap();
+        let commands = key_commands(&entries);
+        assert_eq!(commands["GOOGLE_ACCESS_TOKEN"], "echo compute-test");
+        assert_eq!(commands["COLAB_ACCESS_TOKEN"], "echo colab-test");
+        assert_ne!(commands["GOOGLE_ACCESS_TOKEN"], commands["COLAB_ACCESS_TOKEN"]);
+    }
+
     #[test]
     fn the_key_command_shell_is_pinned() {
         assert_eq!(

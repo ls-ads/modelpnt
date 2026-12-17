@@ -45,7 +45,9 @@ pub fn call(ops: &Ops, tool: &str, args: &Value, reader: For) -> Result<Value> {
     op.check(args).map_err(|e| anyhow!(e))?;
     // A write reports what it changed: the ledger events it recorded.
     // (family convention 7.10)
-    let before = (!op.hints.read_only).then(|| ops.ledger.last_event_id()).transpose()?;
+    let before = (!op.hints.read_only && !op.dry_run(args))
+        .then(|| ops.ledger.last_event_id())
+        .transpose()?;
     let mut value = route(ops, op, args, reader)?;
     if let Some(before) = before {
         let events = ops.ledger.events_after(before)?;
@@ -80,6 +82,15 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
     };
     match op.name {
         "status" => ops.status(),
+        "balance" => crate::runpod_balance::check(&ops.settings),
+        "plan_build" | "run_build" | "show_build" | "list_builds" | "cancel_build" => {
+            crate::builds::call(ops, op.name, args)
+        }
+        "plan_job" | "add_job" | "run_job" | "show_job" | "list_jobs" | "cancel_job" | "remove_job" => {
+            crate::jobs::call(ops, op.name, args)
+        }
+        "status_colab" | "run_colab" | "stop_colab" => crate::colab_jobs::call(ops, op.name, args),
+        "quota_google" => crate::provider::google_quota(&ops.settings, args["region"].as_str()),
         "list_recipes" => page(items(ops.recipes()?)),
         "list_deployments" => page(items(ops.deployments()?)),
         "show_deployment" => ops.show_deployment(&name),
@@ -288,7 +299,7 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
 
 /// What a cursor is bound to: the operation and every argument except the
 /// cursor and the page size. (A11)
-fn query_key(tool: &str, args: &Value) -> String {
+pub(crate) fn query_key(tool: &str, args: &Value) -> String {
     let mut args = args.clone();
     if let Some(map) = args.as_object_mut() {
         map.remove("cursor");
@@ -300,7 +311,7 @@ fn query_key(tool: &str, args: &Value) -> String {
 
 /// One page of a list, and the opaque cursor for the next, which is null on
 /// the last page. (family convention 7.9, A1, A11)
-fn page(rows: Vec<Value>, limit: usize, cursor: Option<&str>, query: &str) -> Result<Value> {
+pub(crate) fn page(rows: Vec<Value>, limit: usize, cursor: Option<&str>, query: &str) -> Result<Value> {
     let start = offset(cursor, query)?;
     if cursor.is_some() && start >= rows.len() {
         bail!("`cursor` is past the end of this list; start again without it");

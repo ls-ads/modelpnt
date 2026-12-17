@@ -51,7 +51,12 @@ impl fmt::Debug for Settings {
 
 /// Names whose values are never handed to child processes other than the
 /// one that needs them. (SAFE-003)
-pub const PROVIDER_SECRETS: &[&str] = &["RUNPOD_API_KEY", "GOOGLE_ACCESS_TOKEN", "HF_TOKEN"];
+pub const PROVIDER_SECRETS: &[&str] = &[
+    "RUNPOD_API_KEY",
+    "GOOGLE_ACCESS_TOKEN",
+    "COLAB_ACCESS_TOKEN",
+    "HF_TOKEN",
+];
 
 impl Settings {
     /// What kept a setting the config names from being read, by entry.

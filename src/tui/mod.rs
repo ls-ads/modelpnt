@@ -7,12 +7,16 @@
 
 pub mod theme;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use anyhow::Result;
+#[cfg(not(target_arch = "wasm32"))]
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{
     Frame,
-    crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    crossterm::event::{KeyCode, KeyModifiers},
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
@@ -20,6 +24,7 @@ use ratatui::{
 };
 use serde_json::Value;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::ledger::Ledger;
 use theme::Theme;
 
@@ -100,6 +105,7 @@ enum Outcome {
     Quit,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run(ledger: &Ledger) -> Result<()> {
     let (theme, problem) = theme::load();
     let mut terminal = ratatui::init();
@@ -132,6 +138,7 @@ pub fn run(ledger: &Ledger) -> Result<()> {
 }
 
 /// The least time between two checks of the ledger while idle. (11.5)
+#[cfg(not(target_arch = "wasm32"))]
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 
 /// Reload the view when another process has written to the ledger. A view's
@@ -139,6 +146,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// at most once a second: a local check, no table read and no remote call,
 /// so it is not a polling loop. (VIEW-001, convention 11.5) Says whether it
 /// reloaded.
+#[cfg(not(target_arch = "wasm32"))]
 fn follow(app: &mut App, ledger: &Ledger, now: std::time::Instant) -> Result<bool> {
     if app.loaded {
         if app.last_check.is_some_and(|at| now.duration_since(at) < CHECK_EVERY) {
@@ -327,6 +335,7 @@ fn switch(app: &mut App, view: usize) {
     app.detail_scroll = 0;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load(ledger: &Ledger, view: usize) -> Result<Vec<Value>> {
     Ok(match view {
         0 => ledger.deployments()?.iter().map(|d| d.summary()).collect(),
@@ -620,6 +629,9 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
         );
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+include!("../../terminal/view.rs");
 
 #[cfg(test)]
 mod tests {

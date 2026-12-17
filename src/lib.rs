@@ -43,8 +43,13 @@
 //! - `secrets` — the OS credential store: get, set, delete, read hidden.
 
 pub mod bench;
+mod builds;
 pub mod cache;
 pub mod child;
+mod cloud_build;
+mod cloud_run;
+pub mod colab;
+pub mod colab_jobs;
 pub mod config;
 pub mod dispatch;
 pub mod endpoint;
@@ -54,6 +59,7 @@ pub mod folders;
 pub mod http;
 pub mod install;
 pub mod interrupt;
+mod jobs;
 pub mod ledger;
 pub mod load;
 pub mod machine;
@@ -61,6 +67,7 @@ pub mod mcp;
 pub mod ops;
 pub mod provider;
 pub mod recipe;
+mod runpod_balance;
 pub mod secrets;
 pub mod settings;
 pub mod table;

@@ -1,0 +1,47 @@
+# Shared GPU and CPU queue
+
+Use the same Modelpnt executable, OS user, machine configuration and ledger for all coordinators in one pool. Different Google projects need separate explicit configurations or per-process GOOGLE_PROJECT overrides. Verify the intended project before any submission. Never change the default gcloud project for other work. Use the correct personal ADC credentials for Colab. See [Google setup](google-cloud.md).
+
+## Agent access
+
+Build with `cargo build --locked`. Start the resulting `modelpnt mcp` over stdio. Check the manifest after upgrading an existing installation. A running older server retains its old tools until it restarts. The CLI command `modelpnt tools` and MCP `tools/list` come from the same table. Initialize an empty ledger once with the CLI `modelpnt status` before attaching agents. Use `status` first on each connection.
+
+Start read-only watchers with `modelpnt mcp --deny-spend`. For a coordinator, honor the per-ledger policy and command-line powers. Every spend and destructive change requires explicit confirmation. Only the person can grant new powers through machine setup. Colab execution also needs content access because it takes Python source and returns its output. Never put credentials in code, command arguments, image names, or signed URLs. Give agents MCP access, and be aware that an unrestricted shell can use the CLI with the person's powers.
+
+Assign one coordinator to collect work with expected outputs and a source fingerprint. Separate agents may monitor. Check cash and credit coverage for the applicable service before submission. Configure external limits where available. No operation verifies promotional coverage, remaining Colab units or any card's automatic recharge setting. A queue reservation prevents duplicate submission through the shared ledger. It cannot control another project, another ledger or an independent provider console.
+
+## Google Cloud Build
+
+| CLI | MCP | Purpose |
+| --- | --- | --- |
+| build plan | plan_build | Validate staged arguments and calculate a request fingerprint offline |
+| build run | run_build | Submit once after confirming the reviewed plan |
+| build list | list_builds | Inspect the regional queue including pre-existing builds |
+| build show | show_build | Check a build by build_id |
+| build cancel | cancel_build | Cancel an active managed build |
+
+Use the [Zoo archive adapter](../recipes/zoo-cpu/README.md) for rules, graphics and playtest sources. Upload the reviewed private archive separately using create-only semantics. Verify its SHA-256 and exact storage generation. Modelpnt binds the declared digest to the plan and pins the object generation. It does not fetch and rehash the object. Use the configured project's dedicated build identity. Arguments and optional artifact filenames are JSON arrays encoded as text. Use a pinned builder digest. Confirm the final arguments against the request fingerprint before submitting the same parameters with `confirm: true` or `--yes`.
+
+The shared pool admits up to two standard E2 workers or one high-CPU worker in the same region. A high-CPU build requires separate cost review. The default is E2_STANDARD_2 for at most 1,200 seconds. Queue time is capped at 300 seconds. Keep a fresh logical name per intentional attempt. Poll by returned build ID. If submission times out, inspect the submission ID in build list and the ledger before considering a retry. A claimed name stays reserved. Successful uploads go to the source bucket under results/BUILD_ID/. Verify the artifact's internal source fingerprint. Inspect incomplete or failed results before issuing follow-up work.
+
+## Cloud Run L4
+
+Use the [grip recipe](../recipes/grip-l4/README.md) to prepare a private reviewed worker, immutable image and separate input and output prefixes. The source and result URIs are local staging instructions. Only pass the arguments object to the MCP tool.
+
+| CLI | MCP | Purpose |
+| --- | --- | --- |
+| job plan | plan_job | Validate parameters and preview resource limits offline |
+| job add | add_job | Create the job definition after confirmation |
+| job list | list_jobs | List Modelpnt grip jobs in a region |
+| job show | show_job | Check readiness or the specified execution |
+| job run | run_job | Start one execution of a ready job |
+| job cancel | cancel_job | Cancel a named execution |
+| job remove | remove_job | Delete a finished job definition |
+
+Wait for readiness after creation. Use the same region and name for all calls, and add the exact execution name for cancellation. Add, run, cancel and remove require deploy permission and confirmation. Job creation and execution are asynchronous. Check job show for reconciliation and completion before acting on a response. If an operation is ambiguous, inspect the existing resource. Do not resubmit it under another name. A fresh job must also use fresh storage prefixes.
+
+## Colab and RunPod
+
+Use `status_colab` (CLI `colab status`) to check personal subscription and current runtime assignments. Eligibility does not guarantee capacity. Use `run_colab` with a self-contained reviewed worker and no confirmation for an offline preview. A confirmed call holds its connection through execution and cleanup. Another connection can check status concurrently. The shared ledger reserves the worker digest before allocation. A lost creation response may still leave a runtime. Check the exact runtime ID against the ledger and use `stop_colab` only for an abandoned Modelpnt runtime. Verify shutdown separately. Never rely on a terminal disconnect as cleanup.
+
+Use `balance`, `list_instances` and `list_volumes` before considering RunPod. Check the balance and current burn against the owner's authorized cap. Use `plan_deploy` first for a supported deployment. Confirm the price, deadlines and storage cleanup before any spend. Terminate only the named resources owned by the work. Recheck running instances and retained volumes afterward. The Cloud Run L4 recipe does not automatically launch a RunPod instance.

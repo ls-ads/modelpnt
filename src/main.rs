@@ -63,6 +63,9 @@ fn cli() -> clap::Command {
             sub = sub.about(op.summary);
             // In place: mut_arg would move the argument, reordering positionals.
             sub.mut_args(|arg| match op.params.iter().find(|p| arg.get_id() == p.name) {
+                Some(param) if param.name == "code" => {
+                    arg.help("Python source text, or - to read stdin. Never include secrets.")
+                }
                 Some(param) => arg.help(param.help),
                 None if arg.get_id() == "yes" => arg.help("Confirm: this spends money or cannot be undone."),
                 None => arg,
@@ -122,6 +125,7 @@ fn view(ledger: &Ledger, on_terminal: bool) -> Result<()> {
 /// both faces. (IFACE-002)
 fn cli_path(op: &str) -> Vec<String> {
     const DOMAIN: &[&str] = &[
+        "balance",
         "status",
         "adopt",
         "deploy",
@@ -210,6 +214,20 @@ enum Command {
         #[arg(long, requires = "cap_cents")]
         hourly_cents: Option<i64>,
     },
+    /// Inspect the Runpod account balance.
+    Balance,
+    /// Plan, run and monitor private Google Cloud CPU builds.
+    #[command(subcommand)]
+    Build(BuildCommand),
+    /// Plan, manage and monitor Cloud Run GPU jobs.
+    #[command(subcommand)]
+    Job(JobCommand),
+    /// Manage Colab runtimes and Python jobs.
+    #[command(subcommand)]
+    Colab(ColabCommand),
+    /// Inspect Google Cloud resources.
+    #[command(name = "google", subcommand)]
+    GoogleCloud(GoogleCommand),
     /// Open the viewer (the default on a terminal).
     View,
     /// An overview from the ledger, with no provider call.
@@ -447,6 +465,300 @@ enum Command {
     /// Per-user machine setup: how keys are named, defaults, agent powers per ledger.
     #[command(subcommand)]
     Config(config_cli::ConfigCommand),
+}
+
+#[derive(clap::Args)]
+struct BuildSpec {
+    name: String,
+    #[arg(long)]
+    region: String,
+    #[arg(long)]
+    source_bucket: String,
+    #[arg(long)]
+    source_object: String,
+    #[arg(long)]
+    source_generation: String,
+    #[arg(long)]
+    source_sha256: String,
+    #[arg(long)]
+    identity: String,
+    #[arg(long)]
+    artifacts: Option<String>,
+    #[arg(long)]
+    entrypoint: Option<String>,
+    #[arg(long)]
+    image: String,
+    #[arg(long)]
+    args: String,
+    #[arg(long, default_value_t = 1200)]
+    timeout_s: u64,
+    #[arg(long, default_value = "e2-standard-2", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::BUILD_MACHINES))]
+    machine: String,
+}
+
+impl BuildSpec {
+    fn arguments(self) -> Value {
+        let mut args = json!({"name":self.name, "region":self.region, "source_bucket":self.source_bucket,
+            "source_object":self.source_object, "source_generation":self.source_generation,
+            "source_sha256":self.source_sha256, "identity":self.identity,
+            "image":self.image, "args":self.args, "timeout_s":self.timeout_s, "machine":self.machine});
+        if let Some(files) = self.artifacts {
+            args["artifacts"] = json!(files);
+        }
+        if let Some(entrypoint) = self.entrypoint {
+            args["entrypoint"] = json!(entrypoint);
+        }
+        args
+    }
+}
+
+#[derive(clap::Args)]
+struct BuildTarget {
+    build_id: String,
+    #[arg(long)]
+    region: String,
+}
+
+impl BuildTarget {
+    fn arguments(self) -> Value {
+        json!({"build_id":self.build_id, "region":self.region})
+    }
+}
+
+#[derive(Subcommand)]
+enum BuildCommand {
+    Plan(BuildSpec),
+    Run {
+        #[command(flatten)]
+        spec: BuildSpec,
+        #[arg(long)]
+        yes: bool,
+    },
+    Show(BuildTarget),
+    List {
+        #[arg(long)]
+        region: String,
+        #[command(flatten)]
+        page: Page,
+    },
+    Cancel {
+        #[command(flatten)]
+        target: BuildTarget,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl BuildCommand {
+    fn arguments(self) -> (&'static str, Value) {
+        match self {
+            Self::Plan(spec) => ("plan_build", spec.arguments()),
+            Self::Run { spec, yes } => {
+                let mut args = spec.arguments();
+                args["confirm"] = json!(yes);
+                ("run_build", args)
+            }
+            Self::Show(target) => ("show_build", target.arguments()),
+            Self::List { region, page } => {
+                let mut args = page.args();
+                args["region"] = json!(region);
+                ("list_builds", args)
+            }
+            Self::Cancel { target, yes } => {
+                let mut args = target.arguments();
+                args["confirm"] = json!(yes);
+                ("cancel_build", args)
+            }
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct JobTarget {
+    name: String,
+    #[arg(long)]
+    region: String,
+}
+
+impl JobTarget {
+    fn args(self) -> Value {
+        json!({"name": self.name, "region": self.region})
+    }
+}
+
+#[derive(clap::Args)]
+struct JobSpec {
+    #[command(flatten)]
+    target: JobTarget,
+    #[arg(long)]
+    image: String,
+    #[arg(long)]
+    identity: String,
+    #[arg(long)]
+    inputs: String,
+    #[arg(long)]
+    outputs: String,
+    #[arg(long)]
+    worker_sha256: String,
+    #[arg(long)]
+    payload_sha256: String,
+}
+
+impl JobSpec {
+    fn args(self) -> Value {
+        json!({"name": self.target.name, "region": self.target.region,
+            "image": self.image, "identity": self.identity, "inputs": self.inputs,
+            "outputs": self.outputs, "worker_sha256": self.worker_sha256,
+            "payload_sha256": self.payload_sha256})
+    }
+}
+
+#[derive(Subcommand)]
+enum JobCommand {
+    Plan(JobSpec),
+    Add {
+        #[command(flatten)]
+        spec: JobSpec,
+        #[arg(long)]
+        yes: bool,
+    },
+    Run {
+        #[command(flatten)]
+        target: JobTarget,
+        #[arg(long)]
+        yes: bool,
+    },
+    Show {
+        #[command(flatten)]
+        target: JobTarget,
+        #[arg(long)]
+        execution: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        region: String,
+        #[command(flatten)]
+        page: Page,
+    },
+    Cancel {
+        #[command(flatten)]
+        target: JobTarget,
+        #[arg(long)]
+        execution: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    Remove {
+        #[command(flatten)]
+        target: JobTarget,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl JobCommand {
+    fn arguments(self) -> (&'static str, Value) {
+        let confirmed = |mut args: Value, yes: bool| {
+            args["confirm"] = json!(yes);
+            args
+        };
+        match self {
+            Self::Plan(spec) => ("plan_job", spec.args()),
+            Self::Add { spec, yes } => ("add_job", confirmed(spec.args(), yes)),
+            Self::Run { target, yes } => ("run_job", confirmed(target.args(), yes)),
+            Self::Show { target, execution } => {
+                let mut args = target.args();
+                if let Some(name) = execution {
+                    args["execution"] = json!(name);
+                }
+                ("show_job", args)
+            }
+            Self::List { region, page } => {
+                let mut args = page.args();
+                args["region"] = json!(region);
+                ("list_jobs", args)
+            }
+            Self::Cancel { target, execution, yes } => {
+                let mut args = target.args();
+                args["execution"] = json!(execution);
+                ("cancel_job", confirmed(args, yes))
+            }
+            Self::Remove { target, yes } => ("remove_job", confirmed(target.args(), yes)),
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum GoogleCommand {
+    Quota {
+        #[arg(long)]
+        region: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ColabCommand {
+    Status {
+        #[arg(long)]
+        project: String,
+    },
+    Run {
+        #[arg(long)]
+        project: String,
+        #[arg(long, required_unless_present = "code_file", conflicts_with = "code_file")]
+        code: Option<String>,
+        /// Read trusted Python source from this local file.
+        #[arg(long)]
+        code_file: Option<PathBuf>,
+        #[arg(long, default_value = "A100", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::COLAB_ACCELERATORS))]
+        accelerator: String,
+        #[arg(long)]
+        highmem: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    Stop {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        runtime: String,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl ColabCommand {
+    fn arguments(self) -> Result<(&'static str, Value)> {
+        Ok(match self {
+            Self::Status { project } => ("status_colab", json!({"project":project})),
+            Self::Stop { project, runtime, yes } => (
+                "stop_colab",
+                json!({"project":project, "runtime":runtime, "confirm":yes}),
+            ),
+            Self::Run {
+                project,
+                code,
+                code_file,
+                accelerator,
+                highmem,
+                yes,
+            } => {
+                // Paths and stdin belong to the CLI. MCP only receives source text.
+                let code = match (code, code_file) {
+                    (Some(code), None) if code == "-" => {
+                        io::read_to_string(io::stdin().lock()).context("cannot read Python source from stdin")?
+                    }
+                    (Some(code), None) => code,
+                    (None, Some(path)) => fs::read_to_string(path).context("cannot read Python source file")?,
+                    _ => bail!("give either --code or --code-file"),
+                };
+                (
+                    "run_colab",
+                    json!({"project":project, "code":code, "accelerator":accelerator, "highmem":highmem, "confirm":yes}),
+                )
+            }
+        })
+    }
 }
 
 #[derive(Subcommand)]
@@ -772,6 +1084,7 @@ fn run() -> Result<u8> {
         args.command,
         Some(
             Command::Deploy { .. }
+                | Command::Colab(ColabCommand::Run { .. })
                 | Command::Wait { .. }
                 | Command::Fanout { .. }
                 | Command::Cache(CacheCommand::Add { .. })
@@ -866,6 +1179,22 @@ fn run() -> Result<u8> {
         }
         Command::View => view(&ops.ledger, io::stdout().is_terminal())?,
         Command::Status => print(&call("status", json!({}))?),
+        Command::Balance => print(&call("balance", json!({}))?),
+        Command::Build(command) => {
+            let (tool, arguments) = command.arguments();
+            print(&call(tool, arguments)?)
+        }
+        Command::Job(command) => {
+            let (tool, arguments) = command.arguments();
+            print(&call(tool, arguments)?)
+        }
+        Command::Colab(command) => {
+            let (tool, arguments) = command.arguments()?;
+            print(&call(tool, arguments)?)
+        }
+        Command::GoogleCloud(GoogleCommand::Quota { region }) => {
+            print(&call("quota_google", json!({"region":region}))?)
+        }
         Command::Check => {
             let problems = check(&ops)?;
             let failed = !problems.is_empty();
@@ -1365,6 +1694,169 @@ mod tests {
         }
     }
 
+    #[test]
+    fn build_cli_preserves_source_generation_and_encoded_arrays() {
+        modelpnt::folders::sandbox_this_process();
+        let parse = |words: &[&str]| {
+            let matches = cli()
+                .try_get_matches_from(["modelpnt", "build"].into_iter().chain(words.iter().copied()))
+                .unwrap();
+            let Some(Command::Build(build)) = Args::from_arg_matches(&matches).unwrap().command else {
+                panic!("expected build command")
+            };
+            build.arguments()
+        };
+        let digest = "a".repeat(64);
+        let arguments = r#"["build","--locked"]"#;
+        let files = r#"["game.zip"]"#;
+        let mut words = vec![
+            "plan",
+            "client",
+            "--region",
+            "us-central1",
+            "--source-bucket",
+            "private",
+            "--source-object",
+            "client.tgz",
+            "--source-generation",
+            "9007199254740993",
+            "--source-sha256",
+            digest.as_str(),
+            "--identity",
+            "builder@example.iam.gserviceaccount.com",
+            "--image",
+            "pinned",
+            "--args",
+            arguments,
+        ];
+        let (tool, mut expected) = parse(&words);
+        assert_eq!(tool, "plan_build");
+        assert_eq!(
+            expected,
+            json!({"name":"client","region":"us-central1","source_bucket":"private",
+            "source_object":"client.tgz","source_generation":"9007199254740993","source_sha256":digest,
+            "identity":"builder@example.iam.gserviceaccount.com","image":"pinned","args":arguments,"machine":"e2-standard-2","timeout_s":1200})
+        );
+        words[0] = "run";
+        words.extend(["--artifacts", files, "--entrypoint", "cargo", "--yes"]);
+        expected["artifacts"] = json!(files);
+        expected["entrypoint"] = json!("cargo");
+        expected["confirm"] = json!(true);
+        assert_eq!(parse(&words), ("run_build", expected));
+        assert_eq!(
+            parse(&["show", "build-123", "--region", "us-central1"]),
+            ("show_build", json!({"build_id":"build-123","region":"us-central1"}))
+        );
+        assert_eq!(
+            parse(&["cancel", "build-123", "--region", "us-central1"]),
+            (
+                "cancel_build",
+                json!({"build_id":"build-123","region":"us-central1","confirm":false})
+            )
+        );
+        assert_eq!(
+            parse(&["list", "--region", "us-central1", "--cursor", "next"]),
+            (
+                "list_builds",
+                json!({"region":"us-central1","limit":50,"cursor":"next"})
+            )
+        );
+    }
+
+    #[test]
+    fn job_cli_sends_only_the_selected_target_and_arguments() {
+        modelpnt::folders::sandbox_this_process();
+        let parse = |words: &[&str]| {
+            let matches = cli()
+                .try_get_matches_from(["modelpnt", "job"].into_iter().chain(words.iter().copied()))
+                .unwrap();
+            let Some(Command::Job(job)) = Args::from_arg_matches(&matches).unwrap().command else {
+                panic!("expected job command")
+            };
+            job.arguments()
+        };
+        for (verb, tool) in [("run", "run_job"), ("remove", "remove_job")] {
+            assert_eq!(
+                parse(&[verb, "mp-demo", "--region", "us-east4"]),
+                (tool, json!({"name":"mp-demo","region":"us-east4","confirm":false}))
+            );
+        }
+        assert_eq!(
+            parse(&[
+                "cancel",
+                "mp-demo",
+                "--region",
+                "us-east4",
+                "--execution",
+                "mp-demo-abc",
+                "--yes"
+            ]),
+            (
+                "cancel_job",
+                json!({"name":"mp-demo","region":"us-east4","execution":"mp-demo-abc","confirm":true})
+            )
+        );
+        assert_eq!(
+            parse(&["show", "mp-demo", "--region", "us-east4"]),
+            ("show_job", json!({"name":"mp-demo","region":"us-east4"}))
+        );
+        assert_eq!(
+            parse(&["list", "--region", "us-central1", "--cursor", "next"]),
+            ("list_jobs", json!({"region":"us-central1","limit":50,"cursor":"next"}))
+        );
+        for (verb, tool) in [("plan", "plan_job"), ("add", "add_job")] {
+            let mut words = vec![
+                verb,
+                "mp-demo",
+                "--region",
+                "us-central1",
+                "--image",
+                "pinned",
+                "--identity",
+                "service",
+                "--inputs",
+                "bucket-in",
+                "--outputs",
+                "bucket-out",
+                "--worker-sha256",
+                "worker",
+                "--payload-sha256",
+                "payload",
+            ];
+            let mut expected = json!({"name":"mp-demo","region":"us-central1","image":"pinned","identity":"service",
+                "inputs":"bucket-in","outputs":"bucket-out","worker_sha256":"worker","payload_sha256":"payload"});
+            if verb == "add" {
+                words.push("--yes");
+                expected["confirm"] = json!(true);
+            }
+            assert_eq!(parse(&words), (tool, expected));
+        }
+    }
+
+    #[test]
+    fn colab_cli_supplies_source_text_and_defaults_to_a_plan() {
+        modelpnt::folders::sandbox_this_process();
+        let parse = |extra: &[&str]| {
+            cli().try_get_matches_from(
+                ["modelpnt", "colab", "run", "--project", "quota-project"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--code", "x", "--code-file", "x.py"]).is_err());
+        let args = Args::from_arg_matches(&parse(&["--code", "print(42)"]).unwrap()).unwrap();
+        let Some(Command::Colab(run)) = args.command else {
+            panic!()
+        };
+        let (tool, fields) = run.arguments().unwrap();
+        assert_eq!(tool, "run_colab");
+        assert_eq!(
+            fields,
+            json!({"project":"quota-project","code":"print(42)","accelerator":"A100","highmem":false,"confirm":false})
+        );
+    }
+
     /// Fails when the CLI and the operation table disagree: a missing
     /// twin, an argument on one face only, a different default, a
     /// requirement or a choice. (IFACE-001, IFACE-007)
@@ -1387,6 +1879,7 @@ mod tests {
                 .map(|a| a.get_id().as_str())
                 .filter(|id| !["help", "yes"].contains(id))
                 .filter(|id| !(*id == "file" && has_text))
+                .filter(|id| !(*id == "code_file" && op.name == "run_colab"))
                 .filter(|id| !(["print", "run", "replace", "with_env_file"].contains(id) && op.name == "install"))
                 // install's launch flags are spelled as `mcp` spells them:
                 // --allow-X and --deny-X are the table's allow and deny.
@@ -1413,7 +1906,7 @@ mod tests {
             // the plan needs no confirm.
             assert_eq!(
                 sub.get_arguments().any(|a| a.get_id() == "yes"),
-                op.needs_confirm() || op.name == "plan_deploy",
+                op.param("confirm").is_some() || op.name == "plan_deploy",
                 "{}: --yes and confirm disagree",
                 op.name
             );
@@ -1445,7 +1938,9 @@ mod tests {
                 };
                 assert_eq!(defaults.join(","), want, "{}.{}: defaults differ", op.name, param.name);
                 // An experiment's text may come from a file instead.
-                let required = arg.is_required_set() || (param.name == "text" && op.name.ends_with("_experiment"));
+                let required = arg.is_required_set()
+                    || (param.name == "text" && op.name.ends_with("_experiment"))
+                    || (param.name == "code" && op.name == "run_colab");
                 assert_eq!(required, param.required, "{}.{}: required differs", op.name, param.name);
                 if let Kind::Choice(choices) = param.kind {
                     let values: Vec<String> = arg

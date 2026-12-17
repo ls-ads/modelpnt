@@ -205,6 +205,23 @@ impl Drop for Server {
     }
 }
 
+// Deploy reserves its own allowance. Cleanup alone must remain available
+// even when the ledger is at its limit. The caller still needs the power
+// and confirmation required by the operation.
+fn allowed_under_compute_budget(tool: &str, args: &Value) -> bool {
+    matches!(
+        tool,
+        "deploy"
+            | "terminate"
+            | "remove_cache"
+            | "remove_volume"
+            | "cancel_build"
+            | "cancel_job"
+            | "remove_job"
+            | "stop_colab"
+    ) || (tool == "fanout" && args["cleanup"] == true)
+}
+
 impl Server {
     pub fn new(ops: Ops, powers: Powers) -> Server {
         Server {
@@ -235,15 +252,16 @@ impl Server {
         if !op.needs_confirm() || args["confirm"] == true {
             op.check(args).map_err(|e| anyhow!(e))?;
         }
-        if let Some(missing) = op.powers.iter().find(|p| !self.powers.has(**p)) {
+        if !op.dry_run(args)
+            && let Some(missing) = op.powers.iter().find(|p| !self.powers.has(**p))
+        {
             // The family's one refusal sentence, naming the line that
             // turns the power on. (A6, IFACE-026)
             bail!("`{tool}` needs {}, {}", missing.word(), self.powers.fix(*missing));
         }
         if args["confirm"] == true
             && op.powers.contains(&Power::Deploy)
-            && !matches!(tool, "deploy" | "terminate" | "remove_cache" | "remove_volume")
-            && !(tool == "fanout" && args["cleanup"] == true)
+            && !allowed_under_compute_budget(tool, args)
             && self.ops.ledger.budget()?["configured"] == true
         {
             bail!(
@@ -502,7 +520,19 @@ pub fn for_agent(value: Value) -> Value {
 /// carries its `text_id`. A deployment's name is an address and stays.
 /// (IFACE-021, family convention 8.2, 2.7)
 fn is_content(map: &serde_json::Map<String, Value>, key: &str) -> bool {
-    matches!(key, "label" | "variant" | "winner") || (map.contains_key("text_id") && matches!(key, "name" | "text"))
+    // A Colab runtime variant is a fixed hardware enum, unlike the
+    // user-chosen name of an experiment variant.
+    if key == "variant"
+        && map.contains_key("accelerator")
+        && matches!(
+            map.get(key).and_then(Value::as_str),
+            Some("VARIANT_GPU" | "VARIANT_CPU" | "VARIANT_TPU")
+        )
+    {
+        return false;
+    }
+    matches!(key, "label" | "variant" | "winner" | "stdout")
+        || (map.contains_key("text_id") && matches!(key, "name" | "text"))
 }
 
 /// Without `--allow-content`: every person-written value taken out, so
@@ -683,6 +713,114 @@ mod tests {
                 .unwrap()
                 .contains("takes none")
         );
+    }
+
+    #[test]
+    fn job_plans_are_offline_and_do_not_accept_or_return_worker_content() {
+        let mut s = server(Powers::default());
+        s.ops.settings = Settings::from_pairs(&[("GOOGLE_PROJECT", "example")]);
+        let mut args = json!({"name":"mp-example","region":"us-central1",
+            "image":format!("us-central1-docker.pkg.dev/example/art/grip@sha256:{}", "a".repeat(64)),
+            "identity":"grip-runner@example.iam.gserviceaccount.com","inputs":"private-in","outputs":"private-out",
+            "worker_sha256":"b".repeat(64),"payload_sha256":"c".repeat(64)});
+        let plan = s.call("plan_job", &args).unwrap();
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["credit_verified"], false);
+        for key in ["image", "identity", "inputs", "outputs"] {
+            assert!(!plan.to_string().contains(args[key].as_str().unwrap()));
+        }
+        args["code"] = json!("private_source");
+        let reply = call(&mut s, "plan_job", args);
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(!reply.to_string().contains("private_source"));
+    }
+
+    #[test]
+    fn build_tools_require_identity_and_reject_local_file_arguments() {
+        for tool in ["plan_build", "run_build"] {
+            let op = table::find(tool).unwrap();
+            let args = valid_args(op);
+            assert!(op.check(&args).is_ok());
+            for key in ["identity", "source_generation", "source_sha256", "args"] {
+                let mut missing = args.clone();
+                missing.as_object_mut().unwrap().remove(key);
+                assert!(op.check(&missing).is_err(), "{tool} missing {key}");
+            }
+            for key in ["file", "source_file", "code_file", "env_file"] {
+                let mut local = args.clone();
+                local[key] = json!("private_file");
+                assert!(op.check(&local).is_err(), "{tool} accepted {key}");
+            }
+            let mut gpu = args;
+            gpu["machine"] = json!("nvidia-l4");
+            assert!(op.check(&gpu).is_err());
+        }
+    }
+
+    #[test]
+    fn job_and_build_changes_require_deploy_and_confirmation() {
+        for name in [
+            "add_job",
+            "run_job",
+            "cancel_job",
+            "remove_job",
+            "run_build",
+            "cancel_build",
+        ] {
+            let op = table::find(name).unwrap();
+            assert_eq!(op.powers, &[Power::Deploy]);
+            assert!(op.needs_confirm());
+            assert!(!op.hints.read_only);
+        }
+        for name in [
+            "balance",
+            "plan_job",
+            "show_job",
+            "list_jobs",
+            "plan_build",
+            "show_build",
+            "list_builds",
+        ] {
+            let op = table::find(name).unwrap();
+            assert!(op.powers.is_empty() && op.hints.read_only);
+            assert_eq!(op.hints.open_world, !matches!(name, "plan_job" | "plan_build"));
+        }
+    }
+
+    #[test]
+    fn colab_plans_need_no_powers_and_never_echo_source() {
+        let mut s = server(Powers::default());
+        let mut args = json!({"project":"quota-project", "code":"print('private_source')"});
+        for confirm in [None, Some(false)] {
+            if let Some(value) = confirm {
+                args["confirm"] = json!(value);
+            }
+            let reply = call(&mut s, "run_colab", args.clone());
+            assert_ne!(reply["result"]["isError"], true);
+            assert!(reply_text(&reply).contains("dry_run"));
+            assert!(reply_text(&reply).contains("VARIANT_GPU"));
+            assert!(!reply.to_string().contains("private_source"));
+        }
+        args["code_file"] = json!("local.py");
+        let reply = call(&mut s, "run_colab", args);
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(!reply.to_string().contains("private_source"));
+    }
+
+    #[test]
+    fn budget_permits_cleanup_without_opening_new_spend_paths() {
+        let confirmed = json!({"confirm":true});
+        for name in ["cancel_build", "cancel_job", "remove_job", "stop_colab"] {
+            let op = table::find(name).unwrap();
+            assert!(op.needs_confirm());
+            assert!(op.powers.contains(&Power::Deploy));
+            assert!(allowed_under_compute_budget(name, &confirmed));
+        }
+        for name in ["run_colab", "run_job", "run_build", "fanout"] {
+            assert!(table::find(name).unwrap().powers.contains(&Power::Deploy));
+            assert!(!allowed_under_compute_budget(name, &confirmed));
+        }
+        assert!(allowed_under_compute_budget("fanout", &json!({"cleanup":true})));
     }
 
     #[test]
@@ -1135,7 +1273,7 @@ mod tests {
     fn every_spending_or_interrupting_tool_is_refused_without_each_of_its_powers() {
         let mut checked = 0;
         for op in table::OPS {
-            let spends_or_interrupts = op.needs_confirm() || op.hints.destructive;
+            let spends_or_interrupts = op.param("confirm").is_some() || op.hints.destructive;
             if spends_or_interrupts {
                 assert!(
                     op.powers.iter().any(|p| *p != Power::Content),
@@ -1155,7 +1293,11 @@ mod tests {
                 assert!(Power::ALL.iter().all(|p| powers.has(*p) == (p != missing)));
                 let mut s = server(powers);
                 let before = s.ops.ledger.last_event_id().unwrap();
-                let reply = call(&mut s, op.name, valid_args(op));
+                let mut args = valid_args(op);
+                if op.param("confirm").is_some() {
+                    args["confirm"] = json!(true);
+                }
+                let reply = call(&mut s, op.name, args);
                 assert_eq!(reply["result"]["isError"], true, "{}: {reply}", op.name);
                 assert_eq!(
                     reply_text(&reply),
@@ -1230,6 +1372,10 @@ mod tests {
                 }
                 if op.param("provider").is_some() {
                     args["provider"] = json!(provider);
+                }
+                // No Colab test backend here. Reject remote calls locally.
+                if matches!(op.name, "status_colab" | "stop_colab") {
+                    args["project"] = json!("");
                 }
                 let reply = call(&mut s, op.name, args);
                 replies.push((op.name, reply_text(&reply), reply["result"]["isError"] == true));

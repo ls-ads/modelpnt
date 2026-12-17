@@ -95,6 +95,7 @@ Secrets live in the OS credential store and never reach output, the ledger, a co
 - [modelpnt in more detail](docs/overview.md)
 - [Getting started](docs/getting-started.md)
 - [Google Cloud](docs/google-cloud.md)
+- [Shared CPU build and GPU job queue](docs/gpu-queue.md) covers Cloud Build, Cloud Run L4, personal Colab and RunPod monitoring.
 - [Warm caches](docs/warm-caches.md)
 - [Presets and experiments](docs/presets-and-experiments.md)
 - [Tool-use quality](docs/tool-use-quality.md)

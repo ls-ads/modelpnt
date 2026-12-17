@@ -12,7 +12,27 @@ A model hosting adapter for people and MCP agents. Deploy private endpoints and 
 
 [Installation](install.md) · [Releases](https://github.com/ls-ads/modelpnt/releases) · [Changes](../CHANGELOG.md)
 
+## Browser terminal
+
+[Open the Modelpnt terminal](https://datapnt.com/playground/modelpnt/) to inspect a local snapshot without configuring a GPU account. The WebAssembly viewer uses the same Rust tables and key bindings as the desktop viewer. It has no connection to your live ledger or provider. It cannot start, stop or pay for compute.
+
+Choose a Modelpnt SQLite ledger or import a JSON snapshot with one or more of the arrays below. Remove credentials and personal information before sharing a snapshot.
+
+```json
+{
+  "deployments": [{"name":"example","status":"stopped","runtime":"vllm","recipe":"demo"}],
+  "activity": [{"deployment":"example","actor":"cli","kind":"stop","outcome":"ok"}],
+  "benchmarks": [{"profile":"example","streams":1,"output_tps":42.5,"completed":1}],
+  "experiments": [{"name":"example","status":"done","ranking":[{"variant":"A"}]}]
+}
+```
+
+Use `gt` or `gT` to change views, `3gt` to jump to Benchmarks, and `j` or `k` to move. Press `/`, type a search term, then press Enter. Use Tab to scroll row details and `?` for help. Ctrl-L reloads the imported snapshot. Import fresh data to see later runs.
+
 ## Guides
+
+- [Cloud jobs and queues](gpu-queue.md)
+- [Private 3D asset trial](cloud-art.md)
 
 - [agents](agents.md)
 - [cold starts](cold-starts.md)

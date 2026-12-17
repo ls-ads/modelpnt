@@ -187,6 +187,65 @@ const RECIPE: Param = or("recipe", Kind::Text, Default::Text("qwen4-35b-a3b"), "
 const EXPERIMENT_TEXT: Param = must("text", Kind::Text, "The experiment file's text.");
 const RUN_ID: Param = must("run_id", Kind::Int { min: 1, max: i64::MAX }, "An experiment run.");
 const TEXT: Kind = Kind::Text;
+pub const BUILD_MACHINES: &[&str] = &["e2-standard-2", "e2-highcpu-8", "e2-highcpu-32"];
+const BUILD_REGION: Param = must("region", TEXT, "Google Cloud Build region.");
+const BUILD_ID: Param = must("build_id", TEXT, "Cloud Build ID.");
+const BUILD_NAME: Param = must("name", TEXT, "Logical name used to prevent duplicate submissions.");
+const BUILD_BUCKET: Param = must(
+    "source_bucket",
+    TEXT,
+    "Private GCS bucket containing the source archive.",
+);
+const BUILD_OBJECT: Param = must("source_object", TEXT, "Source archive object name in the bucket.");
+const BUILD_GENERATION: Param = must(
+    "source_generation",
+    TEXT,
+    "Exact GCS object generation as decimal text.",
+);
+const BUILD_IMAGE: Param = must("image", TEXT, "Trusted builder image pinned by SHA-256 digest.");
+const BUILD_IDENTITY: Param = must(
+    "identity",
+    TEXT,
+    "Dedicated build service account email in the configured project.",
+);
+const BUILD_SHA256: Param = must(
+    "source_sha256",
+    TEXT,
+    "SHA-256 of the source archive as 64 hexadecimal digits.",
+);
+const BUILD_ARTIFACTS: Param = p(
+    "artifacts",
+    TEXT,
+    "Output filenames as a JSON string array encoded as text. Uploaded to the source bucket under results/$BUILD_ID/.",
+);
+const BUILD_ENTRYPOINT: Param = p("entrypoint", TEXT, "Builder executable basename.");
+const BUILD_ARGS: Param = must(
+    "args",
+    TEXT,
+    "Builder arguments as a JSON array of strings encoded as text. Never include secrets.",
+);
+const BUILD_TIMEOUT: Param = or(
+    "timeout_s",
+    Kind::Int { min: 60, max: 1200 },
+    Default::Int(1200),
+    "Build timeout in seconds.",
+);
+const BUILD_MACHINE: Param = or(
+    "machine",
+    Kind::Choice(BUILD_MACHINES),
+    Default::Text("e2-standard-2"),
+    "E2 CPU machine type.",
+);
+const JOB_NAME: Param = must("name", TEXT, "Cloud Run job name beginning with mp-.");
+const JOB_REGION: Param = must("region", TEXT, "Google Cloud region, us-central1 or us-east4.");
+const JOB_IMAGE: Param = must("image", TEXT, "Container image pinned by SHA-256 digest.");
+const JOB_IDENTITY: Param = must("identity", TEXT, "Job service account email.");
+const JOB_INPUTS: Param = must("inputs", TEXT, "Read-only GCS bucket with the approved worker.");
+const JOB_OUTPUTS: Param = must("outputs", TEXT, "Separate GCS bucket for results.");
+const JOB_WORKER: Param = must("worker_sha256", TEXT, "SHA-256 of the authorized worker.");
+const JOB_PAYLOAD: Param = must("payload_sha256", TEXT, "SHA-256 of the expected payload.");
+const COLAB_PROJECT: Param = must("project", TEXT, "Google Cloud project used only for Colab API quota.");
+pub const COLAB_ACCELERATORS: &[&str] = &["A100", "L4", "T4"];
 
 /// Reads the ledger or the recipes only.
 const LOCAL: Hints = Hints {
@@ -226,6 +285,207 @@ pub const OPS: &[Op] = &[
         params: &[],
         powers: &[],
         hints: LOCAL,
+    },
+    Op {
+        name: "balance",
+        summary: "Read the current Runpod account balance.",
+        params: &[],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "plan_build",
+        summary: "Validate a private CPU build offline without contacting Google Cloud or submitting work.",
+        params: &[
+            BUILD_NAME,
+            BUILD_REGION,
+            BUILD_BUCKET,
+            BUILD_OBJECT,
+            BUILD_GENERATION,
+            BUILD_SHA256,
+            BUILD_IMAGE,
+            BUILD_IDENTITY,
+            BUILD_ARGS,
+            BUILD_ARTIFACTS,
+            BUILD_ENTRYPOINT,
+            BUILD_TIMEOUT,
+            BUILD_MACHINE,
+        ],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "run_build",
+        summary: "Submit a billed Google Cloud Build using a private, versioned source archive and an E2 CPU machine.",
+        params: &[
+            BUILD_NAME,
+            BUILD_REGION,
+            BUILD_BUCKET,
+            BUILD_OBJECT,
+            BUILD_GENERATION,
+            BUILD_SHA256,
+            BUILD_IMAGE,
+            BUILD_IDENTITY,
+            BUILD_ARGS,
+            BUILD_ARTIFACTS,
+            BUILD_ENTRYPOINT,
+            BUILD_TIMEOUT,
+            BUILD_MACHINE,
+            CONFIRM,
+        ],
+        powers: &[Power::Deploy],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "show_build",
+        summary: "Read a Cloud Build's status without returning source or logs.",
+        params: &[BUILD_ID, BUILD_REGION],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "list_builds",
+        summary: "List Cloud Builds in one region.",
+        params: &[BUILD_REGION, LIMIT, CURSOR],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "cancel_build",
+        summary: "Cancel an unfinished Google Cloud Build.",
+        params: &[BUILD_ID, BUILD_REGION, CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(true, false, true),
+    },
+    Op {
+        name: "plan_job",
+        summary: "Validate a GPU job offline without contacting Google Cloud or creating resources.",
+        params: &[
+            JOB_NAME,
+            JOB_REGION,
+            JOB_IMAGE,
+            JOB_IDENTITY,
+            JOB_INPUTS,
+            JOB_OUTPUTS,
+            JOB_WORKER,
+            JOB_PAYLOAD,
+        ],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "add_job",
+        summary: "Create the specified Cloud Run GPU job without starting an execution.",
+        params: &[
+            JOB_NAME,
+            JOB_REGION,
+            JOB_IMAGE,
+            JOB_IDENTITY,
+            JOB_INPUTS,
+            JOB_OUTPUTS,
+            JOB_WORKER,
+            JOB_PAYLOAD,
+            CONFIRM,
+        ],
+        powers: &[Power::Deploy],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "run_job",
+        summary: "Start a billed execution of an existing Cloud Run GPU job.",
+        params: &[JOB_NAME, JOB_REGION, CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "show_job",
+        summary: "Read Cloud Run job or execution metadata without logs or results.",
+        params: &[JOB_NAME, JOB_REGION, p("execution", TEXT, "Execution name to inspect.")],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "list_jobs",
+        summary: "List Cloud Run jobs in one region.",
+        params: &[JOB_REGION, LIMIT, CURSOR],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "cancel_job",
+        summary: "Cancel a running Cloud Run job execution, losing unfinished work.",
+        params: &[
+            JOB_NAME,
+            JOB_REGION,
+            must("execution", TEXT, "Execution name to cancel."),
+            CONFIRM,
+        ],
+        powers: &[Power::Deploy],
+        hints: acts(true, false, true),
+    },
+    Op {
+        name: "remove_job",
+        summary: "Delete a Cloud Run job.",
+        params: &[JOB_NAME, JOB_REGION, CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(true, false, true),
+    },
+    Op {
+        name: "status_colab",
+        summary: "Check Colab runtimes and available capacity without allocating a runtime.",
+        params: &[COLAB_PROJECT],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "run_colab",
+        summary: "Plan a Python job on Colab. Confirm to allocate a runtime, execute the code and release it.",
+        params: &[
+            COLAB_PROJECT,
+            must("code", TEXT, "Python source text. Never include secrets."),
+            or(
+                "accelerator",
+                Kind::Choice(COLAB_ACCELERATORS),
+                Default::Text("A100"),
+                "GPU type.",
+            ),
+            or(
+                "highmem",
+                Kind::Bool,
+                Default::Bool(false),
+                "Request extra host memory.",
+            ),
+            or(
+                "confirm",
+                Kind::Bool,
+                Default::Bool(false),
+                "Execute and spend Colab compute units.",
+            ),
+        ],
+        powers: &[Power::Deploy, Power::Content],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "stop_colab",
+        summary: "Release a Colab runtime. Unsaved files and running work will be lost.",
+        params: &[
+            COLAB_PROJECT,
+            must("runtime", TEXT, "Full Colab runtime resource name."),
+            CONFIRM,
+        ],
+        powers: &[Power::Deploy],
+        hints: acts(true, false, true),
+    },
+    Op {
+        name: "quota_google",
+        summary: "Read global and regional Google Cloud GPU quotas, usage and remaining capacity.",
+        params: &[p(
+            "region",
+            TEXT,
+            "Region such as us-central1. Defaults to the configured data center's region.",
+        )],
+        powers: &[],
+        hints: REMOTE,
     },
     Op {
         name: "list_recipes",
@@ -681,7 +941,11 @@ impl Op {
 
     /// Whether a call must say `confirm: true`.
     pub fn needs_confirm(&self) -> bool {
-        self.params.iter().any(|p| p.name == "confirm")
+        self.param("confirm").is_some_and(|p| p.required)
+    }
+
+    pub fn dry_run(&self, args: &Value) -> bool {
+        self.name == "run_colab" && args["confirm"] != true
     }
 
     /// The MCP `tools/list` entry.
@@ -706,7 +970,8 @@ impl Op {
         let mut description = self.summary.to_string();
         if !self.powers.is_empty() {
             let flags: Vec<String> = self.powers.iter().map(|p| p.flag()).collect();
-            description += &format!(" Needs {}.", flags.join(" and "));
+            let when = if self.name == "run_colab" { " to execute" } else { "" };
+            description += &format!(" Needs {}{when}.", flags.join(" and "));
         }
         json!({
             "name": self.name,
@@ -884,6 +1149,9 @@ mod tests {
     ];
     /// modelpnt's own domain verbs: none says a shared verb another way.
     const DOMAIN: &[&str] = &[
+        "balance",
+        "quota",
+        "cancel",
         "import",
         "rerun",
         "open",

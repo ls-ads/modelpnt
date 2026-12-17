@@ -349,6 +349,7 @@ mod tests {
     /// the person's; and tests/cli.rs's config-folder test lets the binary
     /// run the real `reg`, `getent` or `id` to ask the OS for the folder.
     const STARTS: &[(&str, &str, &str)] = &[
+        ("colab.rs", "system", "gcloud"),
         (
             "config_cli.rs",
             "persons",

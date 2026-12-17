@@ -1,0 +1,27 @@
+[recipe]
+name = trellis2-512
+title = TRELLIS.2 private static prop worker
+model_id = trellis2-512
+checkpoint = microsoft/TRELLIS.2-4B
+revision = af44b45f2e35a493886929c6d786e563ec68364d
+port = 8004
+default_runtime = batch
+
+[runtime.batch]
+image = @WORKER_IMAGE@
+engine = batch
+context = 8192
+vision = false
+
+[compute]
+gpu = NVIDIA A100-SXM4-40GB
+gpu_count = 1
+min_ram_gb = 64
+min_cuda = 12.4
+cloud = SECURE
+container_disk_gb = 120
+volume_gb = 100
+volume_type = STANDARD
+volume_path = /cache
+
+[tokenizer]

@@ -1,5 +1,7 @@
 # For agents
 
+For shared CPU builds, Cloud Run tasks and personal Colab runtimes, see [queue coordination](gpu-queue.md).
+
 ```sh
 modelpnt mcp                                  # every power but content: lifecycle, deploy, bench
 modelpnt mcp --deny-spend                     # - start/stop/switch, deploy, benchmarks (all spending)
@@ -44,10 +46,12 @@ line that turns it on, and arguments outside a tool's schema are refused
 rather than adjusted. The server's instructions say which powers are on.
 
 Lifecycle, deploy and bench are on by default: an agent may start, stop,
-deploy and benchmark, and each spend still needs `confirm: true`. modelpnt
-has no spending budget yet, so nothing caps what an agent spends;
-`modelpnt config set runpod --stop-at ...` stops each Pod at a set time. You narrow
-that at launch with `--deny-...`, or for a ledger in your per-user config:
+deploy and benchmark. Each spend still needs `confirm: true`, which the agent can supply.
+Set a provider stop time within 24 hours for MCP deployments and starts.
+Use [MCP spending](index.md#mcp-spending) to set a persistent compute allowance.
+With that allowance enabled, MCP rejects unpriced Cloud Build, Cloud Run and Colab
+executions. Cancel and release operations still require their usual permissions
+and confirmation. To restrict agents at launch, use `--deny-...` or set a ledger policy.
 
 ```sh
 modelpnt config set ledger --deny spend      # or lifecycle, deploy, bench

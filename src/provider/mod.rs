@@ -7,6 +7,8 @@
 pub mod google;
 pub mod runpod;
 
+pub use google::quota::check as google_quota;
+
 use std::fmt;
 
 use anyhow::{Context, Result, bail};
