@@ -1,5 +1,6 @@
-# Upstream gemma4 image for linux/amd64. The checkpoint stays on the user's volume.
-FROM vllm/vllm-openai@sha256:8e86cb93b724092cd4dc892fb129a6c5538613b38a5cd34e40aab9e6aea72b03
+# vLLM v0.25.0 with per-expert 2D Gemma 4 weight mapping for linux/amd64. The checkpoint stays on the user's volume.
+FROM vllm/vllm-openai@sha256:e1c1ff1af9a15921bfa11d1d95047258c1797392cdbfa296e7639da446b23f97
+USER root
 RUN apt-get update && apt-get install -y --no-install-recommends openssh-server tini util-linux \
     && rm -rf /var/lib/apt/lists/* && rm -f /etc/ssh/ssh_host_*key*
 COPY --chmod=755 start.sh /usr/local/bin/start-gemma
