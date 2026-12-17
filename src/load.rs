@@ -269,7 +269,6 @@ fn stream_once(
         request.outcome = Outcome::Errored(format!("HTTP {}", reply.status));
         return request;
     }
-    let mut chunks = 0u64;
     for line in BufReader::new(reply.body).lines() {
         if Instant::now() >= deadline {
             // Dropping the reader closes the connection, which cancels the
@@ -285,11 +284,13 @@ fn stream_once(
         };
         if payload == "[DONE]" {
             request.latency_s = Some(sent.elapsed().as_secs_f64());
-            request.output_tokens = request.output_tokens.or(Some(chunks));
-            request.outcome = if request.ttft_s.is_some() {
-                Outcome::Successful
-            } else {
-                Outcome::Errored("no output".into())
+            // Transport events can contain multiple tokens. Only server usage
+            // establishes a completion count for throughput and inter-token latency.
+            request.outcome = match (request.ttft_s, request.output_tokens) {
+                (None, _) => Outcome::Errored("no output".into()),
+                (_, None | Some(0)) => Outcome::Errored("missing or zero usage.completion_tokens".into()),
+                _ if request.prompt_tokens.is_none() => Outcome::Errored("missing usage.prompt_tokens".into()),
+                _ => Outcome::Successful,
             };
             return request;
         }
@@ -302,7 +303,6 @@ fn stream_once(
             return request;
         }
         if produced_output(&chunk) {
-            chunks += 1;
             request.ttft_s.get_or_insert_with(|| sent.elapsed().as_secs_f64());
         }
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
@@ -467,12 +467,12 @@ mod tests {
             let tokens = prompt.split_whitespace().count() + prompt.chars().filter(char::is_ascii_digit).count() + 7;
             let reply = if request["stream"] == true {
                 let mut events = String::new();
-                for word in ["a", "b", "c", "d"] {
+                for word in ["a b", "c d"] {
                     events += &format!("data: {}\n\n", json!({"choices": [{"delta": {"content": word}}]}));
                 }
                 events += &format!(
                     "data: {}\n\ndata: [DONE]\n\n",
-                    json!({"choices": [], "usage": {"prompt_tokens": tokens, "completion_tokens": 4}})
+                    json!({"choices": [], "usage": {"prompt_tokens": tokens, "completion_tokens": if request["model"] == "omit-count" { None } else { Some(4) }}})
                 );
                 events
             } else {
@@ -484,6 +484,30 @@ mod tests {
                 return;
             }
         }
+    }
+
+    #[test]
+    fn chunks_without_usage_do_not_count_as_tokens() {
+        let (endpoint, server, stop) = stand_in();
+        let mut w = workload(10);
+        w.model = "omit-count".into();
+        let now = Instant::now();
+        let r = stream_once(
+            &endpoint,
+            &http::loopback(REQUEST_TIMEOUT),
+            &w,
+            1,
+            16,
+            now,
+            now + Duration::from_secs(10),
+        );
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(r.output_tokens, None);
+        assert!(matches!(r.outcome, Outcome::Errored(ref why) if why.contains("completion_tokens")));
+        let summary = summarize(&[r], Duration::from_secs(1));
+        assert_eq!(summary["errored"], 1);
+        assert_eq!(summary["output_tokens"], 0);
     }
 
     #[test]
