@@ -1,10 +1,10 @@
-# modelpnt
+# <img src="docs/icon.svg" width="36" height="36" alt=""> modelpnt
 
-modelpnt runs open-weight models on GPUs you rent, reaches them privately, and measures them to find the cheapest, fastest way to serve them, from your terminal or through your agent.
+Deploy open-weight models on rented GPUs, connect privately and benchmark serving costs from your terminal or MCP agent.
 
 Status: alpha. The [v0.1.0-alpha release](https://github.com/ls-ads/modelpnt/releases/tag/v0.1.0-alpha) is rebuilt on every passing change.
 
-Part of datapnt, with [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](https://github.com/ls-ads/storypnt), [filepnt](https://github.com/ls-ads/filepnt) and [specpnt](https://github.com/ls-ads/specpnt).
+Part of [datapnt](https://datapnt.com/tools/), with [gridpnt](https://github.com/ls-ads/gridpnt), [specpnt](https://github.com/ls-ads/specpnt), [filepnt](https://github.com/ls-ads/filepnt), [webpnt](https://github.com/ls-ads/webpnt), [storypnt](https://github.com/ls-ads/storypnt).
 
 ![modelpnt's viewer on its Benchmarks view: seven runs of one deployment with time to first token, output tokens a second and cost per million output tokens, and the selected run in full below](docs/images/modelpnt.svg)
 
