@@ -219,6 +219,9 @@ fn allowed_under_compute_budget(tool: &str, args: &Value) -> bool {
             | "cancel_job"
             | "remove_job"
             | "stop_colab"
+            // A batch run reserves its own cost; stopping one is cleanup.
+            | "run_batch"
+            | "stop_batch"
             | "cancel_task"
             | "remove_worker"
             | "remove_workspace"
@@ -901,7 +904,7 @@ mod tests {
     #[test]
     fn budget_permits_cleanup_without_opening_new_spend_paths() {
         let confirmed = json!({"confirm":true});
-        for name in ["cancel_build", "cancel_job", "remove_job", "stop_colab"] {
+        for name in ["cancel_build", "cancel_job", "remove_job", "stop_colab", "stop_batch"] {
             let op = table::find(name).unwrap();
             assert!(op.needs_confirm());
             assert!(op.powers.contains(&Power::Deploy));
@@ -912,6 +915,15 @@ mod tests {
             assert!(!allowed_under_compute_budget(name, &confirmed));
         }
         assert!(allowed_under_compute_budget("fanout", &json!({"cleanup":true})));
+        // A batch run is let through because it reserves its own whole
+        // cost, at its GPU's price, before its Pod exists.
+        let batch = table::find("run_batch").unwrap();
+        assert!(batch.needs_confirm());
+        assert_eq!(batch.powers, table::find("run_colab").unwrap().powers);
+        assert!(allowed_under_compute_budget("run_batch", &confirmed));
+        for name in ["plan_batch", "show_batch", "list_batches"] {
+            assert!(table::find(name).unwrap().powers.is_empty());
+        }
     }
 
     #[test]

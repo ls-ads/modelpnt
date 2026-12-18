@@ -106,6 +106,10 @@ enum Ask<'a> {
     Delete {
         name: &'a str,
     },
+    /// The status.json a batch run's launcher leaves in its output folder.
+    RunStatus {
+        folder: &'a str,
+    },
 }
 
 /// The method and the path with its query for a request, refused unless
@@ -140,6 +144,21 @@ fn shape(bucket: &str, prefix: &str, ask: Ask) -> Result<(&'static str, String)>
             format!("/upload{objects}?uploadType=resumable&name={}", full(name)?),
         ),
         Ask::Delete { name } => ("DELETE", format!("{objects}/{}", full(name)?)),
+        Ask::RunStatus { folder } => {
+            // Outside the worker protocol's layout, so named whole: one
+            // file, in one of the two folders a batch run writes.
+            ensure!(
+                ["out", crate::recipe::PRIVATE_MARK].contains(&folder),
+                "invalid batch output folder"
+            );
+            (
+                "GET",
+                format!(
+                    "{objects}/{}?alt=media",
+                    query_value(&format!("{prefix}/{folder}/status.json"))
+                ),
+            )
+        }
         Ask::List { folder, page } => {
             ensure!(object_name(&format!("{folder}/x")), "invalid Cloud Storage folder");
             let mut path = format!(
@@ -351,6 +370,13 @@ impl Bucket {
 
 /// Large objects, sent in pieces. (Cloud Storage resumable uploads)
 impl Bucket {
+    /// How a batch run ended, as its launcher wrote it to the bucket with
+    /// the last upload; None when the run left no such file. This is how a
+    /// run's end is read once its machine is gone.
+    pub fn run_status(&self, folder: &str) -> Result<Option<Value>> {
+        self.json(Ask::RunStatus { folder })
+    }
+
     /// An object's size and custom metadata; None when there is none.
     pub fn describe(&self, name: &str) -> Result<Option<Described>> {
         let Some(value) = self.json(Ask::Inspect { name })? else {
@@ -799,6 +825,17 @@ mod tests {
                 "{bad:?}"
             );
             assert!(shape("my-bucket", "mp", Ask::Delete { name: bad }).is_err(), "{bad:?}");
+        }
+        let (method, path) = shape("my-bucket", "art/p", Ask::RunStatus { folder: "out" }).unwrap();
+        assert_eq!(
+            (method, path.as_str()),
+            ("GET", "/storage/v1/b/my-bucket/o/art%2Fp%2Fout%2Fstatus.json?alt=media")
+        );
+        for folder in ["", "inputs", "out/..", "../out", "tasks"] {
+            assert!(
+                shape("my-bucket", "mp", Ask::RunStatus { folder }).is_err(),
+                "{folder:?}"
+            );
         }
         for folder in ["", "..", "queue/..", "other", "queue/w1/"] {
             assert!(

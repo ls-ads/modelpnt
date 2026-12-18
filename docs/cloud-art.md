@@ -114,6 +114,48 @@ States: `running`, `finished`, `failed`, `deadline` (stopped at the hard stop ti
 
 The launcher cannot release the runtime, and modelpnt is not running in between calls. After the stop time the runtime sits idle until `colab stop`. `colab list`, `colab show` and `colab status` mark it overdue. Nothing keeps a runtime alive: no pings, no hidden activity. How long Colab leaves an idle runtime made through this API is not something this project has measured.
 
+## On RunPod
+
+The same recipes, launcher, bucket layout and `result.json` run on a RunPod Pod with `batch` in place of `colab`. Nothing in a recipe's folder changes. What differs is who ends the machine: a batch Pod ends itself.
+
+```sh
+R=recipes/hunyuan3d-21/recipe.ini
+modelpnt --recipe "$R" batch plan --bucket BUCKET --prefix art/stump-01 --max-run-s 3600
+modelpnt --recipe "$R" batch run  --bucket BUCKET --prefix art/stump-01 --max-run-s 3600 --yes
+modelpnt batch show --batch-id b-0123456789ab
+modelpnt batch show --batch-id b-0123456789ab --upload
+modelpnt batch list
+modelpnt batch stop --batch-id b-0123456789ab --yes
+```
+
+**The GPU.** `batch plan` reads RunPod's GPU types with their prices and stock as they are now and picks the cheapest one with at least the recipe's `min_vram_gb` that has stock. Community Cloud is preferred; Secure Cloud is used when Community has nothing that fits, or alone with `--secure`. The plan shows the type, its price per hour, the runner-up and the most the run can cost, which is that price for all of `max_run_s`. `--gpu` names a type instead, by id or name; the memory check still applies. A recipe may narrow the choice and size the disk:
+
+```ini
+[batch]
+runpod_gpus = NVIDIA RTX A5000, NVIDIA GeForce RTX 4090
+runpod_disk_gb = 120
+```
+
+Without `runpod_disk_gb` the container disk is 80 GB. No network volume is created: the disk goes with the Pod, so the bucket is the only place a result survives, and `--bucket` and `--prefix` are required.
+
+**What is refused.** A run that can cost more than the account's balance is refused before anything is created, as is one for which the balance cannot be read. modelpnt never adds credit and never touches billing settings. Over MCP the run's whole cost is reserved against the ledger's compute budget first and refused if it does not fit.
+
+**The image.** `runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404`, pinned by the digest Docker Hub listed for that tag on 2026-12-18. No image is built. UNVERIFIED: no batch run has started on it yet, so that RunPod accepts a tag with a digest, that SSH comes up under the Pod's own command and that each recipe installs on it are all unseen. The plan says so too.
+
+**The token.** Give modelpnt the short-lived bucket token in `MODELPNT_STORAGE_TOKEN` (`COLAB_STORAGE_TOKEN` still works for both targets). A Pod's environment and command are readable in RunPod's console and API, so the token is in neither. Once the Pod answers, modelpnt opens one SSH command to it, with the Pod's host key pinned, and writes the token to that command's standard input; the launcher reads it from a pipe and keeps it in memory. It is not in the ledger, a result or an error. No Hugging Face key and no RunPod key reach the Pod. `batch show --upload` sends a fresh token the same way.
+
+**The lifetime.** `max_run_s` is 600 to 43200 and counts from the confirmed call; boot and install come out of it. It is a hard limit, held three ways:
+
+1. The Pod's own command waits for the launcher's release file or the delete-by time and then exits. The Pod is created with RunPod's `restarts` policy `NEVER` and `terminateOnExit`, so RunPod terminates it when that command exits. No credential is involved.
+2. The Pod is created with `stopAt` at the same time, RunPod's own clock.
+3. Every later `batch` command, `list` included, terminates the Pod of any run that is past its time.
+
+The launcher stops the workload a tenth of `max_run_s` early (between two and ten minutes) so the last upload fits. When the run ends, passed or failed, and its outputs are in the bucket, the launcher writes the release file and the Pod is terminated at once; `batch show` terminates it too if it sees the run ended. If the last upload failed, the Pod stays until its delete-by time so `batch show --upload` can finish, and then goes whether or not it did.
+
+`batch show` of a run whose Pod is already gone reads `status.json` from the bucket's output folder to say how it ended. The Pod's name carries all of it for `instance list`: `modelpnt-batch-RECIPE-b-RUNID-until-YYYYMMDDtHHMMSSz`.
+
+`batch run` at the command line waits for the Pod to answer, up to twenty minutes, and removes it if it never does. Over MCP the call answers `booting` after about 40 seconds and the next `show_batch` starts the run.
+
 ## What a rerun can skip
 
 The script writes a marker when a stage finishes. A later run with the same bucket and prefix restores the output folder first, then skips a stage only if all of this holds:

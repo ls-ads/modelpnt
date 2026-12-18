@@ -581,11 +581,21 @@ impl Ledger {
     /// Every event of a detached Colab run, oldest first: time, outcome and
     /// detail. A run's state is its last event.
     pub(crate) fn colab_events(&self) -> Result<Vec<(f64, String, Value)>> {
+        self.run_events("run_colab", "colab_id")
+    }
+
+    /// Every event of a RunPod batch run, oldest first, as `colab_events`.
+    pub(crate) fn batch_events(&self) -> Result<Vec<(f64, String, Value)>> {
+        self.run_events("run_batch", "batch_id")
+    }
+
+    /// The events of one kind whose detail carries a run's id.
+    fn run_events(&self, kind: &str, id_key: &str) -> Result<Vec<(f64, String, Value)>> {
         let mut statement = self.db.prepare(
-            "SELECT time, outcome, detail FROM events WHERE kind='run_colab'
-             AND json_extract(detail,'$.colab_id') IS NOT NULL ORDER BY id",
+            "SELECT time, outcome, detail FROM events WHERE kind=?1
+             AND json_extract(detail,?2) IS NOT NULL ORDER BY id",
         )?;
-        let rows = statement.query_map([], |row| {
+        let rows = statement.query_map([kind, &format!("$.{id_key}")], |row| {
             let detail: String = row.get(2)?;
             Ok((
                 row.get(0)?,

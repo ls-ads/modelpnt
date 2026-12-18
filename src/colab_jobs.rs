@@ -34,8 +34,9 @@ pub(crate) fn request_id() -> String {
     format!("{}-{}-{}-{}-{}", &s[..8], &s[8..12], &s[12..16], &s[16..20], &s[20..])
 }
 
-/// The launcher copied into every detached run. See its own header.
-const LAUNCHER: &str = include_str!("colab_launcher.py");
+/// The launcher copied into every detached run, here and on a RunPod batch
+/// Pod. See its own header.
+pub(crate) const LAUNCHER: &str = include_str!("colab_launcher.py");
 /// Where detached runs live on the runtime's disk, which the runtime's
 /// release erases.
 const RUN_ROOT: &str = "/content/modelpnt";
@@ -58,7 +59,7 @@ struct Job {
     recipe: Option<BatchRecipe>,
 }
 
-fn bucket_name(name: &str) -> bool {
+pub(crate) fn bucket_name(name: &str) -> bool {
     (3..=63).contains(&name.len())
         && name
             .bytes()
@@ -66,7 +67,7 @@ fn bucket_name(name: &str) -> bool {
 }
 
 /// A path of plain names: a bucket prefix, or a file inside a run.
-fn plain_path(path: &str) -> bool {
+pub(crate) fn plain_path(path: &str) -> bool {
     path.len() <= 200
         && path.split('/').all(|part| {
             !part.is_empty()
@@ -343,20 +344,31 @@ fn execute(client: &dyn Colab, name: &str, code: &str, gpu: &str) -> Result<Valu
 
 /// A bearer token is put into one Python string literal, in the body of
 /// one call. Anything that could end the literal is refused.
-fn token_ok(token: &str) -> bool {
+pub(crate) fn token_ok(token: &str) -> bool {
     !token.is_empty()
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
 }
 
+/// The setting a run's short-lived, bucket-scoped Google token is read from,
+/// and the name it had when only Colab runs used it, which still works.
+pub(crate) const STORAGE_TOKEN: &str = "MODELPNT_STORAGE_TOKEN";
+const OLD_STORAGE_TOKEN: &str = "COLAB_STORAGE_TOKEN";
+
 /// The person's short-lived storage token, when one is configured. It goes
-/// to the runtime in a call body and nowhere else: not the ledger, not a
-/// result, not an error.
-fn storage_token(ops: &Ops) -> Result<Option<String>> {
-    let token = match ops.settings.key_command("COLAB_STORAGE_TOKEN") {
-        Some(command) => Some(crate::machine::run_key_command(command)?),
-        None => ops.settings.get("COLAB_STORAGE_TOKEN").map(str::to_string),
+/// to the runtime in a call body, or to a Pod on standard input, and nowhere
+/// else: not the ledger, not a result, not an error.
+pub(crate) fn storage_token(ops: &Ops) -> Result<Option<String>> {
+    let read = |name: &str| -> Result<Option<String>> {
+        Ok(match ops.settings.key_command(name) {
+            Some(command) => Some(crate::machine::run_key_command(command)?),
+            None => ops.settings.get(name).map(str::to_string),
+        })
+    };
+    let token = match read(STORAGE_TOKEN)? {
+        Some(token) => Some(token),
+        None => read(OLD_STORAGE_TOKEN)?,
     };
     ensure!(token.as_deref().is_none_or(token_ok), "invalid storage token");
     Ok(token)
@@ -368,8 +380,9 @@ fn run_dir(colab_id: &str) -> String {
 
 /// The Python that lays out a run folder and starts its launcher detached.
 /// The token, if any, was set by the call before and is handed to the
-/// launcher on its standard input, then forgotten by the kernel.
-fn bootstrap(colab_id: &str, files: &[(String, String)]) -> String {
+/// launcher on its standard input, then forgotten by the kernel. `run` is
+/// the run's folder on the machine.
+pub(crate) fn bootstrap(run: &str, files: &[(String, String)]) -> String {
     let map: serde_json::Map<String, Value> = files.iter().map(|(name, text)| (name.clone(), json!(text))).collect();
     let packed = STANDARD.encode(Value::Object(map).to_string());
     format!(
@@ -385,14 +398,13 @@ fn bootstrap(colab_id: &str, files: &[(String, String)]) -> String {
          \x20   start_new_session=True)\n\
          _mp_child.stdin.write((globals().pop('_mp_token', '') + '\\n').encode())\n\
          _mp_child.stdin.close()\n\
-         print(json.dumps({{'launcher_pid': _mp_child.pid}}))\n",
-        run = run_dir(colab_id)
+         print(json.dumps({{'launcher_pid': _mp_child.pid}}))\n"
     )
 }
 
-/// The Python that asks a run's launcher for its status, or to upload.
-fn ask(colab_id: &str, mode: &str, extra: &[String], with_token: bool) -> String {
-    let run = run_dir(colab_id);
+/// The Python that asks the launcher in the run folder `run` for its
+/// status, or to upload.
+pub(crate) fn ask(run: &str, mode: &str, extra: &[String], with_token: bool) -> String {
     let mut words = format!("sys.executable, '{run}/launcher.py', '{run}', '{mode}'");
     for word in extra {
         words += &format!(", '{word}'");
@@ -503,12 +515,33 @@ fn end_run(ops: &Ops, run: &Run, outcome: &str) -> Result<()> {
 
 /// The launcher's one line of JSON, from a call's printed output.
 fn launcher_reply(output: &Value) -> Result<Value> {
-    let line = output["stdout"].as_str().unwrap_or_default().trim();
-    serde_json::from_str(line)
+    launcher_line(output["stdout"].as_str().unwrap_or_default())
+}
+
+/// The launcher's one line of JSON, from what a command printed.
+pub(crate) fn launcher_line(printed: &str) -> Result<Value> {
+    serde_json::from_str(printed.trim())
         .ok()
         .filter(Value::is_object)
         .context("the run's launcher did not answer")
 }
+
+/// What a launcher's `--status` is known to report: only these are passed
+/// on to a caller, whatever else a machine printed.
+pub(crate) const REPORTED: &[&str] = &[
+    "state",
+    "stage",
+    "stages_done",
+    "elapsed_s",
+    "remaining_s",
+    "exit_code",
+    "reason",
+    "storage",
+    "gpu",
+    "outputs",
+    "stdout",
+    "file",
+];
 
 fn show(ops: &Ops, client: &dyn Colab, args: &Value) -> Result<Value> {
     let run = find_run(ops, args["colab_id"].as_str().unwrap_or_default())?;
@@ -547,31 +580,18 @@ fn show(ops: &Ops, client: &dyn Colab, args: &Value) -> Result<Value> {
     let status = |session: &str| -> Result<Value> {
         if let Some(token) = &token {
             give_token(client, session, token)?;
-            launcher_reply(&client.execute(session, &ask(colab_id, "--upload", &[], true))?)?;
+            launcher_reply(&client.execute(session, &ask(&run_dir(colab_id), "--upload", &[], true))?)?;
         }
         let words = [log_bytes.clone(), output.clone()];
-        launcher_reply(&client.execute(session, &ask(colab_id, "--status", &words, false))?)
+        launcher_reply(&client.execute(session, &ask(&run_dir(colab_id), "--status", &words, false))?)
     };
     let seen = status(run.text("session"))
         .or_else(|_| status(&client.create_session(name, "")?))
         .with_context(|| format!("cannot read run {colab_id} on {name}: check colab status"))?;
     // Only what the launcher is known to report is passed on.
-    for key in [
-        "state",
-        "stage",
-        "stages_done",
-        "elapsed_s",
-        "remaining_s",
-        "exit_code",
-        "reason",
-        "storage",
-        "gpu",
-        "outputs",
-        "stdout",
-        "file",
-    ] {
-        if !seen[key].is_null() {
-            result[key] = seen[key].clone();
+    for key in REPORTED {
+        if !seen[*key].is_null() {
+            result[*key] = seen[*key].clone();
         }
     }
     let state = result["state"].as_str().unwrap_or_default().to_string();
@@ -785,7 +805,7 @@ fn call_with(
                 ),
             ];
             files.extend(job.scripts.iter().cloned());
-            let reply = launcher_reply(&upload(client, &session, &bootstrap(&colab_id, &files))?)?;
+            let reply = launcher_reply(&upload(client, &session, &bootstrap(&run_dir(&colab_id), &files))?)?;
             ensure!(reply["launcher_pid"].is_number(), "the run's launcher did not start");
             Ok((session, device))
         })();
@@ -1014,7 +1034,7 @@ mod tests {
             ("launcher.py".to_string(), LAUNCHER.to_string()),
             ("job.json".to_string(), file.to_string()),
         ];
-        let code = bootstrap("c-0123456789ab", &files);
+        let code = bootstrap(&run_dir("c-0123456789ab"), &files);
         assert!(code.contains("'/content/modelpnt/c-0123456789ab'"));
         assert!(code.contains("start_new_session=True"));
         // The token is taken from the kernel and handed over on a pipe.
@@ -1022,7 +1042,7 @@ mod tests {
         // The launcher has no way to hold a runtime open, only to end work.
         assert!(LAUNCHER.contains("stop_at_unix") && !LAUNCHER.to_lowercase().contains("keepalive"));
         let ask = ask(
-            "c-0123456789ab",
+            &run_dir("c-0123456789ab"),
             "--status",
             &["2000".into(), "result.json".into()],
             false,

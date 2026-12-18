@@ -320,6 +320,13 @@ pub struct BatchRecipe {
     pub fetch: Vec<Fetch>,
     /// Choices the script reads, such as which background model to use.
     pub params: BTreeMap<String, String>,
+    /// `[batch] runpod_gpus`: the RunPod GPU types a `batch run` may choose
+    /// among, by the catalog's id. Empty when the recipe does not say: any
+    /// type with `min_vram_gb` will do.
+    pub runpod_gpus: Vec<String>,
+    /// `[batch] runpod_disk_gb`: the container disk a RunPod Pod needs for
+    /// this recipe. None when the recipe does not say.
+    pub runpod_disk_gb: Option<u32>,
 }
 
 /// One file a batch recipe lets modelpnt download for the person: where it
@@ -555,6 +562,15 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         bail!("[batch] `gated` lists Hugging Face repositories, `owner/name`");
     }
     let fetch = parse_fetch(all.get("fetch"), &inputs)?;
+    let runpod_disk_gb = match body.get("runpod_disk_gb") {
+        None => None,
+        Some(text) => Some(
+            text.parse::<u32>()
+                .ok()
+                .filter(|gb| (10..=2000).contains(gb))
+                .ok_or_else(|| anyhow!("[batch] `runpod_disk_gb` is a number of GB, 10 to 2000"))?,
+        ),
+    };
     Ok(BatchRecipe {
         name: field(head, "name", "recipe")?,
         title: head.get("title").cloned().unwrap_or_default(),
@@ -577,6 +593,8 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         pins: all.get("pins").cloned().unwrap_or_default(),
         fetch,
         params: all.get("params").cloned().unwrap_or_default(),
+        runpod_gpus: body.get("runpod_gpus").map(|value| words(value)).unwrap_or_default(),
+        runpod_disk_gb,
     })
 }
 
@@ -886,6 +904,19 @@ mod tests {
         assert_eq!(summary["unverified"], json!([]));
         assert_eq!(summary["produces"], "object-mesh");
         assert_eq!(summary["restriction"], "");
+    }
+
+    /// RunPod hints are optional: none means any GPU with the memory, and
+    /// the default disk.
+    #[test]
+    fn a_batch_recipe_may_name_its_runpod_gpus_and_disk() {
+        let recipe = parse_batch(BATCH).unwrap();
+        assert!(recipe.runpod_gpus.is_empty() && recipe.runpod_disk_gb.is_none());
+        let hints = "runpod_gpus = NVIDIA RTX A5000, NVIDIA L4\nrunpod_disk_gb = 120\n";
+        let hinted = parse_batch(&(BATCH.to_string() + hints)).unwrap();
+        assert_eq!(hinted.runpod_gpus, ["NVIDIA RTX A5000", "NVIDIA L4"]);
+        assert_eq!(hinted.runpod_disk_gb, Some(120));
+        assert!(parse_batch(&(BATCH.to_string() + "runpod_disk_gb = 5\n")).is_err());
     }
 
     #[test]

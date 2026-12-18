@@ -557,7 +557,7 @@ fn listed<T>(list: impl Fn() -> Result<Vec<T>>) -> Result<Vec<T>> {
 }
 
 /// Look for Pods by name after a lost answer, for about a minute.
-fn find_lost(provider: &dyn Provider, name: &str) -> Result<Vec<Instance>> {
+pub(crate) fn find_lost(provider: &dyn Provider, name: &str) -> Result<Vec<Instance>> {
     let listed = provider.listed_name(name);
     find_named(|| provider.instances(), |i: &Instance| i.name == listed)
 }

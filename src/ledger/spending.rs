@@ -110,22 +110,48 @@ impl Ledger {
         Ok((now, end))
     }
     pub(crate) fn reserve(&self, actor: &str, name: &str, stop: Option<&str>) -> Result<Lease> {
+        self.reserve_at(actor, name, stop, None)
+    }
+
+    /// Reserve what a machine of a known hourly price can cost through its
+    /// stop time, instead of the allowance's whole hourly rate. The price
+    /// must still be inside that rate, and the lease later refuses a
+    /// machine that turns out dearer than the price reserved.
+    pub(crate) fn reserve_priced(&self, actor: &str, name: &str, stop: &str, usd_per_hour: f64) -> Result<Lease> {
+        ensure!(
+            usd_per_hour.is_finite() && usd_per_hour > 0.0 && usd_per_hour <= 1_000_000.0,
+            "invalid hourly price"
+        );
+        self.reserve_at(
+            actor,
+            name,
+            Some(stop),
+            Some((usd_per_hour * 100.0 - 1e-6).ceil() as i64),
+        )
+    }
+
+    fn reserve_at(&self, actor: &str, name: &str, stop: Option<&str>, price: Option<i64>) -> Result<Lease> {
         let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
         let (now, end) = self.check_deadline(stop)?;
-        let mut hourly = None;
+        let mut hourly = price;
         let mut cents = None;
         if let Some((cap, rate, used)) = self.limits()? {
             ensure!(
                 (1..=100_000_000).contains(&rate) && cap >= 0 && used >= 0,
                 "invalid budget configuration"
             );
-            let amount = ((end - now) * rate + 3599) / 3600;
+            let charged = price.unwrap_or(rate);
+            ensure!(
+                charged <= rate,
+                "hourly price of {charged} cents exceeds the ledger budget's hourly rate of {rate} cents"
+            );
+            let amount = ((end - now) * charged + 3599) / 3600;
             ensure!(
                 amount <= cap - used,
                 "MCP compute reservation of {amount} cents exceeds the remaining ledger budget"
             );
             tx.execute("UPDATE agent_budget SET reserved=reserved+?1 WHERE id=1", [amount])?;
-            hourly = Some(rate);
+            hourly = Some(charged);
             cents = Some(amount);
         }
         self.record(
@@ -172,6 +198,34 @@ mod tests {
         instance.cost_per_hr = Some(1.01);
         assert!(lease.check(&l, &instance).is_err());
         instance.cost_per_hr = Some(1.00);
+        lease.check(&l, &instance).unwrap();
+    }
+    /// A run with a known price reserves that price for every second up
+    /// to its stop time, and the machine may cost no more than it.
+    #[test]
+    fn a_priced_reservation_holds_the_price_for_the_time_and_no_more() {
+        let l = Ledger::in_memory().unwrap();
+        let stop = deadline(&l);
+        l.set_budget(100, 50).unwrap();
+        let error = l.reserve_priced("mcp", "batch", &stop, 0.51).unwrap_err().to_string();
+        assert!(error.contains("hourly rate"), "{error}");
+        assert_eq!(l.budget().unwrap()["reserved_cents"], 0);
+        // 31 cents an hour for the hour: 31 cents, not the rate's 50. A
+        // fraction of a cent is charged as a whole one.
+        let lease = l.reserve_priced("mcp", "batch", &stop, 0.31).unwrap();
+        assert_eq!(l.budget().unwrap()["reserved_cents"], 31);
+        l.reserve_priced("mcp", "batch", &stop, 0.305).unwrap();
+        assert_eq!(l.budget().unwrap()["reserved_cents"], 62);
+        // 38 cents are left: a 39 cent run does not fit.
+        assert!(l.reserve_priced("mcp", "batch", &stop, 0.39).is_err());
+        assert_eq!(l.budget().unwrap()["reserved_cents"], 62);
+        let mut instance = crate::provider::Instance {
+            stop_at: Some(Some(stop)),
+            cost_per_hr: Some(0.32),
+            ..Default::default()
+        };
+        assert!(lease.check(&l, &instance).is_err(), "dearer than reserved");
+        instance.cost_per_hr = Some(0.31);
         lease.check(&l, &instance).unwrap();
     }
     #[test]

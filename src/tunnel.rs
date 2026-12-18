@@ -82,10 +82,45 @@ pub fn plan(ops: &Ops, name: &str) -> Result<Plan> {
     let recipe = ops.recipe_for(&deployment)?;
     let provider = ops.provider(&deployment.provider)?;
     let instance = provider.instance(&deployment.resource_id)?;
-    let Some(ssh) = instance.ssh else {
+    let (pinned, known_hosts, alias) = pinned(ops, provider.as_ref(), &instance)?;
+    let local_port = ops.settings.local_port()?;
+    let mut args = vec![
+        "-N".into(),
+        "-L".into(),
+        format!("127.0.0.1:{local_port}:127.0.0.1:{}", recipe.port),
+        "-o".into(),
+        "ExitOnForwardFailure=yes".into(),
+        "-o".into(),
+        "ServerAliveInterval=30".into(),
+    ];
+    args.extend(pinned);
+    ops.ledger.record(
+        &ops.actor,
+        Some(name),
+        "host-key-pinned",
+        "ok",
+        json!({"local_port": local_port, "host_key_alias": alias}),
+    )?;
+    Ok(Plan {
+        args,
+        local_port,
+        known_hosts,
+    })
+}
+
+/// The `ssh` arguments that reach one Pod and nothing else: its host key,
+/// read through the provider and written to a known_hosts file of its own,
+/// the person's identity, the port and the address last. Also that file
+/// and the alias the key is pinned under.
+fn pinned(
+    ops: &Ops,
+    provider: &dyn crate::provider::Provider,
+    instance: &crate::provider::Instance,
+) -> Result<(Vec<String>, PathBuf, String)> {
+    let Some(ssh) = &instance.ssh else {
         bail!("direct SSH is not available yet: wait for the Pod to start, or check its TCP port mapping");
     };
-    let public_key = provider.host_key(&deployment.resource_id)?;
+    let public_key = provider.host_key(&instance.id)?;
     let key = pinned_key(&public_key)?;
     // A Google ID is ZONE/NAME; the alias names a file, so no slash.
     let alias = format!("{}-{}", provider.name(), instance.id.replace('/', "-"));
@@ -99,17 +134,8 @@ pub fn plan(ops: &Ops, name: &str) -> Result<Plan> {
     let known_hosts = dir.join(format!("{alias}_known_hosts"));
     fs::write(&known_hosts, format!("{alias} {key}\n"))
         .with_context(|| format!("cannot write {}", known_hosts.display()))?;
-
-    let local_port = ops.settings.local_port()?;
     let identity = expand_home(ops.settings.get_or("SSH_KEY_PATH", "~/.ssh/id_ed25519"));
     let args = vec![
-        "-N".into(),
-        "-L".into(),
-        format!("127.0.0.1:{local_port}:127.0.0.1:{}", recipe.port),
-        "-o".into(),
-        "ExitOnForwardFailure=yes".into(),
-        "-o".into(),
-        "ServerAliveInterval=30".into(),
         "-o".into(),
         "StrictHostKeyChecking=yes".into(),
         "-o".into(),
@@ -124,18 +150,71 @@ pub fn plan(ops: &Ops, name: &str) -> Result<Plan> {
         ssh.port.to_string(),
         format!("{}@{}", ssh.user, ssh.host),
     ];
-    ops.ledger.record(
-        &ops.actor,
-        Some(name),
-        "host-key-pinned",
-        "ok",
-        json!({"local_port": local_port, "host_key_alias": alias}),
-    )?;
-    Ok(Plan {
-        args,
-        local_port,
-        known_hosts,
-    })
+    Ok((args, known_hosts, alias))
+}
+
+/// Run one command on a Pod over SSH, its host key pinned as for a tunnel,
+/// and return what it printed. `input` is written to the command's standard
+/// input and nowhere else: it is how a short-lived token reaches a Pod
+/// without entering the Pod's environment, a command line or the provider's
+/// API. The command itself must therefore hold no secret. What ssh or the
+/// command wrote to standard error is dropped, never relayed.
+pub fn run_on(
+    ops: &Ops,
+    provider: &dyn crate::provider::Provider,
+    instance: &crate::provider::Instance,
+    command: &str,
+    input: &str,
+    timeout: std::time::Duration,
+) -> Result<String> {
+    use std::io::{Read, Write};
+    let (pinned, _, _) = pinned(ops, provider, instance)?;
+    let mut child = crate::child::ssh(ssh_program())
+        .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"])
+        .args(&pinned)
+        .arg(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("cannot run ssh: install OpenSSH")?;
+    // Written and read on threads of their own, so a full pipe on either
+    // side cannot hold the other up, and the wait below can give up.
+    let mut stdin = child.stdin.take().context("ssh has no standard input")?;
+    let mut stdout = child.stdout.take().context("ssh has no standard output")?;
+    let input = input.to_string();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()).is_ok());
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).map(|_| text)
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().context("cannot wait for ssh")? {
+            break status;
+        }
+        if start.elapsed() >= timeout {
+            child.kill().ok();
+            child.wait().ok();
+            bail!(
+                "the command on Pod {} did not answer within {} s",
+                instance.id,
+                timeout.as_secs()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let sent = writer.join().unwrap_or(false);
+    let printed = reader.join().ok().and_then(Result::ok);
+    // 255 is ssh's own failure: no connection, or the host key did not match.
+    if !status.success() || !sent {
+        bail!(
+            "the command on Pod {} failed over SSH (exit {})",
+            instance.id,
+            status.code().unwrap_or(-1)
+        );
+    }
+    printed.with_context(|| format!("Pod {} answered with something that is not text", instance.id))
 }
 
 /// `UserKnownHostsFile=PATH`, forward slashes, quoted only when the path

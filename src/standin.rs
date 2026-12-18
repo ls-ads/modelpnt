@@ -244,6 +244,10 @@ pub(crate) fn bucket() -> (String, Arc<Mutex<BucketState>>) {
         }
         let name = unescape(path.rsplit('/').next().unwrap());
         match request.method.as_str() {
+            "GET" if param("alt").as_deref() == Some("media") => match state.objects.get(&name) {
+                Some((bytes, _)) => Reply::new(200).body(bytes),
+                None => Reply::new(404),
+            },
             "GET" => match state.objects.get(&name) {
                 Some((bytes, metadata)) => {
                     Reply::new(200).json(&json!({"size": bytes.len().to_string(), "metadata": metadata}))

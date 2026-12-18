@@ -1,6 +1,7 @@
-"""Runs one workload inside a Colab runtime after the call that started it
-has returned. modelpnt copies this file into the run folder; nothing else
-needs installing, so it uses the standard library only.
+"""Runs one workload on a rented machine after the call that started it has
+returned: a Colab runtime, or a RunPod Pod. modelpnt copies this file into
+the run folder; nothing else needs installing, so it uses the standard
+library only.
 
     launcher.py RUN_DIR            start the workload and watch it (detached)
     launcher.py RUN_DIR --status   print one JSON line describing the run
@@ -13,8 +14,15 @@ input and is kept in memory: it is never written to a file, a log or the
 workload's environment.
 
 The launcher stops the workload at the run's hard stop time. It does
-nothing to keep the runtime alive: if Colab takes the runtime back, the run
+nothing to keep the machine alive: if the provider takes it back, the run
 is over and only what already reached the bucket survives.
+
+Where the machine can be given up from inside, job.json names a
+`release_file`. The launcher writes it once the run has ended and its
+outputs are in the bucket (or there is no bucket), and whatever watches
+that file ends the machine. An upload that failed leaves the machine up
+until its own deadline, so a later `--upload` with a fresh token can still
+finish, and then releases it.
 """
 import base64
 import hashlib
@@ -175,6 +183,18 @@ def try_push(store, job, run, storage):
         storage["code"] = error.code
 
 
+def release(job, status):
+    """Give the machine up, where the job says how: only once the run has
+    ended and nothing is left on this disk that the bucket lacks."""
+    path = job.get("release_file")
+    ended = status.get("state") not in ("starting", "running", None)
+    stored = (status.get("storage") or {}).get("state") == "ok"
+    if not path or not ended or (job.get("bucket") and not stored):
+        return False
+    Path(path).write_text(status["state"], encoding="utf-8")
+    return True
+
+
 def start(command, **options):
     """Start a process in its own group, so the whole tree can be stopped."""
     if os.name == "posix":
@@ -232,7 +252,7 @@ def watch(run, token):
     deadline = min(job["stop_at_unix"], started + job["max_run_s"])
     storage = {"state": "off", "uploaded": 0, "restored": 0}
     status = {
-        "colab_id": job["colab_id"], "state": "starting", "stage": "", "started_unix": started,
+        "run_id": job.get("run_id") or job.get("colab_id", ""), "state": "starting", "stage": "", "started_unix": started,
         "deadline_unix": deadline, "updated_unix": started, "pid": os.getpid(), "storage": storage,
     }
 
@@ -247,6 +267,7 @@ def watch(run, token):
         if store:
             try_push(store, job, run, storage)
             save()
+        release(job, status)
         return 0 if state == "finished" else 1
 
     store = None
@@ -318,7 +339,7 @@ def gpu():
 
 
 def report(run, log_bytes=0, output=""):
-    """What `show_colab` reads: state, stage, times, GPU, a log tail."""
+    """What `show_colab` and `show_batch` read: state, stage, times, GPU, a log tail."""
     job = read_json(run / "job.json", {}) or {}
     status = read_json(run / "status.json", {}) or {}
     state = status.get("state", "missing")
@@ -378,6 +399,8 @@ def upload(run, token):
     # The launcher owns status.json while it runs; write only once it ended.
     if status.get("state") not in ("starting", "running"):
         write_json(run / "status.json", status)
+        if release(job, status):
+            storage = dict(storage, released=True)
     return storage
 
 

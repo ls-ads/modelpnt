@@ -1,7 +1,7 @@
 """python -B -m unittest discover -s tests -p "test_*.py"
 
-The launcher modelpnt copies into a detached Colab run, exercised here
-with a stand-in for Cloud Storage. Nothing reaches the network.
+The launcher modelpnt copies into a detached Colab run or a RunPod batch
+Pod, exercised here with a stand-in for Cloud Storage. Nothing reaches the network.
 """
 import importlib.util
 import io
@@ -178,6 +178,47 @@ class LauncherTest(unittest.TestCase):
             launcher.upload(self.run_dir, TOKEN)
         self.assertEqual([n for n in again.objects if not n.endswith("run.log")], [])
         self.assertEqual(launcher.upload(self.run_dir, "")["state"], "off")
+
+    def test_the_machine_is_given_up_only_once_the_run_ended_and_its_outputs_are_stored(self):
+        mark = self.run_dir / "release"
+        work = ("import os, pathlib\n"
+                "(pathlib.Path(os.environ['MODELPNT_OUT_DIR']) / 'candidate.glb').write_bytes(b'glb')\n")
+        # No release file named (a Colab run): nothing is written.
+        self.job(work)
+        self.assertEqual(launcher.watch(self.run_dir, ""), 0)
+        self.assertFalse(mark.exists())
+        # No bucket: the run's end is all there is to wait for, pass or fail.
+        self.job("import sys\nsys.exit(3)\n", run_id="b-1", release_file=str(mark))
+        self.assertEqual(launcher.watch(self.run_dir, ""), 1)
+        self.assertEqual(mark.read_text(), "failed")
+        self.assertEqual(self.status()["run_id"], "b-1")
+        mark.unlink()
+        # A bucket the upload cannot reach: the machine stays for a later
+        # upload, which releases it once everything is stored.
+        self.job(work, release_file=str(mark), bucket="b", prefix="art/p")
+        self.assertEqual(launcher.watch(self.run_dir, ""), 0)
+        self.assertFalse(mark.exists(), "a bucket and no token: nothing was stored")
+        with mock.patch.object(launcher.urllib.request, "urlopen", Bucket(fail=401)):
+            self.assertEqual(launcher.upload(self.run_dir, TOKEN)["state"], "failed")
+        self.assertFalse(mark.exists())
+        with mock.patch.object(launcher.urllib.request, "urlopen", Bucket()):
+            storage = launcher.upload(self.run_dir, TOKEN)
+        self.assertEqual((storage["state"], storage["released"]), ("ok", True))
+        self.assertEqual(mark.read_text(), "finished")
+        mark.unlink()
+        # Stored by the run itself: released at once, and at the deadline too.
+        bucket = Bucket()
+        self.job("import time\ntime.sleep(120)\n", release_file=str(mark), bucket="b", prefix="art/q", max_run_s=1)
+        with mock.patch.object(launcher.urllib.request, "urlopen", bucket):
+            self.assertEqual(launcher.watch(self.run_dir, TOKEN), 1)
+        self.assertEqual(mark.read_text(), "deadline")
+        self.assertEqual(json.loads(bucket.objects["art/q/out/status.json"])["state"], "deadline")
+        # A run still going is never released by an upload.
+        mark.unlink()
+        launcher.write_json(self.run_dir / "status.json", {"state": "running", "storage": {"state": "ok"}})
+        with mock.patch.object(launcher.urllib.request, "urlopen", Bucket()):
+            self.assertNotIn("released", launcher.upload(self.run_dir, TOKEN))
+        self.assertFalse(mark.exists())
 
     def test_private_study_outputs_only_go_under_the_marked_folder(self):
         self.job("print('never')\n", output_use="private-study", out_name="out")

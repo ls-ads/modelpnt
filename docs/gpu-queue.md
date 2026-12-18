@@ -49,6 +49,11 @@ Wait for readiness after creation. Use the same region and name for all calls, a
 | colab show | show_colab | Read one detached run in a short call, and optionally upload its outputs |
 | colab list | list_colabs | Detached runs as the ledger last recorded them |
 | colab stop | stop_colab | Release a Modelpnt runtime |
+| batch plan | plan_batch | The cheapest RunPod GPU for a batch recipe, its price, the runner-up and the most the run can cost |
+| batch run | run_batch | Run a batch recipe on a RunPod Pod that ends itself |
+| batch show | show_batch | Read one batch run, start one still booting, and optionally upload its outputs |
+| batch list | list_batches | Batch runs as the ledger last recorded them; ends any past its delete-by time |
+| batch stop | stop_batch | Terminate a batch run's Pod now |
 | input plan | plan_input | The pinned files a batch recipe declares, and which the bucket already holds verified |
 | input add | add_input | Download those files with the person's Hugging Face key, check them and stage them in the bucket |
 
@@ -61,5 +66,15 @@ A detached run (`detach: true`) is for work that takes longer. It needs `max_run
 Give `bucket` and `prefix` for inputs and outputs. The runtime's disk is lost with the runtime. A short-lived, bucket-scoped token in `COLAB_STORAGE_TOKEN` travels in one call body and is never recorded. It lasts about an hour, so finish long runs with `show_colab` and `upload: true`, which sends a fresh one. A batch recipe (`recipe`, or `--recipe` on the CLI) supplies the scripts, accelerators and licence terms. See [image-to-3D batch recipes](cloud-art.md) for the layout, what a rerun can skip and the `PRIVATE-study` quarantine.
 
 A batch recipe may pin input files in a `[fetch]` section. `plan_input` lists them and what the bucket already holds verified, and needs no power. `add_input` downloads them on the person's machine with the person's Hugging Face key and stages them; it needs deploy and `confirm: true`, and not content, because the bytes are a published model's and none is returned. `run_colab` with a recipe does the same staging before it allocates. Both work for about 40 seconds per call: `add_input` answers `done: false` and `run_colab` answers `staged: false` with no runtime allocated, and the same call again resumes. See [Image-to-3D batch recipes](cloud-art.md#storage).
+
+### Batch recipes on RunPod
+
+`plan_batch` and `run_batch` take a batch recipe, `bucket`, `prefix` and `max_run_s` (600 to 43200), and optionally `gpu` and `secure`. The plan needs no power and creates nothing: it reads RunPod's GPU types with current prices and stock and shows the cheapest with the recipe's `min_vram_gb`, preferring Community Cloud, the runner-up, the most the run can cost (hourly price times `max_run_s`) and the balance. `run_batch` needs deploy and content powers and `confirm: true`. It is refused when that cost exceeds the account balance, and over MCP it reserves the same cost against the ledger's compute budget before the Pod exists, refusing if it does not fit or if the GPU's hourly price is above the budget's hourly rate. The Pod RunPod returns must carry the stop time and a price no higher than the one reserved, or it is terminated at once.
+
+`max_run_s` is a hard limit. The Pod's own command exits at the delete-by time and RunPod terminates the Pod on that exit; RunPod's `stopAt` is set to the same time; and every later batch operation terminates the Pod of a run past its time. So a coordinator that crashes leaves nothing billing beyond `max_run_s`. The Pod also ends as soon as the run has ended and its outputs are stored. There is no network volume.
+
+`run_batch` answers within about 40 seconds: `staged: false` while pinned inputs are still being staged (no Pod exists; call again), or `booting` once the Pod is created but not yet answering. `show_batch` starts a booting run, reports state, stage, GPU and log tail, terminates the Pod of a run that has ended with its outputs stored, and reads how a run ended from the bucket once the Pod is gone. `show_batch` and `list_batches` need no power even though they may terminate a Pod: they only carry out the end the run was created with. `stop_batch` needs deploy and `confirm: true`.
+
+The storage token (`MODELPNT_STORAGE_TOKEN`, or the older `COLAB_STORAGE_TOKEN`) reaches the Pod on the standard input of one SSH command with the host key pinned. It is never in the Pod's environment or command, which RunPod's console and API show, nor in the ledger, a result or an error. See [image-to-3D batch recipes](cloud-art.md#on-runpod) for the image pin and what is unverified until a first live run.
 
 Use `balance`, `list_instances` and `list_volumes` before considering RunPod. Check the balance and current burn against the owner's authorized cap. Use `plan_deploy` first for a supported deployment. Confirm the price, deadlines and storage cleanup before any spend. Terminate only the named resources owned by the work. Recheck running instances and retained volumes afterward. The Cloud Run L4 recipe does not automatically launch a RunPod instance.
