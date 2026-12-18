@@ -1,0 +1,495 @@
+"""Run offline with `python -B -m unittest -v test_runner.py`. Nothing here reaches a network."""
+import hashlib
+import io
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import runner
+
+WORKER = "zz-build-1"
+TASK = "t-20261218T201500Z-3f9c2a1b"
+LINUX = "x86_64-unknown-linux-gnu"
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1_800_000_000.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+
+class FakeStorage:
+    """Objects in a dict. `writes` keeps the order of every object written."""
+
+    def __init__(self):
+        self.objects, self.writes, self.on_put = {}, [], None
+
+    def list(self, prefix):
+        return sorted(name for name in self.objects if name.startswith(prefix))
+
+    def get(self, name):
+        return self.objects.get(name)
+
+    def exists(self, name):
+        return name in self.objects
+
+    def put(self, name, data, content_type):
+        self.objects[name] = bytes(data)
+        self.writes.append(name)
+        if self.on_put:
+            self.on_put(name)
+
+    def copy(self, source, dest, if_generation_match=None):
+        if if_generation_match == 0 and dest in self.objects:
+            return False
+        self.objects[dest] = self.objects[source]
+        return True
+
+    def delete(self, name):
+        self.objects.pop(name, None)
+
+    def download(self, name, path):
+        if name not in self.objects:
+            return False
+        Path(path).write_bytes(self.objects[name])
+        return True
+
+    def upload(self, name, path):
+        self.put(name, Path(path).read_bytes(), "application/octet-stream")
+
+
+class FakeProcess:
+    def __init__(self, clock, seconds, code):
+        self.clock, self.ends, self.code, self.terminated = clock, clock.now() + seconds, code, False
+
+    def poll(self):
+        return self.code if self.clock.now() >= self.ends and not self.terminated else None
+
+    def terminate(self):
+        self.terminated = True
+
+
+class FakeLauncher:
+    """Records every start. `output` lands in the log; `produce` are files made under target/."""
+
+    def __init__(self, clock):
+        self.clock, self.started, self.processes = clock, [], []
+        self.seconds, self.code, self.output, self.produce = 20, 0, "   Compiling game\n", []
+
+    def start(self, argv, cwd, env, log_path):
+        self.started.append((argv, Path(cwd), env))
+        with open(log_path, "ab") as log:
+            log.write(self.output.encode())
+        for relative in self.produce:
+            path = Path(env["CARGO_TARGET_DIR"]) / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"binary " + relative.encode())
+        self.processes.append(FakeProcess(self.clock, self.seconds, self.code))
+        return self.processes[-1]
+
+    def capture(self, argv, cwd, env):
+        if argv[1] == "--version":
+            return 0, f"{argv[0]} 1.100.1 (abc123 2026-11-01)\n"
+        return 0, '{"stats": {"cache_hits": {"counts": {"Rust": 7}}, "cache_misses": {"counts": {"Rust": 2}}}}'
+
+
+class FakeHost:
+    def __init__(self):
+        self.shutdowns, self.sccache = 0, None
+
+    def machine_type(self):
+        return "c2d-highcpu-16"
+
+    def vcpus(self):
+        return 16
+
+    def disk_free_gb(self, path):
+        return 71
+
+    def sccache_path(self):
+        return self.sccache
+
+    def shutdown(self):
+        self.shutdowns += 1
+
+
+def snapshot(files=None, extra=None):
+    """A gzip tar of `files`; `extra` is a list of ready TarInfo members to append."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for name, body in (files or {"Cargo.toml": b"[workspace]\n", "src/main.rs": b"fn main() {}\n"}).items():
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+        for info in extra or []:
+            tar.addfile(info, io.BytesIO(b"x" * info.size))
+    return buffer.getvalue()
+
+
+class RunnerCase(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.work = Path(folder.name)
+        patcher = patch.object(runner, "log", lambda message: None)   # keep test output quiet
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.clock, self.storage, self.host = FakeClock(), FakeStorage(), FakeHost()
+        self.launcher = FakeLauncher(self.clock)
+        self.config = runner.Config("demo-bucket", WORKER, "mp", 900, self.work)
+        self.runner = runner.Runner(self.config, self.storage, self.launcher, self.clock, self.host)
+
+    def queue(self, task_id=TASK, archive=None, **changes):
+        archive = snapshot() if archive is None else archive
+        digest = hashlib.sha256(archive).hexdigest()
+        self.storage.objects[f"mp/source/{digest}.tar.gz"] = archive
+        manifest = {"protocol": 1, "task_id": task_id, "workspace": "zombie-zoo",
+                    "recipe": "rust-build", "source_sha256": digest,
+                    "params": {"packages": ["game"], "bin": "game", "profile": "measure",
+                               "target": LINUX, "features": [], "jobs": 0},
+                    "timeout_s": 1800, "submitted_at": "2026-12-18T20:15:00Z",
+                    "owner": "mcp:claude-code"}
+        manifest.update(changes)
+        self.storage.objects[f"mp/queue/{WORKER}/{task_id}.json"] = json.dumps(manifest).encode()
+        return manifest
+
+    def read(self, name, task_id=TASK):
+        return json.loads(self.storage.objects[f"mp/tasks/{task_id}/{name}"])
+
+    def refused(self, pattern):
+        self.assertFalse(self.runner.tick())
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("refused", None))
+        self.assertRegex(result["refusal"], pattern)
+        self.assertEqual(self.read("status.json")["state"], "refused")
+        self.assertEqual(self.launcher.started, [])
+        return result
+
+    def test_happy_path_build(self):
+        manifest = self.queue()
+        self.launcher.produce = [f"{LINUX}/measure/game"]
+        self.assertFalse(self.runner.tick())
+        argv, cwd, env = self.launcher.started[0]
+        self.assertEqual(argv, ["cargo", "build", "--locked", "--package=game", "--bin=game",
+                                f"--target={LINUX}", "--profile=measure"])
+        self.assertEqual(cwd, self.work / "zombie-zoo" / "src")
+        self.assertTrue((cwd / "src" / "main.rs").is_file())
+        self.assertEqual(env["CARGO_TARGET_DIR"], str(self.work / "zombie-zoo" / "target"))
+        self.assertEqual(env["CARGO_HOME"], str(self.work / "_cargo"))
+        self.assertNotIn("RUSTC_WRAPPER", env)
+        result = self.read("result.json")
+        binary = b"binary " + f"{LINUX}/measure/game".encode()
+        self.assertEqual(result["artifacts"], [{"name": "game", "bytes": len(binary),
+                                                "sha256": hashlib.sha256(binary).hexdigest()}])
+        self.assertEqual(self.storage.objects[f"mp/tasks/{TASK}/artifacts/game"], binary)
+        self.assertEqual((result["state"], result["exit_code"]), ("passed", 0))
+        self.assertEqual(result["duration_s"], 20.0)
+        self.assertEqual(result["params"], manifest["params"])
+        self.assertIn(b"Compiling game", self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+        # Claimed, not queued; and the order is artifact, result, final status.
+        self.assertIn(f"mp/claimed/{WORKER}/{TASK}.json", self.storage.objects)
+        self.assertNotIn(f"mp/queue/{WORKER}/{TASK}.json", self.storage.objects)
+        tail = [name.rsplit("/", 1)[-1] for name in self.storage.writes
+                if "/tasks/" in name][-4:]
+        self.assertEqual(tail, ["game", "log.txt", "result.json", "status.json"])
+        self.assertEqual(self.read("status.json")["state"], "passed")
+
+    def test_result_shape(self):
+        self.queue()
+        self.host.sccache = "/usr/local/bin/sccache"
+        self.launcher.produce = [f"{LINUX}/measure/game"]
+        self.runner.tick()
+        result = self.read("result.json")
+        self.assertEqual(set(result), {
+            "protocol", "task_id", "state", "exit_code", "worker", "machine_type",
+            "source_sha256", "recipe", "params", "started_at", "finished_at", "duration_s",
+            "toolchain", "cache", "artifacts", "refusal"})
+        self.assertEqual(result["toolchain"], {"rustc": "1.100.1", "cargo": "1.100.1"})
+        self.assertEqual(result["cache"], {"target_dir_warm": False, "sccache_hits": 7,
+                                           "sccache_misses": 2})
+        self.assertEqual(set(result["artifacts"][0]), {"name", "sha256", "bytes"})
+        self.assertEqual((result["protocol"], result["worker"], result["machine_type"],
+                          result["refusal"]), (1, WORKER, "c2d-highcpu-16", None))
+        self.assertRegex(result["started_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(self.launcher.started[0][2]["RUSTC_WRAPPER"], "/usr/local/bin/sccache")
+        self.assertEqual(set(self.read("status.json")), {
+            "protocol", "task_id", "state", "worker", "step", "started_at", "updated_at",
+            "log_bytes"})
+        # A second task in the same workspace finds the target directory warm.
+        second = "t-20261218T202000Z-00000002"
+        self.queue(second)
+        self.runner.tick()
+        self.assertTrue(self.read("result.json", second)["cache"]["target_dir_warm"])
+
+    def test_running_status_and_log_are_refreshed(self):
+        self.queue()
+        self.launcher.seconds = 60
+        seen = []
+        self.storage.on_put = lambda name: seen.append(
+            (self.clock.now(), json.loads(self.storage.objects[name])["state"])
+        ) if name.endswith("status.json") else None
+        self.runner.tick()
+        running = [when for when, state in seen if state == "running"]
+        self.assertGreaterEqual(len(running), 5)
+        self.assertLessEqual(max(b - a for a, b in zip(running, running[1:])), 15)
+
+    def test_windows_gnu_binary_gets_exe(self):
+        params = runner.validate_params("rust-build", {"packages": ["game"], "bin": "game",
+                                                       "target": "x86_64-pc-windows-gnu"})
+        self.assertEqual(runner.binary_candidates(params),
+                         [("game.exe", "x86_64-pc-windows-gnu/debug/game.exe", True)])
+        self.assertIn("--target=x86_64-pc-windows-gnu", runner.build_argv("rust-build", params))
+
+    def test_test_summary(self):
+        output = (
+            "     Running unittests src/lib.rs (target/debug/deps/game-0a1b)\n"
+            "running 3 tests\n"
+            "test rules::spawn ... ok\n"
+            "test rules::wave ... FAILED\n"
+            "test rules::slow ... ignored\n"
+            "failures:\n    rules::wave\n"
+            "test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+            "     Running tests/net.rs (target/debug/deps/net-9f)\n"
+            "test join - should panic ... FAILED\n"
+            "test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s\n"
+            "   Doc-tests game\n"
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n")
+        self.assertEqual(runner.summarize_tests(output), {
+            "suites": 3, "passed": 7, "failed": 2, "ignored": 1,
+            "failures": ["unittests src/lib.rs: rules::wave", "tests/net.rs: join"]})
+        self.queue(recipe="rust-test", params={"packages": ["game"], "test_args": ["--test-threads=2"]})
+        self.launcher.output, self.launcher.code = output, 101
+        self.runner.tick()
+        self.assertEqual(self.launcher.started[0][0], ["cargo", "test", "--locked", "--package=game",
+                                                      "--", "--test-threads=2"])
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("failed", 101))
+        self.assertEqual([a["name"] for a in result["artifacts"]], ["tests.json"])
+        summary = json.loads(self.storage.objects[f"mp/tasks/{TASK}/artifacts/tests.json"])
+        self.assertEqual((summary["failed"], summary["suites"], summary["task_id"]), (2, 3, TASK))
+
+    def test_clippy_argv(self):
+        params = runner.validate_params("rust-clippy", {"packages": ["game", "net"],
+                                                        "features": ["dev", "trace"], "jobs": 8})
+        self.assertEqual(runner.build_argv("rust-clippy", params), [
+            "cargo", "clippy", "--locked", "--package=game", "--package=net", "--all-targets",
+            "--features=dev,trace", "--jobs=8", "--", "-D", "warnings"])
+
+    def test_refused_recipe(self):
+        self.queue(recipe="shell")
+        result = self.refused("unknown recipe 'shell'")
+        self.assertEqual(result["recipe"], "shell")
+
+    def test_refused_params(self):
+        bad = [({"packages": ["game"], "command": "rm -rf /"}, "unknown param 'command'"),
+               ({"packages": ["game"], "test_args": ["x"]}, "unknown param 'test_args'"),
+               ({}, "packages is required"),
+               ({"packages": []}, "must not be empty"),
+               ({"packages": ["game; id"]}, "packages"),
+               ({"packages": ["--config=x"]}, "packages"),
+               ({"packages": "game"}, "packages"),
+               ({"packages": ["game"], "bin": "../game"}, "bin"),
+               ({"packages": ["game"], "profile": "Release"}, "profile"),
+               ({"packages": ["game"], "features": ["a b"]}, "features"),
+               ({"packages": ["game"], "jobs": -1}, "jobs"),
+               ({"packages": ["game"], "jobs": True}, "jobs"),
+               ({"packages": ["game"], "target": "wasm32-unknown-unknown"}, "target")]
+        for params, pattern in bad:
+            with self.assertRaisesRegex(runner.Refusal, pattern, msg=params):
+                runner.validate_params("rust-build", params)
+        with self.assertRaisesRegex(runner.Refusal, "test_args"):
+            runner.validate_params("rust-test", {"packages": ["game"], "test_args": ["a b"]})
+        self.queue(params={"packages": ["game"], "command": "rm -rf /"})
+        self.refused("unknown param 'command'")
+
+    def test_refused_manifest_fields(self):
+        good = self.queue()
+        for change, pattern in (({"protocol": 2}, "protocol"), ({"workspace": "../etc"}, "workspace"),
+                                ({"timeout_s": 0}, "timeout_s"), ({"argv": ["sh"]}, "unknown manifest field"),
+                                ({"task_id": "t-20261218T201500Z-ffffffff"}, "task_id"),
+                                ({"source_sha256": "AB" * 32}, "source_sha256")):
+            with self.assertRaisesRegex(runner.Refusal, pattern):
+                runner.parse_manifest(json.dumps({**good, **change}).encode(), TASK)
+        self.storage.objects[f"mp/queue/{WORKER}/{TASK}.json"] = b"{not json"
+        self.refused("not valid JSON")
+
+    def test_msvc_target_refused(self):
+        self.queue(params={"packages": ["game"], "target": "x86_64-pc-windows-msvc"})
+        self.refused("x86_64-pc-windows-msvc is reserved.*licence")
+
+    def test_bad_sha(self):
+        manifest = self.queue()
+        self.storage.objects[f"mp/source/{manifest['source_sha256']}.tar.gz"] += b"tampered"
+        self.refused("does not match source_sha256")
+        self.assertFalse((self.work / "zombie-zoo" / "src").exists())
+
+    def test_missing_source(self):
+        manifest = self.queue()
+        del self.storage.objects[f"mp/source/{manifest['source_sha256']}.tar.gz"]
+        self.refused("not in the bucket")
+
+    def test_unsafe_tar_members(self):
+        def member(name, kind=tarfile.REGTYPE, link=""):
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname, info.size = kind, link, 1 if kind == tarfile.REGTYPE else 0
+            return info
+        unsafe = [member("../escape.rs"), member("/etc/passwd"), member("a/../../b"),
+                  member("C:/x"), member("a\\..\\b"), member("link", tarfile.SYMTYPE, "/etc"),
+                  member("hard", tarfile.LNKTYPE, "Cargo.toml"), member("dev", tarfile.CHRTYPE),
+                  member("pipe", tarfile.FIFOTYPE)]
+        for info in unsafe:
+            archive = self.work / "bad.tar.gz"
+            archive.write_bytes(snapshot(extra=[info]))
+            dest = self.work / "out"
+            dest.mkdir()
+            with self.assertRaises(runner.Refusal, msg=info.name):
+                runner.unpack_snapshot(archive, dest)
+            self.assertEqual(list(dest.iterdir()), [], info.name)   # nothing written at all
+            dest.rmdir()
+        (self.work / "junk.tar.gz").write_bytes(b"not a tar")
+        with self.assertRaisesRegex(runner.Refusal, "readable"):
+            runner.unpack_snapshot(self.work / "junk.tar.gz", self.work)
+        self.queue(archive=snapshot(extra=[member("../escape.rs")]))
+        self.refused("unsafe path")
+        self.assertFalse((self.work / "escape.rs").exists())
+
+    def test_source_tree_is_replaced(self):
+        self.queue(archive=snapshot({"old.rs": b"1"}))
+        self.runner.tick()
+        second = "t-20261218T202000Z-00000002"
+        self.queue(second, archive=snapshot({"new.rs": b"2"}))
+        self.runner.tick()
+        self.assertEqual([p.name for p in (self.work / "zombie-zoo" / "src").iterdir()], ["new.rs"])
+
+    def test_claim_race_lost(self):
+        self.queue()
+        self.storage.objects[f"mp/claimed/{WORKER}/{TASK}.json"] = b"{}"
+        self.assertFalse(self.runner.tick())
+        self.assertEqual(self.launcher.started, [])
+        self.assertNotIn(f"mp/tasks/{TASK}/result.json", self.storage.objects)
+        self.assertEqual(self.storage.objects[f"mp/claimed/{WORKER}/{TASK}.json"], b"{}")
+
+    def test_oldest_first(self):
+        later, sooner = "t-20261218T201500Z-00000001", "t-20261218T201500Z-00000002"
+        self.queue(later, submitted_at="2026-12-18T20:16:00Z")
+        self.queue(sooner, submitted_at="2026-12-18T20:15:00Z")
+        self.runner.tick()
+        self.assertIn(f"mp/tasks/{sooner}/result.json", self.storage.objects)
+        self.assertNotIn(f"mp/tasks/{later}/result.json", self.storage.objects)
+
+    def test_cancel(self):
+        self.queue()
+        self.launcher.seconds = 600
+        self.launcher.produce = [f"{LINUX}/measure/game"]
+        self.storage.on_put = lambda name: self.clock.now() > 1_800_000_012 and \
+            self.storage.objects.setdefault(f"mp/tasks/{TASK}/cancel", b"")
+        self.runner.tick()
+        self.assertTrue(self.launcher.processes[0].terminated)
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"], result["artifacts"]),
+                         ("cancelled", None, []))
+        self.assertLess(result["duration_s"], 40)
+        self.assertIn(b"cancel request", self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+
+    def test_cancel_before_start(self):
+        self.queue()
+        self.storage.objects[f"mp/tasks/{TASK}/cancel"] = b""
+        self.runner.tick()
+        self.assertEqual(self.read("result.json")["state"], "cancelled")
+        self.assertEqual(self.launcher.started, [])
+
+    def test_timeout(self):
+        self.queue(timeout_s=30)
+        self.launcher.seconds = 600
+        self.runner.tick()
+        self.assertTrue(self.launcher.processes[0].terminated)
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("timed_out", None))
+        self.assertEqual(result["duration_s"], 30.0)
+
+    def test_interrupted_marking(self):
+        done = "t-20261218T190000Z-00000001"
+        manifest = self.queue()
+        self.storage.objects[f"mp/claimed/{WORKER}/{TASK}.json"] = \
+            self.storage.objects.pop(f"mp/queue/{WORKER}/{TASK}.json")
+        self.storage.objects[f"mp/tasks/{TASK}/status.json"] = json.dumps(
+            {"state": "running", "started_at": "2026-12-18T20:15:05Z"}).encode()
+        self.storage.objects[f"mp/claimed/{WORKER}/{done}.json"] = b"{}"
+        self.storage.objects[f"mp/tasks/{done}/result.json"] = b"kept"
+        self.runner.mark_interrupted()
+        self.assertEqual(self.storage.objects[f"mp/tasks/{done}/result.json"], b"kept")
+        result, status = self.read("result.json"), self.read("status.json")
+        self.assertEqual((result["state"], status["state"]), ("interrupted", "interrupted"))
+        self.assertEqual((result["started_at"], result["exit_code"], result["recipe"]),
+                         ("2026-12-18T20:15:05Z", None, "rust-build"))
+        self.assertEqual(result["source_sha256"], manifest["source_sha256"])
+        self.assertEqual(self.launcher.started, [])      # never rerun
+
+    def test_idle_shutdown_needs_the_full_empty_period(self):
+        for _ in range(100):                             # 500 s with nothing queued
+            self.assertFalse(self.runner.tick())
+        self.queue()                                     # work arrives: the period starts again
+        self.assertFalse(self.runner.tick())
+        restarted = self.clock.now()
+        while not self.runner.tick():
+            self.assertEqual(self.host.shutdowns, 0)
+        self.assertEqual(self.host.shutdowns, 1)
+        self.assertGreaterEqual(self.clock.now() - restarted, 900)
+        self.assertLess(self.clock.now() - restarted, 910)
+        beat = json.loads(self.storage.objects[f"mp/workers/{WORKER}/heartbeat.json"])
+        self.assertEqual(beat["state"], "stopping")
+
+    def test_idle_shutdown_can_be_turned_off(self):
+        self.runner.config.idle_shutdown_s = 0
+        for _ in range(400):
+            self.assertFalse(self.runner.tick())
+        self.assertEqual(self.host.shutdowns, 0)
+
+    def test_heartbeat_shape(self):
+        self.runner.tick()
+        beat = json.loads(self.storage.objects[f"mp/workers/{WORKER}/heartbeat.json"])
+        self.assertEqual(set(beat), {"protocol", "worker", "updated_at", "state", "task_id",
+                                     "idle_since", "runner_version", "recipes", "machine_type",
+                                     "vcpus", "disk_free_gb"})
+        self.assertEqual((beat["state"], beat["task_id"], beat["runner_version"], beat["vcpus"],
+                          beat["disk_free_gb"]), ("idle", None, "1", 16, 71))
+        self.assertEqual(beat["recipes"], ["rust-build", "rust-clippy", "rust-test"])
+        # While a task runs the heartbeat names it, at least every 30 s.
+        self.queue()
+        self.launcher.seconds = 100
+        beats = []
+        self.storage.on_put = lambda name: beats.append(
+            (self.clock.now(), json.loads(self.storage.objects[name]))
+        ) if name.endswith("heartbeat.json") else None
+        self.runner.tick()
+        busy = [when for when, value in beats if value["state"] == "running"]
+        self.assertTrue(all(value["task_id"] == TASK and value["idle_since"] is None
+                            for _, value in beats if value["state"] == "running"))
+        self.assertGreaterEqual(len(busy), 4)
+        self.assertLessEqual(max(b - a for a, b in zip(busy, busy[1:])), 30)
+        self.assertEqual(beats[-1][1]["state"], "idle")
+
+    def test_config(self):
+        attributes = {"mp-bucket": "demo-bucket", "mp-worker": WORKER, "mp-idle-shutdown-s": "60"}
+        config = runner.load_config({}, attributes.get)
+        self.assertEqual((config.bucket, config.worker, config.prefix, config.idle_shutdown_s),
+                         ("demo-bucket", WORKER, "mp", 60))
+        config = runner.load_config({"MP_PREFIX": "dev/mp", "MP_IDLE_SHUTDOWN_S": "5",
+                                     "MP_WORK_DIR": "work"}, attributes.get)
+        self.assertEqual((config.prefix, config.idle_shutdown_s, config.work_dir),
+                         ("dev/mp", 5, Path("work")))
+        for bad in ({"MP_BUCKET": "Bad Bucket"}, {"MP_WORKER": "../x"}, {"MP_PREFIX": "a/../b"}):
+            with self.assertRaises(ValueError):
+                runner.load_config(bad, attributes.get)
+
+
+if __name__ == "__main__":
+    unittest.main()
