@@ -2719,3 +2719,342 @@ fn guarded_mcp_deploy_releases_expensive_pod_and_keeps_reservation() {
         1
     );
 }
+
+/// The objects a Cloud Storage stand-in holds, by full object name.
+type Objects = Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
+
+/// A stand-in for Cloud Storage and for one Compute Engine VM, on one
+/// port: objects are kept in memory, the VM is stopped until started.
+/// Returns its address, its objects and each request's method and path.
+fn worker_stand_in() -> (String, Objects, Arc<Mutex<Vec<String>>>) {
+    fn unescape(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let (mut out, mut i) = (Vec::new(), 0);
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let objects: Objects = Arc::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (held, log) = (objects.clone(), seen.clone());
+    thread::spawn(move || {
+        let mut vm = "TERMINATED";
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let (mut length, mut auth) = (0, String::new());
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if lower.starts_with("authorization:") {
+                    auth = line.trim().to_ascii_lowercase();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(auth, "authorization: bearer token", "every request is signed");
+            let mut parts = first.split_whitespace();
+            let (method, target) = (parts.next().unwrap().to_string(), parts.next().unwrap().to_string());
+            log.lock().unwrap().push(format!("{method} {target}"));
+            let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+            let field = |name: &str| {
+                query
+                    .split('&')
+                    .find_map(|f| f.strip_prefix(&format!("{name}=")))
+                    .map(unescape)
+            };
+            let mut held = held.lock().unwrap();
+            let missing = (404, b"{}".to_vec());
+            let (status, answer): (u16, Vec<u8>) = if path == "/upload/storage/v1/b/my-bucket/o" {
+                let name = field("name").unwrap();
+                if query.contains("ifGenerationMatch=0") && held.contains_key(&name) {
+                    (412, b"{}".to_vec())
+                } else {
+                    held.insert(name, body);
+                    (200, b"{}".to_vec())
+                }
+            } else if path == "/storage/v1/b/my-bucket/o" {
+                let lead = field("prefix").unwrap();
+                let items: Vec<Value> = held
+                    .keys()
+                    .filter(|k| k.starts_with(&lead))
+                    .map(|k| json!({"name": k}))
+                    .collect();
+                (200, json!({"items": items}).to_string().into_bytes())
+            } else if let Some(name) = path.strip_prefix("/storage/v1/b/my-bucket/o/") {
+                match held.get(&unescape(name)) {
+                    None => missing,
+                    Some(bytes) if query == "alt=media" => (200, bytes.clone()),
+                    Some(bytes) => (200, json!({"size": bytes.len().to_string()}).to_string().into_bytes()),
+                }
+            } else if path == "/projects/worker-project/zones/us-central1-a/instances/zz-build-1" {
+                (
+                    200,
+                    json!({"name": "zz-build-1", "status": vm}).to_string().into_bytes(),
+                )
+            } else if path.ends_with("/instances/zz-build-1/start") && method == "POST" {
+                vm = "RUNNING";
+                (
+                    200,
+                    json!({"name": "op1", "status": "RUNNING"}).to_string().into_bytes(),
+                )
+            } else {
+                missing
+            };
+            drop(held);
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    answer.len()
+                )
+                .as_bytes(),
+            );
+            let _ = stream.write_all(&answer);
+        }
+    });
+    (base, objects, seen)
+}
+
+/// A task end to end from the command line: registered, planned, queued
+/// with its source, read back, and its artifact pulled, against stand-ins
+/// for the bucket and the VM. Over MCP the same operations need their
+/// powers.
+#[test]
+fn a_task_is_queued_watched_and_its_artifact_pulled() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "tasks");
+    let (cloud, objects, seen) = worker_stand_in();
+    run.set("GOOGLE_ACCESS_TOKEN", "token");
+    run.set("MODELPNT_GOOGLE_API", &cloud);
+    run.set("MODELPNT_GOOGLE_STORAGE_API", &cloud);
+    let tree = run.home.join("zoo");
+    std::fs::create_dir_all(tree.join("game/src")).unwrap();
+    std::fs::create_dir_all(tree.join("target/debug")).unwrap();
+    std::fs::write(tree.join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::write(tree.join("game/src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(tree.join("target/debug/game"), "built").unwrap();
+    let json = |args: &[&str]| -> Value {
+        let (ok, out, err) = run.modelpnt(args);
+        assert!(ok, "{args:?}: {err}");
+        serde_json::from_str(&out).unwrap()
+    };
+
+    let worker = json(&[
+        "worker",
+        "add",
+        "zz-build-1",
+        "--project",
+        "worker-project",
+        "--zone",
+        "us-central1-a",
+        "--instance",
+        "zz-build-1",
+        "--bucket",
+        "my-bucket",
+        "--machine-type",
+        "c2d-highcpu-16",
+        "--hourly-cents",
+        "60",
+    ]);
+    assert_eq!(worker["prefix"], "mp");
+    let root = tree.to_str().unwrap();
+    json(&[
+        "workspace",
+        "add",
+        "zoo",
+        "--root",
+        root,
+        "--worker",
+        "zz-build-1",
+        "--pattern",
+        "**",
+        "!target/**",
+    ]);
+    let plan = json(&["workspace", "plan", "zoo"]);
+    assert_eq!((&plan["files"], &plan["dry_run"]), (&json!(2), &json!(true)));
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "registering and planning stay on this machine"
+    );
+
+    let task = [
+        "zoo",
+        "--recipe",
+        "rust-test",
+        "--packages",
+        "game",
+        "--test-args=--nocapture",
+    ];
+    let with = |verb: &'static str, extra: &[&'static str]| -> Vec<&'static str> {
+        ["task", verb]
+            .into_iter()
+            .chain(task)
+            .chain(extra.iter().copied())
+            .collect()
+    };
+    let planned = json(&with("plan", &[]));
+    assert_eq!(
+        (
+            &planned["worker_needs_start"],
+            &planned["source_uploaded"],
+            &planned["estimated_max_cents"]
+        ),
+        (&json!(true), &json!(false), &json!(30))
+    );
+    assert_eq!(planned["source_sha256"], plan["source_sha256"]);
+    assert!(objects.lock().unwrap().is_empty(), "a plan writes nothing");
+    // Without --yes nothing is uploaded or queued.
+    let (ok, _, err) = run.modelpnt(&with("run", &[]));
+    assert!(!ok && err.contains("--yes"), "{err}");
+    assert!(objects.lock().unwrap().is_empty());
+
+    let queued = json(&with("run", &["--yes"]));
+    let id = queued["task_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (&queued["state"], &queued["worker_started"]),
+        (&json!("queued"), &json!(true))
+    );
+    let sha = queued["source_sha256"].as_str().unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&objects.lock().unwrap()[&format!("mp/queue/zz-build-1/{id}.json")]).unwrap();
+    assert_eq!(
+        manifest,
+        json!({"protocol": 1, "task_id": id, "workspace": "zoo", "recipe": "rust-test", "source_sha256": sha,
+               "params": {"packages": ["game"], "test_args": ["--nocapture"]}, "timeout_s": 1800,
+               "submitted_at": manifest["submitted_at"], "owner": "cli:script"})
+    );
+    {
+        let asked = seen.lock().unwrap();
+        let uploads: Vec<&String> = asked.iter().filter(|r| r.starts_with("POST /upload/")).collect();
+        assert_eq!(uploads.len(), 3, "{asked:?}");
+        assert!(
+            uploads.iter().all(|r| r.ends_with("&ifGenerationMatch=0")),
+            "{uploads:?}"
+        );
+        assert!(uploads[0].contains(&format!("name=mp%2Fsource%2F{sha}.tar.gz")));
+        // The VM is looked at and started only after the manifest is queued.
+        let queue = asked.iter().position(|r| r.contains("name=mp%2Fqueue%2F")).unwrap();
+        let start = asked
+            .iter()
+            .position(|r| r.ends_with("/instances/zz-build-1/start"))
+            .unwrap();
+        assert!(queue < start, "{asked:?}");
+    }
+    // The same work again is the same task.
+    let again = json(&with("run", &["--yes"]));
+    assert_eq!((&again["task_id"], &again["already"]), (&json!(id), &json!(true)));
+
+    // The worker finishes: a result, a log and one artifact appear.
+    let tests = br#"{"protocol":1,"suites":1,"passed":3,"failed":0,"ignored":0,"failures":[]}"#.to_vec();
+    let digest = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&tests))
+    };
+    {
+        let mut held = objects.lock().unwrap();
+        held.insert(format!("mp/tasks/{id}/artifacts/tests.json"), tests.clone());
+        held.insert(
+            format!("mp/tasks/{id}/log.txt"),
+            b"running 3 tests\ntest result: ok\n".to_vec(),
+        );
+        held.insert(
+            format!("mp/tasks/{id}/result.json"),
+            json!({"protocol": 1, "task_id": id, "state": "passed", "exit_code": 0, "source_sha256": sha,
+                   "duration_s": 12.5, "artifacts": [{"name": "tests.json", "sha256": digest, "bytes": tests.len()}]})
+            .to_string()
+            .into_bytes(),
+        );
+    }
+    let done = json(&["task", "wait", &id, "--timeout-s", "5"]);
+    assert_eq!(
+        (&done["state"], &done["done"], &done["exit_code"]),
+        (&json!("passed"), &json!(true), &json!(0))
+    );
+    let shown = json(&["task", "show", &id, "--log-tail-bytes", "16"]);
+    assert_eq!(shown["log_tail"], "test result: ok\n");
+    let listed = json(&["task", "list", "--workspace", "zoo", "--state", "passed"]);
+    assert_eq!(listed["items"][0]["task_id"], id.as_str());
+    let artifacts = json(&["artifact", "list", &id]);
+    assert_eq!(
+        artifacts["items"],
+        json!([{"name": "tests.json", "sha256": digest, "bytes": tests.len()}])
+    );
+    let out = run.home.join("pulled");
+    let pulled = json(&["artifact", "pull", &id, "--dir", out.to_str().unwrap()]);
+    assert_eq!(pulled["artifacts"][0]["outcome"], "pulled");
+    assert_eq!(std::fs::read(out.join("tests.json")).unwrap(), tests);
+    let (ok, _, err) = run.modelpnt(&["task", "cancel", &id, "--yes"]);
+    assert!(!ok && err.contains("already ended"), "{err}");
+    let status = json(&["worker", "show", "zz-build-1"]);
+    assert_eq!(
+        (&status["instance_status"], &status["queued"]),
+        (&json!("RUNNING"), &json!(1))
+    );
+
+    // Nothing in the ledger's events names the token or the bucket.
+    let events = serde_json::to_string(&run.events()).unwrap();
+    assert!(
+        !events.contains("my-bucket") && !events.contains("\"token\""),
+        "{events}"
+    );
+    assert!(events.contains("run_task") && events.contains("pull_artifact") && events.contains("task-state"));
+
+    // Over MCP: reading a task needs nothing, its log and uploading or
+    // writing files need content, and a spend needs confirm.
+    let before = seen.lock().unwrap().len();
+    let replies = run.serve(&[
+        initialize(),
+        tool_call(1, "show_task", json!({"task_id": id})),
+        tool_call(2, "show_task", json!({"task_id": id, "log_tail_bytes": 100})),
+        tool_call(
+            3,
+            "run_task",
+            json!({"workspace": "zoo", "recipe": "rust-clippy", "packages": ["game"], "confirm": true}),
+        ),
+        tool_call(4, "pull_artifact", json!({"task_id": id, "dir": out.to_str().unwrap()})),
+        tool_call(
+            5,
+            "add_workspace",
+            json!({"name": "other", "root": root, "patterns": ["**"], "worker": "zz-build-1"}),
+        ),
+        tool_call(6, "cancel_task", json!({"task_id": id})),
+        tool_call(
+            7,
+            "plan_task",
+            json!({"workspace": "zoo", "recipe": "rust-clippy", "packages": ["game"]}),
+        ),
+    ]);
+    let (failed, text) = tool_text(&replies, 1);
+    assert!(!failed && text.contains("\"passed\""), "{text}");
+    for id in [2, 3, 4, 5] {
+        let (failed, text) = tool_text(&replies, id);
+        assert!(failed && text.contains("--allow-content"), "{id}: {text}");
+    }
+    let (failed, text) = tool_text(&replies, 6);
+    assert!(failed && text.contains("confirm"), "{text}");
+    let (failed, text) = tool_text(&replies, 7);
+    assert!(!failed && text.contains("\"dry_run\":true"), "{text}");
+    let after: Vec<String> = seen.lock().unwrap()[before..].to_vec();
+    assert!(
+        after.iter().all(|r| r.starts_with("GET ")),
+        "refused calls and plans write nothing: {after:?}"
+    );
+}

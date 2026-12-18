@@ -14,6 +14,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
 mod spending;
+mod tasks;
+pub use tasks::{TaskRow, Worker, Workspace};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS deployments (
@@ -117,6 +119,43 @@ CREATE TABLE IF NOT EXISTS experiment_runs (
     finished_at REAL,
     ranking TEXT
 );
+CREATE TABLE IF NOT EXISTS workers (
+    name TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    instance TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    machine_type TEXT NOT NULL,
+    hourly_cents INTEGER NOT NULL,
+    idle_shutdown_s INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workspaces (
+    name TEXT PRIMARY KEY,
+    root TEXT NOT NULL,
+    patterns TEXT NOT NULL,
+    worker TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL,
+    worker TEXT NOT NULL,
+    recipe TEXT NOT NULL,
+    params TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    claim TEXT NOT NULL,
+    state TEXT NOT NULL,
+    timeout_s INTEGER NOT NULL,
+    owner TEXT NOT NULL,
+    submitted_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    exit_code INTEGER,
+    duration_s REAL,
+    artifacts TEXT
+);
+CREATE INDEX IF NOT EXISTS tasks_claim ON tasks(claim, state);
 ";
 
 pub struct Ledger {

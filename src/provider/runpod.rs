@@ -434,7 +434,7 @@ fn cpu_flavors(catalog: &Value) -> Vec<CpuFlavor> {
 /// user part that could hide another host. (IFACE-013, SAFE-001)
 /// A stand-in API's base URL, refused unless it is this machine. `var`
 /// names the setting, for the error.
-pub(super) fn loopback_base(url: &str, var: &str) -> Result<String> {
+pub(crate) fn loopback_base(url: &str, var: &str) -> Result<String> {
     let refuse = || {
         anyhow!(
             "{var} must name this machine (http://127.0.0.1:PORT, localhost or [::1]): \

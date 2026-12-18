@@ -246,6 +246,61 @@ const JOB_WORKER: Param = must("worker_sha256", TEXT, "SHA-256 of the authorized
 const JOB_PAYLOAD: Param = must("payload_sha256", TEXT, "SHA-256 of the expected payload.");
 const COLAB_PROJECT: Param = must("project", TEXT, "Google Cloud project used only for Colab API quota.");
 pub const COLAB_ACCELERATORS: &[&str] = &["A100", "L4", "T4"];
+/// The states `list_tasks` filters by: the worker's, and `unsent` for a
+/// task whose queue write was never confirmed.
+pub const TASK_STATES: &[&str] = &[
+    "queued",
+    "running",
+    "passed",
+    "failed",
+    "cancelled",
+    "timed_out",
+    "refused",
+    "interrupted",
+    "unsent",
+];
+const WORKSPACE_NAME: Param = must("name", TEXT, "Workspace name: lowercase letters, digits and hyphens.");
+const WORKER_NAME: Param = must("name", TEXT, "Worker name: lowercase letters, digits and hyphens.");
+const TASK_ID: Param = must("task_id", TEXT, "The task, as run_task returned it.");
+/// What a task runs, the same for its plan and its run.
+const TASK_SPEC: [Param; 10] = [
+    must("workspace", TEXT, "The registered workspace whose source to build."),
+    must(
+        "recipe",
+        Kind::Choice(crate::tasks::RECIPES),
+        "What the worker runs: a fixed sequence of cargo steps.",
+    ),
+    must("packages", Kind::TextList, "Cargo packages to build, test or check."),
+    p("bin", TEXT, "rust-build only: the one binary to build and upload."),
+    p(
+        "profile",
+        TEXT,
+        "Cargo profile: dev, release or a custom profile's name. The worker's default is dev.",
+    ),
+    p(
+        "target",
+        Kind::Choice(crate::tasks::TARGETS),
+        "rust-build only: the target triple. The worker's default is x86_64-unknown-linux-gnu.",
+    ),
+    p("features", Kind::TextList, "Cargo features to turn on."),
+    p(
+        "jobs",
+        Kind::Int { min: 0, max: 256 },
+        "Parallel cargo jobs; 0 or absent is the worker's default.",
+    ),
+    p(
+        "test_args",
+        Kind::TextList,
+        "rust-test only: arguments for the test harness, such as a filter or --nocapture.",
+    ),
+    p("worker", TEXT, "A worker other than the workspace's own."),
+];
+const TASK_TIMEOUT: Param = or(
+    "timeout_s",
+    Kind::Int { min: 1, max: 86400 },
+    Default::Int(1800),
+    "Seconds the cargo step may run before the worker stops it.",
+);
 
 /// Reads the ledger or the recipes only.
 const LOCAL: Hints = Hints {
@@ -475,6 +530,238 @@ pub const OPS: &[Op] = &[
         ],
         powers: &[Power::Deploy],
         hints: acts(true, false, true),
+    },
+    Op {
+        name: "add_workspace",
+        summary: "Register a local source tree and the allow-list of files that may be uploaded from it. \
+                  Uploads nothing.",
+        params: &[
+            WORKSPACE_NAME,
+            must("root", TEXT, "Full path to the tree's directory on this machine."),
+            must(
+                "patterns",
+                Kind::TextList,
+                "Paths relative to the root that may be uploaded: * and ? within a name, ** across \
+                 directories, a leading ! to take files out. Files that usually hold credentials are never uploaded.",
+            ),
+            must("worker", TEXT, "The worker this workspace's tasks go to."),
+        ],
+        powers: &[Power::Content],
+        hints: acts(false, true, false),
+    },
+    Op {
+        name: "show_workspace",
+        summary: "A workspace's root, allow-list and worker.",
+        params: &[WORKSPACE_NAME],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "list_workspaces",
+        summary: "Registered workspaces.",
+        params: &[LIMIT, CURSOR],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "plan_workspace",
+        summary: "Count the files a workspace's allow-list lets through, their size and the snapshot's SHA-256. \
+                  Uploads nothing and names no file.",
+        params: &[WORKSPACE_NAME],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "remove_workspace",
+        summary: "Forget a workspace. Its files, its tasks and what was uploaded stay.",
+        params: &[WORKSPACE_NAME, CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(true, true, false),
+    },
+    Op {
+        name: "add_worker",
+        summary: "Record an existing Compute Engine VM as a task worker, with the bucket it reads. \
+                  The VM is not created or changed.",
+        params: &[
+            WORKER_NAME,
+            must("project", TEXT, "Google Cloud project the VM is in."),
+            must("zone", TEXT, "The VM's zone, such as us-central1-a."),
+            must("instance", TEXT, "The VM's instance name."),
+            must(
+                "bucket",
+                TEXT,
+                "Cloud Storage bucket tasks travel through, without gs://.",
+            ),
+            or("prefix", TEXT, Default::Text("mp"), "Folder in the bucket."),
+            must("machine_type", TEXT, "The VM's machine type, for the record."),
+            must(
+                "hourly_cents",
+                Kind::Int { min: 0, max: 1_000_000 },
+                "What the VM costs an hour while running, in US cents; plans estimate from it.",
+            ),
+            or(
+                "idle_shutdown_s",
+                Kind::Int { min: 0, max: 86400 },
+                Default::Int(900),
+                "Seconds the worker waits with an empty queue before it powers off; 0 is never.",
+            ),
+        ],
+        powers: &[Power::Deploy],
+        hints: acts(false, true, false),
+    },
+    Op {
+        name: "show_worker",
+        summary: "A worker's record, its VM's status, its last heartbeat and how many tasks wait for it.",
+        params: &[WORKER_NAME],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "list_workers",
+        summary: "Recorded workers.",
+        params: &[LIMIT, CURSOR],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "remove_worker",
+        summary: "Forget a worker. The VM and the bucket are untouched, and the VM keeps billing if it is running.",
+        params: &[WORKER_NAME, CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(true, true, false),
+    },
+    Op {
+        name: "start_worker",
+        summary: "Start a worker's stopped VM. Billing resumes.",
+        params: &[WORKER_NAME, CONFIRM],
+        powers: &[Power::Lifecycle],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "stop_worker",
+        summary: "Stop a worker's VM. A task it is running is interrupted and is not rerun.",
+        params: &[WORKER_NAME, CONFIRM],
+        powers: &[Power::Lifecycle],
+        hints: acts(true, true, true),
+    },
+    Op {
+        name: "plan_task",
+        summary: "What run_task would queue: the worker, the snapshot's SHA-256, whether the VM would need \
+                  starting and the most it could cost. Uploads and queues nothing.",
+        params: &[
+            TASK_SPEC[0],
+            TASK_SPEC[1],
+            TASK_SPEC[2],
+            TASK_SPEC[3],
+            TASK_SPEC[4],
+            TASK_SPEC[5],
+            TASK_SPEC[6],
+            TASK_SPEC[7],
+            TASK_SPEC[8],
+            TASK_SPEC[9],
+            TASK_TIMEOUT,
+        ],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "run_task",
+        summary: "Upload the workspace's allow-listed source and queue a task on its worker, starting the VM if \
+                  it is stopped. Returns a task_id at once; the same work already queued or running is returned \
+                  instead of queued twice.",
+        params: &[
+            TASK_SPEC[0],
+            TASK_SPEC[1],
+            TASK_SPEC[2],
+            TASK_SPEC[3],
+            TASK_SPEC[4],
+            TASK_SPEC[5],
+            TASK_SPEC[6],
+            TASK_SPEC[7],
+            TASK_SPEC[8],
+            TASK_SPEC[9],
+            TASK_TIMEOUT,
+            CONFIRM,
+        ],
+        powers: &[Power::Deploy, Power::Content],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "show_task",
+        summary: "Read a task's state and result from its worker and record it; a queued task's stopped worker \
+                  is started again. A log tail needs --allow-content.",
+        params: &[
+            TASK_ID,
+            or(
+                "log_tail_bytes",
+                Kind::Int { min: 0, max: 65536 },
+                Default::Int(0),
+                "Also return this many bytes from the end of the task's log.",
+            ),
+        ],
+        powers: &[],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "list_tasks",
+        summary: "Tasks as last recorded in the ledger, newest first.",
+        params: &[
+            p("workspace", TEXT, "Only this workspace's tasks."),
+            p("state", Kind::Choice(TASK_STATES), "Only tasks in this state."),
+            LIMIT,
+            CURSOR,
+        ],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "wait_task",
+        summary: "Wait a bounded time for a task to end and return its state either way; call again while \
+                  `done` is false.",
+        params: &[
+            TASK_ID,
+            or(
+                "timeout_s",
+                Kind::Int {
+                    min: 1,
+                    max: crate::tasks::MOST_WAIT_S,
+                },
+                Default::Int(30),
+                "Seconds to wait before returning the current state.",
+            ),
+        ],
+        powers: &[],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "cancel_task",
+        summary: "Ask the worker to stop a task that has not ended. Unfinished work is lost.",
+        params: &[TASK_ID, CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(true, true, true),
+    },
+    Op {
+        name: "list_artifacts",
+        summary: "The files a finished task produced, each with its SHA-256 and size.",
+        params: &[TASK_ID, LIMIT, CURSOR],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "pull_artifact",
+        summary: "Download a task's artifacts into a folder on this machine, checking each SHA-256. \
+                  A file already there with the right hash is left alone.",
+        params: &[
+            TASK_ID,
+            must("dir", TEXT, "Full path to the folder to write into; made if missing."),
+            p(
+                "names",
+                Kind::TextList,
+                "Only these artifacts; all of them when absent.",
+            ),
+        ],
+        powers: &[Power::Content],
+        hints: acts(false, true, true),
     },
     Op {
         name: "quota_google",
@@ -1170,6 +1457,8 @@ mod tests {
         "fanout",
         "diagnose",
         "install",
+        // Bring a task's artifacts to this machine.
+        "pull",
     ];
     /// Words that would say a shared verb's meaning another way.
     const SYNONYMS: &[&str] = &[

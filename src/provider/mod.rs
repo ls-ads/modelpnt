@@ -8,6 +8,7 @@ pub mod google;
 pub mod runpod;
 
 pub use google::quota::check as google_quota;
+pub(crate) use runpod::loopback_base;
 
 use std::fmt;
 

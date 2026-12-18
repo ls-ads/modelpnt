@@ -89,6 +89,10 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         "plan_job" | "add_job" | "run_job" | "show_job" | "list_jobs" | "cancel_job" | "remove_job" => {
             crate::jobs::call(ops, op.name, args)
         }
+        "add_workspace" | "show_workspace" | "list_workspaces" | "plan_workspace" | "remove_workspace"
+        | "add_worker" | "show_worker" | "list_workers" | "remove_worker" | "start_worker" | "stop_worker"
+        | "plan_task" | "run_task" | "show_task" | "list_tasks" | "wait_task" | "cancel_task" | "list_artifacts"
+        | "pull_artifact" => crate::tasks::call(ops, op.name, args),
         "status_colab" | "run_colab" | "stop_colab" => crate::colab_jobs::call(ops, op.name, args),
         "quota_google" => crate::provider::google_quota(&ops.settings, args["region"].as_str()),
         "list_recipes" => page(items(ops.recipes()?)),

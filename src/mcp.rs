@@ -219,6 +219,9 @@ fn allowed_under_compute_budget(tool: &str, args: &Value) -> bool {
             | "cancel_job"
             | "remove_job"
             | "stop_colab"
+            | "cancel_task"
+            | "remove_worker"
+            | "remove_workspace"
     ) || (tool == "fanout" && args["cleanup"] == true)
 }
 
@@ -258,6 +261,18 @@ impl Server {
             // The family's one refusal sentence, naming the line that
             // turns the power on. (A6, IFACE-026)
             bail!("`{tool}` needs {}, {}", missing.word(), self.powers.fix(*missing));
+        }
+        // A task's log can echo the source it built, so its tail is content
+        // though the task's state is not.
+        if tool == "show_task"
+            && args["log_tail_bytes"].as_u64().is_some_and(|n| n > 0)
+            && !self.powers.has(Power::Content)
+        {
+            bail!(
+                "`{tool}` with a log tail needs {}, {}",
+                Power::Content.word(),
+                self.powers.fix(Power::Content)
+            );
         }
         if args["confirm"] == true
             && op.powers.contains(&Power::Deploy)
