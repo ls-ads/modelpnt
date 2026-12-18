@@ -1,0 +1,30 @@
+"""For recipe tests: the job a recipe.ini becomes, as modelpnt writes it."""
+import configparser
+from pathlib import Path
+
+
+def words(value):
+    return [word.strip() for word in value.split(",") if word.strip()]
+
+
+def job(recipe_dir, colab_id="c-test"):
+    parser = configparser.ConfigParser(delimiters=("=",), comment_prefixes=(";", "#"), interpolation=None)
+    parser.optionxform = str
+    parser.read(Path(recipe_dir) / "recipe.ini", encoding="utf-8")
+    head, batch = parser["recipe"], parser["batch"]
+    pins = dict(parser["pins"]) if parser.has_section("pins") else {}
+    params = dict(parser["params"]) if parser.has_section("params") else {}
+    private = batch["output_use"] == "private-study"
+    unverified = sorted(k for k, v in {**pins, **params}.items() if "UNVERIFIED" in v)
+    return {
+        "colab_id": colab_id, "entry": batch["entry"], "out_name": "PRIVATE-study" if private else "out",
+        "inputs": words(batch["inputs"]), "output_use": batch["output_use"],
+        "recipe": {
+            "name": head["name"], "kind": "batch", "checkpoint": head["checkpoint"], "revision": head["revision"],
+            "inputs": words(batch["inputs"]), "outputs": words(batch["outputs"]),
+            "min_vram_gb": int(batch["min_vram_gb"]), "accelerators": words(batch["accelerators"]),
+            "licence": batch["licence"], "licence_url": batch["licence_url"],
+            "output_use": batch["output_use"], "gated": words(batch["gated"]),
+            "pins": pins, "params": params, "unverified": unverified,
+        },
+    }
