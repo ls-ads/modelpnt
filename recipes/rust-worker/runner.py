@@ -283,10 +283,12 @@ def sync_tree(fresh, dest):
                 and file_sha256(target) == file_sha256(path))
         if same:
             continue
-        if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
-        elif target.exists() or target.is_symlink():
+        # A changed file is overwritten, not deleted and remade: removing an entry would
+        # change the folder's own time, and build scripts watch folders.
+        if target.is_symlink():
             target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
         shutil.copyfile(path, target)
         os.chmod(target, 0o755 if path.stat().st_mode & 0o100 else 0o644)
         written += 1
