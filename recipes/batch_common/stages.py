@@ -16,6 +16,15 @@ import time
 
 PRIVATE_MARK = "PRIVATE-study"
 UNVERIFIED = "UNVERIFIED"
+# Markers of stages whose products are on this machine's disk, kept in the
+# work folder beside those products. The output folder is per run; the work
+# folder can outlive a run, and then the next run finds the stage finished.
+LOCAL_MARKERS = ".modelpnt-stages"
+# How long a stage waits for its environment to be stored in the cache
+# before it goes on without, and for one to arrive before it gives up: a
+# restore half done cannot be built over, so that wait is the run's own.
+SAVE_WAIT_S = 1800
+RESTORE_WAIT_S = 6 * 3600
 
 
 def sha256(path):
@@ -84,13 +93,39 @@ def load_job(environment=os.environ):
     return job, Path(environment["MODELPNT_OUT_DIR"]), Path(environment["MODELPNT_INPUT_DIR"])
 
 
+def ask_cache(action, body, wait_s=SAVE_WAIT_S, environment=os.environ, clock=time.time, sleep=time.sleep):
+    """Ask the launcher, which holds the storage token, to restore or save
+    a built environment (modelpnt_env_cache.py). Returns its reply, or None
+    when the run has no cache. Raises TimeoutError when no reply came in
+    time, after telling the launcher to stop."""
+    folder = environment.get("MODELPNT_CACHE_DIR")
+    if not folder:
+        return None
+    ident = f"{action}-{int(clock() * 1000)}"
+    write_json(Path(folder) / "request.json", dict(body, id=ident, action=action))
+    deadline = clock() + wait_s
+    while clock() < deadline:
+        reply = read_json(Path(folder) / f"reply-{ident}.json")
+        if isinstance(reply, dict):
+            return reply
+        sleep(1)
+    # Tell the launcher to stop: what it sends from here on would be read
+    # while the next stage is already writing.
+    write_json(Path(folder) / "cancel.json", {"id": ident})
+    raise TimeoutError(f"the environment cache did not answer a {action} in {wait_s} s")
+
+
 class Run:
     """One run's output folder, and the stages finished in it."""
 
-    def __init__(self, job, out, clock=time.time, machine=machine_id):
+    def __init__(self, job, out, clock=time.time, machine=machine_id, work=None, cache=ask_cache):
+        # `cache(action, body, wait_s)` is how the launcher is asked.
         self.job = job
         self.recipe = job["recipe"]
         self.out = Path(out)
+        # Where the stages build: the process's own folder unless told.
+        self.work = Path(work) if work else Path.cwd()
+        self.cache = cache
         self.private = self.recipe["output_use"] == "private-study"
         # The folder is chosen by modelpnt. A private-study recipe that
         # finds itself anywhere else stops before writing anything.
@@ -112,12 +147,30 @@ class Run:
     def _marker(self, stage):
         return self.out / "stages" / f"{stage}.json"
 
-    def proven(self, stage, key=""):
+    def _local_marker(self, stage):
+        return self.work / LOCAL_MARKERS / f"{stage}.json"
+
+    def proven(self, stage, key="", shared=False):
         """The stage's marker, if everything it claims can be shown now:
         the same inputs and pins, every output present with its recorded
         hash, and local products only on the machine that made them.
-        Anything less and the stage runs again."""
-        marker = read_json(self._marker(stage))
+        Anything less and the stage runs again.
+
+        A `shared` stage is also proven by the marker kept beside its
+        products: a run under another prefix, in a work folder an earlier
+        run built in, has an empty output folder and the very environment
+        it needs."""
+        marker = self._holds(read_json(self._marker(stage)), key)
+        if marker or not shared:
+            return marker
+        marker = self._holds(read_json(self._local_marker(stage)), key)
+        if marker and marker.get("local") and not marker.get("files"):
+            # Say so in this run's own folder, which is what gets uploaded.
+            write_json(self._marker(stage), dict(marker, reused=True))
+            return marker
+        return None
+
+    def _holds(self, marker, key):
         if not isinstance(marker, dict) or marker.get("key") != key:
             return None
         for name, digest in marker.get("files", {}).items():
@@ -138,28 +191,77 @@ class Run:
         info = marker.get("info") if isinstance(marker, dict) else None
         return info if isinstance(info, dict) else {}
 
-    def stage(self, stage, work, outputs=(), local=(), key=""):
+    def stage(self, stage, work, outputs=(), local=(), key="", cache=(), shared=False):
         """Run a stage unless it is proven finished. `work` returns facts
         worth keeping (timings, memory); `outputs` are file names in the
-        output folder, `local` are paths on this machine's disk."""
-        marker = self.proven(stage, key)
+        output folder, `local` are paths on this machine's disk.
+
+        `shared` says the stage's products depend on `key` alone and on
+        nothing of this run's own inputs, so a later run in the same work
+        folder on the same machine may use them: its marker is kept beside
+        them as well. Only a stage with local products and no outputs can
+        be shared.
+
+        `cache` names folders of the work folder that are everything a
+        shared stage built. They are restored from the bucket's environment
+        cache instead of built when it holds them for this key, and stored
+        there after a build."""
+        shared = bool(shared or cache) and bool(local) and not outputs
+        marker = self.proven(stage, key, shared)
         if marker:
             self.stages[stage] = {"seconds": marker["seconds"], "skipped": True, "info": marker.get("info", {})}
             return self.stages[stage]["info"]
         write_json(self.out / "progress.json", {"stage": stage, "started_unix": self.clock()})
         started = self.clock()
-        info = work() or {}
+        cache = list(cache) if shared else []
+        cached = self._restored(stage, key, cache, local) if cache else None
+        info = cached["info"] if cached else (work() or {})
         seconds = round(self.clock() - started, 3)
         missing = [name for name in outputs if not (self.out / name).is_file()]
         if missing:
             raise RuntimeError(f"stage {stage} did not write {', '.join(missing)}")
-        write_json(self._marker(stage), {
+        marker = {
             "stage": stage, "key": key, "seconds": seconds, "finished_unix": self.clock(), "info": info,
             "files": {name: sha256(self.out / name) for name in outputs},
             "local": [str(p) for p in local], "machine": self.machine if local else "",
-        })
-        self.stages[stage] = {"seconds": seconds, "skipped": False, "info": info}
+        }
+        if cached:
+            marker["restored"] = True
+        write_json(self._marker(stage), marker)
+        if shared:
+            write_json(self._local_marker(stage), marker)
+        self.stages[stage] = {"seconds": seconds, "skipped": bool(cached), "info": info}
+        if cached:
+            self.stages[stage]["restored"] = True
+        elif cache:
+            self.stages[stage]["cache"] = self._saved(stage, key, cache, info)
         return info
+
+    def _saved(self, stage, key, cache, info):
+        """Offer what the stage built to the cache. Failing to store it
+        costs the next runtime a build, never this run its result."""
+        try:
+            saved = self.cache("save", {"key": self._cache_key(stage, key), "paths": cache, "info": info},
+                               SAVE_WAIT_S)
+        except TimeoutError:
+            return "timeout"
+        return (saved or {}).get("state", "off")
+
+    def _cache_key(self, stage, key):
+        material = json.dumps([self.recipe["name"], stage, key], sort_keys=True)
+        return hashlib.sha256(material.encode()).hexdigest()
+
+    def _restored(self, stage, key, cache, local):
+        """The cache's reply if it put the stage's products in place, all
+        of them: a hit that leaves a local path missing is not one. A
+        restore that never answers ends the stage: its folders may be half
+        written, and nothing can safely be built over them."""
+        reply = self.cache("restore", {"key": self._cache_key(stage, key), "paths": cache}, RESTORE_WAIT_S)
+        if not isinstance(reply, dict) or reply.get("state") != "hit" or not isinstance(reply.get("info"), dict):
+            return None
+        if not all(Path(p).exists() for p in local):
+            return None
+        return reply
 
     def result(self, revisions, extra):
         """result.json: what ran, on what, under which licence and with
@@ -177,12 +279,20 @@ class Run:
             "licence": recipe["licence"], "licence_url": recipe["licence_url"], "gated": recipe["gated"],
             "revisions": revisions, "params": recipe.get("params", {}),
             "unverified": recipe.get("unverified", []),
-            "stages": {name: {"seconds": s["seconds"], "skipped": s["skipped"]} for name, s in self.stages.items()},
+            "stages": {name: stage_summary(s) for name, s in self.stages.items()},
             "outputs": outputs,
         }
         value.update(extra)
         write_json(self.path("result.json"), value)
         return value
+
+
+def stage_summary(stage):
+    """What result.json says of a stage: how long, and whether it ran here,
+    was skipped as proven or was restored from the environment cache."""
+    summary = {"seconds": stage["seconds"], "skipped": stage["skipped"]}
+    summary.update({name: stage[name] for name in ("restored", "cache") if name in stage})
+    return summary
 
 
 def check_gpu(min_vram_gb, torch):

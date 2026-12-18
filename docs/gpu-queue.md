@@ -49,6 +49,11 @@ Wait for readiness after creation. Use the same region and name for all calls, a
 | colab show | show_colab | Read one detached run in a short call, and optionally upload its outputs |
 | colab list | list_colabs | Detached runs as the ledger last recorded them |
 | colab stop | stop_colab | Release a Modelpnt runtime |
+| session plan | plan_session | What a session would allocate, its limits and how it is released; spends nothing |
+| session start | start_session | Allocate one A100 runtime with a queue, for at most `max_life_s` |
+| session show | show_session | What is running and queued, and time left in the idle window and the lifetime |
+| session list | list_sessions | Sessions as the ledger last recorded them |
+| session stop | stop_session | Release a session's runtime now |
 | batch plan | plan_batch | The cheapest RunPod GPU for a batch recipe, its price, the runner-up and the most the run can cost |
 | batch run | run_batch | Run a batch recipe on a RunPod Pod that ends itself |
 | batch show | show_batch | Read one batch run, start one still booting, and optionally upload its outputs |
@@ -61,11 +66,34 @@ Use `status_colab` to check personal subscription and current runtime assignment
 
 A held run is the default. The call stays open through execution and cleanup, each step must finish inside the 300 second transport limit, and the runtime is released before the call returns.
 
-A detached run (`detach: true`) is for work that takes longer. It needs `max_run_s`, at most 21600. The call allocates the runtime, starts the work under a launcher inside it, records the runtime, the session and the stop time in the ledger and returns a `colab_id`. Poll with `show_colab`: state, stage, time left, GPU memory and the end of the log, in one short call. The states are `running`, `finished`, `failed`, `deadline` and `interrupted`. The launcher ends the work at the stop time. It does not release the runtime and does nothing to keep it alive. **A detached runtime bills until `stop_colab` or until Colab reclaims it**, so the coordinator that started a run owns stopping it. `status_colab` and `list_colabs` flag runs past their stop time.
+A detached run (`detach: true`) is for work that takes longer. It needs `max_run_s`, at most 21600. The call allocates the runtime, starts the work under a launcher inside it, records the runtime, the session and the stop time in the ledger and returns a `colab_id`. Poll with `show_colab`: state, stage, time left, GPU memory and the end of the log, in one short call. The states are `running`, `finished`, `failed`, `deadline` and `interrupted`. The launcher ends the work at the stop time and does nothing to keep the runtime alive. It then asks Colab to take the runtime back: at the stop time, or 600 seconds after the work ended with its outputs stored in the bucket. **Whether a runtime made through the API honours that request is unverified until a first live run.** So a second line holds whatever the first does: every later Colab operation that reaches the provider (`status_colab`, `show_colab`, `run_colab`, the session operations) first releases each Modelpnt runtime whose run is past its stop time, records the run as `deadline` and reports it under `released_overdue`. `list_colabs` and `list_sessions` read the ledger only and release nothing. Until one of the two happens the runtime bills, so the coordinator that started a run still owns checking on it.
 
 Give `bucket` and `prefix` for inputs and outputs. The runtime's disk is lost with the runtime. A short-lived, bucket-scoped token in `COLAB_STORAGE_TOKEN` travels in one call body and is never recorded. It lasts about an hour, so finish long runs with `show_colab` and `upload: true`, which sends a fresh one. A batch recipe (`recipe`, or `--recipe` on the CLI) supplies the scripts, accelerators and licence terms. See [image-to-3D batch recipes](cloud-art.md) for the layout, what a rerun can skip and the `PRIVATE-study` quarantine.
 
 A batch recipe may pin input files in a `[fetch]` section. `plan_input` lists them and what the bucket already holds verified, and needs no power. `add_input` downloads them on the person's machine with the person's Hugging Face key and stages them; it needs deploy and `confirm: true`, and not content, because the bytes are a published model's and none is returned. `run_colab` with a recipe does the same staging before it allocates. Both work for about 40 seconds per call: `add_input` answers `done: false` and `run_colab` answers `staged: false` with no runtime allocated, and the same call again resumes. See [Image-to-3D batch recipes](cloud-art.md#storage).
+
+### Colab sessions
+
+A session is the answer to "a place on Colab to keep submitting jobs to". It is one A100 runtime kept for a bounded time, with a queue. It is not a network endpoint: the runtime listens on nothing, has no tunnel and no public address. Runs reach it the way every run does, through the Colab API and the bucket.
+
+| Parameter | Meaning |
+| --- | --- |
+| `max_life_s` | Required, 600 to 43200. The runtime is released this long after `start_session`, whatever is queued or running. |
+| `idle_s` | 60 to 3600, default 600. The runtime is released when the queue has been empty this long. |
+| `highmem` | The high-memory shape, which some recipes need. |
+| `purpose` | A few words recorded with the session, so a runtime can be traced to why it exists. |
+
+`plan_session` shows the A100, both limits, the release rules and the billing: **compute units are consumed for the whole time the runtime is up, idle time included**. `start_session` needs deploy and `confirm`. One session exists at a time. The ledger records who started it, the purpose, the runtime and the stop time.
+
+Submit with `run_colab`, `detach: true` and `session_id`. The call copies the run's files, hands them to the supervisor inside the runtime and returns at once with a `colab_id` and a `queue_position`. Nothing is allocated. Runs start one at a time in the order they were submitted. Each is a run like any other: `show_colab` and `list_colabs` work per `colab_id`, with the extra state `queued`. A run's `max_run_s` is its own allowance; the session's lifetime ends it earlier if it comes first, and a run is refused when the session has under 120 seconds left.
+
+A session that has ended, by any route, refuses a run and allocates nothing. `renew: true` on `run_colab` is the one explicit way to have the call start a new session with the old one's limits and queue the run there. Nothing ever replaces a runtime on its own.
+
+**Release.** The supervisor asks Colab to take the runtime back when the idle window or the lifetime runs out, with the same unverified request a plain detached run makes. Every later Colab operation releases a session that is past its lifetime, whose supervisor reports it has ended, or whose supervisor has died, and closes the record of one whose runtime is already gone. `stop_session` and `stop_colab` release it at once. Reading status does not restart the idle window; only a submitted run does. Nothing imitates activity, and Colab's own idle and lifetime limits apply unchanged: if Colab takes the runtime first, the session is over and queued runs are recorded `interrupted`.
+
+**The storage token.** It lasts about an hour and lives only in the supervisor's memory. A fresh one arrives with every submitted run, with `show_colab --upload` and with `show_session --upload`. A queue that outlives its token does not fail: the supervisor reports `needs_token` and waits, inside the same idle window and lifetime, for a Modelpnt call to bring one. Only such a call can; an unattended queue longer than an hour needs somebody to make it.
+
+**Reusing an environment.** Every run of a recipe builds in the same folder on the runtime, so the second run of a recipe in a session finds the first one's install and skips it. Across runtimes, `cache_prefix` on `run_colab` keeps a built environment in the bucket. See [image-to-3D batch recipes](cloud-art.md#reusing-an-environment).
 
 ### Batch recipes on RunPod
 

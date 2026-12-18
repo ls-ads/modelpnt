@@ -144,7 +144,8 @@ def orchestrate(run, inputs, child=child):
     gpu = {}
     if not run.proven("generate", key):
         gpu = child("gpu")
-        run.stage("install", lambda: child("install"), local=[Path.cwd() / "hunyuan"], key=recipe["pins"]["code"])
+        run.stage("install", lambda: child("install"), local=[Path.cwd() / "hunyuan"], key=recipe["pins"]["code"],
+                  shared=True)
     made = run.stage("generate", lambda: child("generate"), outputs=[glb], key=key)
     report_name = run.name("validation.json")
 

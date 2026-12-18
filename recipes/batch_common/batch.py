@@ -419,7 +419,7 @@ class Script:
             if self.python:
                 # The environment is the install's product as much as the checkout.
                 local.append(Path(self.python("generate")))
-            run.stage("install", lambda: child("install"), local=local, key=settings_key(recipe))
+            run.stage("install", lambda: child("install"), local=local, key=settings_key(recipe), shared=True)
             if "weights" in self.bodies:
                 run.stage("weights", lambda: child("weights"), local=[work / "hf"], key=settings_key(recipe))
         made = run.stage("generate", lambda: child("generate"), outputs=[product], key=key)

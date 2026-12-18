@@ -56,6 +56,149 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(result["restriction"], "A dependency is non-commercial.")
         self.assertTrue((accepted.out / "result.json").is_file())
 
+    def shared_run(self, name, work, machine="m1", cache=lambda action, body, wait_s: None):
+        out = self.root / name
+        out.mkdir(exist_ok=True)
+        return stages.Run({"recipe": recipe(), "colab_id": name}, out, machine=lambda: machine, work=work, cache=cache)
+
+    def test_a_second_run_under_another_prefix_skips_an_install_that_is_still_on_the_disk(self):
+        work = self.root / "work"
+        work.mkdir()
+        built = []
+
+        def build():
+            built.append(1)
+            (work / "env").mkdir(exist_ok=True)
+            return {"torch": "2.6.0"}
+
+        first = self.shared_run("out-a", work)
+        first.stage("install", build, local=[work / "env"], key="pins", shared=True)
+        # The same work folder, an empty output folder: another prefix's run.
+        second = self.shared_run("out-b", work)
+        self.assertEqual(second.stage("install", build, local=[work / "env"], key="pins", shared=True),
+                         {"torch": "2.6.0"})
+        self.assertEqual((len(built), second.stages["install"]["skipped"]), (1, True))
+        # This run's own folder says the stage is done, and how.
+        marker = json.loads((second.out / "stages" / "install.json").read_text())
+        self.assertEqual((marker["key"], marker["reused"]), ("pins", True))
+        # Other pins, another machine, a missing product, or a stage that
+        # did not say its products can be shared: it builds.
+        for run, key, shared in (
+            (self.shared_run("out-c", work), "other pins", True),
+            (self.shared_run("out-d", work, machine="m2"), "pins", True),
+            (self.shared_run("out-e", work), "pins", False),
+        ):
+            before = len(built)
+            run.stage("install", build, local=[work / "env"], key=key, shared=shared)
+            self.assertEqual(len(built), before + 1, run.out.name)
+        self.shared_run("out-f", work).stage("install", build, local=[work / "env"], key="pins", shared=True)
+        (work / "env").rmdir()
+        before = len(built)
+        self.shared_run("out-g", work).stage("install", build, local=[work / "env"], key="pins", shared=True)
+        self.assertEqual(len(built), before + 1)
+        # A stage with outputs is never shared: its products are the run's own.
+        run = self.shared_run("out-h", work)
+        run.stage("make", lambda: (run.out / "a.bin").write_bytes(b"1") and None, outputs=["a.bin"],
+                  local=[work / "env"], key="k", shared=True)
+        self.assertFalse((work / stages.LOCAL_MARKERS / "make.json").exists())
+
+    def test_an_environment_is_restored_from_the_cache_or_built_and_stored(self):
+        work = self.root / "work"
+        work.mkdir()
+        asked, built = [], []
+
+        def build():
+            built.append(1)
+            (work / "env").mkdir(exist_ok=True)
+            return {"torch": "2.6.0"}
+
+        def cache_with(restore, save=None):
+            def cache(action, body, wait_s):
+                asked.append((action, body["paths"], body["key"]))
+                if isinstance(save, Exception) and action == "save":
+                    raise save
+                if action == "restore" and restore and restore.get("state") == "hit" and restore.get("unpacks", True):
+                    (work / "env").mkdir(exist_ok=True)
+                return restore if action == "restore" else save
+            return cache
+
+        def stage(name, cache):
+            run = self.shared_run(name, work, cache=cache)
+            info = run.stage("install", build, local=[work / "env"], key="pins", cache=["env"])
+            return run, info
+
+        # Nothing cached: it builds, and the result is offered to the cache.
+        run, info = stage("out-a", cache_with({"state": "miss"}, {"state": "saved"}))
+        self.assertEqual((len(built), info), (1, {"torch": "2.6.0"}))
+        self.assertEqual([a[0] for a in asked], ["restore", "save"])
+        self.assertEqual(run.stages["install"]["cache"], "saved")
+        self.assertEqual(stages.stage_summary(run.stages["install"]),
+                         {"seconds": run.stages["install"]["seconds"], "skipped": False, "cache": "saved"})
+        # The key names the recipe and the stage as well as the pins.
+        self.assertRegex(asked[0][2], "^[0-9a-f]{64}$")
+        self.assertNotEqual(asked[0][2], run._cache_key("other", "pins"))
+        # A new machine and a hit: nothing is built, and nothing stored again.
+        (work / "env").rmdir()
+        del asked[:]
+        hit = {"state": "hit", "info": {"torch": "2.6.0", "from": "cache"}}
+        run, info = stage("out-b", cache_with(hit))
+        self.assertEqual((len(built), info["from"]), (1, "cache"))
+        self.assertEqual([a[0] for a in asked], ["restore"])
+        self.assertTrue(run.stages["install"]["skipped"] and run.stages["install"]["restored"])
+        self.assertTrue(json.loads((run.out / "stages" / "install.json").read_text())["restored"])
+        # Every way a restore can go wrong ends in a normal build: no
+        # reply, a damaged archive, a reply without facts, a hit that left
+        # the stage's products missing.
+        for number, reply in enumerate((None, {"state": "miss", "reason": "the archive is not the one its record describes"},
+                                        {"state": "hit"}, dict(hit, unpacks=False))):
+            (work / "env").rmdir()
+            (work / stages.LOCAL_MARKERS / "install.json").unlink()
+            before = len(built)
+            run, info = stage(f"out-x{number}", cache_with(reply, None))
+            self.assertEqual((len(built), info), (before + 1, {"torch": "2.6.0"}), reply)
+            self.assertFalse(run.stages["install"]["skipped"])
+            self.assertEqual(run.stages["install"]["cache"], "off")
+        # Storing that never answers costs the next runtime a build, not this run.
+        (work / "env").rmdir()
+        (work / stages.LOCAL_MARKERS / "install.json").unlink()
+        run, info = stage("out-slow", cache_with({"state": "miss"}, TimeoutError("slow")))
+        self.assertEqual((info, run.stages["install"]["cache"]), ({"torch": "2.6.0"}, "timeout"))
+        # A restore that never answers ends the stage: nothing is built over half an archive.
+        (work / "env").rmdir()
+        (work / stages.LOCAL_MARKERS / "install.json").unlink()
+
+        def silent(action, body, wait_s):
+            self.assertEqual(wait_s, stages.RESTORE_WAIT_S)
+            raise TimeoutError("no reply")
+
+        before = len(built)
+        with self.assertRaises(TimeoutError):
+            stage("out-silent", silent)
+        self.assertEqual(len(built), before)
+        # A run with no cache at all asks nobody.
+        self.assertIsNone(stages.ask_cache("restore", {}, environment={}))
+
+    def test_asking_the_cache_waits_for_a_reply_and_cancels_when_none_comes(self):
+        folder = self.root / "cache"
+        folder.mkdir()
+        now = [100.0]
+
+        def answer(seconds):
+            now[0] += seconds
+            request = json.loads((folder / "request.json").read_text())
+            if request["action"] == "restore":
+                (folder / f"reply-{request['id']}.json").write_text(json.dumps({"state": "miss"}))
+
+        environment = {"MODELPNT_CACHE_DIR": str(folder)}
+        reply = stages.ask_cache("restore", {"key": "k", "paths": ["env"]}, 60, environment, lambda: now[0], answer)
+        self.assertEqual(reply, {"state": "miss"})
+        request = json.loads((folder / "request.json").read_text())
+        self.assertEqual((request["action"], request["key"], request["paths"]), ("restore", "k", ["env"]))
+        with self.assertRaises(TimeoutError):
+            stages.ask_cache("save", {"key": "k", "paths": ["env"]}, 60, environment, lambda: now[0], answer)
+        self.assertEqual(json.loads((folder / "cancel.json").read_text())["id"],
+                         json.loads((folder / "request.json").read_text())["id"])
+
     def test_a_stage_is_skipped_only_when_its_outputs_are_proven(self):
         run, calls = self.run_in("out"), []
 

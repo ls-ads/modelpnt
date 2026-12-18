@@ -256,6 +256,84 @@ class LauncherTest(unittest.TestCase):
         self.assertFalse(launcher.inside("a/../b"))
         self.assertTrue(launcher.inside("stages/install.json"))
 
+    def test_a_colab_runtime_is_asked_back_the_way_colabs_own_function_asks(self):
+        seen = []
+
+        def opener(request, timeout=None):
+            seen.append((request.get_method(), request.full_url, request.data))
+            return io.BytesIO(b"")
+
+        self.assertEqual(launcher.unassign({"TBE_RUNTIME_ADDR": "172.28.0.1:8011"}, opener), "asked")
+        self.assertEqual(seen, [("POST", "http://172.28.0.1:8011/unassign", b"")])
+        # No address, or one that is not a host and port: nothing is sent.
+        for environ in ({}, {"TBE_RUNTIME_ADDR": "evil.test/path?x="}, {"TBE_RUNTIME_ADDR": "a b"}):
+            self.assertEqual(launcher.unassign(environ, opener), "no runtime management address")
+        self.assertEqual(len(seen), 1)
+
+        def refusing(request, timeout=None):
+            raise urllib.error.HTTPError(request.full_url, 403, "secret body", {}, io.BytesIO(b"secret body"))
+
+        self.assertEqual(launcher.unassign({"TBE_RUNTIME_ADDR": "h:1"}, refusing), "refused (403)")
+
+        def unreachable(request, timeout=None):
+            raise urllib.error.URLError("secret reason")
+
+        self.assertEqual(launcher.unassign({"TBE_RUNTIME_ADDR": "h:1"}, unreachable), "unreachable")
+
+    def test_a_detached_run_gives_its_runtime_back_at_its_stop_time_or_soon_after_its_outputs_are_stored(self):
+        ended = {"state": "finished", "ended_unix": 1000.0, "storage": {"state": "ok"}}
+        job = {"release_at_unix": 5000.0, "linger_s": 600, "bucket": "b"}
+        # A RunPod run names no such time and is left to its own watcher.
+        self.assertIsNone(launcher.release_time({"bucket": "b"}, ended))
+        self.assertEqual(launcher.release_time(job, ended), 1600.0)
+        # Still running, not stored, or no bucket to hold the outputs: the stop time.
+        for status in ({"state": "running"}, dict(ended, storage={"state": "failed"}), dict(ended, storage=None)):
+            self.assertEqual(launcher.release_time(job, status), 5000.0)
+        self.assertEqual(launcher.release_time(dict(job, bucket=None), ended), 5000.0)
+        self.assertEqual(launcher.release_time(dict(job, linger_s=None), ended), 5000.0)
+        self.assertEqual(launcher.release_time(dict(job, linger_s=9999), ended), 5000.0)
+
+        self.job("print('x')\n", release_at_unix=5000.0, linger_s=600, bucket="b", prefix="p")
+        launcher.write_json(self.run_dir / "status.json", dict(ended, storage={"state": "failed"}))
+        now, slept, asked = [1000.0], [], []
+
+        def sleep(seconds):
+            slept.append(seconds)
+            now[0] += seconds
+            if now[0] >= 2000:
+                # A later `--upload` with a fresh token stored the outputs.
+                launcher.write_json(self.run_dir / "status.json", ended)
+
+        result = launcher.give_up(self.run_dir, sleep, lambda: now[0], lambda: asked.append(now[0]) or "asked")
+        self.assertEqual(result, "asked")
+        self.assertEqual(len(asked), 1)
+        self.assertTrue(2000 <= asked[0] < 2031, asked)
+        self.assertTrue(all(0 < s <= 30 for s in slept))
+        self.assertEqual(json.loads((self.run_dir / "release.json").read_text())["result"], "asked")
+        # A runtime still there to be read says what its request came to.
+        self.assertEqual(launcher.report(self.run_dir)["self_release"], "asked")
+        # Nothing is asked of a run that names no release time.
+        self.job("print('x')\n")
+        self.assertIsNone(launcher.give_up(self.run_dir, sleep, lambda: now[0], lambda: self.fail("asked")))
+
+    def test_a_named_work_folder_outlives_the_run_and_a_token_may_be_a_function(self):
+        work = self.run_dir.parent / "work" / "demo"
+        bucket = Bucket()
+        self.job("import pathlib\npathlib.Path('built').write_text('x')\n", work_dir=str(work), bucket="b",
+                 prefix="art/p")
+        ticks = []
+        with mock.patch.object(launcher.urllib.request, "urlopen", bucket):
+            self.assertEqual(launcher.watch(self.run_dir, lambda: TOKEN, tick=lambda: ticks.append(1)), 0)
+        self.assertTrue((work / "built").is_file() and ticks)
+        self.assertFalse((self.run_dir / "work").exists())
+        self.assertIn("art/p/out/status.json", bucket.objects)
+        # A limit earlier than the run's own allowance is the one that holds.
+        self.job("import time\ntime.sleep(120)\n", max_run_s=3600)
+        started = time.time()
+        self.assertEqual(launcher.watch(self.run_dir, "", limit=time.time() + 1), 1)
+        self.assertLess(time.time() - started, 30)
+        self.assertEqual(self.status()["state"], "deadline")
+
     def test_the_command_line(self):
         self.job("print('x')\n")
         with mock.patch("sys.stdout", new=io.StringIO()) as printed:
