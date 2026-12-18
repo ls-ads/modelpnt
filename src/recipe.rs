@@ -957,6 +957,91 @@ mod tests {
         assert_eq!(hunyuan.params["eligible_territory"], "unconfirmed");
     }
 
+    /// Every batch recipe in the repository, by folder name. A recipe that
+    /// stops parsing fails here, not on a rented GPU.
+    #[test]
+    fn every_shipped_batch_recipe_parses_and_states_its_pin_licence_use_and_product() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
+        let mut seen = Vec::new();
+        for entry in fs::read_dir(&folder).unwrap() {
+            let file = entry.unwrap().path().join("recipe.ini");
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            if !is_batch(&sections(&text).unwrap()).unwrap() {
+                continue;
+            }
+            let name = file
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            // load_batch also reads the entry and support scripts it names.
+            let (recipe, scripts) = load_batch(file.to_str().unwrap()).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(recipe.name, name, "a batch recipe is named after its folder");
+            assert!(full_commit(&recipe.revision), "{name}: revision");
+            assert!(repository(&recipe.checkpoint), "{name}: checkpoint");
+            assert!(
+                !recipe.licence.is_empty() && !recipe.licence.contains(UNVERIFIED),
+                "{name}: licence"
+            );
+            assert!(recipe.licence_url.starts_with("https://"), "{name}: licence_url");
+            assert!(OUTPUT_USES.contains(&recipe.output_use.as_str()), "{name}: output_use");
+            if recipe.output_use == "releasable" {
+                assert!(
+                    recipe.restriction.is_empty(),
+                    "{name}: a releasable recipe has no restriction"
+                );
+            } else {
+                assert!(
+                    recipe.restriction.len() > 40 && recipe.restriction.ends_with('.'),
+                    "{name}: restriction is a sentence"
+                );
+            }
+            assert!(PRODUCES.contains(&recipe.produces.as_str()), "{name}: produces");
+            assert!(recipe.outputs.iter().any(|o| o == "result.json"), "{name}: result.json");
+            assert!(
+                scripts.iter().any(|(script, _)| script == "stages.py"),
+                "{name}: stages.py"
+            );
+            // None has run for real: none is compiled in, and each says
+            // what nobody has measured.
+            assert!(!built_in_names().contains(&name.as_str()), "{name}");
+            assert!(recipe.unverified().iter().any(|k| k == "runtime"), "{name}: runtime");
+            assert!(recipe.pins.values().all(|v| !v.is_empty()), "{name}: an empty pin");
+            // A code pin is a full commit or says plainly that it is not one yet.
+            let code = &recipe.pins["code"];
+            assert!(full_commit(code) || code.starts_with(UNVERIFIED), "{name}: code");
+            seen.push(name);
+        }
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                "blip-3d",
+                "direct3d-v3",
+                "dust-research",
+                "flito",
+                "grog3d",
+                "h3-image-to-splat",
+                "hairdeck",
+                "hi3d-refine",
+                "hunyuan3d-2",
+                "hunyuan3d-21",
+                "idol",
+                "lingbot-map",
+                "mirohand",
+                "pixal3d",
+                "stable-fast-3d",
+                "stable-point-aware-3d",
+                "trellis2-512",
+                "vggt",
+            ]
+        );
+    }
+
     #[test]
     fn images_must_be_pinned() {
         assert!(check_digest("ghcr.io/a/b:latest").is_err());
