@@ -11,7 +11,7 @@ use std::{
     process::{Child, Stdio},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::json;
 
 use crate::ops::Ops;
@@ -153,6 +153,40 @@ fn pinned(
     Ok((args, known_hosts, alias))
 }
 
+/// The public half of the key modelpnt connects with, as `TYPE BASE64`,
+/// after checking that both halves are there and are what they should be.
+/// A Pod that is paid for and then cannot be reached is the cost of a
+/// wrong path here, so a run asks before it creates one. Nothing of the
+/// private file is read beyond its first line, and none of it is shown.
+pub fn public_key(ops: &Ops) -> Result<String> {
+    public_key_at(&expand_home(ops.settings.get_or("SSH_KEY_PATH", "~/.ssh/id_ed25519")))
+}
+
+fn public_key_at(path: &Path) -> Result<String> {
+    use std::io::{BufRead, Read};
+    let fix = "set SSH_KEY_PATH, or ssh-key in the runpod entry of `modelpnt config`, to an SSH private key \
+               whose public half is beside it as .pub";
+    let mut first = String::new();
+    let opened = fs::File::open(path).and_then(|file| std::io::BufReader::new(file).take(120).read_line(&mut first));
+    ensure!(
+        opened.is_ok() && first.starts_with("-----BEGIN ") && first.contains("PRIVATE KEY"),
+        "{} is not an SSH private key: {fix}",
+        path.display()
+    );
+    let public = fs::read_to_string(format!("{}.pub", path.display())).unwrap_or_default();
+    let mut parts = public.split_whitespace();
+    match (parts.next(), parts.next()) {
+        (Some(kind), Some(body))
+            if (kind.starts_with("ssh-") || kind.starts_with("ecdsa-") || kind.starts_with("sk-"))
+                && body.len() >= 40
+                && body.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)) =>
+        {
+            Ok(format!("{kind} {body}"))
+        }
+        _ => bail!("{}.pub is not an SSH public key: {fix}", path.display()),
+    }
+}
+
 /// Run one command on a Pod over SSH, its host key pinned as for a tunnel,
 /// and return what it printed. `input` is written to the command's standard
 /// input and nowhere else: it is how a short-lived token reaches a Pod
@@ -175,13 +209,19 @@ pub fn run_on(
         .arg(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("cannot run ssh: install OpenSSH")?;
     // Written and read on threads of their own, so a full pipe on either
     // side cannot hold the other up, and the wait below can give up.
     let mut stdin = child.stdin.take().context("ssh has no standard input")?;
     let mut stdout = child.stdout.take().context("ssh has no standard output")?;
+    let mut stderr = child.stderr.take().context("ssh has no standard error")?;
+    let complaints = std::thread::spawn(move || {
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).ok();
+        text
+    });
     let input = input.to_string();
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()).is_ok());
     let reader = std::thread::spawn(move || {
@@ -208,13 +248,56 @@ pub fn run_on(
     let printed = reader.join().ok().and_then(Result::ok);
     // 255 is ssh's own failure: no connection, or the host key did not match.
     if !status.success() || !sent {
+        let said = complaints.join().unwrap_or_default();
         bail!(
-            "the command on Pod {} failed over SSH (exit {})",
+            "the command on Pod {} failed over SSH (exit {}): {}",
             instance.id,
-            status.code().unwrap_or(-1)
+            status.code().unwrap_or(-1),
+            ssh_complaint(status.code(), &said)
         );
     }
     printed.with_context(|| format!("Pod {} answered with something that is not text", instance.id))
+}
+
+/// Why ssh or the command failed, as one of a few fixed phrases. What ssh
+/// and the Pod print is never relayed: only which phrase it matched.
+fn ssh_complaint(exit: Option<i32>, said: &str) -> &'static str {
+    let said = said.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| said.contains(word));
+    if exit != Some(255) {
+        "the command itself failed on the Pod"
+    } else if has(&[
+        "bad permissions",
+        "no such file",
+        "invalid format",
+        "error in libcrypto",
+        "identity file",
+    ]) {
+        // Checked before the refusal it causes: ssh drops a key file it
+        // cannot use and is then turned away for having offered none.
+        "this machine's SSH key file could not be used (SSH_KEY_PATH, or ssh-key in the runpod entry)"
+    } else if has(&["permission denied"]) {
+        "the Pod refused this machine's SSH key"
+    } else if has(&[
+        "host key verification failed",
+        "host key for",
+        "remote host identification",
+    ]) {
+        "the Pod's host key is not the one RunPod reported"
+    } else if has(&["connection refused"]) {
+        "nothing is listening on the Pod's SSH port yet"
+    } else if has(&["timed out", "timeout"]) {
+        "the Pod's SSH port did not answer in time"
+    } else if has(&[
+        "connection reset",
+        "connection closed",
+        "kex_exchange_identification",
+        "broken pipe",
+    ]) {
+        "the Pod closed the connection before SSH was set up"
+    } else {
+        "ssh could not connect"
+    }
 }
 
 /// `UserKnownHostsFile=PATH`, forward slashes, quoted only when the path
@@ -320,6 +403,53 @@ mod tests {
         assert_eq!(
             known_hosts_option(Path::new("/home/a b/kh")),
             "UserKnownHostsFile=\"/home/a b/kh\""
+        );
+    }
+
+    #[test]
+    fn a_key_file_that_is_not_a_key_is_caught_before_a_pod_is_paid_for() {
+        let dir = crate::folders::sandbox().unwrap().join("tunnel-keys");
+        fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("id_test");
+        // Some other file named as the key, as a mistyped setting does.
+        fs::write(&key, "# A readme\nSENTINEL-private\n").unwrap();
+        let error = public_key_at(&key).unwrap_err().to_string();
+        assert!(
+            error.contains("is not an SSH private key") && error.contains("SSH_KEY_PATH"),
+            "{error}"
+        );
+        assert!(!error.contains("SENTINEL") && !error.contains("readme"));
+        assert!(public_key_at(&dir.join("absent")).is_err());
+        // A private key with no public half beside it.
+        fs::write(&key, "-----BEGIN OPENSSH PRIVATE KEY-----\nSENTINEL-private\n").unwrap();
+        let error = public_key_at(&key).unwrap_err().to_string();
+        assert!(error.contains("id_test.pub is not an SSH public key"), "{error}");
+        let body = "AAAAC3NzaC1lZDI1NTE5AAAAIStandInPublicKeyStandInPublicKey+/==";
+        fs::write(dir.join("id_test.pub"), format!("ssh-ed25519 {body} me@host\n")).unwrap();
+        assert_eq!(
+            public_key_at(&key).unwrap(),
+            format!("ssh-ed25519 {body}"),
+            "the comment is left out"
+        );
+        fs::write(dir.join("id_test.pub"), "ssh-ed25519 not;a;key").unwrap();
+        assert!(public_key_at(&key).is_err());
+    }
+
+    #[test]
+    fn an_ssh_failure_is_named_by_kind_and_never_quoted() {
+        let said = "Load key \"./x\": bad permissions\nroot@198.51.100.7: Permission denied (publickey).";
+        assert!(ssh_complaint(Some(255), said).contains("key file could not be used"));
+        assert_eq!(
+            ssh_complaint(Some(255), "root@198.51.100.7: Permission denied (publickey)."),
+            "the Pod refused this machine's SSH key"
+        );
+        assert!(ssh_complaint(Some(255), "connect to host x port 1: Connection refused").contains("listening"));
+        assert!(ssh_complaint(Some(255), "Host key verification failed.").contains("host key"));
+        assert!(ssh_complaint(Some(255), "Connection timed out").contains("in time"));
+        assert_eq!(ssh_complaint(Some(255), "SENTINEL gibberish"), "ssh could not connect");
+        assert_eq!(
+            ssh_complaint(Some(1), "Permission denied"),
+            "the command itself failed on the Pod"
         );
     }
 

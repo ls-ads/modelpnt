@@ -58,6 +58,10 @@ const DEFAULT_DISK_GB: u32 = 80;
 /// How long a Pod may take to answer over SSH before it is given up: an
 /// image of this size is pulled in a few minutes. Short in tests.
 const BOOT_LIMIT_S: f64 = if cfg!(test) { 2.0 } else { 1200.0 };
+/// Said in a plan, so the wait is no surprise.
+const BOOT_NOTE: &str = "a host that does not hold the image pulls several GB before the container starts, \
+     which can take many minutes on Community Cloud; boot counts against max_run_s, and a Pod that has not \
+     answered over SSH 20 minutes after the request is terminated";
 /// What a Pod runs to take a program on standard input: the first line is
 /// the storage token, or empty, and the rest is Python. Nothing secret is
 /// in the command itself.
@@ -68,6 +72,9 @@ const STUB: &str = "python3 -c 'import sys;_mp_token=sys.stdin.readline().strip(
 /// Tests stand in for both.
 pub(crate) trait Outside {
     fn balance_usd(&self) -> Result<f64>;
+    /// The public half of the SSH key the Pod must admit, or why this
+    /// machine has no usable key.
+    fn public_key(&self) -> Result<String>;
     /// Run Python on the Pod over SSH and return what it printed. `token`
     /// travels on standard input, ahead of the program.
     fn python(&self, pod: &Instance, token: &str, program: &str) -> Result<String>;
@@ -83,6 +90,10 @@ impl Outside for Live<'_> {
         crate::runpod_balance::check(&self.ops.settings)?["balance_usd"]
             .as_f64()
             .context("RunPod did not report a balance")
+    }
+
+    fn public_key(&self) -> Result<String> {
+        crate::tunnel::public_key(self.ops)
     }
 
     fn python(&self, pod: &Instance, token: &str, program: &str) -> Result<String> {
@@ -587,6 +598,8 @@ fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job) -> Result<
         "balance_usd": balance,
         "affordable": balance.map(|balance| check_balance(gpu, job.max_run_s, balance).is_ok()),
         "mcp_compute_budget": budget,
+        "ssh_key": outside.public_key().map_or_else(|error| error.to_string(), |_| "ok".into()),
+        "boot": BOOT_NOTE,
         "image": IMAGE,
         "image_note": IMAGE_NOTE,
         "disk_gb": job.disk_gb(),
@@ -606,18 +619,24 @@ fn pause() -> Duration {
 }
 
 /// Start the launcher on a Pod that answers, unless it is already there.
-/// Ok(false) means the Pod does not answer over SSH yet.
-fn start_on(outside: &dyn Outside, run: &Run, pod: &Instance, token: &str, job: &Job) -> Result<bool> {
+/// Ok(Some(why)) means the Pod does not answer over SSH yet, and how far
+/// it has come: no address, no container, or an SSH refusal by its kind.
+fn start_on(outside: &dyn Outside, run: &Run, pod: &Instance, token: &str, job: &Job) -> Result<Option<String>> {
     if pod.ssh.is_none() {
-        return Ok(false);
+        return Ok(Some(format!(
+            "RunPod shows the Pod {} with no SSH address yet: its image is still being pulled or its container              has not started",
+            pod.status
+        )));
     }
     let dir = run_dir(run.text("batch_id"));
     // Asked first: a start whose answer was lost must not be made twice.
-    let Ok(seen) = outside.python(pod, "", &colab_jobs::ask(&dir, "--status", &["0".into()], false)) else {
-        return Ok(false);
+    let seen = match outside.python(pod, "", &colab_jobs::ask(&dir, "--status", &["0".into()], false)) {
+        Ok(seen) => seen,
+        // These errors are modelpnt's own fixed phrases, never ssh's text.
+        Err(error) => return Ok(Some(format!("the container is up but not reachable: {error:#}"))),
     };
     if colab_jobs::launcher_line(&seen).is_ok_and(|status| status["state"] != "missing") {
-        return Ok(true);
+        return Ok(None);
     }
     let mut files = vec![
         ("launcher.py".to_string(), LAUNCHER.to_string()),
@@ -634,7 +653,7 @@ fn start_on(outside: &dyn Outside, run: &Run, pod: &Instance, token: &str, job: 
         colab_jobs::launcher_line(&printed)?["launcher_pid"].is_number(),
         "the run's launcher did not start"
     );
-    Ok(true)
+    Ok(None)
 }
 
 /// The storage token a run cannot do without.
@@ -654,18 +673,18 @@ fn boot(
     token: &str,
     job: &Job,
     time: Duration,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let until = Instant::now() + time.min(Duration::from_secs_f64(BOOT_LIMIT_S));
     let pod_id = run.text("pod_id").to_string();
     loop {
         interrupt::check()?;
         let pod = runpod.instance(&pod_id)?;
-        if start_on(outside, run, &pod, token, job)? {
+        let Some(waiting) = start_on(outside, run, &pod, token, job)? else {
             run.note(ops, Some("started"), json!({}))?;
-            return Ok(true);
-        }
+            return Ok(None);
+        };
         if Instant::now() >= until {
-            return Ok(false);
+            return Ok(Some(waiting));
         }
         interrupt::sleep(pause())?;
     }
@@ -676,6 +695,8 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
     // Everything that can be refused before a Pod exists is refused first.
     let survey = job.survey(ops)?;
     let token = required_token(ops)?;
+    // A Pod that cannot be reached over SSH bills until it is given up.
+    let public_key = outside.public_key()?;
     if let Some(busy) = ledger_runs(ops)?.iter().find(|run| {
         run.open() && !run.pod_gone() && run.text("bucket") == job.bucket && run.text("prefix") == job.prefix
     }) {
@@ -746,6 +767,7 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
         disk_gb: job.disk_gb(),
         stop_at: stop_text.clone(),
         command: pod_command(&batch_id, stop_at),
+        public_key,
     };
     let pod = match runpod.create_batch_pod(&spec) {
         Ok(pod) => pod,
@@ -810,7 +832,7 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
         )
     });
     match started {
-        Ok(true) => Ok(json!({
+        Ok(None) => Ok(json!({
             "batch_id": batch_id, "pod_id": pod.id, "pod_name": name, "state": "running",
             "gpu": offer(&gpu), "max_cost_usd": cents_up(most), "stop_at": stop_text,
             "max_run_s": job.max_run_s, "output_folder": job.recipe.output_folder(), "inputs": staged,
@@ -818,8 +840,8 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
         })),
         // An agent's call is short and a Pod takes minutes to pull its
         // image: the next show_batch starts the run on it.
-        Ok(false) if time.as_secs_f64() < BOOT_LIMIT_S => Ok(json!({
-            "batch_id": batch_id, "pod_id": pod.id, "pod_name": name, "state": "booting",
+        Ok(Some(waiting)) if time.as_secs_f64() < BOOT_LIMIT_S => Ok(json!({
+            "batch_id": batch_id, "pod_id": pod.id, "pod_name": name, "state": "booting", "boot": waiting,
             "gpu": offer(&gpu), "max_cost_usd": cents_up(most), "stop_at": stop_text,
             "max_run_s": job.max_run_s, "inputs": staged,
             "next": "the Pod is still starting: call show_batch, which starts the run once the Pod answers; \
@@ -829,8 +851,11 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
         // run that failed to start.
         other => {
             let reason = match &other {
-                Ok(_) => "the Pod did not answer over SSH in time",
-                Err(_) => "the run could not be started on the Pod",
+                Ok(waiting) => format!(
+                    "the Pod did not answer over SSH in time: {}",
+                    waiting.as_deref().unwrap_or_default()
+                ),
+                Err(_) => "the run could not be started on the Pod".to_string(),
             };
             let removed = remove_pods(ops, runpod, &mut run);
             let facts = match &removed {
@@ -911,19 +936,17 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
     let fresh = |needed: bool| -> Result<String> { if needed { required_token(ops) } else { Ok(String::new()) } };
     if run.outcome == "booting" {
         let job = reload(&run)?;
-        let started = start_on(outside, &run, &pod, &fresh(true)?, &job)?;
-        if !started {
+        if let Some(waiting) = start_on(outside, &run, &pod, &fresh(true)?, &job)? {
             let mut result = run.summary();
             if now() - run.time > BOOT_LIMIT_S {
                 remove_pods(ops, runpod, &mut run)?;
-                run.note(
-                    ops,
-                    Some("failed"),
-                    json!({"pod": "gone", "reason": "the Pod did not answer over SSH in time"}),
-                )?;
+                let reason = format!("the Pod did not answer over SSH in time: {waiting}");
+                run.note(ops, Some("failed"), json!({"pod": "gone", "reason": reason}))?;
                 result = run.summary();
             } else {
                 result["pod_status"] = json!(pod.status);
+                result["boot"] = json!(waiting);
+                result["boot_s"] = json!((now() - run.time).round());
                 result["next"] = json!("the Pod is still starting: call show_batch again");
             }
             return Ok(result);

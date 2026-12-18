@@ -14,6 +14,7 @@ use crate::fanout::stand_in::{self, Seen};
 /// standard input and nothing else.
 const TOKEN: &str = "ya29.SENTINEL-storage-token";
 const HUNYUAN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/hunyuan3d-21/recipe.ini");
+const PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStandInPublicKeyStandInPublicKeyStandIn";
 const RTX4090: &str = "NVIDIA GeForce RTX 4090";
 
 /// RunPod's account, as far as the stand-in keeps it.
@@ -96,6 +97,8 @@ fn serve(account: Arc<Mutex<Account>>) -> (String, Seen) {
 struct Fake {
     balance: Cell<f64>,
     ssh_up: Cell<bool>,
+    /// Whether this machine has a usable SSH key.
+    key: Cell<bool>,
     launched: Cell<bool>,
     status: RefCell<Value>,
     /// Every program handed to a Pod, with the token that rode ahead of it.
@@ -107,6 +110,7 @@ impl Fake {
         Fake {
             balance: Cell::new(25.0),
             ssh_up: Cell::new(true),
+            key: Cell::new(true),
             launched: Cell::new(false),
             status: RefCell::new(
                 json!({"state": "running", "stage": "install", "elapsed_s": 5, "remaining_s": 3000,
@@ -130,6 +134,13 @@ impl Fake {
 impl Outside for Fake {
     fn balance_usd(&self) -> Result<f64> {
         Ok(self.balance.get())
+    }
+
+    fn public_key(&self) -> Result<String> {
+        match self.key.get() {
+            true => Ok(PUBLIC_KEY.into()),
+            false => bail!("id_test is not an SSH private key"),
+        }
     }
 
     fn python(&self, _: &Instance, token: &str, program: &str) -> Result<String> {
@@ -455,11 +466,16 @@ fn the_storage_token_reaches_the_pod_on_standard_input_and_nothing_else() {
     let shown = world
         .show(batch_id, json!({"upload": true, "output": "result.json"}))
         .unwrap();
-    // RunPod's API saw no token: not in the Pod's environment (it has
-    // none), its command, its name or any other request.
+    // RunPod's API saw no token: not in the Pod's environment, its
+    // command, its name or any other request.
     let created = world.created();
     assert_eq!(created.len(), 1);
-    assert!(created[0].get("env").is_none() && created[0].get("mounts").is_none());
+    assert_eq!(
+        created[0]["env"],
+        json!({"PUBLIC_KEY": PUBLIC_KEY}),
+        "a public key and nothing else"
+    );
+    assert!(created[0].get("mounts").is_none());
     assert!(!world.asked().contains("SENTINEL"));
     // Nor did the ledger, a result, or the Pod's own command.
     for text in [
@@ -505,6 +521,24 @@ fn the_storage_token_reaches_the_pod_on_standard_input_and_nothing_else() {
         assert!(!program.contains("hf_SENTINEL") && !program.contains("rpa_test") && !token.contains("hf_"));
     }
     assert!(!hf.asked().contains("hf_SENTINEL") && !hf.events().contains("SENTINEL"));
+}
+
+#[test]
+fn a_run_is_refused_before_any_pod_when_this_machine_has_no_usable_ssh_key() {
+    let world = world();
+    world.fake.key.set(false);
+    let error = world.run(json!({})).unwrap_err().to_string();
+    assert!(error.contains("not an SSH private key"), "{error}");
+    assert!(world.created().is_empty() && world.pods().is_empty());
+    assert!(world.ops.ledger.events(None, 10).unwrap().is_empty());
+    // The plan says so too, ahead of the spend.
+    let work = job(&args(json!({}))).unwrap();
+    let planned = plan(&world.ops, &world.runpod, &world.fake, &work).unwrap();
+    assert!(planned["ssh_key"].as_str().unwrap().contains("not an SSH private key"));
+    world.fake.key.set(true);
+    let planned = plan(&world.ops, &world.runpod, &world.fake, &work).unwrap();
+    assert_eq!(planned["ssh_key"], "ok");
+    assert!(planned["boot"].as_str().unwrap().contains("20 minutes"));
 }
 
 #[test]
@@ -742,7 +776,16 @@ fn a_pod_still_booting_is_left_to_boot_and_started_by_a_later_show() {
         (&shown["state"], &shown["pod_status"]),
         (&json!("booting"), &json!("RUNNING"))
     );
+    // How far it has come is said, in modelpnt's words and not ssh's.
+    let boot = shown["boot"].as_str().unwrap();
+    assert!(boot.starts_with("the container is up but not reachable"), "{boot}");
+    assert!(started["boot"].is_string() && shown["boot_s"].is_number());
     assert!(world.fake.calls.borrow().is_empty());
+    // Before RunPod has mapped the port, that is what is said instead.
+    let address = world.account.lock().unwrap().pods[0]["ssh"].take();
+    let boot = world.show(batch_id, json!({})).unwrap()["boot"].clone();
+    assert!(boot.as_str().unwrap().contains("no SSH address yet"), "{boot}");
+    world.account.lock().unwrap().pods[0]["ssh"] = address;
     // It answers: this show starts the run, with a token minted now.
     world.fake.ssh_up.set(true);
     let shown = world.show(batch_id, json!({})).unwrap();

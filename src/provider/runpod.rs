@@ -283,14 +283,19 @@ pub struct BatchPod {
     /// The container's command in exec form. When it exits, the Pod is
     /// terminated: see `batch_payload`.
     pub command: Vec<String>,
+    /// The SSH public key the image's start script authorises. Public, so
+    /// it may ride in the environment; it is the only thing that does.
+    pub public_key: String,
 }
 
 /// The create body for a batch Pod. `restarts` with policy NEVER and
 /// `terminateOnExit` makes Runpod terminate the Pod when the command (the
 /// container's PID 1) exits, so the Pod can end itself with no credential;
 /// `stopAt` is Runpod's own clock for the case where the command hangs.
-/// No `env` and no `mounts`: a create's environment is readable in the
-/// provider's console and API, so no secret may ride in it.
+/// No `mounts`, and nothing in `env` but the SSH public key: a create's
+/// environment is readable in the provider's console and API, so no secret
+/// may ride in it. The key is named here rather than left to the one the
+/// account holds, so the Pod admits the key modelpnt will connect with.
 /// (https://docs.runpod.io/pods/pod-lifecycle,
 /// https://docs.runpod.io/api-reference-v2/pods/create-a-pod)
 pub fn batch_payload(pod: &BatchPod) -> Value {
@@ -304,6 +309,7 @@ pub fn batch_payload(pod: &BatchPod) -> Value {
         "startSsh": true,
         "entrypoint": &pod.command[..1],
         "cmd": &pod.command[1..],
+        "env": {"PUBLIC_KEY": pod.public_key},
         "stopAt": pod.stop_at,
         "restarts": {"policy": "NEVER", "terminateOnExit": true},
     })
@@ -696,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_pod_ends_itself_and_carries_no_environment_or_volume() {
+    fn a_batch_pod_ends_itself_and_carries_only_a_public_key_and_no_volume() {
         let payload = batch_payload(&BatchPod {
             name: "modelpnt-batch-demo".into(),
             image: "runpod/pytorch:tag".into(),
@@ -705,14 +711,16 @@ mod tests {
             disk_gb: 80,
             stop_at: "2026-12-18T12:00:00Z".into(),
             command: vec!["/bin/bash".into(), "-c".into(), "wait".into()],
+            public_key: "ssh-ed25519 AAAA".into(),
         });
+        assert_eq!(payload["env"], json!({"PUBLIC_KEY": "ssh-ed25519 AAAA"}));
         assert_eq!(payload["restarts"], json!({"policy": "NEVER", "terminateOnExit": true}));
         assert_eq!(payload["stopAt"], "2026-12-18T12:00:00Z");
         assert_eq!(payload["gpu"], json!({"id": "NVIDIA GeForce RTX 4090", "count": 1}));
         assert_eq!(payload["entrypoint"], json!(["/bin/bash"]));
         assert_eq!(payload["cmd"], json!(["-c", "wait"]));
         assert_eq!((&payload["disk"], &payload["cloud"]), (&json!(80), &json!("COMMUNITY")));
-        for absent in ["env", "mounts", "dataCenterIds", "registry"] {
+        for absent in ["mounts", "dataCenterIds", "registry"] {
             assert!(payload.get(absent).is_none(), "{absent}");
         }
     }
