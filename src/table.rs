@@ -245,6 +245,13 @@ const JOB_OUTPUTS: Param = must("outputs", TEXT, "Separate GCS bucket for result
 const JOB_WORKER: Param = must("worker_sha256", TEXT, "SHA-256 of the authorized worker.");
 const JOB_PAYLOAD: Param = must("payload_sha256", TEXT, "SHA-256 of the expected payload.");
 const COLAB_PROJECT: Param = must("project", TEXT, "Google Cloud project used only for Colab API quota.");
+const INPUT_RECIPE: Param = must("recipe", TEXT, "Path to a batch recipe's recipe.ini.");
+const INPUT_BUCKET: Param = must(
+    "bucket",
+    TEXT,
+    "Cloud Storage bucket the run reads its inputs from, without gs://.",
+);
+const INPUT_PREFIX: Param = must("prefix", TEXT, "Path inside the bucket that is the run's folder.");
 pub const COLAB_ACCELERATORS: &[&str] = &["A100", "L4", "T4"];
 /// The states `list_tasks` filters by: the worker's, and `unsent` for a
 /// task whose queue write was never confirmed.
@@ -495,7 +502,9 @@ pub const OPS: &[Op] = &[
     Op {
         name: "run_colab",
         summary: "Plan Python code or a batch recipe on Colab. Confirm to allocate a runtime and run it: held until \
-                  done and released, or with detach left running until max_run_s for show_colab and stop_colab.",
+                  done and released, or with detach left running until max_run_s for show_colab and stop_colab. \
+                  A recipe's pinned files are staged first, as add_input does: when it answers staged false, no \
+                  runtime was allocated; call it again.",
         params: &[
             COLAB_PROJECT,
             p("code", TEXT, "Python source text. Never include secrets."),
@@ -540,6 +549,25 @@ pub const OPS: &[Op] = &[
         ],
         powers: &[Power::Deploy, Power::Content],
         hints: acts(false, false, true),
+    },
+    Op {
+        name: "plan_input",
+        summary: "What add_input would stage for a batch recipe: each pinned file its [fetch] section declares, \
+                  the Hugging Face repository it comes from, whether the bucket already holds it verified, and \
+                  whether a Hugging Face key is configured. Downloads and uploads nothing.",
+        params: &[INPUT_RECIPE, INPUT_BUCKET, INPUT_PREFIX],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "add_input",
+        summary: "Download a batch recipe's pinned files from Hugging Face on this machine with the person's key, \
+                  check each against its pin and put it under the bucket prefix's inputs/. Files already verified \
+                  there are skipped. Works for a bounded time: when it answers done false, call it again and it \
+                  resumes.",
+        params: &[INPUT_RECIPE, INPUT_BUCKET, INPUT_PREFIX, CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(false, true, true),
     },
     Op {
         name: "show_colab",

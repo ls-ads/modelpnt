@@ -7,6 +7,17 @@ def words(value):
     return [word.strip() for word in value.split(",") if word.strip()]
 
 
+def fetch(parser):
+    """The [fetch] section as modelpnt's summary gives it."""
+    files = []
+    for name, value in (parser["fetch"].items() if parser.has_section("fetch") else ()):
+        repo, revision, path, *pins = value.split()
+        kinds = dict(pin.split(":", 1) for pin in pins)
+        files.append({"input": name, "repo": repo, "revision": revision, "path": path,
+                      "sha256": kinds.get("sha256"), "blob": kinds.get("blob")})
+    return sorted(files, key=lambda item: item["input"])
+
+
 def job(recipe_dir, colab_id="c-test"):
     parser = configparser.ConfigParser(delimiters=("=",), comment_prefixes=(";", "#"), interpolation=None)
     parser.optionxform = str
@@ -26,6 +37,6 @@ def job(recipe_dir, colab_id="c-test"):
             "licence": batch["licence"], "licence_url": batch["licence_url"],
             "output_use": batch["output_use"], "restriction": batch.get("restriction", ""),
             "produces": batch.get("produces", "object-mesh"), "gated": words(batch["gated"]),
-            "pins": pins, "params": params, "unverified": unverified,
+            "pins": pins, "params": params, "fetch": fetch(parser), "unverified": unverified,
         },
     }

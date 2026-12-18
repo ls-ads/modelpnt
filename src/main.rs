@@ -226,6 +226,9 @@ enum Command {
     /// Manage Colab runtimes and Python jobs.
     #[command(subcommand)]
     Colab(ColabCommand),
+    /// Stage a batch recipe's pinned Hugging Face files in its bucket; the recipe is --recipe.
+    #[command(subcommand)]
+    Input(InputCommand),
     /// Register source trees and what of each may be uploaded to a worker.
     #[command(subcommand)]
     Workspace(task_cli::WorkspaceCommand),
@@ -819,6 +822,48 @@ impl ColabCommand {
     }
 }
 
+/// The bucket folder a batch run reads its inputs from.
+#[derive(clap::Args)]
+struct InputPlace {
+    /// Cloud Storage bucket the run reads its inputs from, without gs://.
+    #[arg(long)]
+    bucket: String,
+    /// Path inside the bucket that is the run's folder.
+    #[arg(long)]
+    prefix: String,
+}
+
+#[derive(Subcommand)]
+enum InputCommand {
+    /// What `input add` would download, and what the bucket already holds verified. Downloads nothing.
+    Plan(InputPlace),
+    /// Download the recipe's pinned files with your Hugging Face key, check them and upload them. Needs --yes.
+    Add {
+        #[command(flatten)]
+        place: InputPlace,
+        /// Confirm the download and upload.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl InputCommand {
+    /// `recipe` is the global `--recipe`: a batch recipe's file.
+    fn arguments(self, recipe: Option<&str>) -> (&'static str, Value) {
+        let args = |place: InputPlace| {
+            modelpnt::table::compact(json!({"recipe": recipe, "bucket": place.bucket, "prefix": place.prefix}))
+        };
+        match self {
+            Self::Plan(place) => ("plan_input", args(place)),
+            Self::Add { place, yes } => {
+                let mut args = args(place);
+                args["confirm"] = json!(yes);
+                ("add_input", args)
+            }
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum ListOnly {
     List(Page),
@@ -1248,6 +1293,10 @@ fn run() -> Result<u8> {
         }
         Command::Colab(command) => {
             let (tool, arguments) = command.arguments(args.recipe.as_deref())?;
+            print(&call(tool, arguments)?)
+        }
+        Command::Input(command) => {
+            let (tool, arguments) = command.arguments(args.recipe.as_deref());
             print(&call(tool, arguments)?)
         }
         Command::Workspace(command) => {

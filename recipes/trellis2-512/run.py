@@ -80,15 +80,13 @@ def generate_key(recipe, source):
     return hashlib.sha256((stages.sha256(source) + settings_key(recipe)).encode()).hexdigest()
 
 
-def check_dino(recipe, folder):
-    """The staged DINOv3 files are the pinned snapshot's, byte for byte."""
-    blobs = {"config.json": "dino_config_blob", "preprocessor_config.json": "dino_preprocessor_blob"}
-    for name, key in blobs.items():
-        data = (folder / name).read_bytes()
-        if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != pin(recipe, key):
-            raise ValueError(f"wrong DINOv3 Git blob for {name}")
-    if stages.sha256(folder / "model.safetensors") != pin(recipe, "dino_sha256"):
-        raise ValueError("wrong DINOv3 weights")
+DINO_FILES = ("dino/config.json", "dino/preprocessor_config.json", "dino/model.safetensors")
+
+
+def check_dino(recipe, inputs):
+    """The staged DINOv3 files are the pinned snapshot's, byte for byte:
+    the pins are the recipe's [fetch] lines, the ones modelpnt staged by."""
+    stages.check_fetched(recipe, inputs, needed=DINO_FILES)
 
 
 def check_source(path, alpha_only):
@@ -157,7 +155,7 @@ def stage_weights(run, inputs):
 
     recipe = run.recipe
     dino = (inputs / "dino").resolve()
-    check_dino(recipe, dino)
+    check_dino(recipe, inputs)
     repo, revision = recipe["checkpoint"], recipe["revision"]
     config = json.loads(Path(hf_hub_download(repo, "pipeline.json", revision=revision)).read_text())
     args = config["args"]

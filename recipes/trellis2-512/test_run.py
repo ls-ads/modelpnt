@@ -55,9 +55,14 @@ class TrellisTest(unittest.TestCase):
         source = (HERE / "run.py").read_text(encoding="utf-8")
         import re
         asked = set(re.findall(r"""pin\(recipe, ['"]([a-z0-9_]+)['"]\)""", source))
-        self.assertGreater(len(asked), 10)
+        # The three DINOv3 file pins are [fetch] lines, not named pins.
+        self.assertGreaterEqual(len(asked), 10)
         for name in asked:
             recipe_run.pin(self.recipe, name)
+        for item in self.recipe["fetch"]:
+            self.assertEqual((item["repo"], item["revision"]),
+                             (self.recipe["pins"]["dino_repo"], self.recipe["pins"]["dino"]))
+            self.assertRegex(item["sha256"] or item["blob"], r"^([0-9a-f]{40}|[0-9a-f]{64})$")
         for name in ("code", "decoder", "dino", "nvdiffrec", "cumesh", "flexgemm", "utils3d"):
             self.assertRegex(self.recipe["pins"][name], r"^[0-9a-f]{40}$")
         self.assertRegex(self.recipe["revision"], r"^[0-9a-f]{40}$")
@@ -90,14 +95,28 @@ class TrellisTest(unittest.TestCase):
         for name, data in files.items():
             (dino / name).write_bytes(data)
         blob = lambda data: hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()  # noqa: E731
-        pins = {"dino_config_blob": blob(b"{}"), "dino_preprocessor_blob": blob(b"[]"),
-                "dino_sha256": hashlib.sha256(b"weights").hexdigest()}
-        recipe_run.check_dino({"pins": pins}, dino)
+        pinned = {"fetch": [
+            {"input": "dino/config.json", "blob": blob(b"{}"), "sha256": None},
+            {"input": "dino/preprocessor_config.json", "blob": blob(b"[]")},
+            {"input": "dino/model.safetensors", "sha256": hashlib.sha256(b"weights").hexdigest()},
+        ]}
+        recipe_run.check_dino(pinned, self.inputs)
+        # A recipe that stopped pinning one of the three is refused, not trusted.
+        with self.assertRaises(ValueError):
+            recipe_run.check_dino({"fetch": pinned["fetch"][:2]}, self.inputs)
+        with self.assertRaises(ValueError):
+            recipe_run.check_dino({"fetch": [dict(pinned["fetch"][0], blob=None)] + pinned["fetch"][1:]}, self.inputs)
+        (dino / "config.json").write_bytes(b"{ }")
+        with self.assertRaises(ValueError):
+            recipe_run.check_dino(pinned, self.inputs)
+        (dino / "config.json").write_bytes(b"{}")
         (dino / "model.safetensors").write_bytes(b"other")
         with self.assertRaises(ValueError):
-            recipe_run.check_dino({"pins": pins}, dino)
+            recipe_run.check_dino(pinned, self.inputs)
+        # The shipped recipe pins all three, and these stand-ins are not them.
+        self.assertEqual(sorted(item["input"] for item in self.recipe["fetch"]), sorted(recipe_run.DINO_FILES))
         with self.assertRaises(ValueError):
-            recipe_run.check_dino(self.recipe, dino)
+            recipe_run.check_dino(self.recipe, self.inputs)
 
     def orchestrate(self, calls):
         run = stages.Run(self.job, self.out)

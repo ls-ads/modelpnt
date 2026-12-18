@@ -2,7 +2,7 @@
 
 Two batch recipes turn one image into one GLB on a personal Colab GPU: [TRELLIS.2 at 512](../recipes/trellis2-512/README.md) (textured) and [Hunyuan3D 2.1](../recipes/hunyuan3d-21/README.md) (shape only). **Neither has run yet.** The launcher, the stage bookkeeping and the recipe parsing are tested offline. The install, the inference, the peak memory and the preview render are not, and every such value is marked `UNVERIFIED` in the recipe and repeated in `result.json`. Both recipes are `owner-accepted`: each licence has a restriction the owner has knowingly taken on, stated in the recipe and repeated in every `result.json`.
 
-Sixteen more recipes were written from model cards alone and are listed, with their licences, gates and what each produces, in [the recipe table](../recipes/README.md). None has run. None has its upstream code commit pinned, and each refuses to start, before installing or writing anything, while a pin it needs still begins with `UNVERIFIED`. Five of them describe a model whose upstream has no one-shot command, and refuse as not implemented. Gated weights are never fetched: the person stages their own approved copy as an input, and the run goes offline before inference so nothing unpinned can arrive.
+Sixteen more recipes were written from model cards alone and are listed, with their licences, gates and what each produces, in [the recipe table](../recipes/README.md). None has run. None has its upstream code commit pinned, and each refuses to start, before installing or writing anything, while a pin it needs still begins with `UNVERIFIED`. Five of them describe a model whose upstream has no one-shot command, and refuse as not implemented. Gated weights are never fetched by the runtime. Where a recipe pins the exact files (`trellis2-512` and `pixal3d` do), modelpnt downloads them on your own machine with your Hugging Face key and puts them in the bucket; for the rest you stage your own approved copy as an input. Either way the run goes offline before inference, so nothing unpinned can arrive.
 
 The candidate is a starting point. It has no rig, animation or sockets. Finalize it in Blender for scale, origin, topology and triangle budget, then validate it in the game.
 
@@ -18,13 +18,23 @@ A recipe with `kind = batch` runs a script to completion instead of serving an e
 
 `licence`, `licence_url`, `output_use` and `restriction` are written into `result.json` whatever the use. `[pins]` holds every other commit and version the script uses. `[params]` holds its choices. The script reads all of them from the run's job file and holds no pins of its own.
 
+An optional `[fetch]` section lists the input files modelpnt may download from Hugging Face for you. Each line is `input = repository revision path pin`:
+
+```ini
+[fetch]
+dino/config.json = facebook/dinov3-vitl16-pretrain-lvd1689m ea8dc2863c51be0a264bab82070e3e8836b02d51 config.json blob:ab2a8b183fd4fd5213e9898a7f499c7c857b1a86
+dino/model.safetensors = facebook/dinov3-vitl16-pretrain-lvd1689m ea8dc2863c51be0a264bab82070e3e8836b02d51 model.safetensors sha256:dcb2e45127cccbf1601e5f42fef165eea275c8e5213197e8dcf3f48822718179
+```
+
+The input is one of `[batch] inputs`. The revision is a full 40-digit commit. The pin is `sha256:` with the file's SHA-256 (what Hugging Face lists for a large file), `blob:` with its Git blob id (what it lists for a small one), or both. A line with a branch name, a path that leaves the repository, no pin, or a value that starts with `UNVERIFIED` is refused when the recipe is read. Public weights can be declared the same way. A recipe without the section has its inputs staged by hand.
+
 Deploy, fanout, cache and the other endpoint operations refuse a batch recipe in one line. `colab run --recipe` refuses an endpoint recipe the same way. Batch recipes load by path only. None is compiled in until it has run for real.
 
 ## Before spending
 
 - Colab bills the signed-in person's compute units for as long as the runtime exists. Nothing reads the remaining balance. Check it in Colab before and after.
 - Read the licences. TRELLIS.2's code and weights are MIT, but the recipe installs nvdiffrast and nvdiffrec under NVIDIA source licences that allow non-commercial use only, and the upstream background model `briaai/RMBG-2.0` is CC BY-NC 4.0. Hunyuan3D 2.1's licence excludes the European Union, the United Kingdom and South Korea, forbids using outputs to improve another model, and needs a separate licence above a million monthly users.
-- Request access to `facebook/dinov3-vitl16-pretrain-lvd1689m` for TRELLIS.2. Request `briaai/RMBG-2.0` only if you change `background` to it. Hunyuan3D 2.1 has no gated weights.
+- Request access to `facebook/dinov3-vitl16-pretrain-lvd1689m` for TRELLIS.2, on its Hugging Face page, with the account whose key you give modelpnt. Request `briaai/RMBG-2.0` only if you change `background` to it. Hunyuan3D 2.1 has no gated weights.
 - Hunyuan3D 2.1 refuses to start until `eligible_territory = confirmed` is written in its recipe. Accepting the licence's restrictions does not cover this one: the licence grants nothing inside the excluded territories. Write it only if you and the runtime are outside them.
 
 ## Storage
@@ -37,7 +47,38 @@ gs://BUCKET/PREFIX/out/...             outputs of a releasable or owner-accepted
 gs://BUCKET/PREFIX/PRIVATE-study/...   outputs of a private-study recipe
 ```
 
-Stage the inputs yourself. For TRELLIS.2 that is `source.png` and your approved copy of the pinned DINOv3 snapshot as `dino/config.json`, `dino/preprocessor_config.json` and `dino/model.safetensors`. The script checks the two Git blob ids and the weights' SHA-256 against the recipe before using them. No Hugging Face token ever reaches the runtime.
+`source.png` is yours: upload it to `inputs/` yourself. The files a recipe lists under `[fetch]` are staged by modelpnt. For TRELLIS.2 those are the three files of the pinned DINOv3 snapshot, `dino/config.json`, `dino/preprocessor_config.json` and `dino/model.safetensors`. modelpnt downloads them on your machine with your Hugging Face key, checks each against its pin, and uploads it to `inputs/`. The script checks the same pins again before using them. No Hugging Face token ever reaches the runtime.
+
+Set the two keys this needs once:
+
+```sh
+modelpnt secret set HF_TOKEN
+modelpnt config set huggingface --key-store HF_TOKEN
+modelpnt config set google --key-command "gcloud auth print-access-token"
+```
+
+The Hugging Face key is read when a command needs it and is sent to `huggingface.co` only. Large files are answered with a redirect to a download host; modelpnt follows it itself and sends that host no key. The Google token is the one that writes to your bucket from this machine. It is separate from `COLAB_STORAGE_TOKEN` below, which is the narrower one the runtime gets.
+
+`colab run --yes` does the staging itself before it allocates a runtime, so one command is enough. To stage, or only look, without starting a run:
+
+```sh
+modelpnt --recipe "$R" input plan --bucket BUCKET --prefix art/stump-01
+modelpnt --recipe "$R" input add  --bucket BUCKET --prefix art/stump-01 --yes
+```
+
+`input plan` lists each file, the repository it comes from, whether the bucket already holds it verified, its size when Hugging Face says, and whether a key is configured. It downloads nothing. If access to a gated repository has not been granted, the plan says so for that file, with the page to request it on.
+
+How a file is staged:
+
+- It is downloaded to the per-user data folder, in `staging/`, and hashed there. A file that does not match its pin is deleted and never uploaded.
+- It is uploaded in 8 MiB pieces through a resumable session, so no file is held in memory whatever its size. Its SHA-256 is recorded as metadata on the object.
+- The object is read back. If Cloud Storage does not hold the size and hash that were sent, the object is deleted.
+- The local copy is removed. The ledger records the repository, revision, file and size. It records no key.
+- A later run finds the recorded hash, sees that it matches the pin, and skips the file. An object without that record, such as one you uploaded by hand, is staged again.
+
+If no Hugging Face key is configured and a file still has to be staged, `colab run` and `input add` refuse before anything is spent and name the two commands above. If every declared file is already verified in the bucket, no key is needed.
+
+Over MCP a call stays short. `add_input` and `run_colab` work for about 40 seconds and then answer: `add_input` with `done: false`, `run_colab` with `staged: false` and no runtime allocated. Call again with the same arguments. The download continues from the bytes on disk and the upload from the bytes Cloud Storage already holds. At the command line the same commands simply run to the end.
 
 Give modelpnt a short-lived token for the bucket in `COLAB_STORAGE_TOKEN` (the environment or `--env-file`). Mint it for a service account that can read and write objects in that one bucket and nothing else. modelpnt cannot check what a token is allowed to do, and the runtime installs third-party code. The token is sent in the body of one call, handed to the launcher on a pipe and kept in memory. It is not written to the ledger, a result, an error, a file in the run or the workload's environment.
 
@@ -51,7 +92,7 @@ modelpnt --recipe "$R" colab run --project PROJECT --detach --max-run-s 7200 \
   --bucket BUCKET --prefix art/stump-01
 ```
 
-That prints the plan: the runtime, the recipe with its licence and unverified fields, the output folder and the stop time. Add `--yes` to spend. The call allocates a runtime, checks the GPU, copies the launcher and scripts, starts them detached and returns a `colab_id`.
+That prints the plan: the runtime, the recipe with its licence and unverified fields, the output folder, the stop time and, under `inputs`, which declared files would be staged first. Add `--yes` to spend. The call stages what the bucket does not hold verified, then allocates a runtime, checks the GPU, copies the launcher and scripts, starts them detached and returns a `colab_id`.
 
 ```sh
 modelpnt colab show --project PROJECT --colab-id c-0123456789ab

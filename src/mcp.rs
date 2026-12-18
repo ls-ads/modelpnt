@@ -802,6 +802,82 @@ mod tests {
         }
     }
 
+    /// Staging a recipe's pinned files uses the person's key and their
+    /// storage, so it is a spend: deploy and confirm. It is not content:
+    /// the bytes are a published model's, and none comes back to the caller.
+    #[test]
+    fn staging_inputs_needs_deploy_and_confirm_and_tells_an_agent_no_key_name() {
+        let add = table::find("add_input").unwrap();
+        assert_eq!(add.powers, &[Power::Deploy]);
+        assert!(add.needs_confirm() && !add.hints.read_only && !add.hints.destructive);
+        assert!(add.hints.idempotent && add.hints.open_world);
+        let plan = table::find("plan_input").unwrap();
+        assert!(plan.powers.is_empty() && plan.hints.read_only && !plan.needs_confirm());
+        // It has no bounded reservation, so a compute budget holds it back
+        // as it does a Colab run.
+        assert!(!allowed_under_compute_budget("add_input", &json!({"confirm": true})));
+
+        let world = crate::inputs::tests::world_with("mcp-add", None, true, &[]);
+        let args = json!({"recipe": world.path, "bucket": "art-bucket", "prefix": "zoo/stump-01"});
+        let confirmed = {
+            let mut args = args.clone();
+            args["confirm"] = json!(true);
+            args
+        };
+        let key = crate::inputs::tests::TOKEN;
+        let ops = |world: &crate::inputs::tests::World| Ops {
+            settings: world.ops.settings.clone(),
+            ledger: Ledger::in_memory().unwrap(),
+            actor: "mcp".into(),
+            recipe: None,
+            db_path: std::env::temp_dir().join("modelpnt-test.sqlite3"),
+        };
+        // Denied deploy: refused by naming the power, before any request.
+        let mut denied = Server::new(ops(&world), Powers::effective(&[], &[Power::Deploy], false, &[], &[]));
+        let text = reply_text(&call(&mut denied, "add_input", confirmed.clone()));
+        assert!(text.starts_with("`add_input` needs deploy"), "{text}");
+        assert!(world.hf_seen.lock().unwrap().is_empty());
+        // The plan needs no power at all.
+        let reply = call(&mut denied, "plan_input", args.clone());
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        assert!(reply_text(&reply).contains("\"to_stage\":2"), "{reply}");
+        // Deploy without content is enough; without confirm it is refused.
+        let mut s = Server::new(
+            ops(&world),
+            Powers {
+                deploy: true,
+                ..Powers::default()
+            },
+        );
+        let text = reply_text(&call(&mut s, "add_input", args.clone()));
+        assert!(text.contains("confirm"), "{text}");
+        assert_eq!(world.store.lock().unwrap().count("POST"), 0);
+        // One megabyte on this machine fits a call's time: done, and the
+        // reply names what changed but never the key.
+        let reply = call(&mut s, "add_input", confirmed.clone());
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let text = reply_text(&reply);
+        assert!(text.contains("\"done\":true") && text.contains("add_input"), "{text}");
+        assert!(!reply.to_string().contains(key) && !reply.to_string().contains("upload_id"));
+        assert_eq!(world.store.lock().unwrap().objects.len(), 2);
+
+        // No key configured: one fixed sentence that names no variable.
+        let world = crate::inputs::tests::world_with("mcp-nokey", None, false, &[]);
+        let mut s = Server::new(
+            ops(&world),
+            Powers {
+                deploy: true,
+                ..Powers::default()
+            },
+        );
+        let mut confirmed = confirmed;
+        confirmed["recipe"] = json!(world.path);
+        let text = reply_text(&call(&mut s, "add_input", confirmed));
+        assert_eq!(text, crate::settings::KEY_PROBLEM_FOR_AGENT);
+        assert!(!text.contains("HF_TOKEN") && !text.contains("huggingface"));
+        assert!(world.hf_seen.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn colab_plans_need_no_powers_and_never_echo_source() {
         let mut s = server(Powers::default());

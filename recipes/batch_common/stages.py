@@ -26,6 +26,32 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def git_blob(path):
+    """A file's Git blob id, as Hugging Face lists it for a small file."""
+    data = Path(path).read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def check_fetched(recipe, inputs, needed=()):
+    """The files the recipe's [fetch] section pins are, byte for byte, the
+    pinned ones. modelpnt checked them before staging; this checks what
+    actually arrived, whoever staged it. `needed` are inputs the recipe
+    must have pinned there, so a missing line is not a missing check."""
+    pinned = {item["input"]: item for item in recipe.get("fetch", [])}
+    for name in needed:
+        if name not in pinned:
+            raise ValueError(f"the recipe pins no [fetch] entry for {name}")
+    for name, item in pinned.items():
+        wanted = {"sha256": item.get("sha256"), "blob": item.get("blob")}
+        if not any(wanted.values()):
+            raise ValueError(f"the recipe's [fetch] entry for {name} has no pin")
+        path = Path(inputs) / name
+        if wanted["sha256"] and sha256(path) != wanted["sha256"]:
+            raise ValueError(f"wrong SHA-256 for {name}")
+        if wanted["blob"] and git_blob(path) != wanted["blob"]:
+            raise ValueError(f"wrong Git blob for {name}")
+
+
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

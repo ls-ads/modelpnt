@@ -42,24 +42,33 @@ class Pixal3dTest(recipe_cases.Runs, unittest.TestCase):
         low = dict(self.recipe, params=dict(self.recipe["params"], low_vram="true"))
         self.assertEqual(recipe_run.command(low, "in.png", "out.glb")[-1], "--low_vram")
         trellis = recipe_cases.recipe_job.job(HERE.parent / "trellis2-512")["recipe"]["pins"]
-        for name in ("dino", "dino_sha256", "dino_config_blob", "dino_preprocessor_blob", "utils3d", "nvdiffrast",
-                     "nvdiffrec", "cumesh", "flexgemm", "flash_attn", "transformers"):
+        for name in ("dino", "utils3d", "nvdiffrast", "nvdiffrec", "cumesh", "flexgemm", "flash_attn",
+                     "transformers"):
             self.assertEqual(self.recipe["pins"][name], trellis[name], name)
         self.assertEqual(self.recipe["pins"]["trellis_code"], trellis["code"])
+        # The same three DINOv3 files, pinned the same way.
+        self.assertEqual(self.recipe["fetch"], recipe_cases.recipe_job.job(HERE.parent / "trellis2-512")["recipe"]["fetch"])
+        self.assertEqual(len(self.recipe["fetch"]), 3)
 
     def test_dino_files_must_be_the_pinned_ones(self):
         dino = self.inputs / "dino"
         blob = lambda data: hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()  # noqa: E731
         config = (dino / "config.json").read_bytes()
         preprocessor = (dino / "preprocessor_config.json").read_bytes()
-        pins = {"dino_config_blob": blob(config), "dino_preprocessor_blob": blob(preprocessor),
-                "dino_sha256": hashlib.sha256((dino / "model.safetensors").read_bytes()).hexdigest()}
-        recipe_run.check_dino({"pins": pins}, dino)
+        pinned = {"fetch": [
+            {"input": "dino/config.json", "blob": blob(config)},
+            {"input": "dino/preprocessor_config.json", "blob": blob(preprocessor)},
+            {"input": "dino/model.safetensors",
+             "sha256": hashlib.sha256((dino / "model.safetensors").read_bytes()).hexdigest()},
+        ]}
+        recipe_run.check_dino(pinned, self.inputs)
+        with self.assertRaises(ValueError):
+            recipe_run.check_dino({"fetch": pinned["fetch"][1:]}, self.inputs)
         (dino / "model.safetensors").write_bytes(b"other")
         with self.assertRaises(ValueError):
-            recipe_run.check_dino({"pins": pins}, dino)
+            recipe_run.check_dino(pinned, self.inputs)
         with self.assertRaises(ValueError):
-            recipe_run.check_dino(self.recipe, dino)
+            recipe_run.check_dino(self.recipe, self.inputs)
 
 
 if __name__ == "__main__":
