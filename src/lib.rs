@@ -35,6 +35,9 @@
 //! - `tasks` — durable tasks on a persistent worker VM: workspaces, workers,
 //!   tasks and their artifacts, exchanged through a bucket. `snapshot` builds
 //!   the deterministic source archive; `storage` is the bucket.
+//! - `colab_jobs` — code and batch recipes on a personal Colab runtime;
+//!   `colab_sessions` keeps one A100 runtime for a bounded time with a
+//!   queue of detached runs, and releases any runtime past its time.
 //! - `batches` — batch recipes on a RunPod Pod that ends itself: the GPU is
 //!   the cheapest with the recipe's memory, and `max_run_s` is a hard limit.
 //! - `inputs` — the pinned files a batch recipe declares, downloaded on this

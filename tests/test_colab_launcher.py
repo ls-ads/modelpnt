@@ -310,6 +310,8 @@ class LauncherTest(unittest.TestCase):
         self.assertTrue(2000 <= asked[0] < 2031, asked)
         self.assertTrue(all(0 < s <= 30 for s in slept))
         self.assertEqual(json.loads((self.run_dir / "release.json").read_text())["result"], "asked")
+        # A runtime still there to be read says what its request came to.
+        self.assertEqual(launcher.report(self.run_dir)["self_release"], "asked")
         # Nothing is asked of a run that names no release time.
         self.job("print('x')\n")
         self.assertIsNone(launcher.give_up(self.run_dir, sleep, lambda: now[0], lambda: self.fail("asked")))

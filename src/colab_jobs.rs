@@ -668,6 +668,7 @@ pub(crate) const REPORTED: &[&str] = &[
     "file",
     "queue_position",
     "env_cache",
+    "self_release",
 ];
 
 /// The ledger's word for a state a launcher reports, when it is an end.

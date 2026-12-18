@@ -106,13 +106,13 @@ modelpnt colab stop --project PROJECT --runtime runtimes/modelpnt-ID --yes
 
 `show` is one short call: state, stage, seconds elapsed and left, the GPU's name and memory from `nvidia-smi`, the end of the log and the output files. `--output` returns one file of at most 256 KiB as base64. Fetch the GLB from the bucket.
 
-States: `running`, `finished`, `failed`, `deadline` (stopped at the hard stop time) and `interrupted` (Colab took the runtime back, or the launcher died). **Stop the runtime yourself** once the outputs are in the bucket. A finished run's runtime keeps billing until `colab stop` or until Colab reclaims it.
+States: `running`, `finished`, `failed`, `deadline` (stopped at the hard stop time) and `interrupted` (Colab took the runtime back, or the launcher died). A run that came through a session can also be `queued`. Check that the runtime is gone once the outputs are in the bucket: `colab show` says `runtime_present`. The launcher asks Colab to take the runtime back, but that is unverified, and until it or a later command releases the runtime it bills.
 
 ## The stop time
 
 `max_run_s` is required, at most 21600, and counts from the confirmed call. The ledger records the stop time before the runtime is created. The launcher ends the workload at that time, or after `max_run_s` on its own clock, whichever is earlier.
 
-The launcher cannot release the runtime, and modelpnt is not running in between calls. After the stop time the runtime sits idle until `colab stop`. `colab list`, `colab show` and `colab status` mark it overdue. Nothing keeps a runtime alive: no pings, no hidden activity. How long Colab leaves an idle runtime made through this API is not something this project has measured.
+At the stop time, or 600 seconds after the work ended with its outputs stored, the launcher asks Colab to take the runtime back, with the request Colab's own `google.colab.runtime.unassign()` makes. Whether a runtime made through the API honours it has not been seen yet; if the runtime is still there afterwards, `colab show` gives the answer it got as `self_release`. modelpnt is not running in between calls, so the second line is the next call: `colab status`, `colab show`, `colab run` and the session commands release every modelpnt runtime past its stop time before they do anything else. `colab list` reads the ledger only and marks such a run overdue. Nothing keeps a runtime alive: no pings, no hidden activity. How long Colab leaves an idle runtime made through this API is not something this project has measured.
 
 ## On RunPod
 
@@ -166,12 +166,27 @@ The script writes a marker when a stage finishes. A later run with the same buck
 
 | Stage | Survives a new runtime | Why |
 | --- | --- | --- |
-| install, weights | No | The checkout, built extensions and checkpoints are on the lost disk. |
+| install | Only from the cache, where a recipe uses it | The checkout and built extensions are on the lost disk. |
+| weights | No | The checkpoints are on the lost disk. |
 | generate | Yes, once uploaded | The GLB and its marker are in the bucket. |
 | validate | Yes, once uploaded | So is `validation.json`. |
 | preview | Never skipped | It is cheap, and a skipped preview proves nothing. |
 
 A runtime reclaimed during install or generate loses that stage. If the upload never happened, by token expiry with no `show --upload` or by reclaim before a stage finished, nothing survives. When generate is restored instead of rerun, `result.json` says so and carries the original run's peak memory and timings.
+
+## Reusing an environment
+
+**In one session.** A recipe's work folder is `/content/modelpnt/work/RECIPE` on every runtime, whatever the run. The install stage leaves a marker beside what it built, so a later run on the same runtime, under any prefix, skips the install when its key matches: the same pins and params. The stage's marker in the output folder then says `reused`. Start a session (`modelpnt session start --project PROJECT --max-life-s 7200 --highmem --yes`) and give each run `--session-id`; see [Colab sessions](gpu-queue.md#colab-sessions). All recipes built on the shared batch module and Hunyuan3D-2.1 reuse an install this way. Weights are not reused: each run checks and places its own.
+
+**Across runtimes.** With `--cache-prefix NAME` the launcher keeps the built environment in the bucket at `NAME/RECIPE/KEY-FINGERPRINT/`, as `env.tar` with `env.json` beside it holding the archive's SHA-256, size and the facts it was built under. Only TRELLIS.2 asks for it so far. The fingerprint covers the Python version, machine, libc, torch, CUDA compiler, gcc and the work folder's path, so an image Colab has changed is a miss, not a broken import. After a successful install the folders are streamed to the bucket in 16 MiB pieces, each retried from the byte the bucket kept. On a later runtime the archive is downloaded, checked against its SHA-256 and unpacked; a miss, a mismatch or a damaged archive falls back to the normal install, and a damaged one is replaced afterwards. `result.json` and `colab show` say which happened under `env_cache`.
+
+Limits, stated plainly:
+
+- A uv environment is not relocatable: scripts and `pyvenv.cfg` hold absolute paths. The cache does not rewrite them. It works because the path is the same on every runtime, and the path is part of the fingerprint.
+- Every file is scanned for the storage token while it is archived, and a hit abandons the save. No Hugging Face key reaches a runtime at all. The archive is otherwise as trusted as the bucket: whoever can write there can change what the next run imports.
+- The download is not resumable, and an upload cut off by an expired token is abandoned. Either costs a normal install, never a wrong environment.
+- Nothing prunes old archives. Delete a cache folder to drop it.
+- That a restored TRELLIS.2 environment imports and runs on a fresh A100 runtime is unproven until a live run does it.
 
 ## Chaining a retopology recipe after an image-to-3D one
 

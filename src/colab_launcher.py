@@ -399,6 +399,10 @@ def report(run, log_bytes=0, output=""):
     }
     if status.get("env_cache"):
         result["env_cache"] = status["env_cache"]
+    released = read_json(run / "release.json", {}) or {}
+    if released.get("result"):
+        # Still readable after asking: the runtime was not taken back.
+        result["self_release"] = released["result"]
     if state == "queued":
         # Runs ahead of this one in its session's queue, itself included.
         ahead = [p for p in queue.glob("*.json") if p.name <= status.get("queue_entry", "")]
