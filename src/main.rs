@@ -855,12 +855,14 @@ struct BatchSpec {
     gpu: Option<String>,
     #[arg(long)]
     secure: bool,
+    #[arg(long)]
+    countries: Option<String>,
 }
 
 impl BatchSpec {
     fn args(self, recipe: Option<&str>) -> Value {
         modelpnt::table::compact(json!({"recipe": recipe, "bucket": self.bucket, "prefix": self.prefix,
-            "max_run_s": self.max_run_s, "gpu": self.gpu, "secure": self.secure}))
+            "max_run_s": self.max_run_s, "gpu": self.gpu, "secure": self.secure, "countries": self.countries}))
     }
 }
 
@@ -2180,7 +2182,9 @@ mod tests {
         run["confirm"] = json!(true);
         run["secure"] = json!(true);
         run["gpu"] = json!("NVIDIA L4");
-        let words = [&["run"][..], &place, &["--yes", "--secure", "--gpu", "NVIDIA L4"]].concat();
+        run["countries"] = json!("US,CA");
+        let more = ["--yes", "--secure", "--gpu", "NVIDIA L4", "--countries", "US,CA"];
+        let words = [&["run"][..], &place, &more].concat();
         assert_eq!(batch(&words), ("run_batch", run));
         assert_eq!(
             batch(&["show", "--batch-id", "b-1", "--upload"]),
