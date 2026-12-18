@@ -16,8 +16,10 @@ class UniRigTest(anim_cases.Runs, unittest.TestCase):
 
     def test_it_takes_a_mesh_and_runs_upstreams_three_commands_in_order(self):
         self.assertEqual(self.recipe["inputs"], ["mesh.glb"])
-        labels, words = zip(*recipe_run.commands(self.recipe, Path("m.glb"), Path("w")))
+        labels, words, products = zip(*recipe_run.commands(self.recipe, Path("m.glb"), Path("w")))
         self.assertEqual(labels, ("skeleton", "skin", "merge"))
+        # Upstream's scripts exit 0 whatever happened: each step is held to its file.
+        self.assertEqual([path.name for path in products], ["skeleton.fbx", "skin.fbx", "rigged.glb"])
         self.assertEqual(words[0][:2], ["bash", "launch/inference/generate_skeleton.sh"])
         self.assertEqual(words[0][-2:], ["--seed", "12345"])
         # The skin stage reads the skeleton stage's file; the merge puts
@@ -35,6 +37,16 @@ class UniRigTest(anim_cases.Runs, unittest.TestCase):
         self.assertIn("torch2.6", pins["flash_attn_wheel"])
         with self.assertRaises(ValueError):
             recipe_run.check(dict(self.recipe, pins=dict(pins, skin_sha256="abc")))
+
+    def test_the_live_runs_failures_are_met_before_generate(self):
+        # open3d needs libEGL to import, and merge.py imports open3d.
+        self.assertIn("libEGL.so.1", recipe_run.LIBRARIES)
+        source = (HERE / "run.py").read_text(encoding="utf-8")
+        self.assertIn("py_env.system_libraries(LIBRARIES)", source)
+        self.assertIn('"open3d"', source)
+        # The full unpickle is allowed for the two hash-pinned checkpoints only.
+        self.assertIn('{"skeleton_sha256": snapshot / SKELETON, "skin_sha256": snapshot / SKIN}', source)
+        self.assertNotIn("weights_only=False", source)
 
 
 if __name__ == "__main__":

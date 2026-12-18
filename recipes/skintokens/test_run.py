@@ -31,6 +31,13 @@ class SkinTokensTest(anim_cases.Runs, unittest.TestCase):
             self.assertRegex(self.recipe["pins"][name], r"^[0-9a-f]{64}$")
         self.assertIn("torch2.7", self.recipe["pins"]["flash_attn_wheel"])
 
+    def test_the_unirig_runs_failures_are_met_here_too(self):
+        self.assertIn("libEGL.so.1", recipe_run.LIBRARIES)
+        source = (HERE / "run.py").read_text(encoding="utf-8")
+        self.assertIn("py_env.system_libraries(LIBRARIES)", source)
+        self.assertIn('{"tokenrig_sha256": upstream / TOKENRIG, "skin_vae_sha256": upstream / SKIN_VAE}', source)
+        self.assertNotIn("weights_only=False", source)
+
 
 if __name__ == "__main__":
     unittest.main()

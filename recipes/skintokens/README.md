@@ -18,7 +18,7 @@ SkinTokens (`VAST-AI/SkinTokens`; the model is called TokenRig) is UniRig's succ
 
 **What it runs.** `python demo.py --input mesh.glb --output rigged.glb --use_transfer`. `use_transfer = true` keeps your mesh's texture and scale. `demo.py` starts a local Blender helper process for import and export. The run then reads the GLB back and refuses it unless it has joints and a mesh weighted to them. Upstream's troubleshooting note: remove the `glTF_not_exported` node when importing the result into Blender.
 
-**Unverified.** The digest of the flash-attn wheel, and that a wheel built for CUDA 12 and torch 2.7 loads against torch 2.7.0 from the cu128 index (upstream compiles flash-attn instead). System libraries for `bpy` and `open3d`. Everything `requirements.txt` gives only a lower bound for. Install time, run time, peak memory. None of these stops the run: as shipped it starts.
+**Unverified.** The digest of the flash-attn wheel, and that a wheel built for CUDA 12 and torch 2.7 loads against torch 2.7.0 from the cu128 index (upstream compiles flash-attn instead). The same two fixes as [unirig](../unirig/README.md), made after that recipe's live run: system libraries installed with `apt-get` when missing, and the two hash-pinned checkpoints unpickled in full; neither has run here. Everything `requirements.txt` gives only a lower bound for. Install time, run time, peak memory. None of these stops the run: as shipped it starts.
 
 ## Run
 

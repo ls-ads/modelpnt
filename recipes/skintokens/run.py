@@ -30,6 +30,9 @@ TOKENRIG = "experiments/articulation_xl_quantization_256_token_4/grpo_1400.ckpt"
 SKIN_VAE = "experiments/skin_vae_2_10_32768/last.ckpt"
 QWEN_FOLDER = "models/Qwen3-0.6B"
 QWEN_SKIPPED = ["*.bin", "*.safetensors"]
+# What bpy and open3d load from the system: see ../unirig/run.py.
+LIBRARIES = ("libEGL.so.1", "libGL.so.1", "libgomp.so.1", "libX11.so.6", "libXrender.so.1", "libXi.so.6",
+             "libSM.so.6", "libxkbcommon.so.0", "libXxf86vm.so.1", "libXfixes.so.3")
 
 
 def needs(_recipe):
@@ -51,14 +54,16 @@ def command(recipe, mesh, target):
 
 def stage_install(run, _inputs):
     recipe = run.recipe
+    system = py_env.system_libraries(LIBRARIES)
     py_env.make_venv(recipe)
     py_env.install_torch(recipe, extra=("torchvision", "torchaudio"))
     batch.checkout("upstream", URL, batch.commit(recipe, "code"))
     py_env.pip("-r", "requirements.txt", cwd="upstream")
     wheel, digest = py_env.fetch_url(recipe, "flash_attn_wheel", Path.cwd() / "wheels")
     py_env.pip(str(wheel), options=["--no-deps"])
-    found = py_env.held(recipe, py_env.measure(("torch", "flash_attn", "transformers", "diffusers", "bpy", "numpy")))
-    found["flash_attn_wheel"] = digest
+    found = py_env.held(recipe, py_env.measure(("torch", "flash_attn", "transformers", "diffusers", "bpy", "open3d", "numpy")))
+    py_env.importable(found, ("torch", "flash_attn", "bpy", "open3d"))
+    found.update(flash_attn_wheel=digest, system_libraries=system)
     return {"environment": found}
 
 
@@ -90,7 +95,13 @@ def stage_generate(run, inputs):
     # demo.py imports gradio even for one file; it should tell nobody.
     os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
     py_env.use_environment()
-    facts = anim.run_commands([("rig", command(run.recipe, mesh, work / "rigged.glb"))], Path("upstream").resolve())
+    # torch 2.7 loads tensors only unless told otherwise, and these are
+    # Lightning checkpoints from the group whose UniRig skin checkpoint
+    # failed that way. Both are pinned by SHA-256 and are hashed again
+    # here before upstream's command may unpickle them in full.
+    upstream = Path("upstream").resolve()
+    py_env.trust_checkpoints(run.recipe, {"tokenrig_sha256": upstream / TOKENRIG, "skin_vae_sha256": upstream / SKIN_VAE})
+    facts = anim.run_commands([("rig", command(run.recipe, mesh, work / "rigged.glb"), work / "rigged.glb")], upstream)
     anim.report(run, anim.validate_rig(anim.keep(work / "rigged.glb", run, "rigged.glb")))
     return facts
 

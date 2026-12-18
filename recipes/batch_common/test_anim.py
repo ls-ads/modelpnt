@@ -203,6 +203,80 @@ class EnvironmentTest(Folder):
         with self.assertRaises(ValueError):
             py_env.pin({"pins": {"wheel": "http://example.org/w.whl"}}, "wheel", py_env.URL)
 
+    def test_missing_system_libraries_are_installed_or_named_in_one_line(self):
+        have = {"libGL.so.1"}
+        calls = []
+
+        def apt(words):
+            calls.append(words)
+            if "install" in words:
+                have.add("libEGL.so.1")
+
+        wanted = ("libEGL.so.1", "libGL.so.1")
+        done = py_env.system_libraries(wanted, call=apt, present=have.__contains__, which=lambda _n: "/usr/bin/apt-get",
+                                       root=True)
+        self.assertEqual(done, {"missing": ["libEGL.so.1"], "installed": ["libegl1"]})
+        self.assertEqual(calls[1][-1], "libegl1")
+        # Everything present: apt is not touched.
+        calls.clear()
+        self.assertEqual(py_env.system_libraries(wanted, call=apt, present=have.__contains__)["installed"], [])
+        self.assertEqual(calls, [])
+        for root, which in ((False, lambda _n: "/usr/bin/apt-get"), (True, lambda _n: None)):
+            with self.assertRaises(RuntimeError) as refused:
+                py_env.system_libraries(wanted, call=apt, present=lambda _n: False, which=which, root=root)
+            self.assertIn("libegl1", str(refused.exception))
+            self.assertNotIn("\n", str(refused.exception))
+        with self.assertRaises(RuntimeError) as refused:
+            py_env.system_libraries(wanted, call=lambda _w: None, present=lambda _n: False,
+                                    which=lambda _n: "/usr/bin/apt-get", root=True)
+        self.assertIn("even after installing", str(refused.exception))
+
+    def test_a_module_that_does_not_import_fails_the_install_stage(self):
+        found = {"torch": "2.6.0", "open3d": "not importable: ImportError: libEGL.so.1: cannot open"}
+        py_env.importable(found, ("torch",))
+        with self.assertRaises(RuntimeError) as refused:
+            py_env.importable(found, ("torch", "open3d"))
+        self.assertIn("libEGL.so.1", str(refused.exception))
+
+    def test_only_a_checkpoint_with_a_pinned_matching_digest_is_unpickled_in_full(self):
+        import os
+        from unittest import mock
+        path = self.write("model.ckpt", b"checkpoint")
+        digest = py_env.stages.sha256(path)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", None)
+            with self.assertRaises(PermissionError):
+                py_env.trust_checkpoints({"pins": {"m_sha256": "UNVERIFIED: not hashed"}}, {"m_sha256": path})
+            with self.assertRaises(ValueError):
+                py_env.trust_checkpoints({"pins": {"m_sha256": "0" * 64}}, {"m_sha256": self.write("o.ckpt", b"x")})
+            self.assertNotIn("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", os.environ)
+            self.assertEqual(py_env.trust_checkpoints({"pins": {"m_sha256": digest}}, {"m_sha256": path}), ["m_sha256"])
+            self.assertEqual(os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"], "1")
+
+    def test_a_step_that_exits_zero_without_its_file_is_the_failure_reported(self):
+        from unittest import mock
+        ran = []
+
+        def measured(words, cwd=None):
+            ran.append(words[0])
+            if words[0] != "skin":
+                (self.root / f"{words[0]}.out").write_bytes(b"made")
+            return {"peak_vram_bytes": 5, "peak_vram_source": "nvidia-smi", "timings": {"command_s": 1.0}}
+
+        steps = [(name, [name], self.root / f"{name}.out") for name in ("skeleton", "skin", "merge")]
+        with mock.patch.object(anim.batch, "run_measured", measured), \
+                mock.patch.object(anim.batch, "gpu_name", return_value="Test GPU"):
+            with self.assertRaises(RuntimeError) as refused:
+                anim.run_commands(steps, self.root)
+            self.assertIn("`skin` step ended without writing skin.out", str(refused.exception))
+            self.assertEqual(ran, ["skeleton", "skin"])
+            # A stale file from an earlier attempt does not pass for this one's.
+            (self.root / "skin.out").write_bytes(b"stale")
+            with self.assertRaises(RuntimeError):
+                anim.run_commands(steps[1:2], self.root)
+            facts = anim.run_commands(steps[:1] + [("plain", ["plain"])], self.root)
+        self.assertEqual(facts["timings"], {"skeleton_s": 1.0, "plain_s": 1.0})
+
     def test_nothing_here_names_a_token(self):
         for name in ("py_env.py", "anim.py"):
             source = (HERE / name).read_text(encoding="utf-8")

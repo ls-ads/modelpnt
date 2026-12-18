@@ -56,15 +56,28 @@ def missing_licensed(recipe, inputs, licensed):
 
 
 def run_commands(commands, cwd):
-    """Upstream's commands, one after another, as (label, words). The peak
-    is the highest any of them reached; each is timed under its label."""
+    """Upstream's commands, one after another, as (label, words) or
+    (label, words, product). The peak is the highest any of them reached;
+    each is timed under its label.
+
+    A `product` is the file that command must leave behind. Upstream's
+    shell wrappers end with `echo done` and exit 0 whatever their Python
+    did, so the exit code proves nothing: the first command whose product
+    is missing is the failure, named here, and nothing after it runs."""
     peak, timings, source = None, {}, ""
-    for label, words in commands:
+    for label, words, *product in commands:
+        for path in product:
+            Path(path).unlink(missing_ok=True)
         facts = batch.run_measured(words, cwd=str(cwd))
         timings[f"{label}_s"] = facts["timings"]["command_s"]
         source = facts["peak_vram_source"]
         if facts["peak_vram_bytes"] is not None:
             peak = facts["peak_vram_bytes"] if peak is None else max(peak, facts["peak_vram_bytes"])
+        for path in product:
+            if not Path(path).is_file() or not Path(path).stat().st_size:
+                raise RuntimeError(
+                    f"upstream's `{label}` step ended without writing {Path(path).name}: "
+                    "its own error is the last traceback above this line in the log")
     return {"peak_vram_bytes": peak, "peak_vram_source": source, "timings": timings, "gpu": batch.gpu_name()}
 
 

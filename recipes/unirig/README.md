@@ -18,7 +18,9 @@ UniRig (`VAST-AI/UniRig`, SIGGRAPH 2025) rigs a static mesh: `mesh.glb` in, `rig
 
 **What it runs.** Upstream's three scripts in order: `generate_skeleton.sh` (mesh to `skeleton.fbx`), `generate_skin.sh` (skeleton to `skin.fbx`), `merge.sh` (skin onto your mesh, to `rigged.glb`). Upstream warns that skinning degrades when the predicted skeleton is wrong, and recommends fixing the skeleton by hand first; this recipe does not stop between the two. Change `seed` for a different skeleton. The run then reads the GLB back and refuses it unless it has joints and a mesh weighted to them.
 
-**Unverified.** The digest of the flash-attn wheel (recorded on first run). That upstream finds the pinned weights in the run's offline cache. System libraries for `bpy`, `open3d` and `pyrender`. Everything `requirements.txt` leaves unpinned. Install time, run time, peak memory. None of these stops the run: as shipped it starts.
+**One live run, not yet a pass.** On RunPod (RTX 3070, `runpod/pytorch` cu128 image) install and weights passed and the skeleton step wrote its FBX. The skin step then failed on torch 2.6 refusing to unpickle the checkpoint's `box.Box` configuration, and the merge step on `libEGL.so.1` missing for `open3d`. Since then: the install stage looks for the system libraries, installs the missing ones with `apt-get` (it needs root) and fails in one line if it cannot; generate hashes both checkpoints against their pins again and only then lets upstream unpickle them in full (torch's `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`, for that stage's processes only); and each step is held to the file it must write, because upstream's scripts exit 0 whatever happened. Those fixes have not run.
+
+**Unverified.** The digest of the flash-attn wheel (recorded on first run). Everything `requirements.txt` leaves unpinned. Install time, run time, peak memory. None of these stops the run: as shipped it starts.
 
 ## Run
 
