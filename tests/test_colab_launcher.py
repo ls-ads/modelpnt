@@ -1,0 +1,232 @@
+"""python -B -m unittest discover -s tests -p "test_*.py"
+
+The launcher modelpnt copies into a detached Colab run, exercised here
+with a stand-in for Cloud Storage. Nothing reaches the network.
+"""
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+from unittest import mock
+
+SOURCE = Path(__file__).resolve().parents[1] / "src" / "colab_launcher.py"
+spec = importlib.util.spec_from_file_location("colab_launcher", SOURCE)
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+
+TOKEN = "ya29.planted-token"
+
+
+class Bucket:
+    """Objects by full name, behind the three calls the launcher makes."""
+
+    def __init__(self, objects=None, fail=None):
+        self.objects = dict(objects or {})
+        self.fail = fail
+        self.requests = []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append(request)
+        if request.get_header("Authorization") != "Bearer " + TOKEN:
+            raise AssertionError("request without the token")
+        if self.fail:
+            raise urllib.error.HTTPError(request.full_url, self.fail, "secret body", {}, io.BytesIO(b"secret body"))
+        url = urllib.request.urlparse(request.full_url)
+        query = urllib.parse.parse_qs(url.query)
+        if url.path.startswith("/upload/"):
+            body = request.data.read()
+            assert request.get_header("Content-length") == str(len(body))
+            self.objects[query["name"][0]] = body
+            return io.BytesIO(b"{}")
+        if query.get("alt") == ["media"]:
+            name = urllib.parse.unquote(url.path.split("/o/", 1)[1])
+            if name not in self.objects:
+                raise urllib.error.HTTPError(request.full_url, 404, "nope", {}, io.BytesIO())
+            return io.BytesIO(self.objects[name])
+        prefix = query["prefix"][0]
+        items = [{"name": n, "size": str(len(d))} for n, d in sorted(self.objects.items()) if n.startswith(prefix)]
+        return io.BytesIO(json.dumps({"items": items}).encode())
+
+
+import urllib.parse  # noqa: E402
+import urllib.request  # noqa: E402
+
+
+class LauncherTest(unittest.TestCase):
+    def setUp(self):
+        # A test that forgets its stand-in fails here, not on the network.
+        offline = mock.patch.object(launcher.urllib.request, "urlopen", side_effect=AssertionError("network"))
+        offline.start()
+        self.addCleanup(offline.stop)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.run_dir = Path(folder.name) / "c-1"
+        self.run_dir.mkdir()
+
+    def job(self, workload, **changes):
+        job = {"colab_id": "c-1", "entry": "workload.py", "stop_at_unix": time.time() + 60, "max_run_s": 60,
+               "out_name": "out", "bucket": None, "prefix": None, "inputs": [], "output_use": "", "poll_s": 0.05}
+        job.update(changes)
+        (self.run_dir / "job.json").write_text(json.dumps(job))
+        (self.run_dir / "workload.py").write_text(workload)
+        return job
+
+    def status(self):
+        return json.loads((self.run_dir / "status.json").read_text())
+
+    def test_a_workload_runs_to_its_end_and_its_log_is_kept(self):
+        self.job("import os, pathlib\n"
+                 "out = pathlib.Path(os.environ['MODELPNT_OUT_DIR'])\n"
+                 "(out / 'stages').mkdir()\n"
+                 "(out / 'progress.json').write_text('{\"stage\": \"generate\"}')\n"
+                 "(out / 'stages' / 'generate.json').write_text('{}')\n"
+                 "(out / 'answer.txt').write_text('42')\n"
+                 f"print('hello from the workload', '{TOKEN}' in ''.join(os.environ.values()))\n")
+        # A token with no bucket is not used, and never reaches the workload.
+        self.assertEqual(launcher.watch(self.run_dir, TOKEN), 0)
+        status = self.status()
+        self.assertEqual((status["state"], status["exit_code"], status["stage"]), ("finished", 0, "generate"))
+        self.assertEqual(status["storage"]["state"], "off")
+        report = launcher.report(self.run_dir, 4000, "answer.txt")
+        self.assertEqual(report["state"], "finished")
+        self.assertEqual(report["stages_done"], ["generate"])
+        self.assertIn("hello from the workload False", report["stdout"])
+        self.assertEqual(report["file"]["bytes"], 2)
+        self.assertEqual(report["file"]["base64"], "NDI=")
+        self.assertIn({"name": "answer.txt", "bytes": 2}, report["outputs"])
+        self.assertNotIn("stdout", launcher.report(self.run_dir))
+
+    def test_a_failing_workload_is_reported_failed(self):
+        self.job("import sys\nsys.exit(3)\n")
+        self.assertEqual(launcher.watch(self.run_dir, ""), 1)
+        self.assertEqual((self.status()["state"], self.status()["exit_code"]), ("failed", 3))
+
+    def test_the_workload_is_stopped_at_the_hard_stop_time(self):
+        self.job("import time\ntime.sleep(120)\n", max_run_s=1)
+        started = time.time()
+        self.assertEqual(launcher.watch(self.run_dir, ""), 1)
+        self.assertLess(time.time() - started, 30)
+        status = self.status()
+        self.assertEqual(status["state"], "deadline")
+        self.assertLessEqual(status["deadline_unix"] - status["started_unix"], 1.001)
+        # The earlier of the two limits wins, whichever clock is wrong.
+        self.job("import time\ntime.sleep(120)\n", max_run_s=3600, stop_at_unix=time.time() + 1)
+        self.assertEqual(launcher.watch(self.run_dir, ""), 1)
+        self.assertEqual(self.status()["state"], "deadline")
+
+    def test_inputs_and_earlier_outputs_are_restored_and_new_ones_uploaded(self):
+        bucket = Bucket({"art/p/inputs/dino/config.json": b"{}", "art/p/out/stages/install.json": b"{}",
+                         "art/p/out/../escape": b"x", "art/other/out/x": b"no"})
+        self.job("import os, pathlib\n"
+                 "run = pathlib.Path(os.environ['MODELPNT_RUN_DIR'])\n"
+                 "assert (run / 'inputs' / 'dino' / 'config.json').read_text() == '{}'\n"
+                 "assert (run / 'out' / 'stages' / 'install.json').exists()\n"
+                 "(run / 'out' / 'candidate.glb').write_bytes(b'glb')\n",
+                 bucket="b", prefix="art/p", inputs=["dino/config.json"])
+        with mock.patch.object(launcher.urllib.request, "urlopen", bucket):
+            self.assertEqual(launcher.watch(self.run_dir, TOKEN), 0)
+        status = self.status()
+        self.assertEqual(status["storage"]["state"], "ok")
+        self.assertEqual(status["storage"]["restored"], 1)
+        self.assertEqual(bucket.objects["art/p/out/candidate.glb"], b"glb")
+        self.assertIn("art/p/out/run.log", bucket.objects)
+        self.assertEqual(json.loads(bucket.objects["art/p/out/status.json"])["state"], "finished")
+        self.assertFalse((self.run_dir.parent / "escape").exists())
+        # The token is in no file of the run and no uploaded object.
+        for path in self.run_dir.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(TOKEN.encode(), path.read_bytes(), path)
+        self.assertFalse(any(TOKEN.encode() in data for data in bucket.objects.values()))
+
+    def test_a_missing_input_fails_the_run_with_a_code_not_a_body(self):
+        self.job("print('never')\n", bucket="b", prefix="art/p", inputs=["source.png"])
+        with mock.patch.object(launcher.urllib.request, "urlopen", Bucket()):
+            self.assertEqual(launcher.watch(self.run_dir, TOKEN), 1)
+        status = self.status()
+        self.assertEqual((status["state"], status["reason"]), ("failed", "restore failed (404)"))
+        self.job("print('never')\n", inputs=["source.png"])
+        self.assertEqual(launcher.watch(self.run_dir, ""), 1)
+        self.assertIn("bucket", self.status()["reason"])
+
+    def test_an_expired_token_leaves_outputs_for_a_later_upload(self):
+        self.job("import os, pathlib\n"
+                 "(pathlib.Path(os.environ['MODELPNT_OUT_DIR']) / 'candidate.glb').write_bytes(b'glb')\n")
+        self.assertEqual(launcher.watch(self.run_dir, ""), 0)
+        job = json.loads((self.run_dir / "job.json").read_text())
+        job.update(bucket="b", prefix="art/p")
+        (self.run_dir / "job.json").write_text(json.dumps(job))
+        expired = Bucket(fail=401)
+        with mock.patch.object(launcher.urllib.request, "urlopen", expired):
+            storage = launcher.upload(self.run_dir, TOKEN)
+        self.assertEqual((storage["state"], storage["code"]), ("failed", 401))
+        self.assertNotIn("secret body", json.dumps(storage))
+        fresh = Bucket()
+        with mock.patch.object(launcher.urllib.request, "urlopen", fresh):
+            storage = launcher.upload(self.run_dir, TOKEN)
+        self.assertEqual(storage["state"], "ok")
+        self.assertEqual(fresh.objects["art/p/out/candidate.glb"], b"glb")
+        self.assertEqual(self.status()["storage"]["state"], "ok")
+        # Nothing changed since: nothing is sent twice.
+        again = Bucket()
+        with mock.patch.object(launcher.urllib.request, "urlopen", again):
+            launcher.upload(self.run_dir, TOKEN)
+        self.assertEqual([n for n in again.objects if not n.endswith("run.log")], [])
+        self.assertEqual(launcher.upload(self.run_dir, "")["state"], "off")
+
+    def test_private_study_outputs_only_go_under_the_marked_folder(self):
+        self.job("print('never')\n", output_use="private-study", out_name="out")
+        self.assertEqual(launcher.watch(self.run_dir, ""), 1)
+        self.assertIn("PRIVATE-study", self.status()["reason"])
+        self.assertFalse((self.run_dir / "workload.log").exists())
+        bucket = Bucket()
+        self.job("import os, pathlib\n"
+                 "(pathlib.Path(os.environ['MODELPNT_OUT_DIR']) / 'PRIVATE-study-candidate.glb').write_bytes(b'g')\n",
+                 output_use="private-study", out_name="PRIVATE-study", bucket="b", prefix="art/p")
+        with mock.patch.object(launcher.urllib.request, "urlopen", bucket):
+            self.assertEqual(launcher.watch(self.run_dir, TOKEN), 0)
+        self.assertTrue(bucket.objects)
+        self.assertTrue(all(name.startswith("art/p/PRIVATE-study/") for name in bucket.objects), bucket.objects)
+
+    def test_a_run_whose_launcher_died_is_interrupted(self):
+        self.job("print('x')\n")
+        launcher.write_json(self.run_dir / "status.json", {"state": "running", "pid": 1, "started_unix": 0})
+        with mock.patch.object(launcher, "alive", return_value=False):
+            self.assertEqual(launcher.report(self.run_dir)["state"], "interrupted")
+        with mock.patch.object(launcher, "alive", return_value=True):
+            self.assertEqual(launcher.report(self.run_dir)["state"], "running")
+        (self.run_dir / "status.json").unlink()
+        self.assertEqual(launcher.report(self.run_dir)["state"], "missing")
+
+    def test_only_small_files_inside_the_run_are_handed_back(self):
+        self.job("print('x')\n")
+        out = self.run_dir / "out"
+        out.mkdir()
+        (out / "big.glb").write_bytes(b"0" * (launcher.MAX_FILE_BYTES + 1))
+        (self.run_dir / "job.json").write_text(json.dumps({"out_name": "out"}))
+        self.assertTrue(launcher.report(self.run_dir, 0, "big.glb")["file"]["too_large"])
+        for name in ("../job.json", "/etc/passwd", "missing.txt", "a\\b"):
+            self.assertTrue(launcher.report(self.run_dir, 0, name)["file"]["missing"], name)
+        self.assertFalse(launcher.inside("a/../b"))
+        self.assertTrue(launcher.inside("stages/install.json"))
+
+    def test_the_command_line(self):
+        self.job("print('x')\n")
+        with mock.patch("sys.stdout", new=io.StringIO()) as printed:
+            self.assertEqual(launcher.main(["launcher.py", str(self.run_dir), "--status", "100", ""]), 0)
+        self.assertEqual(json.loads(printed.getvalue())["state"], "missing")
+        with mock.patch("sys.stdin", new=io.StringIO("\n")), mock.patch("sys.stdout", new=io.StringIO()) as printed:
+            self.assertEqual(launcher.main(["launcher.py", str(self.run_dir), "--upload"]), 0)
+        self.assertEqual(json.loads(printed.getvalue())["state"], "off")
+        with mock.patch("sys.stdin", new=io.StringIO("\n")):
+            self.assertEqual(launcher.main(["launcher.py", str(self.run_dir)]), 0)
+        self.assertEqual(self.status()["state"], "finished")
+
+
+if __name__ == "__main__":
+    unittest.main()

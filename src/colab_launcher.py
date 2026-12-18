@@ -1,0 +1,398 @@
+"""Runs one workload inside a Colab runtime after the call that started it
+has returned. modelpnt copies this file into the run folder; nothing else
+needs installing, so it uses the standard library only.
+
+    launcher.py RUN_DIR            start the workload and watch it (detached)
+    launcher.py RUN_DIR --status   print one JSON line describing the run
+    launcher.py RUN_DIR --upload   copy outputs to the bucket, then report
+
+The run folder holds job.json (what to run and until when; no secrets),
+status.json (rewritten as the run moves), workload.log, an input folder and
+an output folder. A storage token, when there is one, arrives on standard
+input and is kept in memory: it is never written to a file, a log or the
+workload's environment.
+
+The launcher stops the workload at the run's hard stop time. It does
+nothing to keep the runtime alive: if Colab takes the runtime back, the run
+is over and only what already reached the bucket survives.
+"""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API = "https://storage.googleapis.com"
+PRIVATE_MARK = "PRIVATE-study"
+# A file handed back through `--status` travels in a tool result.
+MAX_FILE_BYTES = 256 * 1024
+MAX_LOG_BYTES = 16 * 1024
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, value):
+    """Replace the file in one step, so a reader never sees half of it."""
+    path = Path(path)
+    partial = path.with_name(path.name + ".tmp")
+    partial.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
+    os.replace(partial, path)
+
+
+def inside(name):
+    """A relative name that cannot leave the folder it is joined to."""
+    parts = name.split("/")
+    return bool(name) and all(p and p not in (".", "..") and "\\" not in p and ":" not in p for p in parts)
+
+
+class StoreError(Exception):
+    """A storage failure, reduced to its code: never the response body."""
+
+    def __init__(self, code):
+        super().__init__(f"storage request failed ({code})")
+        self.code = code
+
+
+class Store:
+    """One prefix of one Cloud Storage bucket, reached with a bearer token."""
+
+    def __init__(self, bucket, prefix, token):
+        self.bucket = urllib.parse.quote(bucket, safe="")
+        self.prefix = prefix.strip("/")
+        self.token = token
+
+    def _open(self, url, data=None, headers=None):
+        request = urllib.request.Request(url, data=data, headers=headers or {})
+        request.add_header("Authorization", "Bearer " + self.token)
+        try:
+            return urllib.request.urlopen(request, timeout=120)
+        except urllib.error.HTTPError as error:
+            raise StoreError(error.code) from None
+        except (urllib.error.URLError, OSError):
+            raise StoreError("network") from None
+
+    def _object(self, name):
+        return urllib.parse.quote(f"{self.prefix}/{name}", safe="")
+
+    def names(self, folder):
+        """Every object under a folder of the prefix, as (relative name, size)."""
+        under = f"{self.prefix}/{folder}/"
+        found, page = [], ""
+        while True:
+            query = urllib.parse.urlencode(
+                {"prefix": under, "fields": "items(name,size),nextPageToken", "pageToken": page}
+            )
+            with self._open(f"{API}/storage/v1/b/{self.bucket}/o?{query}") as reply:
+                listing = json.load(reply)
+            for item in listing.get("items", []):
+                found.append((item["name"][len(under):], int(item.get("size", 0))))
+            page = listing.get("nextPageToken", "")
+            if not page:
+                return found
+
+    def fetch(self, name, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(path.name + ".part")
+        with self._open(f"{API}/storage/v1/b/{self.bucket}/o/{self._object(name)}?alt=media") as reply:
+            with partial.open("wb") as out:
+                while chunk := reply.read(1 << 20):
+                    out.write(chunk)
+        os.replace(partial, path)
+
+    def send(self, path, name):
+        path = Path(path)
+        url = f"{API}/upload/storage/v1/b/{self.bucket}/o?uploadType=media&name={self._object(name)}"
+        headers = {"Content-Type": "application/octet-stream", "Content-Length": str(path.stat().st_size)}
+        with path.open("rb") as body:
+            with self._open(url, data=body, headers=headers) as reply:
+                reply.read()
+
+
+def check_quarantine(job):
+    """A private-study run writes only under the marked folder."""
+    if job.get("output_use") == "private-study" and PRIVATE_MARK not in job["out_name"]:
+        raise ValueError("a private-study run must write under a PRIVATE-study folder")
+    if not inside(job["out_name"]):
+        raise ValueError("unexpected output folder")
+
+
+def pull(store, job, run):
+    """Fetch the declared inputs, and whatever an earlier run of this
+    prefix already uploaded, so finished stages can be proven and skipped."""
+    for name in job.get("inputs", []):
+        if not inside(name):
+            raise ValueError("unexpected input name")
+        store.fetch(f"inputs/{name}", run / "inputs" / name)
+    restored = 0
+    for name, _size in store.names(job["out_name"]):
+        if inside(name):
+            store.fetch(f"{job['out_name']}/{name}", run / job["out_name"] / name)
+            restored += 1
+    return restored
+
+
+def push(store, job, run):
+    """Upload each output that changed since it was last uploaded."""
+    out = run / job["out_name"]
+    sent_path = run / "uploaded.json"
+    sent = read_json(sent_path, {})
+    count = 0
+    for path in sorted(p for p in out.rglob("*") if p.is_file()):
+        name = path.relative_to(out).as_posix()
+        stat = path.stat()
+        mark = [stat.st_size, stat.st_mtime_ns]
+        if sent.get(name) == mark:
+            continue
+        store.send(path, f"{job['out_name']}/{name}")
+        sent[name] = mark
+        write_json(sent_path, sent)
+        count += 1
+    return count
+
+
+def try_push(store, job, run, storage):
+    """Upload, recording the outcome instead of failing the run: a token
+    lasts about an hour, so a later `--upload` may have to finish this."""
+    try:
+        storage["uploaded"] = storage.get("uploaded", 0) + push(store, job, run)
+        storage["state"] = "ok"
+        storage.pop("code", None)
+    except StoreError as error:
+        storage["state"] = "failed"
+        storage["code"] = error.code
+
+
+def start(command, **options):
+    """Start a process in its own group, so the whole tree can be stopped."""
+    if os.name == "posix":
+        options["start_new_session"] = True
+    return subprocess.Popen(command, **options)
+
+
+def stop(process, grace_s=10):
+    def signal_group(sig):
+        if os.name == "posix":
+            try:
+                os.killpg(process.pid, sig)
+            except ProcessLookupError:
+                pass
+        elif sig == signal.SIGTERM:
+            process.terminate()
+        else:
+            process.kill()
+
+    signal_group(signal.SIGTERM)
+    try:
+        process.wait(grace_s)
+    except subprocess.TimeoutExpired:
+        signal_group(getattr(signal, "SIGKILL", signal.SIGTERM))
+        process.wait()
+
+
+def current_stage(out):
+    return (read_json(out / "progress.json", {}) or {}).get("stage", "")
+
+
+def finished_stages(out):
+    folder = out / "stages"
+    return sorted(p.stem for p in folder.glob("*.json")) if folder.is_dir() else []
+
+
+def copy_log_tail(run, out, limit=1 << 20):
+    log = run / "workload.log"
+    if log.is_file():
+        with log.open("rb") as source:
+            source.seek(max(0, log.stat().st_size - limit))
+            (out / "run.log").write_bytes(source.read())
+
+
+def watch(run, token):
+    """Run the workload to its end or to the hard stop time."""
+    job = read_json(run / "job.json")
+    out = run / job["out_name"]
+    work = run / "work"
+    for folder in (out, work, run / "inputs"):
+        folder.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    # Whichever comes first: the time modelpnt recorded, or the allowance
+    # counted on this machine's clock, so a wrong clock cannot extend it.
+    deadline = min(job["stop_at_unix"], started + job["max_run_s"])
+    storage = {"state": "off", "uploaded": 0, "restored": 0}
+    status = {
+        "colab_id": job["colab_id"], "state": "starting", "stage": "", "started_unix": started,
+        "deadline_unix": deadline, "updated_unix": started, "pid": os.getpid(), "storage": storage,
+    }
+
+    def save(**changes):
+        status.update(changes, updated_unix=time.time())
+        write_json(run / "status.json", status)
+
+    def end(state, **changes):
+        save(state=state, ended_unix=time.time(), **changes)
+        copy_log_tail(run, out)
+        write_json(out / "status.json", status)
+        if store:
+            try_push(store, job, run, storage)
+            save()
+        return 0 if state == "finished" else 1
+
+    store = None
+    save()
+    try:
+        check_quarantine(job)
+        if job.get("bucket") and token:
+            store = Store(job["bucket"], job["prefix"], token)
+            storage["restored"] = pull(store, job, run)
+            storage["state"] = "ok"
+        elif job.get("inputs"):
+            raise ValueError("inputs need a bucket and a storage token")
+    except StoreError as error:
+        return end("failed", reason=f"restore failed ({error.code})")
+    except ValueError as error:
+        return end("failed", reason=str(error))
+
+    environment = dict(
+        os.environ, PYTHONUNBUFFERED="1", MODELPNT_JOB=str(run / "job.json"), MODELPNT_RUN_DIR=str(run),
+        MODELPNT_OUT_DIR=str(out), MODELPNT_INPUT_DIR=str(run / "inputs"),
+        MODELPNT_OUTPUT_USE=job.get("output_use", ""),
+    )
+    with (run / "workload.log").open("ab") as log:
+        workload = start(
+            [sys.executable, "-u", str(run / job["entry"])], cwd=work, env=environment,
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+        )
+        save(state="running", workload_pid=workload.pid)
+        uploaded_after = None
+        while True:
+            code = workload.poll()
+            if code is None and time.time() >= deadline:
+                stop(workload)
+                return end("deadline", stage=current_stage(out), reason="stopped at the run's hard stop time")
+            done = finished_stages(out)
+            # Each finished stage is uploaded while the token is still
+            # young, so a reclaimed runtime loses only the stage in flight.
+            if store and done != uploaded_after:
+                try_push(store, job, run, storage)
+                uploaded_after = done
+            if code is not None:
+                return end("finished" if code == 0 else "failed", stage=current_stage(out), exit_code=code)
+            save(stage=current_stage(out))
+            time.sleep(job.get("poll_s", 5))
+
+
+def alive(pid):
+    """Whether the launcher is still there. Only a Linux runtime can tell."""
+    if os.name != "posix" or not pid:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def gpu():
+    """The GPU as nvidia-smi names it, or nothing: never a guess."""
+    query = ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader,nounits"]
+    try:
+        line = subprocess.check_output(query, text=True, timeout=20, stderr=subprocess.DEVNULL).splitlines()[0]
+        name, used, total = (part.strip() for part in line.split(","))
+        return {"name": name, "memory_used_mib": int(used), "memory_total_mib": int(total)}
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def report(run, log_bytes=0, output=""):
+    """What `show_colab` reads: state, stage, times, GPU, a log tail."""
+    job = read_json(run / "job.json", {}) or {}
+    status = read_json(run / "status.json", {}) or {}
+    state = status.get("state", "missing")
+    if state in ("starting", "running") and not alive(status.get("pid")):
+        # The launcher died without writing an end: the machine restarted
+        # or the process was killed. Nothing more will happen here.
+        state = "interrupted"
+    now = time.time()
+    started = status.get("started_unix", now)
+    out = run / job.get("out_name", "out")
+    files = []
+    if out.is_dir():
+        files = [
+            {"name": p.relative_to(out).as_posix(), "bytes": p.stat().st_size}
+            for p in sorted(out.rglob("*")) if p.is_file()
+        ]
+    result = {
+        "state": state, "stage": status.get("stage", ""), "stages_done": finished_stages(out),
+        "elapsed_s": int((status.get("ended_unix") or now) - started),
+        "remaining_s": max(0, int(status.get("deadline_unix", now) - now)),
+        "exit_code": status.get("exit_code"), "reason": status.get("reason"),
+        "storage": status.get("storage"), "gpu": gpu(), "outputs": files,
+    }
+    log = run / "workload.log"
+    if log_bytes and log.is_file():
+        with log.open("rb") as source:
+            source.seek(max(0, log.stat().st_size - min(log_bytes, MAX_LOG_BYTES)))
+            result["stdout"] = source.read().decode("utf-8", "replace")
+    if output:
+        path = out / output
+        if not inside(output) or not path.is_file():
+            result["file"] = {"name": output, "missing": True}
+        elif path.stat().st_size > MAX_FILE_BYTES:
+            result["file"] = {"name": output, "bytes": path.stat().st_size, "too_large": True}
+        else:
+            data = path.read_bytes()
+            result["file"] = {
+                "name": output, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                "base64": base64.b64encode(data).decode(),
+            }
+    return result
+
+
+def upload(run, token):
+    """Finish the upload with a fresh token, from a later short call."""
+    job = read_json(run / "job.json")
+    status = read_json(run / "status.json", {}) or {}
+    storage = status.setdefault("storage", {"uploaded": 0})
+    if not (job.get("bucket") and token):
+        storage["state"] = "off"
+    else:
+        check_quarantine(job)
+        out = run / job["out_name"]
+        out.mkdir(parents=True, exist_ok=True)
+        copy_log_tail(run, out)
+        try_push(Store(job["bucket"], job["prefix"], token), job, run, storage)
+    # The launcher owns status.json while it runs; write only once it ended.
+    if status.get("state") not in ("starting", "running"):
+        write_json(run / "status.json", status)
+    return storage
+
+
+def main(argv):
+    run = Path(argv[1])
+    mode = argv[2] if len(argv) > 2 else ""
+    if mode == "--status":
+        print(json.dumps(report(run, int(argv[3]) if len(argv) > 3 else 0, argv[4] if len(argv) > 4 else "")))
+        return 0
+    token = sys.stdin.readline().strip()
+    if mode == "--upload":
+        print(json.dumps(upload(run, token)))
+        return 0
+    return watch(run, token)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
