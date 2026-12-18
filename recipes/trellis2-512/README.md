@@ -4,7 +4,7 @@ TRELLIS.2 image to textured GLB at 512, as a `kind = batch` recipe for a Colab G
 
 | | |
 | --- | --- |
-| Entry | `run.py`, with `../batch_common/stages.py` and `../batch_common/trellis_env.py` |
+| Entry | `run.py`, with `../batch_common/stages.py`, `../batch_common/pinned_env.py` and `../batch_common/trellis_env.py` |
 | Inputs | `source.png` (yours), and `dino/` with the pinned DINOv3 `config.json`, `preprocessor_config.json` and `model.safetensors` (staged by modelpnt) |
 | Outputs | `candidate.glb`, `validation.json`, `preview-030.png`, `preview-210.png`, `result.json` |
 | GPU | 24 GB or more. A100 first. L4 is borderline and unverified. |

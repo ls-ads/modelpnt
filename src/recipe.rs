@@ -1216,7 +1216,7 @@ mod tests {
             let names: Vec<&str> = scripts.iter().map(|(n, _)| n.as_str()).collect();
             // TRELLIS.2 also carries the helper that builds its own Python environment.
             let expected: &[&str] = if name == "trellis2-512" {
-                &["run.py", "stages.py", "trellis_env.py"]
+                &["run.py", "stages.py", "pinned_env.py", "trellis_env.py"]
             } else {
                 &["run.py", "stages.py"]
             };

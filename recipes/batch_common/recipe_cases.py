@@ -33,6 +33,10 @@ class Cases:
     WORDS = ()         # what the restriction sentence must name
     GATED = []
     PRODUCES = "object-mesh"
+    # Most recipes were written from a model card: no upstream commit was
+    # read, so `code` is UNVERIFIED and the recipe cannot start. One whose
+    # commit was read from upstream's repository says True.
+    CODE_PINNED = False
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -79,10 +83,14 @@ class Cases:
         self.assertEqual(recipe["gated"], self.GATED)
         self.assertEqual(recipe["produces"], self.PRODUCES)
         self.assertIn("result.json", recipe["outputs"])
-        # No upstream commit is in the research this recipe was written
-        # from, and nothing has been measured: the recipe says both.
-        self.assertTrue(recipe["pins"]["code"].startswith(stages.UNVERIFIED))
-        self.assertIn("code", recipe["unverified"])
+        # Nothing has been measured, and the recipe says so. The upstream
+        # commit is one full commit or says plainly that nobody read it.
+        if self.CODE_PINNED:
+            self.assertRegex(recipe["pins"]["code"], r"^[0-9a-f]{40}$")
+            self.assertNotIn("code", recipe["unverified"])
+        else:
+            self.assertTrue(recipe["pins"]["code"].startswith(stages.UNVERIFIED))
+            self.assertIn("code", recipe["unverified"])
         self.assertIn("runtime", recipe["unverified"])
 
     def test_a_script_run_by_hand_is_refused(self):
@@ -116,10 +124,21 @@ class Runs(Cases):
 
     def test_as_shipped_it_refuses_to_start_and_writes_nothing(self):
         needs = self.script.needs(self.recipe)
-        self.assertIn("code", batch.waiting_pins(self.recipe, needs))
-        with self.assertRaises(PermissionError):
-            self.script.refuse(self.recipe)
-        with self.environment(self.job), self.assertRaises(PermissionError):
+        waiting = batch.waiting_pins(self.recipe, needs)
+        shipped = self.job
+        if self.CODE_PINNED:
+            # Every pin it needs was read upstream. Take one away and it
+            # is the recipe the rest of this test is about.
+            self.assertEqual(waiting, [])
+            pins = dict(self.recipe["pins"], code=stages.UNVERIFIED + ": nobody has read it")
+            shipped = dict(self.job, recipe=dict(self.pinned()["recipe"], pins=pins))
+        else:
+            self.assertIn("code", waiting)
+        with self.assertRaises(PermissionError) as refused:
+            self.script.refuse(shipped["recipe"])
+        if self.CODE_PINNED:
+            self.assertIn("code", str(refused.exception))
+        with self.environment(shipped), self.assertRaises(PermissionError):
             self.MODULE.main([])
         self.assertEqual(list(self.out.iterdir()), [])
         # Pinned, the only thing left between it and a runtime is gone.
@@ -180,7 +199,8 @@ class Runs(Cases):
         self.assertEqual(saved, result)
         self.assertEqual(saved["recipe"], recipe["name"])
         self.assertEqual(saved["revisions"][recipe["checkpoint"]], recipe["revision"])
-        self.assertEqual(saved["revisions"]["code"], "a" * 40)
+        self.assertEqual(saved["revisions"]["code"], recipe["pins"]["code"])
+        self.assertRegex(saved["revisions"]["code"], r"^[0-9a-f]{40}$")
         self.assertNotIn("runtime", saved["revisions"])
         self.assertEqual((saved["licence"], saved["licence_url"]), (recipe["licence"], recipe["licence_url"]))
         self.assertEqual((saved["output_use"], saved["restriction"]), (self.USE, recipe["restriction"]))

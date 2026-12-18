@@ -1,24 +1,22 @@
 """The TRELLIS.2 environment, built the way upstream's setup.sh builds it
 and kept apart from the runtime's own Python.
 
-A Colab image moves on: the first real run found Python 3.13, torch 2.14
-and CUDA toolkit 13, for which flash-attn has no wheel and does not
-build. Upstream documents Python 3.10, torch 2.6.0 from the cu124 index
-and CUDA 12.4, so the install stage makes exactly that, in the run's own
-folder on the local disk:
+Upstream documents Python 3.10, torch 2.6.0 from the cu124 index and CUDA
+12.4, so the install stage makes exactly that, in the run's own folder on
+the local disk. pinned_env.py makes the part any recipe could want (the
+standalone CPython, the virtual environment, torch held at its pin, the
+prebuilt flash-attn wheel); this file adds what is TRELLIS.2's own:
 
-    env/       a virtual environment on a standalone CPython, made by uv
-    python/    that CPython, downloaded by uv
     cuda/      nvcc, the CUDA runtime headers and CCCL, from NVIDIA's own
                redistributable archives: what the native extensions are
                compiled with, since the image's toolkit is another major
-    wheels/    the prebuilt flash-attn wheel; flash-attn is never compiled
 
 Every version is a pin in recipe.ini. The stages after install run with
 env/bin/python, not with the interpreter that started the run.
 
-Standard library only, like stages.py. modelpnt copies this file next to
-the entry script of a recipe that names it under `support`.
+Standard library only, like stages.py. modelpnt copies this file and
+pinned_env.py next to the entry script of a recipe that names them under
+`support`.
 """
 import json
 import os
@@ -26,76 +24,24 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tarfile
-import urllib.parse
-import urllib.request
 
+from pinned_env import (  # noqa: F401  (the names recipes and tests reach through this module)
+    DIGEST, ENV, LAUNCHER_STAGES, PLAIN, READING_STAGES, URL, VERSION, WHEEL_DIGEST,
+    checkout, digest_pin, download, fetch_pinned, find_uv, interpreter, make_venv, pin, pip, python_for, said, short,
+    wheel_name,
+)
+import pinned_env
 import stages
 
-ENV = "env"
-# These run before the environment exists, on the runtime's own Python.
-LAUNCHER_STAGES = ("gpu", "install")
-# These read a finished GLB. A runtime that restored one has no
-# environment, and they then say what they could not import.
-READING_STAGES = ("validate", "preview")
-
-PLAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
-VERSION = re.compile(r"[0-9]+(\.[0-9]+){1,2}")
-URL = re.compile(r"https://[A-Za-z0-9.-]+/[A-Za-z0-9._/+-]{1,300}")
-DIGEST = re.compile(r"[0-9a-f]{64}")
-
-VERSION_PINS = ("python", "torch", "torchvision", "cuda", "flash_attn")
+VERSION_PINS = pinned_env.BASE_PINS + (pinned_env.FLASH_PIN,)
 PLAIN_PINS = VERSION_PINS + ("transformers", "utils3d", "nvdiffrast", "nvdiffrec", "cumesh", "flexgemm")
 TOOLKIT_PINS = ("cuda_nvcc", "cuda_cudart", "cuda_cccl")
 URL_PINS = ("torch_index", "flash_attn_wheel") + TOOLKIT_PINS
-WHEEL_DIGEST = "flash_attn_wheel_sha256"
 # CUDA 12.4's own host_config.h refuses a newer gcc. Change with `cuda`.
 GCC_NEWEST = 13
 
-PROBE = (
-    "import json, platform, torch, torchvision, flash_attn, transformers; "
-    "print(json.dumps({'python': platform.python_version(), 'torch': torch.__version__, "
-    "'cuda': torch.version.cuda, 'torchvision': torchvision.__version__, "
-    "'flash_attn': flash_attn.__version__, 'transformers': transformers.__version__}))"
-)
-
-
-def interpreter(work=None):
-    return Path(work or Path.cwd()) / ENV / "bin" / "python"
-
-
-def python_for(stage):
-    """The interpreter a stage's child process runs on."""
-    if stage in LAUNCHER_STAGES:
-        return sys.executable
-    if stage in READING_STAGES and not interpreter().exists():
-        return sys.executable
-    return str(interpreter())
-
-
-def pin(recipe, name, pattern=PLAIN):
-    """A pin from the recipe, refused unless it is the plain value it
-    should be: it goes into a command line."""
-    value = recipe["pins"].get(name, "")
-    if stages.UNVERIFIED in value or not pattern.fullmatch(value):
-        raise ValueError(f"recipe pin `{name}` is missing or not a plain value")
-    return value
-
-
-def digest_pin(recipe, name):
-    """A SHA-256 pin, or None while the recipe still says nobody has
-    observed it. Anything else is a mistake, not a pin."""
-    value = recipe["pins"].get(name, "")
-    if value.startswith(stages.UNVERIFIED):
-        return None
-    if not DIGEST.fullmatch(value):
-        raise ValueError(f"recipe pin `{name}` is a SHA-256 or begins with {stages.UNVERIFIED}")
-    return value
-
-
-def short(version):
-    return ".".join(version.split(".")[:2])
+PROBE = pinned_env.probe(("torchvision", "flash_attn", "transformers"))
 
 
 def check_pins(recipe):
@@ -110,76 +56,7 @@ def check_pins(recipe):
             raise ValueError(f"recipe pin `{name}_sha256` is NVIDIA's published SHA-256, not {stages.UNVERIFIED}")
         if f"-{pin(recipe, 'cuda')}." not in wheel_name(recipe, name):
             raise ValueError(f"recipe pin `{name}` is not a CUDA {pin(recipe, 'cuda')} archive")
-    digest_pin(recipe, WHEEL_DIGEST)
-    cuda = pin(recipe, "cuda")
-    if not pin(recipe, "torch_index", URL).endswith("/cu" + cuda.replace(".", "")):
-        raise ValueError(f"recipe pin `torch_index` is not the CUDA {cuda} index")
-    tag = "cp" + pin(recipe, "python").replace(".", "")
-    wanted = (
-        f"flash_attn-{pin(recipe, 'flash_attn')}+cu{cuda.split('.')[0]}torch{short(pin(recipe, 'torch'))}cxx11abiFALSE"
-        f"-{tag}-{tag}-linux_x86_64.whl"
-    )
-    if wheel_name(recipe, "flash_attn_wheel") != wanted:
-        raise ValueError(f"recipe pin `flash_attn_wheel` is not {wanted}, the wheel for the pinned Python, torch and CUDA")
-
-
-def wheel_name(recipe, name):
-    """The file a URL pin names."""
-    return urllib.parse.unquote(pin(recipe, name, URL).rsplit("/", 1)[1])
-
-
-def download(url, target):
-    partial = Path(str(target) + ".part")
-    with urllib.request.urlopen(url) as source, partial.open("wb") as sink:
-        shutil.copyfileobj(source, sink)
-    os.replace(partial, target)
-
-
-def fetch_pinned(recipe, name, folder, fetch=download):
-    """Download the file a URL pin names and check it against its SHA-256
-    pin. Returns (path, observed SHA-256, whether the recipe pinned it)."""
-    folder = Path(folder)
-    folder.mkdir(parents=True, exist_ok=True)
-    target = folder / wheel_name(recipe, name)
-    wanted = digest_pin(recipe, name + "_sha256")
-    fetch(pin(recipe, name, URL), target)
-    found = stages.sha256(target)
-    if wanted and found != wanted:
-        target.unlink()
-        raise ValueError(f"wrong SHA-256 for {target.name}: the recipe pins {wanted}, the download is {found}")
-    return target, found, bool(wanted)
-
-
-def find_uv(call=subprocess.check_call, which=shutil.which):
-    """uv, which downloads a standalone CPython. The runtime's own if it
-    has one; otherwise installed into this run's folder, not the image."""
-    found = which("uv")
-    if found:
-        return found
-    target = Path.cwd() / "uv-tool"
-    call([sys.executable, "-m", "pip", "install", "--no-input", "--target", str(target), "uv"])
-    return str(target / "bin" / "uv")
-
-
-def make_venv(recipe, call=subprocess.check_call, which=shutil.which):
-    work = Path.cwd()
-    uv = find_uv(call, which)
-    # The CPython is uv's own download, in this run's folder: a system
-    # Python of the same version may have no headers to build against.
-    os.environ.update(UV_PYTHON_INSTALL_DIR=str(work / "python"), UV_PYTHON_PREFERENCE="only-managed")
-    shutil.rmtree(work / ENV, ignore_errors=True)
-    call([uv, "venv", "--seed", "--python", pin(recipe, "python", VERSION), str(work / ENV)])
-    return uv
-
-
-def pip(*packages, options=(), call=subprocess.check_call):
-    """Install into the environment. torch and torchvision are held at
-    their pins, so a dependency cannot quietly replace them."""
-    words = [str(interpreter()), "-m", "pip", "install", "--no-input"]
-    constraints = Path.cwd() / "env-constraints.txt"
-    if constraints.is_file():
-        words += ["-c", str(constraints)]
-    call([*words, *options, *packages])
+    pinned_env.check_base(recipe)
 
 
 def unpack(archive, folder):
@@ -193,15 +70,6 @@ def unpack(archive, folder):
             if member.islnk():
                 member.linkname = member.linkname.partition("/")[2]
             tar.extract(member, folder, filter="data")
-
-
-def said(output, command):
-    """A tool's own words for its version on one line, or why there are none."""
-    try:
-        text = output(command, stderr=subprocess.STDOUT)
-    except (OSError, subprocess.CalledProcessError) as error:
-        return f"not available ({type(error).__name__})"
-    return "; ".join(line.strip() for line in text.decode(errors="replace").splitlines() if line.strip()) or "no output"
 
 
 def make_toolkit(recipe, output=subprocess.check_output, fetch=download):
@@ -254,31 +122,10 @@ def activate():
         os.environ["PATH"] = str(cuda / "bin") + os.pathsep + os.environ.get("PATH", "")
 
 
-def checkout(folder, url, revision, call=subprocess.check_call):
-    """Upstream's code at one commit, with its submodules."""
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ValueError("code is checked out at one full commit")
-    if not Path(folder, ".git").is_dir():
-        call(["git", "init", str(folder)])
-    git = ["git", "-C", str(folder)]
-    call(git + ["fetch", "--depth=1", url, revision])
-    call(git + ["checkout", "--detach", revision])
-    call(git + ["submodule", "update", "--init", "--recursive"])
-
-
 def measure(recipe, output=subprocess.check_output):
     """Versions read from the environment itself, and refused if they are
     not the pinned ones: result.json states what ran, not what was asked."""
-    lines = output([str(interpreter()), "-c", PROBE]).decode().strip().splitlines()
-    found = json.loads(lines[-1])
-    wanted = {name: pin(recipe, name, VERSION) for name in VERSION_PINS}
-    wrong = [
-        f"{name} {found[name]} (pinned {wanted[name]})" for name in VERSION_PINS
-        if not (found[name].split("+")[0] + ".").startswith(wanted[name] + ".")
-    ]
-    if wrong:
-        raise RuntimeError(f"the environment is not the pinned one: {', '.join(wrong)}")
-    return found
+    return pinned_env.measure(recipe, VERSION_PINS, PROBE, output)
 
 
 def install(recipe, code="code", call=subprocess.check_call, output=subprocess.check_output,
@@ -290,9 +137,7 @@ def install(recipe, code="code", call=subprocess.check_call, output=subprocess.c
     uv = make_venv(recipe, call, which)
     facts = make_toolkit(recipe, output, fetch)
     facts["uv"] = said(output, [uv, "--version"])
-    torch = [f"torch=={pin(recipe, 'torch')}", f"torchvision=={pin(recipe, 'torchvision')}"]
-    pip(*torch, options=["--index-url", pin(recipe, "torch_index", URL)], call=call)
-    (Path.cwd() / "env-constraints.txt").write_text("\n".join(torch) + "\n")
+    pinned_env.install_torch(recipe, call)
     checkout("trellis", "https://github.com/microsoft/TRELLIS.2.git", pin(recipe, code), call)
     pip(
         "setuptools", "wheel", "pillow", "imageio", "imageio-ffmpeg", "tqdm", "easydict", "opencv-python-headless",
@@ -301,12 +146,7 @@ def install(recipe, code="code", call=subprocess.check_call, output=subprocess.c
         f"git+https://github.com/EasternJournalist/utils3d.git@{pin(recipe, 'utils3d')}",
         call=call,
     )
-    # The prebuilt wheel, by file: its dependencies are already there, and
-    # --no-deps leaves pip nothing to resolve, build or replace.
-    wheel, digest, pinned = fetch_pinned(recipe, "flash_attn_wheel", Path.cwd() / "wheels", fetch)
-    if not pinned:
-        print(f"{WHEEL_DIGEST} observed: {digest} (pin it in recipe.ini after this run succeeds)", flush=True)
-    pip(str(wheel), options=["--no-deps"], call=call)
+    wheel = pinned_env.install_flash_attn(recipe, call, fetch)
     for package in (
         f"git+https://github.com/NVlabs/nvdiffrast.git@{pin(recipe, 'nvdiffrast')}",
         f"git+https://github.com/JeffreyXiang/nvdiffrec.git@{pin(recipe, 'nvdiffrec')}",
@@ -316,5 +156,5 @@ def install(recipe, code="code", call=subprocess.check_call, output=subprocess.c
     ):
         pip(package, options=["--no-build-isolation"], call=call)
     facts.update(measure(recipe, output))
-    facts.update({"interpreter": str(interpreter()), WHEEL_DIGEST: digest, WHEEL_DIGEST + "_pinned": pinned})
+    facts.update({"interpreter": str(interpreter()), **wheel})
     return {"environment": facts}

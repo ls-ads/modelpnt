@@ -4,7 +4,7 @@ Pixal3D (`TencentARC/Pixal3D`, a TRELLIS.2 backbone) turns one image into one PB
 
 | | |
 | --- | --- |
-| Entry | `run.py`, with `../batch_common/stages.py`, `../batch_common/batch.py` and `../batch_common/trellis_env.py` |
+| Entry | `run.py`, with `../batch_common/stages.py`, `../batch_common/batch.py`, `../batch_common/pinned_env.py` and `../batch_common/trellis_env.py` |
 | Inputs | `source.png`, `dino/config.json`, `dino/preprocessor_config.json`, `dino/model.safetensors` |
 | Outputs | `candidate.glb`, `validation.json`, `preview-030.png`, `preview-210.png`, `result.json` |
 | GPU | `min_vram_gb = 24`; tries A100, L4 |
