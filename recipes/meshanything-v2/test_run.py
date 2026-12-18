@@ -12,7 +12,7 @@ import run as recipe_run  # noqa: E402
 class MeshAnythingV2Test(retopo_cases.Cases, unittest.TestCase):
     HERE, MODULE = HERE, recipe_run
     WORDS = ("Non-commercial", "S-Lab License 1.0", "model card says MIT", "GPL-3.0")
-    LIMIT, HARD = 1600, True
+    LIMIT, HARD = 1600, False
 
     def test_it_runs_upstreams_main_with_marching_cubes_at_the_default_level(self):
         words = recipe_run.command(self.recipe, "mesh.obj", "out")

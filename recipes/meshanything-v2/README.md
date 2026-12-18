@@ -23,7 +23,7 @@ python main.py --input_path mesh.obj --out_dir OUT --input_type mesh --mc --mc_l
 
 `marching_cubes = true` is upstream's `--mc`, which its README recommends for a mesh not made by Marching Cubes; `mc_level` 7 is a 128 grid and 8 a 256 grid. Upstream samples 8192 points with normals from the result. `sampling` is its `--sampling`. Upstream normalises its input to a unit box, so its mesh comes back unit-sized at the origin. With `fit_to_input = true` the recipe scales it uniformly and moves it so its bounding box sits over the input's; `retopology.json` records the scale and the move, and the input's and output's vertex and face counts. The output is geometry only: no texture, UVs or materials. Baking the dense mesh's texture onto it is a later step this recipe does not do.
 
-A result with more than 1600 faces is refused, when it is made and again when the file is read back: the model cannot produce one. Upstream also warns that the input must be sharp enough to be drawn in 1600 faces, and that feed-forward image-to-3D output often is not.
+A result with more than 1600 faces is kept and reported as over the limit: the first live run returned 1687 faces, so the model can exceed upstream's figure. Upstream also warns that the input must be sharp enough to be drawn in 1600 faces, and that feed-forward image-to-3D output often is not.
 
 **Environment.** The install stage does not use the Colab image's Python or torch (3.13 and 2.14 when last seen, for which flash-attn does not build). It makes upstream's documented one in the run's own folder, and every later stage runs on it:
 

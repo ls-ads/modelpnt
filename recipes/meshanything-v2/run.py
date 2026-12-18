@@ -24,7 +24,8 @@ import batch
 import retopo
 
 URL = "https://github.com/buaacyw/MeshAnythingV2.git"
-# Upstream: trained on meshes of fewer than 1600 faces, and cannot make more.
+# Upstream: trained on meshes of fewer than 1600 faces. Measured: a live run
+# returned 1687, so the figure is reported with the result, not enforced.
 MAX_FACES = 1600
 # What main.py asks the hub for, by the name it uses: the weights'
 # repository in lower case, which is how the cache folder must be spelt.
@@ -72,13 +73,13 @@ def stage_weights(run, inputs):
 def stage_generate(run, inputs):
     # main.py writes OUT/<day_time>/mesh_gen.obj.
     return retopo.generate(run, inputs, lambda source, folder: command(run.recipe, source, folder),
-                           "*_gen.obj", MAX_FACES, hard=True)
+                           "*_gen.obj", MAX_FACES, hard=False)
 
 
 SCRIPT = retopo.Script(
     __file__, __doc__,
     {"gpu": stage_gpu, "install": stage_install, "weights": stage_weights, "generate": stage_generate},
-    needs=needs, check=check, limit=MAX_FACES, hard=True,
+    needs=needs, check=check, limit=MAX_FACES, hard=False,
 )
 main = SCRIPT.main
 
