@@ -35,6 +35,9 @@
 //! - `tasks` — durable tasks on a persistent worker VM: workspaces, workers,
 //!   tasks and their artifacts, exchanged through a bucket. `snapshot` builds
 //!   the deterministic source archive; `storage` is the bucket.
+//! - `inputs` — the pinned files a batch recipe declares, downloaded on this
+//!   machine with the person's Hugging Face key (`huggingface`), checked
+//!   against their pins and put in the run's bucket.
 //! - `provider` — the provider interface, and Runpod and Google Cloud behind it.
 //! - `recipe` — what to deploy, pinned.
 //! - `ledger` — SQLite: deployments, events, configs, benchmarks, experiments,
@@ -60,6 +63,7 @@ pub mod experiment;
 pub mod fanout;
 pub mod folders;
 pub mod http;
+mod huggingface;
 pub mod install;
 pub mod interrupt;
 mod jobs;
@@ -74,6 +78,8 @@ mod runpod_balance;
 pub mod secrets;
 pub mod settings;
 mod snapshot;
+#[cfg(test)]
+mod standin;
 mod storage;
 pub mod table;
 pub mod tasks;

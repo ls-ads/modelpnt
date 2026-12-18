@@ -4,10 +4,10 @@
 //! Only the protocol's object names can be asked for: a name is checked
 //! against the bucket layout before it reaches a URL. Error bodies are
 //! never read: a failure is its status code and nothing else.
-use std::{cell::OnceCell, io::Write, time::Duration};
+use std::{cell::OnceCell, collections::BTreeMap, io::Write, time::Duration};
 
 use anyhow::{Result, anyhow, bail, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{http, provider::query_value, settings::Settings};
 
@@ -16,6 +16,12 @@ const API: &str = "https://storage.googleapis.com";
 const QUICK: Duration = Duration::from_secs(60);
 /// A source snapshot or an artifact, which can be hundreds of megabytes.
 const BULK: Duration = Duration::from_secs(1800);
+/// One piece of a resumable upload. Cloud Storage takes pieces in
+/// multiples of 256 KiB; this is the most held in memory for a file of
+/// any size.
+pub const CHUNK: usize = 8 * 1024 * 1024;
+/// One chunk, on a slow line.
+const CHUNK_TIME: Duration = Duration::from_secs(600);
 /// The most a `get` returns: the protocol's JSON objects and a log tail.
 pub const MOST_SMALL: u64 = 4 * 1024 * 1024;
 
@@ -58,12 +64,14 @@ pub fn prefix_name(s: &str) -> bool {
 }
 
 /// Whether a name is one the protocol's layout has: a known top folder,
-/// then plain parts. No part can be empty, hidden or `..`.
+/// then plain parts. No part can be empty, hidden or `..`. `inputs` is
+/// not the worker protocol's: it is where a batch run reads the files
+/// staged for it. (docs/cloud-art.md)
 fn object_name(name: &str) -> bool {
     let mut parts = name.split('/');
     let top = parts.next().unwrap_or_default();
     let rest: Vec<&str> = parts.collect();
-    ["source", "queue", "claimed", "tasks", "workers"].contains(&top)
+    ["source", "queue", "claimed", "tasks", "workers", "inputs"].contains(&top)
         && !rest.is_empty()
         && rest.len() <= 3
         && rest.iter().all(|p| part(p))
@@ -73,11 +81,31 @@ fn object_name(name: &str) -> bool {
 /// What a request does, before it is a method and a URL.
 #[derive(Clone, Copy, Debug)]
 enum Ask<'a> {
-    Put { name: &'a str, create_only: bool },
-    Read { name: &'a str },
-    Describe { name: &'a str },
-    List { folder: &'a str, page: Option<&'a str> },
-    Delete { name: &'a str },
+    Put {
+        name: &'a str,
+        create_only: bool,
+    },
+    Read {
+        name: &'a str,
+    },
+    Describe {
+        name: &'a str,
+    },
+    /// Size and the custom metadata written at upload.
+    Inspect {
+        name: &'a str,
+    },
+    /// Open a resumable upload session.
+    Begin {
+        name: &'a str,
+    },
+    List {
+        folder: &'a str,
+        page: Option<&'a str>,
+    },
+    Delete {
+        name: &'a str,
+    },
 }
 
 /// The method and the path with its query for a request, refused unless
@@ -103,6 +131,14 @@ fn shape(bucket: &str, prefix: &str, ask: Ask) -> Result<(&'static str, String)>
         }
         Ask::Read { name } => ("GET", format!("{objects}/{}?alt=media", full(name)?)),
         Ask::Describe { name } => ("GET", format!("{objects}/{}?fields=size", full(name)?)),
+        Ask::Inspect { name } => (
+            "GET",
+            format!("{objects}/{}?fields={}", full(name)?, query_value("size,metadata")),
+        ),
+        Ask::Begin { name } => (
+            "POST",
+            format!("/upload{objects}?uploadType=resumable&name={}", full(name)?),
+        ),
         Ask::Delete { name } => ("DELETE", format!("{objects}/{}", full(name)?)),
         Ask::List { folder, page } => {
             ensure!(object_name(&format!("{folder}/x")), "invalid Cloud Storage folder");
@@ -129,6 +165,64 @@ pub struct Bucket {
     stand_in_token: Option<String>,
     token: OnceCell<String>,
     agent: ureq::Agent,
+    /// For a resumable upload, whose 308 answers are progress, not redirects.
+    direct: ureq::Agent,
+}
+
+/// What Cloud Storage holds for an object: its size and the custom
+/// metadata written when it was uploaded.
+#[derive(Debug, Default, PartialEq)]
+pub struct Described {
+    pub size: u64,
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Where a resumable upload stands after a request.
+#[derive(Debug, PartialEq)]
+pub enum Sent {
+    /// This many bytes are stored; send the rest from here.
+    Upto(u64),
+    /// Every byte arrived and the object exists, with this size.
+    Done(u64),
+    /// The session is gone (they last a week): start another.
+    Gone,
+}
+
+/// The metadata keys an upload may set: plain words, so none can be taken
+/// for anything else in the request.
+fn metadata_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The requests that carry one piece of an upload, or ask how far it got.
+/// `piece` is where the bytes start and the bytes; None only asks.
+fn content_range(piece: Option<(u64, usize)>, total: u64) -> Result<String> {
+    Ok(match piece {
+        None => format!("bytes */{total}"),
+        Some((start, len)) => {
+            let end = start + len as u64;
+            ensure!(len > 0 && end <= total, "invalid upload range");
+            // Every piece but the last is a whole number of 256 KiB.
+            ensure!(end == total || len % (256 * 1024) == 0, "invalid upload range");
+            format!("bytes {start}-{}/{total}", end - 1)
+        }
+    })
+}
+
+/// How far an upload got, from a 308's `Range: bytes=0-N`.
+fn stored(range: Option<&str>) -> Result<u64> {
+    match range {
+        None => Ok(0),
+        Some(text) => text
+            .strip_prefix("bytes=0-")
+            .and_then(|end| end.parse::<u64>().ok())
+            .map(|end| end + 1)
+            .ok_or_else(|| anyhow!("invalid Cloud Storage response")),
+    }
 }
 
 impl Bucket {
@@ -144,11 +238,17 @@ impl Bucket {
             .key_command("GOOGLE_ACCESS_TOKEN")
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
-        let (base, agent, stand_in_token) = match settings.get("MODELPNT_GOOGLE_STORAGE_API") {
-            None => (API.to_string(), http::remote(QUICK), None),
+        let (base, agent, direct, stand_in_token) = match settings.get("MODELPNT_GOOGLE_STORAGE_API") {
+            None => (
+                API.to_string(),
+                http::remote(QUICK),
+                http::direct(CHUNK_TIME, false),
+                None,
+            ),
             Some(url) => (
                 crate::provider::loopback_base(url, "MODELPNT_GOOGLE_STORAGE_API")?,
                 http::loopback(QUICK),
+                http::direct(CHUNK_TIME, true),
                 settings.get("GOOGLE_ACCESS_TOKEN").map(str::to_string),
             ),
         };
@@ -168,6 +268,7 @@ impl Bucket {
             stand_in_token,
             token: OnceCell::new(),
             agent,
+            direct,
         })
     }
 
@@ -245,6 +346,96 @@ impl Bucket {
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid Cloud Storage response"))?;
         ensure!(value.is_object(), "invalid Cloud Storage response");
         Ok(Some(value))
+    }
+}
+
+/// Large objects, sent in pieces. (Cloud Storage resumable uploads)
+impl Bucket {
+    /// An object's size and custom metadata; None when there is none.
+    pub fn describe(&self, name: &str) -> Result<Option<Described>> {
+        let Some(value) = self.json(Ask::Inspect { name })? else {
+            return Ok(None);
+        };
+        // The JSON API gives a size as decimal text.
+        let size = value["size"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .or(value["size"].as_u64())
+            .ok_or_else(|| anyhow!("invalid Cloud Storage response"))?;
+        let metadata = value["metadata"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
+            .collect();
+        Ok(Some(Described { size, metadata }))
+    }
+
+    /// Whether a session address is one this bucket's own API gave for an
+    /// upload into it. An address read back from disk is checked again
+    /// before a byte is sent to it.
+    pub fn session_ok(&self, session: &str) -> bool {
+        let lead = format!("{}/upload/storage/v1/b/{}/o?", self.base, self.bucket);
+        session.len() <= 2000
+            && session.starts_with(&lead)
+            && session.contains("upload_id=")
+            && session.bytes().all(|b| b.is_ascii_graphic())
+    }
+
+    /// Open a session to upload `name` in pieces, with custom metadata
+    /// recorded on the object when it completes. The answer is the
+    /// session's address: whoever holds it can finish the upload, so it is
+    /// kept out of the ledger and every result.
+    pub fn begin_upload(&self, name: &str, metadata: &[(&str, &str)]) -> Result<String> {
+        ensure!(
+            metadata.iter().all(|(key, value)| metadata_key(key)
+                && value.len() <= 512
+                && value.bytes().all(|b| b.is_ascii_graphic())),
+            "invalid upload metadata"
+        );
+        let (_, path) = shape(&self.bucket, &self.prefix, Ask::Begin { name })?;
+        let fields: serde_json::Map<String, Value> = metadata.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        let response = self
+            .direct
+            .post(format!("{}{path}", self.base))
+            .config()
+            .timeout_global(Some(QUICK))
+            .build()
+            .header("Authorization", &self.auth()?)
+            .header("X-Upload-Content-Type", "application/octet-stream")
+            .content_type("application/json; charset=UTF-8")
+            .send(json!({"metadata": fields}).to_string().as_bytes())
+            .map_err(|_| anyhow!("Cloud Storage request failed; outcome unknown"))?;
+        let status = response.status().as_u16();
+        ensure!(status == 200, "Cloud Storage HTTP {status}");
+        let session = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        ensure!(self.session_ok(session), "invalid Cloud Storage response");
+        Ok(session.to_string())
+    }
+
+    /// Send one piece of an upload, or with no piece ask how far it got.
+    /// The session's address is its own authority: no token goes with it.
+    pub fn upload_piece(&self, session: &str, piece: Option<(u64, &[u8])>, total: u64) -> Result<Sent> {
+        ensure!(self.session_ok(session), "invalid upload session");
+        let range = content_range(piece.map(|(start, bytes)| (start, bytes.len())), total)?;
+        let request = self.direct.put(session).header("Content-Range", &range);
+        let response = match piece {
+            Some((_, bytes)) => request.content_type("application/octet-stream").send(bytes),
+            None => request.send_empty(),
+        }
+        .map_err(|_| anyhow!("Cloud Storage request failed; outcome unknown"))?;
+        match response.status().as_u16() {
+            200 | 201 => Ok(Sent::Done(total)),
+            308 => Ok(Sent::Upto(stored(
+                response.headers().get("range").and_then(|value| value.to_str().ok()),
+            )?)),
+            404 | 410 => Ok(Sent::Gone),
+            status => bail!("Cloud Storage HTTP {status}"),
+        }
     }
 }
 
@@ -505,6 +696,76 @@ mod tests {
         )
         .unwrap();
         assert!(path.contains("/o/team%2Fmp%2Fworkers%2Fw1%2Fheartbeat.json?"));
+    }
+
+    #[test]
+    fn a_resumable_upload_is_shaped_in_whole_pieces_under_inputs() {
+        assert_eq!(
+            ask(Ask::Begin {
+                name: "inputs/dino/model.safetensors"
+            }),
+            (
+                "POST",
+                "/upload/storage/v1/b/my-bucket/o?uploadType=resumable&name=mp%2Finputs%2Fdino%2Fmodel.safetensors"
+                    .into()
+            )
+        );
+        assert_eq!(
+            ask(Ask::Inspect {
+                name: "inputs/dino/config.json"
+            }),
+            (
+                "GET",
+                "/storage/v1/b/my-bucket/o/mp%2Finputs%2Fdino%2Fconfig.json?fields=size%2Cmetadata".into()
+            )
+        );
+        for bad in [
+            "inputs",
+            "inputs/../x",
+            "inputs/a/b/c/d",
+            "inputs/.hidden",
+            "inputs/a b",
+        ] {
+            assert!(shape("my-bucket", "mp", Ask::Begin { name: bad }).is_err(), "{bad:?}");
+        }
+        let total = 20 * 1024 * 1024 + 5;
+        assert_eq!(
+            content_range(Some((0, CHUNK)), total).unwrap(),
+            "bytes 0-8388607/20971525"
+        );
+        assert_eq!(
+            content_range(Some((2 * CHUNK as u64, 4 * 1024 * 1024 + 5)), total).unwrap(),
+            "bytes 16777216-20971524/20971525"
+        );
+        assert_eq!(content_range(None, total).unwrap(), "bytes */20971525");
+        // A short piece is only ever the last one, and none runs past the end.
+        assert!(content_range(Some((0, 1000)), total).is_err());
+        assert!(content_range(Some((total - 5, 6)), total).is_err());
+        assert!(content_range(Some((0, 0)), total).is_err());
+        assert_eq!(CHUNK % (256 * 1024), 0);
+        assert_eq!(stored(None).unwrap(), 0);
+        assert_eq!(stored(Some("bytes=0-8388607")).unwrap(), 8388608);
+        assert!(stored(Some("bytes=5-9")).is_err());
+        assert!(metadata_key("modelpnt-sha256") && !metadata_key("x: y") && !metadata_key(""));
+        // A session is only ever this API's own address for this bucket.
+        let local = Settings::from_pairs(&[
+            ("GOOGLE_ACCESS_TOKEN", "fake"),
+            ("MODELPNT_GOOGLE_STORAGE_API", "http://127.0.0.1:9"),
+        ]);
+        let bucket = Bucket::new(&local, "my-bucket", "mp").unwrap();
+        assert!(
+            bucket.session_ok("http://127.0.0.1:9/upload/storage/v1/b/my-bucket/o?uploadType=resumable&upload_id=abc")
+        );
+        for bad in [
+            "http://127.0.0.1:9/upload/storage/v1/b/other-bucket/o?upload_id=abc",
+            "http://127.0.0.1:10/upload/storage/v1/b/my-bucket/o?upload_id=abc",
+            "https://example.com/upload/storage/v1/b/my-bucket/o?upload_id=abc",
+            "http://127.0.0.1:9/upload/storage/v1/b/my-bucket/o?uploadType=resumable",
+            "http://127.0.0.1:9@example.com/upload/storage/v1/b/my-bucket/o?upload_id=abc",
+        ] {
+            assert!(!bucket.session_ok(bad), "{bad}");
+            assert!(bucket.upload_piece(bad, None, 5).is_err(), "{bad}");
+        }
     }
 
     #[test]
