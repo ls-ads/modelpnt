@@ -4,8 +4,10 @@ and kept apart from the runtime's own Python.
 Upstream documents Python 3.10, torch 2.6.0 from the cu124 index and CUDA
 12.4, so the install stage makes exactly that, in the run's own folder on
 the local disk. pinned_env.py makes the part any recipe could want (the
-standalone CPython, the virtual environment, torch held at its pin, the
-prebuilt flash-attn wheel); this file adds what is TRELLIS.2's own:
+standalone CPython, the activated virtual environment with its pinned
+build tools, torch held at its pin, the prebuilt flash-attn wheel, a
+native build whose compiler output reaches the log); this file adds what
+is TRELLIS.2's own:
 
     cuda/      nvcc, the CUDA runtime headers and CCCL, from NVIDIA's own
                redistributable archives: what the native extensions are
@@ -27,15 +29,15 @@ import subprocess
 import tarfile
 
 from pinned_env import (  # noqa: F401  (the names recipes and tests reach through this module)
-    DIGEST, ENV, LAUNCHER_STAGES, PLAIN, READING_STAGES, URL, VERSION, WHEEL_DIGEST,
-    checkout, digest_pin, download, fetch_pinned, find_uv, interpreter, make_venv, pin, pip, python_for, said, short,
+    BUILD_PINS, BUILD_PROBE, DIGEST, ENV, LAUNCHER_STAGES, PLAIN, READING_STAGES, URL, VERSION, WHEEL_DIGEST,
+    build_tools, checkout, digest_pin, download, fetch_pinned, find_uv, interpreter, pin, pip, python_for, said, short,
     wheel_name,
 )
 import pinned_env
 import stages
 
 VERSION_PINS = pinned_env.BASE_PINS + (pinned_env.FLASH_PIN,)
-PLAIN_PINS = VERSION_PINS + ("transformers", "utils3d", "nvdiffrast", "nvdiffrec", "cumesh", "flexgemm")
+PLAIN_PINS = VERSION_PINS + BUILD_PINS + ("transformers", "utils3d", "nvdiffrast", "nvdiffrec", "cumesh", "flexgemm")
 TOOLKIT_PINS = ("cuda_nvcc", "cuda_cudart", "cuda_cccl")
 URL_PINS = ("torch_index", "flash_attn_wheel") + TOOLKIT_PINS
 # CUDA 12.4's own host_config.h refuses a newer gcc. Change with `cuda`.
@@ -48,7 +50,7 @@ def check_pins(recipe):
     """Every pin the environment needs is there, and they agree with each
     other: the wheel is the one built for this Python, torch and CUDA."""
     for name in PLAIN_PINS:
-        pin(recipe, name, VERSION if name in VERSION_PINS else PLAIN)
+        pin(recipe, name, VERSION if name in VERSION_PINS + BUILD_PINS else PLAIN)
     for name in URL_PINS:
         pin(recipe, name, URL)
     for name in TOOLKIT_PINS:
@@ -57,6 +59,10 @@ def check_pins(recipe):
         if f"-{pin(recipe, 'cuda')}." not in wheel_name(recipe, name):
             raise ValueError(f"recipe pin `{name}` is not a CUDA {pin(recipe, 'cuda')} archive")
     pinned_env.check_base(recipe)
+
+
+def make_venv(recipe, call=subprocess.check_call, which=shutil.which):
+    return pinned_env.make_venv(recipe, call, which, activate)
 
 
 def unpack(archive, folder):
@@ -112,14 +118,26 @@ def make_toolkit(recipe, output=subprocess.check_output, fetch=download):
 
 def activate():
     """What every stage's process needs: the attention backend both
-    TRELLIS.2 paths accept, and the toolkit the extensions were built
-    with, in case one compiles something more when it is first used."""
+    TRELLIS.2 paths accept, the environment as an activated one, and the
+    toolkit the extensions were built with, in case one compiles
+    something more when it is first used."""
     # Sparse attention has no sdpa or naive path, so there is no choice.
     os.environ.update(ATTN_BACKEND="flash_attn", SPARSE_ATTN_BACKEND="flash_attn")
+    # VIRTUAL_ENV, env/bin on PATH, CC and CXX, and the headers and
+    # libraries of the CUDA wheels torch depends on: the unpacked toolkit
+    # below has only the compiler and runtime.
+    pinned_env.activate()
     cuda = Path.cwd() / "cuda"
     if (cuda / "bin").is_dir():
         os.environ["CUDA_HOME"] = str(cuda)
-        os.environ["PATH"] = str(cuda / "bin") + os.pathsep + os.environ.get("PATH", "")
+        paths = os.environ.get("PATH", "").split(os.pathsep)
+        os.environ["PATH"] = os.pathsep.join([str(cuda / "bin")] + [p for p in paths if p != str(cuda / "bin")])
+
+
+def build_native(package, call=subprocess.check_call):
+    """Compile one native extension as upstream does, without build
+    isolation, in this module's activated environment."""
+    pinned_env.build_native(package, call, activate)
 
 
 def measure(recipe, output=subprocess.check_output):
@@ -140,13 +158,14 @@ def install(recipe, code="code", call=subprocess.check_call, output=subprocess.c
     pinned_env.install_torch(recipe, call)
     checkout("trellis", "https://github.com/microsoft/TRELLIS.2.git", pin(recipe, code), call)
     pip(
-        "setuptools", "wheel", "pillow", "imageio", "imageio-ffmpeg", "tqdm", "easydict", "opencv-python-headless",
-        "ninja", "trimesh", "matplotlib", "einops", f"transformers=={pin(recipe, 'transformers')}", "tensorboard",
+        "pillow", "imageio", "imageio-ffmpeg", "tqdm", "easydict", "opencv-python-headless",
+        "trimesh", "matplotlib", "einops", f"transformers=={pin(recipe, 'transformers')}", "tensorboard",
         "pandas", "lpips", "zstandard", "kornia", "timm",
         f"git+https://github.com/EasternJournalist/utils3d.git@{pin(recipe, 'utils3d')}",
         call=call,
     )
     wheel = pinned_env.install_flash_attn(recipe, call, fetch)
+    facts["build"] = build_tools(output)
     for package in (
         f"git+https://github.com/NVlabs/nvdiffrast.git@{pin(recipe, 'nvdiffrast')}",
         f"git+https://github.com/JeffreyXiang/nvdiffrec.git@{pin(recipe, 'nvdiffrec')}",
@@ -154,7 +173,7 @@ def install(recipe, code="code", call=subprocess.check_call, output=subprocess.c
         f"git+https://github.com/JeffreyXiang/FlexGEMM.git@{pin(recipe, 'flexgemm')}",
         "./trellis/o-voxel",
     ):
-        pip(package, options=["--no-build-isolation"], call=call)
+        build_native(package, call)
     facts.update(measure(recipe, output))
     facts.update({"interpreter": str(interpreter()), **wheel})
     return {"environment": facts}

@@ -7,7 +7,7 @@ BPT ("Blocked and Patchified Tokenization", from the Tencent Hunyuan3D team; the
 | Entry | `run.py`, with `../batch_common/stages.py`, `../batch_common/batch.py`, `../batch_common/pinned_env.py` and `../batch_common/retopo.py` |
 | Inputs | `mesh.glb` (yours), and `weights/bpt-8-16-500m.pt` (1.6 GB, staged by modelpnt) |
 | Outputs | `retopo.glb`, `retopology.json`, `validation.json`, `preview-030.png`, `preview-210.png`, `result.json` |
-| GPU | `min_vram_gb = 12` (upstream: about 12 GB at fp16, two minutes a mesh on average); tries L4, A100 |
+| GPU | `min_vram_gb = 12` (upstream: about 12 GB at fp16, two minutes a mesh on average); unmeasured here. Colab runs use the A100 |
 | Code | `github.com/Tencent-Hunyuan/bpt` at `4e6510e7ebaac6d21f558252ad7eb573aed0234a` (`whaohan/bpt` on GitHub is the project's website only) |
 | Weights | `whaohan/bpt` at `4a7c93a2691b38682fc33ba8a414f2bf849700e3`, public |
 
@@ -31,7 +31,8 @@ Upstream states no hard face limit: the paper speaks of meshes exceeding 8k face
 **Environment.** The install stage does not use the Colab image's Python or torch. It makes upstream's documented one in the run's own folder, and every later stage runs on it:
 
 - Python 3.9, a standalone CPython downloaded by `uv`; torch 2.1.2 and torchvision 0.16.2 from the cu121 index, with later installs constrained to them.
-- Upstream's `requirements.txt` at the pinned commit, **without `open3d-python`**: PyPI has that package for Python 2.7 to 3.7 only, so the documented install cannot complete on Python 3.9, and no file on the inference path imports it. The install stops if the file no longer lists it.
+- setuptools 75.8.0 and wheel 0.45.1, pinned and held, with ninja; the environment is used as an activated one (`VIRTUAL_ENV`, `env/bin` first on `PATH`, `CC`/`CXX` defaulting to gcc and g++, and the CUDA headers and libraries of torch's own wheels on `CPATH` and `LIBRARY_PATH`).
+- Upstream's `requirements.txt` at the pinned commit, installed with `pip -v` so a failed compile shows in `run.log`, and **without `open3d-python`**: PyPI has that package for Python 2.7 to 3.7 only, so the documented install cannot complete on Python 3.9, and no file on the inference path imports it. The install stops if the file no longer lists it.
 - No flash-attn: BPT's attention is torch's own.
 
 `result.json` records the versions that were actually there, the requirement that was left out, the GPU, peak memory sampled from `nvidia-smi` and the timings.

@@ -7,7 +7,7 @@ EdgeRunner (NVIDIA, `github.com/NVlabs/EdgeRunner`) rebuilds a dense mesh as an 
 | Entry | `run.py`, with `../batch_common/stages.py` and `../batch_common/batch.py` |
 | Inputs | `mesh.glb` |
 | Outputs | `retopo.glb`, `result.json` |
-| GPU | `min_vram_gb = 16` (upstream: "about 16GB"); would try L4, A100 |
+| GPU | `min_vram_gb = 16` (upstream: "about 16GB"); unmeasured here. Colab runs use the A100 |
 | Code | `github.com/NVlabs/EdgeRunner` at `c2fa1cea884af1b83ef8129af3e0cade7d27d020` |
 | Weights | none published. `checkpoint` and `revision` in `recipe.ini` name the code repository and its commit, because the format needs both; nothing is fetched from either |
 

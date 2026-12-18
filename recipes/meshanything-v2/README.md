@@ -7,7 +7,7 @@ MeshAnything V2 (`Yiwen-ntu/MeshAnythingV2`, 350m) rebuilds a dense mesh as an a
 | Entry | `run.py`, with `../batch_common/stages.py`, `../batch_common/batch.py`, `../batch_common/pinned_env.py` and `../batch_common/retopo.py` |
 | Inputs | `mesh.glb` (yours), and `weights/config.json`, `weights/model.safetensors` (2.0 GB), `opt/config.json` (staged by modelpnt) |
 | Outputs | `retopo.glb`, `retopology.json`, `validation.json`, `preview-030.png`, `preview-210.png`, `result.json` |
-| GPU | `min_vram_gb = 8` (upstream: about 8 GB and 45 s on an A6000); tries L4, A100 |
+| GPU | `min_vram_gb = 8` (upstream: about 8 GB and 45 s on an A6000); unmeasured here. Colab runs use the A100 |
 | Code | `github.com/buaacyw/MeshAnythingV2` at `461d3b6ed750ab3443281b2e4a0e30e8ee98097e` |
 | Weights | `Yiwen-ntu/MeshAnythingV2` at `eaa7704d9d0c58456ab415e880e3fb82db9b3c81`, public |
 
@@ -28,7 +28,8 @@ A result with more than 1600 faces is refused, when it is made and again when th
 **Environment.** The install stage does not use the Colab image's Python or torch (3.13 and 2.14 when last seen, for which flash-attn does not build). It makes upstream's documented one in the run's own folder, and every later stage runs on it:
 
 - Python 3.10, a standalone CPython downloaded by `uv`; torch 2.1.1 and torchvision 0.16.1 from the cu118 index, with later installs constrained to them.
-- Upstream's `requirements.txt` at the pinned commit, which pins numpy 1.26.4.
+- setuptools 75.8.0 and wheel 0.45.1, pinned and held, with ninja; the environment is used as an activated one (`VIRTUAL_ENV`, `env/bin` first on `PATH`, `CC`/`CXX` defaulting to gcc and g++, and the CUDA headers and libraries of torch's own wheels on `CPATH` and `LIBRARY_PATH`).
+- Upstream's `requirements.txt` at the pinned commit, which pins numpy 1.26.4, installed with `pip -v` so a failed compile shows in `run.log`.
 - flash-attn 2.6.3 from the official prebuilt wheel for Python 3.10, torch 2.1 and CUDA 11.8, by URL. Nothing compiles flash-attn. The model has no other attention path.
 
 `result.json` records the versions that were actually there, the wheel's SHA-256, the GPU, peak memory sampled from `nvidia-smi` and the timings.

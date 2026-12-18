@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -47,11 +48,15 @@ class World:
 
     def __init__(self, uv="/usr/bin/uv", gcc=b"11.4.0\n", nvcc=NVCC, probe=PROBE, wheel=WHEEL):
         self.uv, self.gcc, self.nvcc, self.probe, self.wheel = uv, gcc, nvcc, probe, wheel
-        self.calls, self.fetched = [], []
+        self.calls, self.fetched, self.broken = [], [], None
 
     def call(self, command, **_):
         # What the command would have found in its environment.
         self.calls.append((list(command), os.environ.get("CUDA_HOME")))
+        if "venv" in command:
+            (Path(command[-1]) / "bin").mkdir(parents=True)
+        if self.broken and any(self.broken in word for word in command):
+            raise subprocess.CalledProcessError(1, command)
 
     def which(self, name):
         return self.uv if name == "uv" else None
@@ -68,8 +73,13 @@ class World:
             return self.gcc
         if command[0].endswith("nvcc"):
             return self.nvcc
+        if command[0] == "ninja":
+            return b"1.13.2\n"
         if command[-1] == "--version":
             return b"uv 0.9.9\n"
+        if command[-1] == trellis_env.BUILD_PROBE:
+            return json.dumps({"setuptools": "75.8.0", "wheel": "0.45.1", "CC": "cc", "CXX": "c++",
+                               "include": "/work/python/include/python3.10"}).encode()
         return b"a warning on the way\n" + json.dumps(self.probe).encode()
 
     def install(self, recipe, **more):
@@ -100,6 +110,7 @@ class TrellisEnvTest(unittest.TestCase):
         pins = dict(shipped["pins"])
         for name, data in ARCHIVES.items():
             pins[name + "_sha256"] = hashlib.sha256(data).hexdigest()
+        pins["flash_attn_wheel_sha256"] = hashlib.sha256(WHEEL).hexdigest()
         self.shipped, self.recipe = shipped, dict(shipped, pins=pins)
         self.env_python = str(self.root / "env" / "bin" / "python")
 
@@ -113,8 +124,10 @@ class TrellisEnvTest(unittest.TestCase):
             self.assertTrue(pins["flash_attn_wheel"].startswith(
                 "https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.3/flash_attn-2.7.3+cu12torch2.6"))
             self.assertIn("-cp310-cp310-linux_x86_64.whl", pins["flash_attn_wheel"])
-            # Nobody has hashed the wheel: the recipe says so and invents nothing.
-            self.assertTrue(pins["flash_attn_wheel_sha256"].startswith("UNVERIFIED"))
+            # The hash a real run observed from the real download.
+            self.assertEqual(pins["flash_attn_wheel_sha256"],
+                             "64ba4ed4a8c4c9b79d8a0959ebe3ffd6f7ea707ae222dbebe6a864237ac0e475")
+            self.assertEqual((pins["setuptools"], pins["wheel"]), ("75.8.0", "0.45.1"))
             for part in trellis_env.TOOLKIT_PINS:
                 self.assertRegex(pins[part + "_sha256"], r"^[0-9a-f]{64}$")
                 self.assertTrue(pins[part].startswith("https://developer.download.nvidia.com/compute/cuda/redist/"))
@@ -135,7 +148,7 @@ class TrellisEnvTest(unittest.TestCase):
             {"flash_attn_wheel_sha256": "abc"},
             {"cuda_nvcc_sha256": "UNVERIFIED: later"},
             {"cuda_nvcc": "https://developer.download.nvidia.com/x/cuda_nvcc-linux-x86_64-13.0.48-archive.tar.xz"},
-            {"nvdiffrast": "UNVERIFIED: later"},
+            {"nvdiffrast": "UNVERIFIED: later"}, {"setuptools": "UNVERIFIED: newest"}, {"wheel": ">=0.45"},
         ):
             with self.assertRaises(ValueError, msg=changed):
                 trellis_env.check_pins(with_pin(**changed))
@@ -168,12 +181,21 @@ class TrellisEnvTest(unittest.TestCase):
         self.assertFalse([c for c in commands if c[0] == sys.executable])
         installs = [c for c in commands if c[1:4] == ["-m", "pip", "install"]]
         self.assertTrue(installs and all(c[0] == self.env_python for c in installs))
-        torch = installs[0]
+        # The build tools first, pinned: uv's seed is whatever is newest.
+        self.assertEqual(installs[0][-3:], ["setuptools==75.8.0", "wheel==0.45.1", "ninja"])
+        torch = installs[1]
         self.assertEqual(torch[-4:], ["--index-url", "https://download.pytorch.org/whl/cu124",
                                       "torch==2.6.0", "torchvision==0.21.0"])
         # Everything after torch is held to it.
-        self.assertEqual((self.root / "env-constraints.txt").read_text(), "torch==2.6.0\ntorchvision==0.21.0\n")
-        self.assertTrue(all("-c" in c for c in installs[1:]))
+        self.assertEqual((self.root / "env-constraints.txt").read_text(),
+                         "torch==2.6.0\ntorchvision==0.21.0\nsetuptools==75.8.0\nwheel==0.45.1\n")
+        self.assertTrue(all("-c" in c for c in installs))
+        for command in installs[2:]:
+            self.assertFalse([w for w in command if w in ("setuptools", "wheel", "ninja")], command)
+        # The environment is used as an activated one, as upstream's is.
+        self.assertEqual(os.environ["VIRTUAL_ENV"], str(self.root / "env"))
+        self.assertIn(str(self.root / "env" / "bin"), os.environ["PATH"].split(os.pathsep)[:2])
+        self.assertEqual((os.environ["CC"], os.environ["CXX"]), ("gcc", "g++"))
         self.assertEqual(facts["uv"], "uv 0.9.9")
         self.assertEqual(facts["interpreter"], self.env_python)
         self.assertTrue(any(c[:3] == ["git", "-C", "trellis"] and c[-1] == self.recipe["pins"]["code"] for c in commands))
@@ -200,8 +222,12 @@ class TrellisEnvTest(unittest.TestCase):
         # No requirement by name anywhere: pip has nothing to build it from.
         for command in world.commands():
             self.assertFalse([w for w in command if w.replace("_", "-").startswith("flash-attn")], command)
-        # Nobody pinned the hash, so the run says what it saw.
         self.assertEqual(facts["flash_attn_wheel_sha256"], hashlib.sha256(WHEEL).hexdigest())
+        self.assertTrue(facts["flash_attn_wheel_sha256_pinned"])
+        # A recipe whose hash nobody has observed yet says what the run saw.
+        unpinned = dict(self.recipe, pins=dict(self.recipe["pins"], flash_attn_wheel_sha256="UNVERIFIED: not yet"))
+        facts = World(wheel=b"whatever arrived").install(unpinned)["environment"]
+        self.assertEqual(facts["flash_attn_wheel_sha256"], hashlib.sha256(b"whatever arrived").hexdigest())
         self.assertFalse(facts["flash_attn_wheel_sha256_pinned"])
 
     def test_a_pinned_wheel_hash_is_enforced(self):
@@ -230,6 +256,17 @@ class TrellisEnvTest(unittest.TestCase):
         self.assertEqual([c[-1].split("@")[0].rsplit("/", 1)[-1] for c, _ in native],
                          ["nvdiffrast.git", "nvdiffrec.git", "CuMesh.git", "FlexGEMM.git", "o-voxel"])
         self.assertTrue(all(home == str(cuda) for _, home in native))
+        # Verbose, so the compiler's output reaches the log whatever happens.
+        self.assertTrue(all(c[-3:-1] == ["-v", "--no-build-isolation"] for c, _ in native))
+        self.assertEqual(facts["build"], {"ninja": "1.13.2", "setuptools": "75.8.0", "wheel": "0.45.1", "CC": "cc",
+                                          "CXX": "c++", "include": "/work/python/include/python3.10"})
+        broken = World()
+        broken.broken = "nvdiffrast.git"
+        with self.assertRaises(RuntimeError) as refused:
+            broken.install(self.recipe)
+        self.assertIn("nvdiffrast.git@v0.4.0 did not build", str(refused.exception))
+        self.assertNotIn("\n", str(refused.exception))
+        self.assertFalse([c for c in broken.commands() if any("nvdiffrec" in w for w in c)])
         self.assertTrue(os.environ["PATH"].startswith(str(cuda / "bin") + os.pathsep))
         self.assertIn("release 12.4", facts["nvcc"])
         self.assertEqual(facts["gcc"], "11.4.0")

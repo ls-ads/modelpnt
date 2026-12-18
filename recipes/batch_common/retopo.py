@@ -45,7 +45,7 @@ def needs(flash_attn, more=()):
     """The pins a run uses by name. The index and wheel URLs are checked
     by `check`, since a URL is not a plain value."""
     flash = (pinned_env.FLASH_PIN,) if flash_attn else ()
-    return ("code", *pinned_env.BASE_PINS, *flash, *more)
+    return ("code", *pinned_env.BASE_PINS, *pinned_env.BUILD_PINS, *flash, *more)
 
 
 def check(recipe, flash_attn):
@@ -96,16 +96,20 @@ def install(recipe, url, flash_attn, held=(), skip=(), modules=("trimesh", "nump
     pinned_env.check_base(recipe, flash_attn)
     constraints = [f"{name}=={pinned_env.pin(recipe, name, pinned_env.VERSION)}" for name in held]
     revision = batch.commit(recipe, "code")
-    uv = pinned_env.make_venv(recipe, call, which)
+    uv = pinned_env.make_venv(recipe, call, which, held=constraints)
     facts = {
         "uv": pinned_env.said(output, [uv, "--version"]),
         # mesh2sdf and its like compile from source with the image's gcc.
         "gcc": pinned_env.said(output, ["gcc", "-dumpfullversion", "-dumpversion"]),
     }
-    pinned_env.install_torch(recipe, call, held=constraints)
+    pinned_env.install_torch(recipe, call)
     pinned_env.checkout("upstream", url, revision, call)
     listed, dropped = requirements(Path("upstream") / "requirements.txt", skip)
-    pinned_env.pip("-r", str(listed), call=call)
+    facts["build"] = pinned_env.build_tools(output)
+    # Some of these compile from source against the torch just installed.
+    # Upstream installs them with pip's own build isolation, so that is
+    # kept; the compiler's output still reaches the log.
+    pinned_env.build_native(("-r", str(listed)), call, options=())
     pinned = pinned_env.BASE_PINS
     probed = ("torchvision", *modules)
     if flash_attn:
@@ -259,4 +263,7 @@ class Script(batch.Script):
         # first stage on, anything upstream reaches for beyond them fails
         # instead of arriving unpinned.
         os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+        # Once install has made the environment, every stage runs in it
+        # as an activated one, as upstream's commands expect.
+        pinned_env.activate()
         return super().main(argv)

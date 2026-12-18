@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,10 +27,14 @@ class World:
     """Stand-ins for the ways the install reaches outside itself."""
 
     def __init__(self, probe, requirements=REQUIREMENTS):
-        self.probe, self.requirements, self.calls, self.fetched = probe, requirements, [], []
+        self.probe, self.requirements, self.calls, self.fetched, self.broken = probe, requirements, [], [], None
 
     def call(self, command, **_):
         self.calls.append(list(command))
+        if "venv" in command:
+            (Path(command[-1]) / "bin").mkdir(parents=True)
+        if self.broken and any(self.broken in word for word in command):
+            raise subprocess.CalledProcessError(1, command)
         if command[:3] == ["git", "-C", "upstream"] and "checkout" in command and self.requirements is not None:
             Path("upstream").mkdir(exist_ok=True)
             Path("upstream/requirements.txt").write_text(self.requirements)
@@ -41,8 +46,12 @@ class World:
     def output(self, command, **_):
         if command[0] == "gcc":
             return b"11.4.0\n"
+        if command[0] == "ninja":
+            return b"1.13.2\n"
         if command[-1] == "--version":
             return b"uv 0.9.9\n"
+        if command[-1] == pinned_env.BUILD_PROBE:
+            return json.dumps({"setuptools": "75.8.0", "wheel": "0.45.1"}).encode()
         return json.dumps(self.probe).encode()
 
     def install(self, recipe, **more):
@@ -73,22 +82,38 @@ class RetopoTest(unittest.TestCase):
         installs = [c for c in world.calls if c[1:4] == ["-m", "pip", "install"]]
         self.assertTrue(all(c[0] == self.env_python for c in installs))
         self.assertFalse([c for c in world.calls if c[0] == sys.executable])
-        self.assertEqual(installs[0][-4:], ["--index-url", "https://download.pytorch.org/whl/cu118",
+        # The build tools first, pinned, then torch from its own index.
+        self.assertEqual(installs[0][-3:], ["setuptools==75.8.0", "wheel==0.45.1", "ninja"])
+        self.assertEqual(installs[1][-4:], ["--index-url", "https://download.pytorch.org/whl/cu118",
                                             "torch==2.1.1", "torchvision==0.16.1"])
-        # Everything after torch is held to it, and numpy to its pin.
+        # Every install is held to torch and the build tools, and numpy to its pin.
         self.assertEqual((self.root / "env-constraints.txt").read_text(),
-                         "torch==2.1.1\ntorchvision==0.16.1\nnumpy==1.26.4\n")
-        self.assertTrue(all("-c" in c for c in installs[1:]))
-        self.assertEqual(installs[1][-2:], ["-r", str(Path("upstream") / "requirements.txt")])
+                         "torch==2.1.1\ntorchvision==0.16.1\nsetuptools==75.8.0\nwheel==0.45.1\nnumpy==1.26.4\n")
+        self.assertTrue(all("-c" in c for c in installs))
+        # Upstream's requirements verbosely, so a failed compile is in the
+        # log, and with pip's build isolation, as upstream installs them.
+        self.assertEqual(installs[2][-3:], ["-v", "-r", str(Path("upstream") / "requirements.txt")])
+        self.assertNotIn("--no-build-isolation", installs[2])
+        self.assertEqual(facts["build"], {"ninja": "1.13.2", "setuptools": "75.8.0", "wheel": "0.45.1"})
+        # The environment is used as an activated one.
+        self.assertEqual(os.environ["VIRTUAL_ENV"], str(self.root / "env"))
+        self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], str(self.root / "env" / "bin"))
+        self.assertEqual((os.environ["CC"], os.environ["CXX"]), ("gcc", "g++"))
         self.assertTrue(any(c[-1] == self.old["pins"]["code"] and "fetch" in c for c in world.calls))
         # flash-attn: the pinned wheel by file, never a requirement by name.
         wheel = self.root / "wheels" / "flash_attn-2.6.3+cu118torch2.1cxx11abiFALSE-cp310-cp310-linux_x86_64.whl"
         self.assertEqual(world.fetched, [self.old["pins"]["flash_attn_wheel"]])
-        self.assertEqual(installs[2][-2:], ["--no-deps", str(wheel)])
+        self.assertEqual(installs[3][-2:], ["--no-deps", str(wheel)])
         self.assertEqual(facts["flash_attn_wheel_sha256"], hashlib.sha256(WHEEL).hexdigest())
         self.assertFalse(facts["flash_attn_wheel_sha256_pinned"])
         self.assertEqual((facts["torch"], facts["gcc"], facts["uv"]), ("2.1.1+cu118", "11.4.0", "uv 0.9.9"))
         self.assertEqual((facts["interpreter"], facts["requirements_skipped"]), (self.env_python, []))
+        broken = World(probe)
+        broken.broken = "requirements.txt"
+        with self.assertRaises(RuntimeError) as refused:
+            broken.install(self.old, flash_attn=True, held=("numpy",))
+        self.assertIn("did not build", str(refused.exception))
+        self.assertEqual(broken.fetched, [])
         # The Colab image's own versions are not the pinned ones.
         with self.assertRaises(RuntimeError) as refused:
             World(dict(probe, python="3.13.1", torch="2.14.1+cu130", cuda="13.0")).install(self.old, flash_attn=True)
@@ -118,13 +143,34 @@ class RetopoTest(unittest.TestCase):
         for changed in ({"python": "3.11"}, {"torch": "2.2.0"}, {"cuda": "12.1"}, {"flash_attn": "2.7.3"},
                         {"torch_index": "https://download.pytorch.org/whl/cu121"},
                         {"flash_attn_wheel": "https://example.com/x.whl; rm -rf /"},
-                        {"flash_attn_wheel_sha256": "abc"}, {"code": "main"}, {"numpy": "UNVERIFIED: later"}):
+                        {"flash_attn_wheel_sha256": "abc"}, {"code": "main"}, {"numpy": "UNVERIFIED: later"}, {"setuptools": ">=75"}):
             world = World({})
             with self.assertRaises(ValueError, msg=changed):
                 world.install(with_pin(**changed), flash_attn=True, held=("numpy",))
             self.assertEqual(world.calls, [], changed)
         # Both spellings of the CUDA build in a wheel's name are the pinned one's.
         self.assertEqual([name.split("+")[1][:5] for name in pinned_env.flash_wheels(self.old)], ["cu11t", "cu118"])
+
+    def test_native_builds_find_the_cuda_headers_torchs_wheels_carry(self):
+        packages = self.root / "env" / "lib" / "python3.10" / "site-packages" / "nvidia"
+        (self.root / "env" / "bin").mkdir(parents=True)
+        os.environ.pop("CPATH", None)
+        os.environ["LIBRARY_PATH"] = "/already/there"
+        pinned_env.activate()
+        self.assertNotIn("CPATH", os.environ)
+        # The folders appear when torch is installed: activated again, they are found.
+        for part in ("cusparse/include", "cusparse/lib", "cublas/include"):
+            (packages / part).mkdir(parents=True)
+        calls = []
+        pinned_env.build_native("some-extension", call=lambda command, **_: calls.append(
+            (command, os.environ.get("CPATH"))))
+        self.assertEqual(calls[0][1].split(os.pathsep),
+                         [str(packages / "cublas" / "include"), str(packages / "cusparse" / "include")])
+        self.assertEqual(calls[0][0][-3:], ["-v", "--no-build-isolation", "some-extension"])
+        self.assertEqual(os.environ["LIBRARY_PATH"].split(os.pathsep),
+                         [str(packages / "cusparse" / "lib"), "/already/there"])
+        pinned_env.activate()
+        self.assertEqual(len(os.environ["CPATH"].split(os.pathsep)), 2)
 
     def test_staged_files_are_checked_and_cached_under_the_id_upstream_asks_for(self):
         inputs = self.root / "inputs"

@@ -1,6 +1,6 @@
 # trellis2-512
 
-TRELLIS.2 image to textured GLB at 512, as a `kind = batch` recipe for a Colab GPU. `owner-accepted`: non-commercial use only. **No run has finished**: the first one, on an A100, failed in the install stage, which has since been rewritten and not rerun. See [Image-to-3D batch recipes](../../docs/cloud-art.md) for how to run it and what survives.
+TRELLIS.2 image to textured GLB at 512, as a `kind = batch` recipe for a Colab GPU. `owner-accepted`: non-commercial use only. **No run has finished**: two runs on an A100 failed in the install stage. The second built the environment and failed compiling nvdiffrast, with no compiler output; the cause is not confirmed. See [Image-to-3D batch recipes](../../docs/cloud-art.md) for how to run it and what survives.
 
 | | |
 | --- | --- |
@@ -29,9 +29,11 @@ Environment: the install stage does not use the Colab image's Python, torch or C
 - flash-attn 2.7.3 from the official prebuilt wheel, by URL. Nothing compiles flash-attn.
 - nvcc, the CUDA runtime headers and CCCL at CUDA 12.4 from NVIDIA's redistributable archives, checked against NVIDIA's published SHA-256s. The native extensions (nvdiffrast, nvdiffrec, CuMesh, FlexGEMM, o-voxel) compile with these and the image's gcc. The install stops early, with one line, if gcc is missing or newer than 13 or if nvcc does not report 12.4.
 
-`result.json` records under `environment` the Python, torch, torchvision, CUDA, flash-attn, uv, gcc and nvcc versions that were actually there, and the SHA-256 of the flash-attn wheel it downloaded. **`flash_attn_wheel_sha256` is not pinned yet**: nobody has hashed the wheel, so the first run records what it saw. After the first successful run, copy `environment.flash_attn_wheel_sha256` from `result.json` into `[pins]`; from then on any other file is refused.
+`result.json` records under `environment` the Python, torch, torchvision, CUDA, flash-attn, uv, gcc and nvcc versions that were actually there, and the SHA-256 of the flash-attn wheel it downloaded. `flash_attn_wheel_sha256` is the hash observed on the second run's real download; any other file is refused. setuptools 75.8.0 and wheel 0.45.1 are pinned as the build tools, with ninja, because `uv` otherwise seeds whatever is newest; they are the releases current when torch 2.6.0 came out, not something upstream names. Each native extension is installed with `pip -v`, so the compiler's output is in `run.log` whether or not the build fails, and the build tools found are logged before the first one.
 
-Unverified: that the native extensions compile in this environment, the wheel's hash, the CPython patch release and the unpinned pip packages, peak memory, install and run time. Untested choice: `background = ZhengPeng7/BiRefNet` (MIT). There is no attention option: TRELLIS.2's sparse attention accepts only flash-attn or xformers, so the recipe always uses flash-attn.
+Install-only run: set `stop_after = install` in `[params]` and run as usual, on the same accelerator. The run checks the GPU, builds the environment, writes `install-check.json` (`"model_run": false`, the environment's versions, stage times) and stops. It fetches no weights, generates nothing and writes no `result.json`; the weights and generate stages refuse to start in that mode. Set it back to `none` for a real run: on the same runtime the finished install is reused.
+
+Unverified: that the native extensions compile in this environment, the CPython patch release and the unpinned pip packages, peak memory, install and run time. Untested choice: `background = ZhengPeng7/BiRefNet` (MIT). There is no attention option: TRELLIS.2's sparse attention accepts only flash-attn or xformers, so the recipe always uses flash-attn.
 
 Pins come from Zombie Zoo's `tools/colab_art/trellis.py`, this repository's earlier worker and upstream's `setup.sh` at the pinned commit.
 

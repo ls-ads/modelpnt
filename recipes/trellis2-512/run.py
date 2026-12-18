@@ -66,6 +66,15 @@ def background(recipe):
     return value
 
 
+def stop_after(recipe):
+    """`none`, or `install`: build the environment and stop, to find out
+    whether it builds without paying for weights and a generation."""
+    value = recipe["params"].get("stop_after", "none")
+    if value not in ("none", "install"):
+        raise ValueError("recipe param `stop_after` is none or install")
+    return value
+
+
 def revisions(recipe):
     """Every revision the run used, for result.json."""
     found = {recipe["checkpoint"]: recipe["revision"]}
@@ -216,21 +225,47 @@ def child(stage):
     return stages.read_json(Path(f"{stage}.info.json")) or {}
 
 
+def check_gpu(child):
+    gpu = child("gpu")
+    # That check ran on the image's Python. What generates is the
+    # environment install reports, so the two are not confused.
+    gpu["image"] = gpu.pop("environment", {})
+    return gpu
+
+
+def install(run, child):
+    work = Path.cwd()
+    return run.stage("install", lambda: child("install"), local=[work / "trellis", trellis_env.interpreter(work)],
+                     key=install_key(run.recipe))
+
+
+def install_check(run, child):
+    """The run that stops after install. It writes install-check.json and
+    never result.json: no model ran, and nothing it leaves says one did."""
+    recipe = run.recipe
+    report = {
+        "recipe": recipe["name"], "colab_id": run.job.get("colab_id", ""), "stopped_after": "install",
+        "model_run": False, "gpu": check_gpu(child), "environment": install(run, child).get("environment", {}),
+        "revisions": revisions(recipe), "unverified": recipe.get("unverified", []),
+        "stages": {name: {"seconds": s["seconds"], "skipped": s["skipped"]} for name, s in run.stages.items()},
+    }
+    stages.write_json(run.path("install-check.json"), report)
+    return {"file": run.name("install-check.json"), "outputs": []}
+
+
 def orchestrate(run, inputs, child=child):
     recipe = run.recipe
+    if stop_after(recipe) == "install":
+        return install_check(run, child)
     glb = run.name("candidate.glb")
     key = generate_key(recipe, inputs / "source.png")
     gpu = {}
     # A fresh runtime that restored a finished GLB needs no GPU stack to
     # validate and preview it; one that did not starts from the top.
     if not run.proven("generate", key):
-        gpu = child("gpu")
-        # That check ran on the image's Python. What generated is the
-        # environment install reports, so the two are not confused.
-        gpu["image"] = gpu.pop("environment", {})
+        gpu = check_gpu(child)
         work = Path.cwd()
-        run.stage("install", lambda: child("install"), local=[work / "trellis", trellis_env.interpreter(work)],
-                  key=install_key(recipe))
+        install(run, child)
         run.stage("weights", lambda: child("weights"), local=[work / "weights" / "pipeline.json"],
                   key=settings_key(recipe))
     made = run.stage("generate", lambda: child("generate"), outputs=[glb], key=key)
@@ -260,10 +295,12 @@ def main(argv=None):
     trellis_env.activate()
     run = stages.Run(job, out)
     if args.stage:
+        if stop_after(job["recipe"]) == "install" and args.stage not in trellis_env.LAUNCHER_STAGES:
+            raise PermissionError(f"stop_after = install: the {args.stage} stage does not run")
         stages.write_json(Path(f"{args.stage}.info.json"), BODIES[args.stage](run, inputs))
         return 0
     result = orchestrate(run, inputs)
-    print(json.dumps({"result": run.name("result.json"), "outputs": sorted(result["outputs"])}))
+    print(json.dumps({"result": result.get("file", run.name("result.json")), "outputs": sorted(result["outputs"])}))
     return 0
 
 

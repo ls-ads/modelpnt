@@ -95,7 +95,7 @@ class TrellisTest(unittest.TestCase):
         for name in ("run.py", "recipe.ini", "README.md"):
             self.assertNotIn("sdpa", (HERE / name).read_text(encoding="utf-8"), name)
         self.assertEqual(self.recipe["pins"]["flash_attn"], "2.7.3")
-        self.assertIn("flash_attn_wheel_sha256", self.recipe["unverified"])
+        self.assertNotIn("flash_attn_wheel_sha256", self.recipe["unverified"])
         (self.root / "job.json").write_text(json.dumps(self.job))
         settings = {"MODELPNT_JOB": str(self.root / "job.json"), "MODELPNT_OUT_DIR": str(self.out),
                     "MODELPNT_INPUT_DIR": str(self.inputs), "ATTN_BACKEND": "sdpa"}
@@ -203,8 +203,8 @@ class TrellisTest(unittest.TestCase):
         self.assertNotIn("environment", saved["gpu"])
         for name in ("python", "torch", "torchvision", "torch_index", "cuda", "flash_attn", "flash_attn_wheel"):
             self.assertEqual(saved["revisions"][name], self.recipe["pins"][name])
-        self.assertNotIn("flash_attn_wheel_sha256", saved["revisions"])
-        self.assertIn("flash_attn_wheel_sha256", saved["unverified"])
+        self.assertRegex(saved["revisions"]["flash_attn_wheel_sha256"], r"^[0-9a-f]{64}$")
+        self.assertIn("native_build", saved["unverified"])
         self.assertEqual(saved["revisions"]["microsoft/TRELLIS.2-4B"], self.recipe["revision"])
         self.assertEqual(saved["revisions"]["code"], self.recipe["pins"]["code"])
         self.assertNotIn("vram_at_512", saved["revisions"])
@@ -217,6 +217,41 @@ class TrellisTest(unittest.TestCase):
         self.assertEqual(set(saved["stages"]), {"install", "weights", "generate", "validate", "preview"})
         self.assertIn("skipped", saved["preview"])
         self.assertEqual(saved["validation"]["geometry"]["faces"], 1)
+
+    def test_stopping_after_install_never_looks_like_a_model_run(self):
+        self.assertEqual(recipe_run.stop_after(self.recipe), "none")
+        with self.assertRaises(ValueError):
+            recipe_run.stop_after({"params": {"stop_after": "generate"}})
+        self.job["recipe"] = dict(self.recipe, params=dict(self.recipe["params"], stop_after="install"))
+        # Not even the image is needed: nothing reads it.
+        (self.inputs / "source.png").unlink()
+        calls = []
+        result = self.orchestrate(calls)
+        self.assertEqual(calls, ["gpu", "install"])
+        self.assertEqual(result, {"file": "install-check.json", "outputs": []})
+        names = sorted(p.name for p in self.out.iterdir() if p.is_file() and p.name != "progress.json")
+        self.assertEqual(names, ["install-check.json"])
+        saved = json.loads((self.out / "install-check.json").read_text())
+        self.assertIs(saved["model_run"], False)
+        self.assertEqual(saved["stopped_after"], "install")
+        self.assertEqual(saved["environment"], ENVIRONMENT)
+        self.assertEqual(saved["gpu"]["name"], "Test A100")
+        self.assertEqual(set(saved["stages"]), {"install"})
+        for word in ("peak_vram_bytes", "generate_timings", "validation", "outputs", "textured"):
+            self.assertNotIn(word, saved)
+        # The stages that would make a model run refuse to start at all.
+        (self.root / "job.json").write_text(json.dumps(self.job))
+        settings = {"MODELPNT_JOB": str(self.root / "job.json"), "MODELPNT_OUT_DIR": str(self.out),
+                    "MODELPNT_INPUT_DIR": str(self.inputs)}
+        body = mock.Mock(return_value={})
+        with mock.patch.dict(os.environ, settings), \
+                mock.patch.dict(recipe_run.BODIES, {name: body for name in recipe_run.CHILD_STAGES}):
+            for stage in ("weights", "generate", "validate", "preview"):
+                with self.assertRaises(PermissionError):
+                    recipe_run.main(["--stage", stage])
+            body.assert_not_called()
+            recipe_run.main(["--stage", "install"])
+            body.assert_called_once()
 
     def test_a_rerun_skips_only_what_it_can_prove(self):
         self.orchestrate([])

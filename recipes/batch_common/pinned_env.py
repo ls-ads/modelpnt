@@ -47,7 +47,17 @@ BASE_PINS = ("python", "torch", "torchvision", "cuda")
 FLASH_PIN = "flash_attn"
 WHEEL_PIN = "flash_attn_wheel"
 WHEEL_DIGEST = "flash_attn_wheel_sha256"
+# What native code is built with: without build isolation pip brings no
+# build requirement of its own, so these are the environment's.
+BUILD_PINS = ("setuptools", "wheel")
 CONSTRAINTS = "env-constraints.txt"
+
+BUILD_PROBE = (
+    "import json, setuptools, sysconfig, wheel; "
+    "print(json.dumps({'setuptools': setuptools.__version__, 'wheel': wheel.__version__, "
+    "'CC': sysconfig.get_config_var('CC'), 'CXX': sysconfig.get_config_var('CXX'), "
+    "'include': sysconfig.get_paths()['include']}))"
+)
 
 
 def interpreter(work=None):
@@ -109,7 +119,7 @@ def check_base(recipe, flash_attn=True):
     """The pins the environment is built from are there and agree with
     each other: the index is the pinned CUDA's, and the wheel is the one
     built for this Python, torch and CUDA."""
-    for name in BASE_PINS:
+    for name in BASE_PINS + BUILD_PINS:
         pin(recipe, name, VERSION)
     cuda = pin(recipe, "cuda", VERSION)
     if not pin(recipe, "torch_index", URL).endswith("/cu" + cuda.replace(".", "")):
@@ -156,7 +166,41 @@ def find_uv(call=subprocess.check_call, which=shutil.which):
     return str(target / "bin" / "uv")
 
 
-def make_venv(recipe, call=subprocess.check_call, which=shutil.which):
+def activate():
+    """The environment as an activated one, for every stage's process and
+    for every build: upstreams build and run inside an activated
+    environment."""
+    env = Path.cwd() / ENV
+    if not (env / "bin").is_dir():
+        return
+    # A build looks for `ninja` and `python` on PATH, not beside the
+    # interpreter.
+    os.environ["VIRTUAL_ENV"] = str(env)
+    paths = os.environ.get("PATH", "").split(os.pathsep)
+    os.environ["PATH"] = os.pathsep.join([str(env / "bin")] + [p for p in paths if p != str(env / "bin")])
+    # A standalone CPython may name a compiler the image does not have.
+    os.environ.setdefault("CC", "gcc")
+    os.environ.setdefault("CXX", "g++")
+    # torch's own headers include cusparse.h, cublas and the rest. The CUDA
+    # wheels torch depends on ship those headers and libraries (measured:
+    # a live build stopped at `cusparse.h: No such file`).
+    wheels = sorted(env.glob("lib/python*/site-packages/nvidia/*"))
+    _prepend("CPATH", [w / "include" for w in wheels])
+    _prepend("LIBRARY_PATH", [w / "lib" for w in wheels])
+
+
+def _prepend(name, folders):
+    """Put the folders that exist at the front of a search-path variable."""
+    have = [p for p in os.environ.get(name, "").split(os.pathsep) if p]
+    new = [str(f) for f in folders if f.is_dir() and str(f) not in have]
+    if new or have:
+        os.environ[name] = os.pathsep.join(new + have)
+
+
+def make_venv(recipe, call=subprocess.check_call, which=shutil.which, activate=activate, held=()):
+    """The environment, empty but for its pinned build tools, and the
+    constraints file that holds torch, torchvision, the build tools and
+    whatever else `held` names for every install that follows."""
     work = Path.cwd()
     uv = find_uv(call, which)
     # The CPython is uv's own download, in this run's folder: a system
@@ -164,12 +208,19 @@ def make_venv(recipe, call=subprocess.check_call, which=shutil.which):
     os.environ.update(UV_PYTHON_INSTALL_DIR=str(work / "python"), UV_PYTHON_PREFERENCE="only-managed")
     shutil.rmtree(work / ENV, ignore_errors=True)
     call([uv, "venv", "--seed", "--python", pin(recipe, "python", VERSION), str(work / ENV)])
+    pinned = [f"{name}=={pin(recipe, name, VERSION)}" for name in ("torch", "torchvision") + BUILD_PINS]
+    (work / CONSTRAINTS).write_text("\n".join([*pinned, *held]) + "\n")
+    activate()
+    # uv seeds whatever setuptools is newest that day. The build tools are
+    # pinned instead, with ninja, which torch's extension builder runs.
+    pip(*pinned[2:], "ninja", call=call)
     return uv
 
 
 def pip(*packages, options=(), call=subprocess.check_call):
-    """Install into the environment. torch and torchvision are held at
-    their pins, so a dependency cannot quietly replace them."""
+    """Install into the environment. torch, torchvision and the build
+    tools are held at their pins, so a dependency cannot quietly replace
+    them."""
     words = [str(interpreter()), "-m", "pip", "install", "--no-input"]
     constraints = Path.cwd() / CONSTRAINTS
     if constraints.is_file():
@@ -177,13 +228,10 @@ def pip(*packages, options=(), call=subprocess.check_call):
     call([*words, *options, *packages])
 
 
-def install_torch(recipe, call=subprocess.check_call, held=()):
-    """torch and torchvision from the pinned index, then a constraints
-    file that holds them, and whatever else `held` names, for every
-    install that follows."""
+def install_torch(recipe, call=subprocess.check_call):
+    """torch and torchvision from the pinned index."""
     torch = [f"torch=={pin(recipe, 'torch', VERSION)}", f"torchvision=={pin(recipe, 'torchvision', VERSION)}"]
     pip(*torch, options=["--index-url", pin(recipe, "torch_index", URL)], call=call)
-    (Path.cwd() / CONSTRAINTS).write_text("\n".join([*torch, *held]) + "\n")
 
 
 def install_flash_attn(recipe, call=subprocess.check_call, fetch=download):
@@ -195,6 +243,37 @@ def install_flash_attn(recipe, call=subprocess.check_call, fetch=download):
         print(f"{WHEEL_DIGEST} observed: {digest} (pin it in recipe.ini after this run succeeds)", flush=True)
     pip(str(wheel), options=["--no-deps"], call=call)
     return {WHEEL_DIGEST: digest, WHEEL_DIGEST + "_pinned": pinned}
+
+
+def build_tools(output=subprocess.check_output):
+    """What native code is about to be built with, in the log before the
+    first build starts and in result.json afterwards."""
+    found = {"ninja": said(output, ["ninja", "--version"])}
+    probe = said(output, [str(interpreter()), "-c", BUILD_PROBE])
+    try:
+        found.update(json.loads(probe.rsplit("; ", 1)[-1]))
+    except ValueError:
+        found["python"] = probe
+    print("native extensions build with:", json.dumps(found, sort_keys=True), flush=True)
+    return found
+
+
+def build_native(package, call=subprocess.check_call, activate=activate, options=("--no-build-isolation",)):
+    """Compile native code as upstream does. -v makes pip pass the
+    compiler's own output through as it happens: without it a failed build
+    can say nothing at all. `package` is one requirement, or the words
+    that name several (`-r`, a file)."""
+    # Again, now that torch's CUDA wheels are installed: their header and
+    # library folders did not exist when the environment was first made.
+    activate()
+    words = [package] if isinstance(package, str) else list(package)
+    try:
+        pip(*words, options=["-v", *options], call=call)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            f"the native extension {' '.join(words)} did not build (pip exit {error.returncode}): "
+            "the compiler's output is above this line in run.log"
+        ) from None
 
 
 def said(output, command):
