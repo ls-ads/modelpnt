@@ -491,8 +491,8 @@ class RunnerCase(unittest.TestCase):
                 runner.load_config(bad, attributes.get)
 
 
-class KeepTimesCase(unittest.TestCase):
-    def test_unchanged_files_keep_their_time_and_changed_ones_do_not(self):
+class SyncTreeCase(unittest.TestCase):
+    def test_only_what_differs_is_touched(self):
         import os
         with tempfile.TemporaryDirectory() as folder:
             old, fresh = Path(folder, "src"), Path(folder, "src.new")
@@ -500,20 +500,26 @@ class KeepTimesCase(unittest.TestCase):
                 (root / "crates").mkdir(parents=True)
             (old / "crates" / "same.rs").write_text("fn a() {}")
             (old / "crates" / "edited.rs").write_text("fn b() {}")
-            for name in ("same.rs", "edited.rs"):
-                os.utime(old / "crates" / name, ns=(10**18, 10**18))
+            (old / "gone").mkdir()
+            (old / "gone" / "removed.rs").write_text("fn x() {}")
+            for path in (old / "crates" / "same.rs", old / "crates" / "edited.rs", old / "crates"):
+                os.utime(path, ns=(10**18, 10**18))
             (fresh / "crates" / "same.rs").write_text("fn a() {}")
             (fresh / "crates" / "edited.rs").write_text("fn c() {}")
-            (fresh / "crates" / "added.rs").write_text("fn d() {}")
-            self.assertEqual(runner.keep_unchanged_times(old, fresh), 1)
-            self.assertEqual((fresh / "crates" / "same.rs").stat().st_mtime_ns, 10**18)
-            self.assertNotEqual((fresh / "crates" / "edited.rs").stat().st_mtime_ns, 10**18)
+            self.assertEqual(runner.sync_tree(fresh, old), (1, 1))
+            self.assertEqual((old / "crates" / "same.rs").stat().st_mtime_ns, 10**18)
+            self.assertEqual((old / "crates").stat().st_mtime_ns, 10**18)
+            self.assertEqual((old / "crates" / "edited.rs").read_text(), "fn c() {}")
+            self.assertNotEqual((old / "crates" / "edited.rs").stat().st_mtime_ns, 10**18)
+            self.assertFalse((old / "gone").exists())
 
-    def test_a_first_unpack_has_nothing_to_keep(self):
+    def test_a_first_unpack_copies_everything(self):
         with tempfile.TemporaryDirectory() as folder:
-            fresh = Path(folder, "src.new")
-            fresh.mkdir()
-            self.assertEqual(runner.keep_unchanged_times(Path(folder, "src"), fresh), 0)
+            fresh, dest = Path(folder, "src.new"), Path(folder, "src")
+            (fresh / "a").mkdir(parents=True)
+            (fresh / "a" / "x.rs").write_text("fn a() {}")
+            self.assertEqual(runner.sync_tree(fresh, dest), (1, 0))
+            self.assertEqual((dest / "a" / "x.rs").read_text(), "fn a() {}")
 
 
 if __name__ == "__main__":

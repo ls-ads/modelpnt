@@ -256,31 +256,51 @@ def unpack_snapshot(archive, dest):
         raise Refusal("source snapshot is not a readable gzip tar") from None
 
 
-def keep_unchanged_times(old, fresh):
-    """Give every file in `fresh` that is byte-identical in `old` its old modification time.
+def sync_tree(fresh, dest):
+    """Make `dest` hold exactly the files of `fresh`, touching only what differs.
 
-    Cargo decides what to rebuild from source times. A freshly unpacked tree is all new, so
-    without this every workspace crate would be rebuilt by every task, changed or not.
-    A file whose bytes differ keeps its new time, so a change is never missed.
+    Cargo decides what to rebuild from the times of sources and of the folders its build
+    scripts watch. Replacing the whole tree makes all of it look new, so every workspace
+    crate would be rebuilt by every task. Here an unchanged file is left alone, a changed or
+    new one is written, and a file the snapshot no longer has is deleted. Returns how many
+    files were written and deleted.
     """
-    if not old.is_dir():
-        return 0
-    kept = 0
-    for path in fresh.rglob("*"):
-        if not path.is_file():
+    dest.mkdir(parents=True, exist_ok=True)
+    wanted = set()
+    written = 0
+    for path in sorted(fresh.rglob("*")):
+        relative = path.relative_to(fresh)
+        target = dest / relative
+        if path.is_dir():
+            if target.is_symlink() or (target.exists() and not target.is_dir()):
+                target.unlink()
+            target.mkdir(parents=True, exist_ok=True)
+            wanted.add(relative)
             continue
-        before = old / path.relative_to(fresh)
-        try:
-            if not before.is_file() or before.is_symlink():
-                continue
-            info = before.stat()
-            if info.st_size != path.stat().st_size or file_sha256(before) != file_sha256(path):
-                continue
-            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
-            kept += 1
-        except OSError:
+        wanted.add(relative)
+        same = (target.is_file() and not target.is_symlink()
+                and target.stat().st_size == path.stat().st_size
+                and file_sha256(target) == file_sha256(path))
+        if same:
             continue
-    return kept
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        elif target.exists() or target.is_symlink():
+            target.unlink()
+        shutil.copyfile(path, target)
+        os.chmod(target, 0o755 if path.stat().st_mode & 0o100 else 0o644)
+        written += 1
+    deleted = 0
+    # Deepest first, so a folder is empty by the time it is reached.
+    for path in sorted(dest.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+        if path.relative_to(dest) in wanted:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+            deleted += 1
+    return written, deleted
 
 
 # ---------------------------------------------------------------- cargo test output
@@ -565,9 +585,7 @@ class Runner:
             shutil.rmtree(fresh, ignore_errors=True)
             fresh.mkdir(parents=True)
             unpack_snapshot(archive, fresh)
-            keep_unchanged_times(src, fresh)
-            shutil.rmtree(src, ignore_errors=True)
-            fresh.rename(src)
+            sync_tree(fresh, src)
         finally:
             archive.unlink(missing_ok=True)
             shutil.rmtree(fresh, ignore_errors=True)
