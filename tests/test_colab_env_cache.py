@@ -137,6 +137,16 @@ class EnvCacheTest(unittest.TestCase):
         self.stop.set()
         self.assertEqual(self.cache(work).save(KEY, PATHS, {}, self.stop)["reason"], "stopped")
         self.assertFalse(any(name.endswith("env.json") for name in self.bucket.objects))
+        # A restore stopped between two files leaves nothing, and the archive is not blamed.
+        good = self.cache(work)
+        self.assertEqual(good.save(KEY, PATHS, {}, threading.Event())["state"], "saved")
+        fresh = self.root / "two"
+        fresh.mkdir()
+        stopped = self.cache(fresh)
+        self.assertEqual(stopped.restore(KEY, PATHS, self.stop)["reason"], "stopped")
+        self.assertEqual((list(fresh.iterdir()), stopped.bad), ([], set()))
+        for name in [n for n in self.bucket.objects if n.startswith("cache/")]:
+            del self.bucket.objects[name]
         (work / "env").rename(work / "gone")
         self.assertIn("nothing to keep", self.cache(work).save(KEY, PATHS, {}, threading.Event())["reason"])
 

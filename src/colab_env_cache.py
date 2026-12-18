@@ -18,7 +18,8 @@ and a different image or folder is a different object.
 The workload never sees the storage token. It leaves `request.json` in the
 folder named by MODELPNT_CACHE_DIR and waits for `reply-ID.json`; the
 launcher, which holds the token, does the transfer on a thread so the
-run's hard stop is still enforced.
+run's hard stop is still enforced. The workload waits while its folders
+are read or written, so an archive is never taken of a build in progress.
 
 Nothing here is trusted beyond the bucket itself: whoever can write the
 bucket can replace both files. The SHA-256 catches a damaged or half
@@ -271,10 +272,11 @@ class Cache:
             else:
                 target.unlink(missing_ok=True)
 
-    def restore(self, key, paths):
+    def restore(self, key, paths, stop=None):
         """Unpack the archive into the work folder, or say why not. On
         anything but a hit the named paths are left absent, so the stage
-        builds into clean folders."""
+        builds into clean folders. `stop` ends it between two files: the
+        run it was for is over, and nothing else may be writing here."""
         started = time.time()
         paths = list(paths)
         if not paths or not all(inside(p) for p in paths):
@@ -292,6 +294,8 @@ class Cache:
                 source = Hashed(reply)
                 with tarfile.open(fileobj=source, mode="r|") as tar:
                     for member in tar:
+                        if stop is not None and stop.is_set():
+                            raise CacheError("stopped")
                         if not inside(member.name) or member.name.split("/")[0] not in roots:
                             raise CacheError("the archive holds a path the stage did not name")
                         tar.extract(member, self.work, filter="tar")
@@ -301,7 +305,8 @@ class Cache:
                 raise CacheError("the archive is not the one its record describes")
         except Exception as error:  # every failure is a miss: the stage builds instead
             self.clear(paths)
-            self.bad.add(key)
+            if str(error) != "stopped":
+                self.bad.add(key)
             reason = str(error) if isinstance(error, CacheError) else f"restore failed ({type(error).__name__})"
             return {"state": "miss", "reason": reason, "seconds": round(time.time() - started, 1)}
         return {"state": "hit", "bytes": source.count, "sha256": manifest["sha256"],
@@ -391,7 +396,7 @@ class Service:
         action, key, paths = request.get("action"), str(request.get("key", "")), request.get("paths") or []
         try:
             if action == "restore":
-                reply = self.cache.restore(key, paths)
+                reply = self.cache.restore(key, paths, stop)
             elif action == "save":
                 reply = self.cache.save(key, paths, request.get("info") or {}, stop)
             else:
@@ -404,10 +409,11 @@ class Service:
         os.replace(partial, self.folder / f"reply-{request['id']}.json")
 
     def close(self):
-        """The run is ending: stop a transfer in flight and wait briefly."""
+        """The run is ending: stop a transfer in flight and wait for it to
+        let go of the work folder, which the next run may be given."""
         self.stop.set()
         if self.thread:
-            self.thread.join(30)
+            self.thread.join(120)
 
 
 def _read(path):

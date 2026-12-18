@@ -20,8 +20,11 @@ UNVERIFIED = "UNVERIFIED"
 # work folder beside those products. The output folder is per run; the work
 # folder can outlive a run, and then the next run finds the stage finished.
 LOCAL_MARKERS = ".modelpnt-stages"
-# How long a stage waits for a cached environment to arrive or be stored.
-CACHE_WAIT_S = 1800
+# How long a stage waits for its environment to be stored in the cache
+# before it goes on without, and for one to arrive before it gives up: a
+# restore half done cannot be built over, so that wait is the run's own.
+SAVE_WAIT_S = 1800
+RESTORE_WAIT_S = 6 * 3600
 
 
 def sha256(path):
@@ -90,10 +93,11 @@ def load_job(environment=os.environ):
     return job, Path(environment["MODELPNT_OUT_DIR"]), Path(environment["MODELPNT_INPUT_DIR"])
 
 
-def ask_cache(action, body, wait_s=CACHE_WAIT_S, environment=os.environ, clock=time.time, sleep=time.sleep):
+def ask_cache(action, body, wait_s=SAVE_WAIT_S, environment=os.environ, clock=time.time, sleep=time.sleep):
     """Ask the launcher, which holds the storage token, to restore or save
     a built environment (modelpnt_env_cache.py). Returns its reply, or None
-    when the run has no cache or no reply came in time."""
+    when the run has no cache. Raises TimeoutError when no reply came in
+    time, after telling the launcher to stop."""
     folder = environment.get("MODELPNT_CACHE_DIR")
     if not folder:
         return None
@@ -108,13 +112,14 @@ def ask_cache(action, body, wait_s=CACHE_WAIT_S, environment=os.environ, clock=t
     # Tell the launcher to stop: what it sends from here on would be read
     # while the next stage is already writing.
     write_json(Path(folder) / "cancel.json", {"id": ident})
-    return None
+    raise TimeoutError(f"the environment cache did not answer a {action} in {wait_s} s")
 
 
 class Run:
     """One run's output folder, and the stages finished in it."""
 
     def __init__(self, job, out, clock=time.time, machine=machine_id, work=None, cache=ask_cache):
+        # `cache(action, body, wait_s)` is how the launcher is asked.
         self.job = job
         self.recipe = job["recipe"]
         self.out = Path(out)
@@ -229,9 +234,18 @@ class Run:
         if cached:
             self.stages[stage]["restored"] = True
         elif cache:
-            saved = self.cache("save", {"key": self._cache_key(stage, key), "paths": cache, "info": info})
-            self.stages[stage]["cache"] = (saved or {}).get("state", "off")
+            self.stages[stage]["cache"] = self._saved(stage, key, cache, info)
         return info
+
+    def _saved(self, stage, key, cache, info):
+        """Offer what the stage built to the cache. Failing to store it
+        costs the next runtime a build, never this run its result."""
+        try:
+            saved = self.cache("save", {"key": self._cache_key(stage, key), "paths": cache, "info": info},
+                               SAVE_WAIT_S)
+        except TimeoutError:
+            return "timeout"
+        return (saved or {}).get("state", "off")
 
     def _cache_key(self, stage, key):
         material = json.dumps([self.recipe["name"], stage, key], sort_keys=True)
@@ -239,8 +253,10 @@ class Run:
 
     def _restored(self, stage, key, cache, local):
         """The cache's reply if it put the stage's products in place, all
-        of them: a hit that leaves a local path missing is not one."""
-        reply = self.cache("restore", {"key": self._cache_key(stage, key), "paths": cache})
+        of them: a hit that leaves a local path missing is not one. A
+        restore that never answers ends the stage: its folders may be half
+        written, and nothing can safely be built over them."""
+        reply = self.cache("restore", {"key": self._cache_key(stage, key), "paths": cache}, RESTORE_WAIT_S)
         if not isinstance(reply, dict) or reply.get("state") != "hit" or not isinstance(reply.get("info"), dict):
             return None
         if not all(Path(p).exists() for p in local):

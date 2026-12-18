@@ -56,7 +56,7 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(result["restriction"], "A dependency is non-commercial.")
         self.assertTrue((accepted.out / "result.json").is_file())
 
-    def shared_run(self, name, work, machine="m1", cache=lambda action, body: None):
+    def shared_run(self, name, work, machine="m1", cache=lambda action, body, wait_s: None):
         out = self.root / name
         out.mkdir(exist_ok=True)
         return stages.Run({"recipe": recipe(), "colab_id": name}, out, machine=lambda: machine, work=work, cache=cache)
@@ -113,8 +113,10 @@ class StagesTest(unittest.TestCase):
             return {"torch": "2.6.0"}
 
         def cache_with(restore, save=None):
-            def cache(action, body):
+            def cache(action, body, wait_s):
                 asked.append((action, body["paths"], body["key"]))
+                if isinstance(save, Exception) and action == "save":
+                    raise save
                 if action == "restore" and restore and restore.get("state") == "hit" and restore.get("unpacks", True):
                     (work / "env").mkdir(exist_ok=True)
                 return restore if action == "restore" else save
@@ -156,6 +158,23 @@ class StagesTest(unittest.TestCase):
             self.assertEqual((len(built), info), (before + 1, {"torch": "2.6.0"}), reply)
             self.assertFalse(run.stages["install"]["skipped"])
             self.assertEqual(run.stages["install"]["cache"], "off")
+        # Storing that never answers costs the next runtime a build, not this run.
+        (work / "env").rmdir()
+        (work / stages.LOCAL_MARKERS / "install.json").unlink()
+        run, info = stage("out-slow", cache_with({"state": "miss"}, TimeoutError("slow")))
+        self.assertEqual((info, run.stages["install"]["cache"]), ({"torch": "2.6.0"}, "timeout"))
+        # A restore that never answers ends the stage: nothing is built over half an archive.
+        (work / "env").rmdir()
+        (work / stages.LOCAL_MARKERS / "install.json").unlink()
+
+        def silent(action, body, wait_s):
+            self.assertEqual(wait_s, stages.RESTORE_WAIT_S)
+            raise TimeoutError("no reply")
+
+        before = len(built)
+        with self.assertRaises(TimeoutError):
+            stage("out-silent", silent)
+        self.assertEqual(len(built), before)
         # A run with no cache at all asks nobody.
         self.assertIsNone(stages.ask_cache("restore", {}, environment={}))
 
@@ -175,7 +194,8 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(reply, {"state": "miss"})
         request = json.loads((folder / "request.json").read_text())
         self.assertEqual((request["action"], request["key"], request["paths"]), ("restore", "k", ["env"]))
-        self.assertIsNone(stages.ask_cache("save", {"key": "k", "paths": ["env"]}, 60, environment, lambda: now[0], answer))
+        with self.assertRaises(TimeoutError):
+            stages.ask_cache("save", {"key": "k", "paths": ["env"]}, 60, environment, lambda: now[0], answer)
         self.assertEqual(json.loads((folder / "cancel.json").read_text())["id"],
                          json.loads((folder / "request.json").read_text())["id"])
 
