@@ -25,6 +25,9 @@ PLAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
 REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 CHILD_STAGES = ("gpu", "install", "weights", "generate")
+# Children too when a recipe builds its own Python environment: reading
+# the product back needs that environment's libraries.
+READING_STAGES = ("validate", "preview")
 
 
 def pin(recipe, name):
@@ -361,12 +364,28 @@ class Script:
     check        function(recipe), run before anything else, to refuse
     extra        function(recipe) -> more fields for result.json
     local        the upstream checkout's folder under the work folder
+    python       function(stage) -> the interpreter that stage runs on,
+                 for a recipe whose install stage builds its own
+                 environment; without it every stage runs on this one
     """
 
-    def __init__(self, file, doc, bodies, product, needs, mesh=True, check=None, extra=None, local="upstream"):
-        self.file, self.doc, self.bodies, self.product = Path(file).resolve(), doc, bodies, product
+    def __init__(self, file, doc, bodies, product, needs, mesh=True, check=None, extra=None, local="upstream",
+                 python=None):
+        self.file, self.doc, self.bodies, self.product = Path(file).resolve(), doc, dict(bodies), product
         self.needs, self.mesh, self.check, self.extra, self.local = needs, mesh, check, extra, local
-        self.stages = tuple(name for name in CHILD_STAGES if name in bodies)
+        self.python = python
+        if python and mesh:
+            self.bodies.update(validate=self.validate, preview=self.preview)
+        self.stages = tuple(name for name in CHILD_STAGES + READING_STAGES if name in self.bodies)
+
+    def frames(self, run):
+        return [(run.path(f"preview-{angle:03d}.png"), angle) for angle in (30, 210)]
+
+    def validate(self, run, _inputs=None):
+        return stages.validate_glb(run.path(self.product))
+
+    def preview(self, run, _inputs=None):
+        return stages.render_preview(run.path(self.product), self.frames(run))
 
     def parse_args(self, argv=None):
         parser = argparse.ArgumentParser(description=self.doc.strip().splitlines()[0])
@@ -381,7 +400,8 @@ class Script:
 
     def child(self, stage):
         """Run a stage's body in a fresh interpreter and read back its facts."""
-        subprocess.check_call([sys.executable, str(self.file), "--stage", stage])
+        python = self.python(stage) if self.python else sys.executable
+        subprocess.check_call([python, str(self.file), "--stage", stage])
         return stages.read_json(Path(f"{stage}.info.json")) or {}
 
     def orchestrate(self, run, inputs, child=None):
@@ -395,7 +415,11 @@ class Script:
         if not run.proven("generate", key):
             gpu = child("gpu")
             work = Path.cwd()
-            run.stage("install", lambda: child("install"), local=[work / self.local], key=settings_key(recipe))
+            local = [work / self.local]
+            if self.python:
+                # The environment is the install's product as much as the checkout.
+                local.append(Path(self.python("generate")))
+            run.stage("install", lambda: child("install"), local=local, key=settings_key(recipe))
             if "weights" in self.bodies:
                 run.stage("weights", lambda: child("weights"), local=[work / "hf"], key=settings_key(recipe))
         made = run.stage("generate", lambda: child("generate"), outputs=[product], key=key)
@@ -405,19 +429,22 @@ class Script:
             "peak_vram_source": made.get("peak_vram_source", "torch.cuda.max_memory_allocated"),
             "generate_timings": made.get("timings", {}),
         }
+        environment = run.recorded("install").get("environment")
+        if environment:
+            facts["environment"] = environment
         if "packed" in made:
             facts["packed"] = made["packed"]
         if self.mesh:
             report_name = run.name("validation.json")
 
             def validate():
-                report = stages.validate_glb(run.out / product)
+                report = child("validate") if self.python else self.validate(run)
                 stages.write_json(run.out / report_name, report)
                 return report
 
             facts["validation"] = run.stage("validate", validate, outputs=[report_name], key=key)
-            frames = [(run.path(f"preview-{angle:03d}.png"), angle) for angle in (30, 210)]
-            facts["preview"] = run.stage("preview", lambda: stages.render_preview(run.out / product, frames), key=key)
+            draw = (lambda: child("preview")) if self.python else (lambda: self.preview(run))
+            facts["preview"] = run.stage("preview", draw, key=key)
         if self.extra:
             facts.update(self.extra(recipe))
         return run.result(revisions(recipe), facts)

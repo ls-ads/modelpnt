@@ -9,6 +9,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "batch_common")]
 import batch  # noqa: E402
 import recipe_cases  # noqa: E402
 import run as recipe_run  # noqa: E402
+import trellis_env  # noqa: E402
 
 
 class Pixal3dTest(recipe_cases.Runs, unittest.TestCase):
@@ -49,6 +50,33 @@ class Pixal3dTest(recipe_cases.Runs, unittest.TestCase):
         # The same three DINOv3 files, pinned the same way.
         self.assertEqual(self.recipe["fetch"], recipe_cases.recipe_job.job(HERE.parent / "trellis2-512")["recipe"]["fetch"])
         self.assertEqual(len(self.recipe["fetch"]), 3)
+
+    def test_it_builds_the_trellis_environment_and_runs_on_its_interpreter(self):
+        from unittest import mock
+        env_python = str(self.root.resolve() / "env" / "bin" / "python")
+        self.assertEqual(self.script.stages, ("gpu", "install", "weights", "generate", "validate", "preview"))
+        ran = []
+        with mock.patch.object(batch.subprocess, "check_call", side_effect=ran.append):
+            for stage in ("gpu", "install", "weights", "generate"):
+                self.script.child(stage)
+        self.assertEqual([c[0] for c in ran], [sys.executable, sys.executable, env_python, env_python])
+        # The environment's pins are needed, and checked, before anything starts.
+        pinned = self.pinned()["recipe"]
+        for name in ("python", "torch", "torchvision", "cuda", "flash_attn"):
+            self.assertIn(name, recipe_run.needs(pinned))
+        wrong = dict(pinned, pins=dict(pinned["pins"], python="3.13"))
+        with self.assertRaises(ValueError):
+            self.script.refuse(wrong)
+        calls = []
+        run = mock.Mock(recipe=pinned)
+        with mock.patch.object(trellis_env, "install", return_value={"environment": {"torch": "2.6.0+cu124"}}) as install, \
+                mock.patch.object(batch, "checkout") as checkout, \
+                mock.patch.object(trellis_env, "pip", side_effect=lambda *a, **k: calls.append((a, k))):
+            facts = recipe_run.stage_install(run, self.inputs)
+        install.assert_called_once_with(pinned, code="trellis_code")
+        checkout.assert_called_once_with("upstream", recipe_run.URL, "a" * 40)
+        self.assertEqual(calls, [(("natten==0.21.0",), {"options": ["--no-binary", "natten"]})])
+        self.assertEqual(facts, {"environment": {"torch": "2.6.0+cu124"}})
 
     def test_dino_files_must_be_the_pinned_ones(self):
         dino = self.inputs / "dino"
