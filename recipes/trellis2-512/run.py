@@ -233,10 +233,15 @@ def check_gpu(child):
     return gpu
 
 
+# Everything install builds, as folders of the work folder: the virtual
+# environment, the CPython it stands on, the CUDA toolkit and the checkout.
+INSTALLED = ("env", "python", "cuda", "trellis", "env-constraints.txt")
+
+
 def install(run, child):
     work = Path.cwd()
     return run.stage("install", lambda: child("install"), local=[work / "trellis", trellis_env.interpreter(work)],
-                     key=install_key(run.recipe))
+                     key=install_key(run.recipe), cache=INSTALLED)
 
 
 def install_check(run, child):
