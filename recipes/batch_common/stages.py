@@ -131,6 +131,13 @@ class Run:
             return None
         return marker
 
+    def recorded(self, stage):
+        """What a stage reported when it last finished in this folder,
+        proven or not: facts to repeat, never a reason to skip."""
+        marker = read_json(self._marker(stage))
+        info = marker.get("info") if isinstance(marker, dict) else None
+        return info if isinstance(info, dict) else {}
+
     def stage(self, stage, work, outputs=(), local=(), key=""):
         """Run a stage unless it is proven finished. `work` returns facts
         worth keeping (timings, memory); `outputs` are file names in the

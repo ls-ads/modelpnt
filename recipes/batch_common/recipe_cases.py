@@ -140,6 +140,9 @@ class Runs(Cases):
         run = stages.Run(job, self.out, machine=lambda: "this machine")
         calls = []
 
+        geometry = {"header_ok": True, "geometry": {"vertices": 3, "faces": 1}}
+        preview = {"skipped": "no headless renderer could run", "tried": [], "frames": []}
+
         def child(stage):
             calls.append(stage)
             if stage == "generate":
@@ -148,12 +151,18 @@ class Runs(Cases):
                 return {"peak_vram_bytes": 9, "timings": {"command_s": 1.5}, "gpu": "Test GPU"}
             if stage == "install":
                 Path(self.script.local).mkdir(exist_ok=True)
+                if self.script.python:
+                    built = Path(self.script.python("generate"))
+                    built.parent.mkdir(parents=True, exist_ok=True)
+                    built.write_text("")
+            if stage == "validate":
+                return geometry
+            if stage == "preview":
+                return preview
             if stage == "weights":
                 Path("hf").mkdir(exist_ok=True)
             return {"name": "Test GPU", "total_vram_bytes": 42 * 10**9} if stage == "gpu" else {}
 
-        geometry = {"header_ok": True, "geometry": {"vertices": 3, "faces": 1}}
-        preview = {"skipped": "no headless renderer could run", "tried": [], "frames": []}
         with mock.patch.object(stages, "validate_glb", return_value=geometry), \
                 mock.patch.object(stages, "render_preview", return_value=preview):
             result = self.script.orchestrate(run, self.inputs, child=child)
@@ -186,7 +195,8 @@ class Runs(Cases):
         self.assertEqual("validation" in saved, self.script.mesh)
         # Same folder, same inputs: nothing heavy runs again.
         calls, again = self.run_once(job)
-        self.assertEqual(calls, [])
+        # A preview is never proven; where it is a child, it is drawn again.
+        self.assertEqual(calls, ["preview"] if self.script.python and self.script.mesh else [])
         self.assertTrue(again["stages"]["generate"]["skipped"])
 
 

@@ -14,6 +14,9 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "batch_common")]
 import recipe_job  # noqa: E402
 import run as recipe_run  # noqa: E402
 import stages  # noqa: E402
+import trellis_env  # noqa: E402
+
+ENVIRONMENT = {"python": "3.10.19", "torch": "2.6.0+cu124", "cuda": "12.4", "flash_attn": "2.7.3"}
 
 
 def write_glb(path):
@@ -55,10 +58,12 @@ class TrellisTest(unittest.TestCase):
         source = (HERE / "run.py").read_text(encoding="utf-8")
         import re
         asked = set(re.findall(r"""pin\(recipe, ['"]([a-z0-9_]+)['"]\)""", source))
-        # The three DINOv3 file pins are [fetch] lines, not named pins.
-        self.assertGreaterEqual(len(asked), 10)
+        # The three DINOv3 file pins are [fetch] lines, not named pins,
+        # and the environment's pins are checked where it is built.
+        self.assertEqual(asked, {"decoder_repo", "decoder"})
         for name in asked:
             recipe_run.pin(self.recipe, name)
+        trellis_env.check_pins(self.recipe)
         for item in self.recipe["fetch"]:
             self.assertEqual((item["repo"], item["revision"]),
                              (self.recipe["pins"]["dino_repo"], self.recipe["pins"]["dino"]))
@@ -75,18 +80,54 @@ class TrellisTest(unittest.TestCase):
 
     def test_params_are_checked(self):
         self.assertEqual(recipe_run.background(self.recipe), "alpha-only")
-        self.assertEqual(recipe_run.attention(self.recipe), "flash_attn")
         self.assertEqual(recipe_run.number(self.recipe, "seed", 0, 100), 42)
-        other = {"params": {"background": "ZhengPeng7/BiRefNet", "attn_backend": "sdpa", "seed": "-1"}}
+        other = {"params": {"background": "ZhengPeng7/BiRefNet", "seed": "-1"}}
         self.assertEqual(recipe_run.background(other), "ZhengPeng7/BiRefNet")
-        self.assertEqual(recipe_run.attention(other), "sdpa")
         with self.assertRaises(ValueError):
             recipe_run.number(other, "seed", 0, 100)
         for bad in ({"params": {"background": "not a repo"}}, {"params": {"background": "../x/y"}}):
             with self.assertRaises(ValueError):
                 recipe_run.background(bad)
-        with self.assertRaises(ValueError):
-            recipe_run.attention({"params": {"attn_backend": "xformers?"}})
+
+    def test_there_is_no_attention_choice_because_sparse_attention_has_no_sdpa(self):
+        self.assertNotIn("attn_backend", self.recipe["params"])
+        self.assertFalse(hasattr(recipe_run, "attention"))
+        for name in ("run.py", "recipe.ini", "README.md"):
+            self.assertNotIn("sdpa", (HERE / name).read_text(encoding="utf-8"), name)
+        self.assertEqual(self.recipe["pins"]["flash_attn"], "2.7.3")
+        self.assertIn("flash_attn_wheel_sha256", self.recipe["unverified"])
+        (self.root / "job.json").write_text(json.dumps(self.job))
+        settings = {"MODELPNT_JOB": str(self.root / "job.json"), "MODELPNT_OUT_DIR": str(self.out),
+                    "MODELPNT_INPUT_DIR": str(self.inputs), "ATTN_BACKEND": "sdpa"}
+        with mock.patch.dict(os.environ, settings), \
+                mock.patch.dict(recipe_run.BODIES, {"gpu": lambda run, inputs: {}}):
+            recipe_run.main(["--stage", "gpu"])
+            self.assertEqual((os.environ["ATTN_BACKEND"], os.environ["SPARSE_ATTN_BACKEND"]),
+                             ("flash_attn", "flash_attn"))
+            # No Hugging Face key is looked for inside the runtime.
+            self.assertEqual(os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"], "1")
+
+    def test_stages_after_install_run_on_the_environments_interpreter(self):
+        env_python = str(self.root.resolve() / "env" / "bin" / "python")
+        ran = []
+        with mock.patch.object(recipe_run.subprocess, "check_call", side_effect=ran.append):
+            for stage in recipe_run.CHILD_STAGES:
+                recipe_run.child(stage)
+            self.assertEqual([c[0] for c in ran[:2]], [sys.executable, sys.executable])
+            self.assertEqual([c[0] for c in ran[2:4]], [env_python, env_python])
+            # No environment on this machine yet: a restored GLB is still read.
+            self.assertEqual([c[0] for c in ran[4:]], [sys.executable, sys.executable])
+            Path(env_python).parent.mkdir(parents=True)
+            Path(env_python).write_text("")
+            del ran[:]
+            for stage in ("validate", "preview"):
+                recipe_run.child(stage)
+            self.assertEqual([c[0] for c in ran], [env_python, env_python])
+        self.assertEqual([c[-2:] for c in ran], [["--stage", "validate"], ["--stage", "preview"]])
+        with mock.patch.object(trellis_env, "install", return_value={"environment": ENVIRONMENT}) as install:
+            self.assertEqual(recipe_run.stage_install(stages.Run(self.job, self.out), self.inputs),
+                             {"environment": ENVIRONMENT})
+        install.assert_called_once_with(self.recipe)
 
     def test_dino_files_must_be_the_pinned_ones(self):
         dino = self.inputs / "dino"
@@ -128,21 +169,26 @@ class TrellisTest(unittest.TestCase):
                 return {"peak_vram_bytes": 123, "timings": {"sample_s": 1.5}, "gpu": "Test A100"}
             if stage == "install":
                 Path("trellis").mkdir(exist_ok=True)
+                Path("env/bin").mkdir(parents=True, exist_ok=True)
+                Path("env/bin/python").write_text("")
+                return {"environment": ENVIRONMENT}
+            if stage == "validate":
+                return {"header_ok": True, "geometry": {"vertices": 3, "faces": 1}}
+            if stage == "preview":
+                return {"skipped": "no headless renderer could run", "tried": [], "frames": []}
             if stage == "weights":
                 Path("weights").mkdir(exist_ok=True)
                 Path("weights/pipeline.json").write_text("{}")
-            return {"name": "Test A100", "total_vram_bytes": 42 * 10**9} if stage == "gpu" else {}
+            if stage == "gpu":
+                return {"name": "Test A100", "total_vram_bytes": 42 * 10**9, "environment": {"python": "3.13.1"}}
+            return {}
 
-        geometry = {"header_ok": True, "geometry": {"vertices": 3, "faces": 1}}
-        preview = {"skipped": "no headless renderer could run", "tried": [], "frames": []}
-        with mock.patch.object(stages, "validate_glb", return_value=geometry), \
-                mock.patch.object(stages, "render_preview", return_value=preview):
-            return recipe_run.orchestrate(run, self.inputs, child=child)
+        return recipe_run.orchestrate(run, self.inputs, child=child)
 
     def test_a_run_writes_its_declared_outputs_and_a_complete_result(self):
         calls = []
         result = self.orchestrate(calls)
-        self.assertEqual(calls, ["gpu", "install", "weights", "generate"])
+        self.assertEqual(calls, ["gpu", "install", "weights", "generate", "validate", "preview"])
         names = sorted(p.name for p in self.out.iterdir() if p.is_file() and p.name != "progress.json")
         self.assertEqual(names, ["candidate.glb", "result.json", "validation.json"])
         # Every file written is one the recipe declares.
@@ -151,6 +197,14 @@ class TrellisTest(unittest.TestCase):
         self.assertEqual(saved, result)
         self.assertEqual(saved["peak_vram_bytes"], 123)
         self.assertEqual(saved["gpu"]["name"], "Test A100")
+        # What generated is the environment, not the image the check ran on.
+        self.assertEqual(saved["environment"], ENVIRONMENT)
+        self.assertEqual(saved["gpu"]["image"], {"python": "3.13.1"})
+        self.assertNotIn("environment", saved["gpu"])
+        for name in ("python", "torch", "torchvision", "torch_index", "cuda", "flash_attn", "flash_attn_wheel"):
+            self.assertEqual(saved["revisions"][name], self.recipe["pins"][name])
+        self.assertNotIn("flash_attn_wheel_sha256", saved["revisions"])
+        self.assertIn("flash_attn_wheel_sha256", saved["unverified"])
         self.assertEqual(saved["revisions"]["microsoft/TRELLIS.2-4B"], self.recipe["revision"])
         self.assertEqual(saved["revisions"]["code"], self.recipe["pins"]["code"])
         self.assertNotIn("vram_at_512", saved["revisions"])
@@ -170,8 +224,10 @@ class TrellisTest(unittest.TestCase):
         # the original generate stage are carried, marked as restored.
         calls = []
         result = self.orchestrate(calls)
-        self.assertEqual(calls, [])
+        # A preview is never proven, so it is drawn again; nothing else runs.
+        self.assertEqual(calls, ["preview"])
         self.assertTrue(result["stages"]["generate"]["skipped"])
+        self.assertEqual(result["environment"], ENVIRONMENT)
         self.assertEqual(result["peak_vram_bytes"], 123)
         self.assertIn("restored", result["gpu"]["note"])
         # Another image: what depends on it runs again. The install and
@@ -179,7 +235,16 @@ class TrellisTest(unittest.TestCase):
         (self.inputs / "source.png").write_bytes(b"image two")
         calls = []
         self.orchestrate(calls)
-        self.assertEqual(calls, ["gpu", "generate"])
+        self.assertEqual(calls, ["gpu", "generate", "validate", "preview"])
+        # Without the environment the install is not finished, whatever its marker says.
+        Path("env/bin/python").unlink()
+        calls = []
+        self.orchestrate(calls)
+        self.assertEqual(calls, ["preview"])
+        (self.inputs / "source.png").write_bytes(b"image three")
+        calls = []
+        self.orchestrate(calls)
+        self.assertEqual(calls, ["gpu", "install", "generate", "validate", "preview"])
 
 
 if __name__ == "__main__":

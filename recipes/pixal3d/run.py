@@ -6,22 +6,24 @@ start while a pin it needs is UNVERIFIED, or until `eligible_territory`
 says `confirmed`. Stages:
 
     gpu       the card and its memory, checked against the recipe's minimum
-    install   Pixal3D at its pinned commit in the TRELLIS.2 environment
+    install   the TRELLIS.2 environment in the run's own folder (see
+              trellis_env.py), then Pixal3D at its pinned commit and natten
     weights   the pinned weights and the person's DINOv3 copy, in a cache
     generate  python inference.py --image source.png --output candidate.glb
     validate, preview, result   as in ../batch_common
+
+Everything after install runs on the environment's Python, not on the
+Colab image's.
 """
-import os
-from pathlib import Path
 import sys
 
 import batch
 import stages
+import trellis_env
 
 ALPHA = "alpha-only"
 URL = "https://github.com/TencentARC/Pixal3D.git"
-TRELLIS = "https://github.com/microsoft/TRELLIS.2.git"
-ALWAYS = ("code", "trellis_code", "dino_repo", "dino", "utils3d", "nvdiffrast", "nvdiffrec", "cumesh", "flexgemm", "flash_attn", "transformers", "natten")
+ALWAYS = ("code", "trellis_code", "dino_repo", "dino", "natten") + trellis_env.PLAIN_PINS
 DINO_FILES = ("dino/config.json", "dino/preprocessor_config.json", "dino/model.safetensors")
 
 
@@ -40,6 +42,7 @@ def needs(recipe):
 def check(recipe):
     batch.check_territory(recipe, "the European Union, from where the model card disallows download")
     batch.flag(recipe, "low_vram")
+    trellis_env.check_pins(recipe)
 
 
 def check_dino(recipe, inputs):
@@ -49,6 +52,7 @@ def check_dino(recipe, inputs):
 
 
 def command(recipe, source, target):
+    # The generate stage is already on the environment's interpreter.
     words = [sys.executable, "inference.py", "--image", str(source), "--output", str(target)]
     return words + (["--low_vram"] if batch.flag(recipe, "low_vram") else [])
 
@@ -59,37 +63,18 @@ def stage_gpu(run, _inputs):
 
 def stage_install(run, _inputs):
     recipe = run.recipe
-    os.environ["MAX_JOBS"] = "2"
-    # The native extensions find the toolkit through CUDA_HOME.
-    if "CUDA_HOME" not in os.environ and Path("/usr/local/cuda").is_dir():
-        os.environ["CUDA_HOME"] = "/usr/local/cuda"
-    batch.checkout("upstream", URL, batch.commit(recipe, "code"))
     # o-voxel comes from TRELLIS.2's own tree, as in trellis2-512.
-    batch.checkout("trellis", TRELLIS, batch.commit(recipe, "trellis_code"))
-    batch.pip(
-        "imageio", "imageio-ffmpeg", "tqdm", "easydict", "opencv-python-headless", "ninja", "trimesh",
-        f"transformers=={batch.pin(recipe, 'transformers')}", "tensorboard", "pandas", "lpips", "zstandard",
-        "kornia", "timm",
-        f"git+https://github.com/EasternJournalist/utils3d.git@{batch.pin(recipe, 'utils3d')}",
-    )
-    for package in (
-        f"flash-attn=={batch.pin(recipe, 'flash_attn')}",
-        f"git+https://github.com/NVlabs/nvdiffrast.git@{batch.pin(recipe, 'nvdiffrast')}",
-        f"git+https://github.com/JeffreyXiang/nvdiffrec.git@{batch.pin(recipe, 'nvdiffrec')}",
-        f"git+https://github.com/JeffreyXiang/CuMesh.git@{batch.pin(recipe, 'cumesh')}",
-        f"git+https://github.com/JeffreyXiang/FlexGEMM.git@{batch.pin(recipe, 'flexgemm')}",
-        "./trellis/o-voxel",
-    ):
-        batch.pip(package, options=["--no-build-isolation"])
-    batch.pip(f"natten=={batch.pin(recipe, 'natten')}", options=["--no-binary", "natten"])
-    return {}
+    facts = trellis_env.install(recipe, code="trellis_code")
+    batch.checkout("upstream", URL, batch.commit(recipe, "code"))
+    trellis_env.pip(f"natten=={batch.pin(recipe, 'natten')}", options=["--no-binary", "natten"])
+    return facts
 
 
 def stage_weights(run, inputs):
     recipe = run.recipe
     dino = inputs / "dino"
     check_dino(recipe, inputs)
-    names = [*DINO_BLOBS, "model.safetensors"]
+    names = [name.split("/", 1)[1] for name in DINO_FILES]
     batch.seed_files(batch.pin(recipe, "dino_repo"), batch.commit(recipe, "dino"), {n: dino / n for n in names})
     batch.fetch_snapshot(recipe["checkpoint"], recipe["revision"])
     choice = background(recipe)
@@ -100,6 +85,7 @@ def stage_weights(run, inputs):
 
 def stage_generate(run, inputs):
     recipe = run.recipe
+    trellis_env.activate()
     source = (inputs / "source.png").resolve()
     batch.check_cutout(source, background(recipe) == ALPHA)
     target = run.path("candidate.glb").resolve()
@@ -110,6 +96,7 @@ SCRIPT = batch.Script(
     __file__, __doc__,
     {"gpu": stage_gpu, "install": stage_install, "weights": stage_weights, "generate": stage_generate},
     product="candidate.glb", needs=needs, check=check, extra=lambda recipe: {"textured": True},
+    python=trellis_env.python_for,
 )
 main = SCRIPT.main
 

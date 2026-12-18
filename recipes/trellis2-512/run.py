@@ -5,16 +5,20 @@ pin comes from recipe.ini through the run's job file; this script holds
 none of its own. Stages, in order:
 
     gpu       the card and its memory, checked against the recipe's minimum
-    install   TRELLIS.2 at its pinned commit and its native extensions
+    install   the pinned Python, torch and CUDA toolkit in the run's own
+              folder, then TRELLIS.2 at its pinned commit and its native
+              extensions: see trellis_env.py
     weights   the pinned checkpoints, and the person's DINOv3 copy, checked
     generate  image -> mesh -> textured GLB
     validate  geometry read back from the GLB
     preview   two turntable frames, or the reason there are none
     result    result.json
 
-Heavy stages run as child processes (`run.py --stage NAME`) so each
-imports what the one before installed. A stage that is proven finished is
-skipped; see stages.py for what counts as proof.
+Each stage's body runs as a child process (`run.py --stage NAME`). gpu
+and install run on the runtime's own Python; everything after install
+runs on the environment install built, so nothing here depends on which
+Python or torch the Colab image ships this month. A stage that is proven
+finished is skipped; see stages.py for what counts as proof.
 """
 import argparse
 import hashlib
@@ -26,8 +30,9 @@ import subprocess
 import sys
 
 import stages
+import trellis_env
 
-CHILD_STAGES = ("gpu", "install", "weights", "generate")
+CHILD_STAGES = ("gpu", "install", "weights", "generate", "validate", "preview")
 BACKGROUND_ALPHA = "alpha-only"
 
 
@@ -66,6 +71,11 @@ def revisions(recipe):
     found = {recipe["checkpoint"]: recipe["revision"]}
     found.update({k: v for k, v in recipe["pins"].items() if stages.UNVERIFIED not in v})
     return found
+
+
+def install_key(recipe):
+    """What a finished install is finished for: every pin."""
+    return hashlib.sha256(json.dumps(revisions(recipe), sort_keys=True).encode()).hexdigest()
 
 
 def settings_key(recipe):
@@ -109,44 +119,7 @@ def stage_gpu(run, _inputs):
 
 
 def stage_install(run, _inputs):
-    recipe = run.recipe
-    os.environ.update(MAX_JOBS="2", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
-    # The native extensions find the toolkit through CUDA_HOME.
-    if "CUDA_HOME" not in os.environ and Path("/usr/local/cuda").is_dir():
-        os.environ["CUDA_HOME"] = "/usr/local/cuda"
-    call = subprocess.check_call
-    if not Path("trellis/.git").is_dir():
-        call(["git", "init", "trellis"])
-    git = ["git", "-C", "trellis"]
-    call(git + ["fetch", "--depth=1", "https://github.com/microsoft/TRELLIS.2.git", pin(recipe, "code")])
-    call(git + ["checkout", "--detach", pin(recipe, "code")])
-    call(git + ["submodule", "update", "--init", "--recursive"])
-    pip = [sys.executable, "-m", "pip", "install", "--no-input"]
-    call(pip + [
-        "imageio", "imageio-ffmpeg", "tqdm", "easydict", "opencv-python-headless", "ninja", "trimesh",
-        f"transformers=={pin(recipe, 'transformers')}", "tensorboard", "pandas", "lpips", "zstandard",
-        "kornia", "timm",
-        f"git+https://github.com/EasternJournalist/utils3d.git@{pin(recipe, 'utils3d')}",
-    ])
-    native = [
-        f"git+https://github.com/NVlabs/nvdiffrast.git@{pin(recipe, 'nvdiffrast')}",
-        f"git+https://github.com/JeffreyXiang/nvdiffrec.git@{pin(recipe, 'nvdiffrec')}",
-        f"git+https://github.com/JeffreyXiang/CuMesh.git@{pin(recipe, 'cumesh')}",
-        f"git+https://github.com/JeffreyXiang/FlexGEMM.git@{pin(recipe, 'flexgemm')}",
-        "./trellis/o-voxel",
-    ]
-    if attention(recipe) == "flash_attn":
-        native.insert(0, f"flash-attn=={pin(recipe, 'flash_attn')}")
-    for package in native:
-        call(pip + ["--no-build-isolation", package])
-    return {"attn_backend": attention(recipe)}
-
-
-def attention(recipe):
-    value = recipe["params"].get("attn_backend", "flash_attn")
-    if value not in ("flash_attn", "sdpa"):
-        raise ValueError("recipe param `attn_backend` is flash_attn or sdpa")
-    return value
+    return trellis_env.install(run.recipe)
 
 
 def stage_weights(run, inputs):
@@ -220,12 +193,26 @@ def stage_generate(run, inputs):
             "gpu": torch.cuda.get_device_name(0)}
 
 
-BODIES = {"gpu": stage_gpu, "install": stage_install, "weights": stage_weights, "generate": stage_generate}
+def frames(run):
+    return [(run.path(f"preview-{angle:03d}.png"), angle) for angle in (30, 210)]
+
+
+def stage_validate(run, _inputs):
+    return stages.validate_glb(run.path("candidate.glb"))
+
+
+def stage_preview(run, _inputs):
+    return stages.render_preview(run.path("candidate.glb"), frames(run))
+
+
+BODIES = {"gpu": stage_gpu, "install": stage_install, "weights": stage_weights, "generate": stage_generate,
+          "validate": stage_validate, "preview": stage_preview}
 
 
 def child(stage):
-    """Run a stage's body in a fresh interpreter and read back its facts."""
-    subprocess.check_call([sys.executable, str(Path(__file__).resolve()), "--stage", stage])
+    """Run a stage's body in a fresh process, on the interpreter that
+    stage belongs to, and read back its facts."""
+    subprocess.check_call([trellis_env.python_for(stage), str(Path(__file__).resolve()), "--stage", stage])
     return stages.read_json(Path(f"{stage}.info.json")) or {}
 
 
@@ -238,22 +225,28 @@ def orchestrate(run, inputs, child=child):
     # validate and preview it; one that did not starts from the top.
     if not run.proven("generate", key):
         gpu = child("gpu")
+        # That check ran on the image's Python. What generated is the
+        # environment install reports, so the two are not confused.
+        gpu["image"] = gpu.pop("environment", {})
         work = Path.cwd()
-        run.stage("install", lambda: child("install"), local=[work / "trellis"], key=recipe["pins"]["code"])
+        run.stage("install", lambda: child("install"), local=[work / "trellis", trellis_env.interpreter(work)],
+                  key=install_key(recipe))
         run.stage("weights", lambda: child("weights"), local=[work / "weights" / "pipeline.json"],
                   key=settings_key(recipe))
     made = run.stage("generate", lambda: child("generate"), outputs=[glb], key=key)
     report_name = run.name("validation.json")
 
     def validate():
-        report = stages.validate_glb(run.out / glb)
+        report = child("validate")
         stages.write_json(run.out / report_name, report)
         return report
 
     validation = run.stage("validate", validate, outputs=[report_name], key=key)
-    frames = [(run.path(f"preview-{angle:03d}.png"), angle) for angle in (30, 210)]
-    preview = run.stage("preview", lambda: stages.render_preview(run.out / glb, frames), key=key)
+    preview = run.stage("preview", lambda: child("preview"), key=key)
     return run.result(revisions(recipe), {
+        # Python, torch, CUDA and flash-attn as the environment reported
+        # them when it was built, here or on the runtime that generated.
+        "environment": run.recorded("install").get("environment", {}),
         "gpu": gpu or {"name": made.get("gpu", ""), "note": "generate was restored, not rerun, on this runtime"},
         "peak_vram_bytes": made.get("peak_vram_bytes"), "generate_timings": made.get("timings", {}),
         "resolution": 512, "textured": True, "validation": validation, "preview": preview,
@@ -264,8 +257,7 @@ def main(argv=None):
     args = parse_args(argv)
     job, out, inputs = stages.load_job()
     os.environ.update(HF_HUB_DISABLE_IMPLICIT_TOKEN="1", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
-    if attention(job["recipe"]) == "sdpa":
-        os.environ["ATTN_BACKEND"] = "sdpa"
+    trellis_env.activate()
     run = stages.Run(job, out)
     if args.stage:
         stages.write_json(Path(f"{args.stage}.info.json"), BODIES[args.stage](run, inputs))
