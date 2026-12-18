@@ -18,6 +18,8 @@ SkinTokens (`VAST-AI/SkinTokens`; the model is called TokenRig) is UniRig's succ
 
 **What it runs.** `python demo.py --input mesh.glb --output rigged.glb --use_transfer`. `use_transfer = true` keeps your mesh's texture and scale. `demo.py` starts a local Blender helper process for import and export. The run then reads the GLB back and refuses it unless it has joints and a mesh weighted to them. Upstream's troubleshooting note: remove the `glTF_not_exported` node when importing the result into Blender.
 
+**One live run, not yet a pass.** On RunPod install and weights passed, and generate stopped at `import scipy`: upstream imports it and its `requirements.txt` does not list it. The recipe now installs scipy, and its install stage imports `demo.py`, the Blender helper and the modules upstream loads late, so a missing package fails install instead. That fix has not run.
+
 **Unverified.** The digest of the flash-attn wheel, and that a wheel built for CUDA 12 and torch 2.7 loads against torch 2.7.0 from the cu128 index (upstream compiles flash-attn instead). The same two fixes as [unirig](../unirig/README.md), made after that recipe's live run: system libraries installed with `apt-get` when missing, and the two hash-pinned checkpoints unpickled in full; neither has run here. Everything `requirements.txt` gives only a lower bound for. Install time, run time, peak memory. None of these stops the run: as shipped it starts.
 
 ## Run

@@ -277,6 +277,42 @@ class EnvironmentTest(Folder):
             facts = anim.run_commands(steps[:1] + [("plain", ["plain"])], self.root)
         self.assertEqual(facts["timings"], {"skeleton_s": 1.0, "plain_s": 1.0})
 
+    def test_upstreams_imports_are_tried_in_the_environment_and_a_missing_one_named(self):
+        import types
+        seen = []
+
+        def ran(answer, code=0):
+            def run(words, cwd=None, stdout=None):
+                seen.append((words, cwd))
+                return types.SimpleNamespace(stdout=answer, returncode=code)
+            return run
+
+        self.assertEqual(py_env.import_check(("demo", "scipy"), cwd="upstream", run=ran(b"noise\nIMPORT-CHECK {}\n")),
+                         ["demo", "scipy"])
+        self.assertEqual(seen[0][0][0], str(py_env.interpreter()))
+        self.assertEqual(seen[0][1], "upstream")
+        self.assertIn("'demo', 'scipy'", seen[0][0][2])
+        missing = b'IMPORT-CHECK {"demo": "ModuleNotFoundError: No module named \'scipy\'"}\n'
+        with self.assertRaises(RuntimeError) as refused:
+            py_env.import_check(("demo",), run=ran(missing))
+        self.assertIn("demo (ModuleNotFoundError: No module named 'scipy')", str(refused.exception))
+        # A crash while importing is a failure too, not a pass.
+        with self.assertRaises(RuntimeError):
+            py_env.import_check(("demo",), run=ran(b"Segmentation fault\n", code=139))
+
+    def test_the_import_probe_itself_runs(self):
+        import subprocess
+        import types
+
+        def here(words, cwd=None, stdout=None):
+            done = subprocess.run([sys.executable, *words[1:]], cwd=cwd, stdout=stdout)
+            return types.SimpleNamespace(stdout=done.stdout, returncode=done.returncode)
+
+        self.assertEqual(py_env.import_check(("json",), run=here), ["json"])
+        with self.assertRaises(RuntimeError) as refused:
+            py_env.import_check(("json", "no_such_module_here"), run=here)
+        self.assertIn("no_such_module_here (ModuleNotFoundError", str(refused.exception))
+
     def test_nothing_here_names_a_token(self):
         for name in ("py_env.py", "anim.py"):
             source = (HERE / name).read_text(encoding="utf-8")

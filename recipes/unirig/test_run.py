@@ -47,6 +47,10 @@ class UniRigTest(anim_cases.Runs, unittest.TestCase):
         # The full unpickle is allowed for the two hash-pinned checkpoints only.
         self.assertIn('{"skeleton_sha256": snapshot / SKELETON, "skin_sha256": snapshot / SKIN}', source)
         self.assertNotIn("weights_only=False", source)
+        # The files the three scripts run are imported in the install stage.
+        for name in ("run", "src.data.extract", "src.inference.merge"):
+            self.assertIn(name, recipe_run.IMPORTS)
+        self.assertIn('py_env.import_check(IMPORTS, cwd="upstream")', source)
 
 
 if __name__ == "__main__":

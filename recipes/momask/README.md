@@ -10,7 +10,7 @@ MoMask (CVPR 2024) turns one line of English into one humanoid motion: `prompt.t
 | GPU | `min_vram_gb = 8` (a guard: upstream gives no figure); tries L4, A100 |
 | Code | `github.com/EricGuo5513/momask-codes` at `94a6636c9c463b7a9414c3401a6f1b67e6c51824` |
 | Weights | `humanml3d_models.zip` on Google Drive, id `1vXS7SHJBgWPt59wupQ5UUzhFObrnGkQ0` from upstream's script; no revision, digest not yet observed |
-| Environment | Python 3.10, torch 1.12.0 (cu113), upstream's `requirements.txt`, OpenAI's CLIP package |
+| Environment | Python 3.9, torch 1.12.0 (cu113), the packages inference imports at upstream's pins, OpenAI's CLIP at `d05afc4` |
 
 **Licence.** MIT for the code. Upstream states no separate licence for the weights and says the datasets it uses carry their own. The weights were trained on HumanML3D, which is built from AMASS motion capture; AMASS's terms were not read for this recipe. The owner has accepted that: the recipe is `owner-accepted`, and that sentence travels in every `result.json`.
 
@@ -20,7 +20,9 @@ MoMask (CVPR 2024) turns one line of English into one humanoid motion: `prompt.t
 
 **Retargeting.** The BVH imports into Blender. Upstream retargets to Mixamo characters with the Keemap add-on and reports larger foot error with Rokoko.
 
-**Unverified.** The archive's digest: Drive publishes none, so the first run records what it downloaded and the pin is filled in afterwards. That torch 1.12.0 for CUDA 11.3 runs on the card a run gets. That numpy 1.21.5 and matplotlib 3.1.3, which `requirements.txt` pins, install on Python 3.10. That the image has `ffmpeg`, which upstream's script needs for the stick-figure videos it also renders. Install time, run time, peak memory. None of these stops the run: as shipped it starts.
+**One live run, not yet a pass.** On RunPod the install stage failed: upstream's `requirements.txt` lists `chumpy`, whose `setup.py` imports pip and cannot build in an isolated build. Nothing in upstream's repository imports chumpy, and the file also pins matplotlib 3.1.3, which has no wheel past Python 3.8. So the recipe no longer installs that file. It installs what `gen_t2m.py` imports (CLIP, numpy 1.21.5, einops 0.6.1, ftfy 6.1.1, Pillow 9.2.0, scipy, tqdm) on Python 3.9, with matplotlib 3.3.4, the last release with a wheel there before the 3.5 change that breaks upstream's plotting code. The install stage then imports `gen_t2m` in the new environment, so a missing package fails there. That fix has not run.
+
+**Unverified.** The archive's digest: Drive publishes none, so the first run records what it downloaded and the pin is filled in afterwards. That torch 1.12.0 for CUDA 11.3 runs on the card a run gets. That matplotlib 3.3.4 draws upstream's stick figures as 3.1.3 did, and that gdown 5.2.0 fetches the Drive file. That the image has `ffmpeg`, which upstream's script needs for the stick-figure videos it also renders. Install time, run time, peak memory. None of these stops the run: as shipped it starts.
 
 ## Run
 

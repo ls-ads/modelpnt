@@ -36,6 +36,18 @@ class MoMaskTest(anim_cases.Runs, unittest.TestCase):
         # The repository pinned as `checkpoint` is the code: Drive has no revision.
         self.assertEqual(self.recipe["revision"], pins["code"])
 
+    def test_the_install_is_what_inference_imports_not_upstreams_requirements_file(self):
+        wanted = recipe_run.packages(self.recipe)
+        # chumpy's setup.py imports pip and cannot build; nothing imports it.
+        self.assertFalse([word for word in wanted if "chumpy" in word or "smplx" in word])
+        self.assertIn("clip @ git+https://github.com/openai/CLIP.git@d05afc436d78f1c48dc0dbf8e5980a9d471f35f6", wanted)
+        self.assertIn("numpy==1.21.5", wanted)
+        self.assertIn("matplotlib==3.3.4", wanted)
+        self.assertEqual(self.recipe["pins"]["python"], "3.9")
+        source = (HERE / "run.py").read_text(encoding="utf-8")
+        self.assertNotIn('"-r", "requirements.txt"', source)
+        self.assertIn('py_env.import_check(("gen_t2m",), cwd="upstream")', source)
+
     def test_one_bvh_is_chosen_and_an_archive_cannot_write_outside_its_folder(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
