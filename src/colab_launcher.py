@@ -23,12 +23,24 @@ outputs are in the bucket (or there is no bucket), and whatever watches
 that file ends the machine. An upload that failed leaves the machine up
 until its own deadline, so a later `--upload` with a fresh token can still
 finish, and then releases it.
+
+A Colab runtime has no such watcher, so job.json names `release_at_unix`
+instead and the launcher asks Colab to take the runtime back itself: at
+that time, or `linger_s` after the run ended with its outputs stored. See
+`unassign`. A run queued in a session (modelpnt_session.py) is started by
+the session's supervisor, which owns the runtime's release.
+
+A job may name `work_dir`, a folder that outlives the run so a later run of
+the same recipe finds what was installed there, and `cache_prefix`, a
+folder of the bucket where a built environment is kept between runtimes
+(modelpnt_env_cache.py).
 """
 import base64
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -73,6 +85,12 @@ class StoreError(Exception):
         self.code = code
 
 
+def bearer(token):
+    """The token itself. A session hands over a function instead, so a
+    fresh token delivered later is the one the next request carries."""
+    return token() if callable(token) else token
+
+
 class Store:
     """One prefix of one Cloud Storage bucket, reached with a bearer token."""
 
@@ -83,7 +101,7 @@ class Store:
 
     def _open(self, url, data=None, headers=None):
         request = urllib.request.Request(url, data=data, headers=headers or {})
-        request.add_header("Authorization", "Bearer " + self.token)
+        request.add_header("Authorization", "Bearer " + bearer(self.token))
         try:
             return urllib.request.urlopen(request, timeout=120)
         except urllib.error.HTTPError as error:
@@ -239,17 +257,19 @@ def copy_log_tail(run, out, limit=1 << 20):
             (out / "run.log").write_bytes(source.read())
 
 
-def watch(run, token):
-    """Run the workload to its end or to the hard stop time."""
+def watch(run, token, tick=None, limit=None):
+    """Run the workload to its end or to the hard stop time. A session's
+    supervisor passes `tick`, called on every turn of the loop, and `limit`,
+    a time the run may not pass whatever its own allowance says."""
     job = read_json(run / "job.json")
     out = run / job["out_name"]
-    work = run / "work"
+    work = Path(job.get("work_dir") or run / "work")
     for folder in (out, work, run / "inputs"):
         folder.mkdir(parents=True, exist_ok=True)
     started = time.time()
     # Whichever comes first: the time modelpnt recorded, or the allowance
     # counted on this machine's clock, so a wrong clock cannot extend it.
-    deadline = min(job["stop_at_unix"], started + job["max_run_s"])
+    deadline = min(job["stop_at_unix"], started + job["max_run_s"], limit or float("inf"))
     storage = {"state": "off", "uploaded": 0, "restored": 0}
     status = {
         "run_id": job.get("run_id") or job.get("colab_id", ""), "state": "starting", "stage": "", "started_unix": started,
@@ -264,17 +284,20 @@ def watch(run, token):
         save(state=state, ended_unix=time.time(), **changes)
         copy_log_tail(run, out)
         write_json(out / "status.json", status)
+        if cache:
+            cache.close()
+            save(env_cache=cache.events)
         if store:
             try_push(store, job, run, storage)
             save()
         release(job, status)
         return 0 if state == "finished" else 1
 
-    store = None
+    store = cache = None
     save()
     try:
         check_quarantine(job)
-        if job.get("bucket") and token:
+        if job.get("bucket") and bearer(token):
             store = Store(job["bucket"], job["prefix"], token)
             storage["restored"] = pull(store, job, run)
             storage["state"] = "ok"
@@ -290,6 +313,12 @@ def watch(run, token):
         MODELPNT_OUT_DIR=str(out), MODELPNT_INPUT_DIR=str(run / "inputs"),
         MODELPNT_OUTPUT_USE=job.get("output_use", ""),
     )
+    if store and job.get("cache_prefix"):
+        # The workload asks for a built environment by leaving a file in
+        # this folder; the token that fetches it never leaves this process.
+        import modelpnt_env_cache
+        cache = modelpnt_env_cache.Service(run / "cache", Store(job["bucket"], job["cache_prefix"], token), job, token)
+        environment["MODELPNT_CACHE_DIR"] = str(cache.folder)
     with (run / "workload.log").open("ab") as log:
         workload = start(
             [sys.executable, "-u", str(run / job["entry"])], cwd=work, env=environment,
@@ -298,6 +327,10 @@ def watch(run, token):
         save(state="running", workload_pid=workload.pid)
         uploaded_after = None
         while True:
+            if tick:
+                tick()
+            if cache:
+                cache.poll()
             code = workload.poll()
             if code is None and time.time() >= deadline:
                 stop(workload)
@@ -347,6 +380,7 @@ def report(run, log_bytes=0, output=""):
         # The launcher died without writing an end: the machine restarted
         # or the process was killed. Nothing more will happen here.
         state = "interrupted"
+    queue = Path(status.get("queue_dir") or "")
     now = time.time()
     started = status.get("started_unix", now)
     out = run / job.get("out_name", "out")
@@ -363,6 +397,12 @@ def report(run, log_bytes=0, output=""):
         "exit_code": status.get("exit_code"), "reason": status.get("reason"),
         "storage": status.get("storage"), "gpu": gpu(), "outputs": files,
     }
+    if status.get("env_cache"):
+        result["env_cache"] = status["env_cache"]
+    if state == "queued":
+        # Runs ahead of this one in its session's queue, itself included.
+        ahead = [p for p in queue.glob("*.json") if p.name <= status.get("queue_entry", "")]
+        result["queue_position"] = len(ahead)
     log = run / "workload.log"
     if log_bytes and log.is_file():
         with log.open("rb") as source:
@@ -404,6 +444,59 @@ def upload(run, token):
     return storage
 
 
+def unassign(environ=os.environ, opener=urllib.request.urlopen):
+    """Ask Colab to take this runtime back, as `google.colab.runtime.unassign()`
+    does: one POST to the runtime's own management address. That function
+    then tells a browser to disconnect, which a detached process has none
+    of, so only the request is made here. Returns what happened in a word;
+    it is never an error, because the caller has nothing else to try.
+
+    UNVERIFIED until a first live run: that a runtime made through Colab's
+    API carries TBE_RUNTIME_ADDR and honours the request."""
+    address = environ.get("TBE_RUNTIME_ADDR", "")
+    if not re.fullmatch(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?", address):
+        return "no runtime management address"
+    request = urllib.request.Request(f"http://{address}/unassign", data=b"", method="POST")
+    try:
+        with opener(request, timeout=30) as reply:
+            return "asked" if getattr(reply, "status", 200) == 200 else "refused"
+    except urllib.error.HTTPError as error:
+        return f"refused ({error.code})"
+    except (urllib.error.URLError, OSError):
+        return "unreachable"
+
+
+def release_time(job, status):
+    """When a run that names `release_at_unix` gives its machine up: at
+    that time, or `linger_s` after it ended if nothing is left on this
+    disk that the bucket lacks. None for a run that does not."""
+    latest = job.get("release_at_unix")
+    if not latest:
+        return None
+    stored = bool(job.get("bucket")) and (status.get("storage") or {}).get("state") == "ok"
+    ended = status.get("ended_unix")
+    if stored and ended and job.get("linger_s") is not None:
+        return min(latest, ended + job["linger_s"])
+    return latest
+
+
+def give_up(run, sleep=time.sleep, clock=time.time, ask=unassign):
+    """After the run: wait for its release time, doing nothing, then ask
+    Colab to take the runtime back. A later `--upload` that stores the
+    outputs brings the time forward, so status.json is read each turn."""
+    job = read_json(run / "job.json", {}) or {}
+    while True:
+        at = release_time(job, read_json(run / "status.json", {}) or {})
+        if at is None:
+            return None
+        if clock() >= at:
+            break
+        sleep(min(30, max(1, at - clock())))
+    result = ask()
+    write_json(run / "release.json", {"asked_unix": clock(), "result": result})
+    return result
+
+
 def main(argv):
     run = Path(argv[1])
     mode = argv[2] if len(argv) > 2 else ""
@@ -414,7 +507,9 @@ def main(argv):
     if mode == "--upload":
         print(json.dumps(upload(run, token)))
         return 0
-    return watch(run, token)
+    code = watch(run, token)
+    give_up(run)
+    return code
 
 
 if __name__ == "__main__":
