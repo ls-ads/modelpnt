@@ -158,6 +158,34 @@ def importable(found, names):
     return found
 
 
+def import_check(modules, cwd=None, run=subprocess.run):
+    """Import, in the environment, the modules upstream's command starts
+    by importing: its own entry files and anything it loads late. A
+    package the requirements forgot then fails the install stage, in one
+    line, instead of the generate stage after the weights are down.
+    `cwd` is the checkout, so its own files import as they do when run."""
+    probe = (
+        "import importlib, json, sys\n"
+        "sys.path.insert(0, '')\n"
+        "broken = {}\n"
+        f"for name in {list(modules)!r}:\n"
+        "    try:\n"
+        "        importlib.import_module(name)\n"
+        "    except BaseException as error:\n"
+        "        broken[name] = type(error).__name__ + ': ' + str(error)[:200]\n"
+        "print('IMPORT-CHECK ' + json.dumps(broken))\n"
+    )
+    done = run([str(interpreter()), "-c", probe], cwd=cwd, stdout=subprocess.PIPE)
+    lines = [line for line in done.stdout.decode(errors="replace").splitlines() if line.startswith("IMPORT-CHECK ")]
+    if not lines:
+        raise RuntimeError(f"the import check of {', '.join(modules)} ended without an answer (exit {done.returncode})")
+    broken = json.loads(lines[-1][len("IMPORT-CHECK "):])
+    if broken:
+        listed = "; ".join(f"{name} ({why})" for name, why in sorted(broken.items()))
+        raise RuntimeError(f"the environment was built but upstream's code does not import: {listed}")
+    return list(modules)
+
+
 def trust_checkpoints(recipe, files):
     """Let upstream's own loading code unpickle these checkpoints in full.
 

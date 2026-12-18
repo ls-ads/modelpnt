@@ -6,8 +6,8 @@ from recipe.ini through the run's job file. Stages:
 
     gpu       the card and its memory, from nvidia-smi
     install   the pinned Python and torch in the run's own folder (see
-              py_env.py), momask-codes at its pinned commit, its
-              requirements
+              py_env.py), momask-codes at its pinned commit, and the
+              packages its inference imports (not its requirements.txt)
     weights   humanml3d_models.zip from the Google Drive id upstream's
               script names, hashed, unpacked into checkpoints/t2m; and
               CLIP ViT-B/32, fetched now so generate needs no network
@@ -35,7 +35,8 @@ FPS, JOINTS = 20, 22
 
 
 def needs(_recipe):
-    return ("code", "python", "torch", "torchvision", "torchaudio", "weights_drive")
+    return ("code", "python", "torch", "torchvision", "torchaudio", "weights_drive", "clip_code", "numpy",
+            "matplotlib", "einops", "ftfy", "pillow", "gdown")
 
 
 def frames(recipe):
@@ -85,13 +86,39 @@ def chosen(folder, foot_ik):
     return found[0]
 
 
+def packages(recipe):
+    """What gen_t2m.py imports, at upstream's pins where it has one.
+
+    Upstream's requirements.txt is not installed as it stands. It lists
+    chumpy, whose setup.py imports pip and so cannot build (the first
+    live run stopped there), and which nothing in this repository
+    imports; smplx, a vector-quantisation package, and web and profiler
+    packages that inference does not import either; and matplotlib
+    3.1.3, which has no wheel past Python 3.8. matplotlib stays below
+    3.5, where the plotting code's `ax.lines = []` stopped working."""
+    def version(name):
+        return py_env.pin(recipe, name, py_env.VERSION)
+
+    return [
+        f"clip @ git+https://github.com/openai/CLIP.git@{batch.commit(recipe, 'clip_code')}",
+        f"numpy=={version('numpy')}", f"matplotlib=={version('matplotlib')}", f"einops=={version('einops')}",
+        f"ftfy=={version('ftfy')}", f"Pillow=={version('pillow')}", f"gdown=={version('gdown')}",
+        "scipy", "tqdm", "regex",
+    ]
+
+
 def stage_install(run, _inputs):
     recipe = run.recipe
     py_env.make_venv(recipe)
     py_env.install_torch(recipe, extra=("torchvision", "torchaudio"))
     batch.checkout("upstream", URL, batch.commit(recipe, "code"))
-    py_env.pip("-r", "requirements.txt", cwd="upstream")
-    return {"environment": py_env.held(recipe, py_env.measure(("torch", "clip", "numpy", "matplotlib", "gdown")))}
+    # One command, so the resolver picks a scipy that fits the numpy pin.
+    py_env.pip(*packages(recipe))
+    found = py_env.held(recipe, py_env.measure(("torch", "clip", "numpy", "scipy", "matplotlib", "einops", "gdown")))
+    py_env.importable(found, ("torch", "clip", "numpy", "scipy", "matplotlib", "einops", "gdown"))
+    # gen_t2m.py is all imports and definitions above its main guard.
+    found["imports"] = py_env.import_check(("gen_t2m",), cwd="upstream")
+    return {"environment": found}
 
 
 def stage_weights(run, _inputs):

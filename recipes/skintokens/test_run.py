@@ -38,6 +38,13 @@ class SkinTokensTest(anim_cases.Runs, unittest.TestCase):
         self.assertIn('{"tokenrig_sha256": upstream / TOKENRIG, "skin_vae_sha256": upstream / SKIN_VAE}', source)
         self.assertNotIn("weights_only=False", source)
 
+    def test_what_upstream_imports_and_does_not_list_is_installed_and_checked_at_install(self):
+        self.assertEqual(recipe_run.UNLISTED, ("scipy",))
+        for name in ("demo", "bpy_server", "scipy", "open3d"):
+            self.assertIn(name, recipe_run.IMPORTS)
+        source = (HERE / "run.py").read_text(encoding="utf-8")
+        self.assertLess(source.index("py_env.pip(*UNLISTED)"), source.index("py_env.import_check(IMPORTS"))
+
 
 if __name__ == "__main__":
     unittest.main()

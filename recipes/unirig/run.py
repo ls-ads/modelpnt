@@ -31,6 +31,11 @@ LIBRARIES = ("libEGL.so.1", "libGL.so.1", "libgomp.so.1", "libX11.so.6", "libXre
              "libSM.so.6", "libxkbcommon.so.0", "libXxf86vm.so.1", "libXfixes.so.3")
 
 
+# What upstream's three scripts execute: run.py (skeleton and skin), the
+# mesh extraction before each, and the merge.
+IMPORTS = ("run", "src.data.extract", "src.inference.merge", "scipy", "torch_scatter", "torch_cluster", "spconv")
+
+
 def needs(_recipe):
     return ("code", "python", "torch", "torchvision", "spconv", "numpy", "opt_repo", "opt")
 
@@ -74,6 +79,8 @@ def stage_install(run, _inputs):
     py_env.pip(f"numpy=={py_env.pin(recipe, 'numpy', py_env.VERSION)}")
     found = py_env.held(recipe, py_env.measure(("torch", "flash_attn", "spconv", "transformers", "bpy", "open3d", "numpy")))
     py_env.importable(found, ("torch", "flash_attn", "spconv", "bpy", "open3d"))
+    # The three files upstream's scripts run, imported as they will be.
+    found["imports"] = py_env.import_check(IMPORTS, cwd="upstream")
     found.update(flash_attn_wheel=digest, system_libraries=system)
     return {"environment": found}
 

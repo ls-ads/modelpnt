@@ -35,6 +35,12 @@ LIBRARIES = ("libEGL.so.1", "libGL.so.1", "libgomp.so.1", "libX11.so.6", "libXre
              "libSM.so.6", "libxkbcommon.so.0", "libXxf86vm.so.1", "libXfixes.so.3")
 
 
+UNLISTED = ("scipy",)
+# What the command executes: demo.py, the Blender helper it starts, and
+# the modules upstream's source imports only inside functions.
+IMPORTS = ("demo", "bpy_server", "src.server.bpy_server", "scipy", "open3d", "flash_attn", "bottle", "requests")
+
+
 def needs(_recipe):
     return ("code", "python", "torch", "torchvision", "torchaudio", "qwen_repo", "qwen")
 
@@ -59,10 +65,14 @@ def stage_install(run, _inputs):
     py_env.install_torch(recipe, extra=("torchvision", "torchaudio"))
     batch.checkout("upstream", URL, batch.commit(recipe, "code"))
     py_env.pip("-r", "requirements.txt", cwd="upstream")
+    # Upstream's code imports these and its requirements.txt does not list
+    # them: the first live run stopped in generate for want of scipy.
+    py_env.pip(*UNLISTED)
     wheel, digest = py_env.fetch_url(recipe, "flash_attn_wheel", Path.cwd() / "wheels")
     py_env.pip(str(wheel), options=["--no-deps"])
     found = py_env.held(recipe, py_env.measure(("torch", "flash_attn", "transformers", "diffusers", "bpy", "open3d", "numpy")))
     py_env.importable(found, ("torch", "flash_attn", "bpy", "open3d"))
+    found["imports"] = py_env.import_check(IMPORTS, cwd="upstream")
     found.update(flash_attn_wheel=digest, system_libraries=system)
     return {"environment": found}
 
