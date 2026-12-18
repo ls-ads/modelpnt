@@ -491,5 +491,30 @@ class RunnerCase(unittest.TestCase):
                 runner.load_config(bad, attributes.get)
 
 
+class KeepTimesCase(unittest.TestCase):
+    def test_unchanged_files_keep_their_time_and_changed_ones_do_not(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            old, fresh = Path(folder, "src"), Path(folder, "src.new")
+            for root in (old, fresh):
+                (root / "crates").mkdir(parents=True)
+            (old / "crates" / "same.rs").write_text("fn a() {}")
+            (old / "crates" / "edited.rs").write_text("fn b() {}")
+            for name in ("same.rs", "edited.rs"):
+                os.utime(old / "crates" / name, ns=(10**18, 10**18))
+            (fresh / "crates" / "same.rs").write_text("fn a() {}")
+            (fresh / "crates" / "edited.rs").write_text("fn c() {}")
+            (fresh / "crates" / "added.rs").write_text("fn d() {}")
+            self.assertEqual(runner.keep_unchanged_times(old, fresh), 1)
+            self.assertEqual((fresh / "crates" / "same.rs").stat().st_mtime_ns, 10**18)
+            self.assertNotEqual((fresh / "crates" / "edited.rs").stat().st_mtime_ns, 10**18)
+
+    def test_a_first_unpack_has_nothing_to_keep(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fresh = Path(folder, "src.new")
+            fresh.mkdir()
+            self.assertEqual(runner.keep_unchanged_times(Path(folder, "src"), fresh), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

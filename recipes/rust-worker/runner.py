@@ -256,6 +256,33 @@ def unpack_snapshot(archive, dest):
         raise Refusal("source snapshot is not a readable gzip tar") from None
 
 
+def keep_unchanged_times(old, fresh):
+    """Give every file in `fresh` that is byte-identical in `old` its old modification time.
+
+    Cargo decides what to rebuild from source times. A freshly unpacked tree is all new, so
+    without this every workspace crate would be rebuilt by every task, changed or not.
+    A file whose bytes differ keeps its new time, so a change is never missed.
+    """
+    if not old.is_dir():
+        return 0
+    kept = 0
+    for path in fresh.rglob("*"):
+        if not path.is_file():
+            continue
+        before = old / path.relative_to(fresh)
+        try:
+            if not before.is_file() or before.is_symlink():
+                continue
+            info = before.stat()
+            if info.st_size != path.stat().st_size or file_sha256(before) != file_sha256(path):
+                continue
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+            kept += 1
+        except OSError:
+            continue
+    return kept
+
+
 # ---------------------------------------------------------------- cargo test output
 
 _SUITE = re.compile(r"^\s*(Running|Doc-tests) (.+)$")
@@ -538,6 +565,7 @@ class Runner:
             shutil.rmtree(fresh, ignore_errors=True)
             fresh.mkdir(parents=True)
             unpack_snapshot(archive, fresh)
+            keep_unchanged_times(src, fresh)
             shutil.rmtree(src, ignore_errors=True)
             fresh.rename(src)
         finally:
