@@ -1,0 +1,217 @@
+"""A recipe's own Python environment, kept apart from the runtime's.
+
+A rented image moves on: one Colab image had Python 3.13, torch 2.14 and
+CUDA 13, where the older stacks these models pin neither install nor
+build. So the install stage makes, in the run's own folder:
+
+    env/       a virtual environment on a standalone CPython, made by uv
+    python/    that CPython, downloaded by uv
+
+and every stage after install runs on env/bin/python. The gpu stage asks
+nvidia-smi, not torch, so it needs nothing from the image's Python.
+
+This is the small general form of trellis_env.py, which stays as it is
+for the TRELLIS.2 recipes. Standard library only. modelpnt copies this
+file next to the entry script of a recipe that names it under `support`.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+import stages
+
+ENV = "env"
+# These run before the environment exists, on the runtime's own Python.
+LAUNCHER_STAGES = ("gpu", "install")
+PLAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
+VERSION = re.compile(r"[0-9]+(\.[0-9]+){1,2}")
+URL = re.compile(r"https://[A-Za-z0-9.-]+/[A-Za-z0-9._/+%-]{1,300}")
+DIGEST = re.compile(r"[0-9a-f]{64}")
+DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{20,60}")
+
+
+def interpreter(work=None):
+    return Path(work or Path.cwd()) / ENV / "bin" / "python"
+
+
+def python_for(stage):
+    """The interpreter a stage's child process runs on."""
+    return sys.executable if stage in LAUNCHER_STAGES else str(interpreter())
+
+
+def pin(recipe, name, pattern=PLAIN):
+    """A pin from the recipe, refused unless it is the plain value it
+    should be: it goes into a command line."""
+    value = recipe["pins"].get(name, "")
+    if stages.UNVERIFIED in value or not pattern.fullmatch(value):
+        raise ValueError(f"recipe pin `{name}` is missing or not a plain value")
+    return value
+
+
+def digest_pin(recipe, name):
+    """A SHA-256 pin, or None while the recipe still says nobody has
+    observed it. Anything else is a mistake, not a pin."""
+    value = recipe["pins"].get(name, "")
+    if value.startswith(stages.UNVERIFIED):
+        return None
+    if not DIGEST.fullmatch(value):
+        raise ValueError(f"recipe pin `{name}` is a SHA-256 or begins with {stages.UNVERIFIED}")
+    return value
+
+
+def check_digest(recipe, name, path):
+    """Hash a file that arrived and hold it to its pin. Where the recipe
+    has no digest yet, the observed one is reported so it can be pinned.
+    Returns {"sha256", "pinned"}."""
+    wanted = digest_pin(recipe, name)
+    found = stages.sha256(path)
+    if wanted and found != wanted:
+        Path(path).unlink()
+        raise ValueError(f"wrong SHA-256 for {Path(path).name}: the recipe pins {wanted}, this is {found}")
+    if not wanted:
+        print(f"{name} observed: {found} (pin it in recipe.ini after this run succeeds)", flush=True)
+    return {"sha256": found, "pinned": bool(wanted)}
+
+
+def gpu(min_vram_gb, output=subprocess.check_output):
+    """The first card's name and memory from nvidia-smi, or an error
+    naming what is missing. Cards are sold by decimal gigabytes."""
+    try:
+        text = output(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], timeout=30)
+        name, mebibytes = text.decode().splitlines()[0].rsplit(",", 1)
+        total = int(mebibytes) * 2**20
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        raise RuntimeError("this recipe needs a CUDA GPU, and nvidia-smi reported none") from None
+    if total < min_vram_gb * 10**9:
+        raise RuntimeError(
+            f"this recipe needs {min_vram_gb} GB of GPU memory; {name.strip()} has {total / 10**9:.1f} GB")
+    return {"name": name.strip(), "total_vram_bytes": total}
+
+
+def stage_gpu(run, _inputs=None):
+    report = gpu(run.recipe["min_vram_gb"])
+    # The image's own Python, for the record: nothing after install uses it.
+    report["image"] = stages.environment_report()
+    return report
+
+
+def find_uv(call=subprocess.check_call, which=shutil.which):
+    """uv, which downloads a standalone CPython. The runtime's own if it
+    has one; otherwise installed into this run's folder, not the image."""
+    found = which("uv")
+    if found:
+        return found
+    target = Path.cwd() / "uv-tool"
+    call([sys.executable, "-m", "pip", "install", "--no-input", "--target", str(target), "uv"])
+    return str(target / "bin" / "uv")
+
+
+def make_venv(recipe, call=subprocess.check_call, which=shutil.which):
+    work = Path.cwd()
+    uv = find_uv(call, which)
+    # The CPython is uv's own download, in this run's folder: a system
+    # Python of the same version may have no headers to build against.
+    os.environ.update(UV_PYTHON_INSTALL_DIR=str(work / "python"), UV_PYTHON_PREFERENCE="only-managed")
+    shutil.rmtree(work / ENV, ignore_errors=True)
+    call([uv, "venv", "--seed", "--python", pin(recipe, "python", VERSION), str(work / ENV)])
+    return uv
+
+
+def pip(*packages, options=(), cwd=None, call=subprocess.check_call):
+    """Install into the environment. Whatever env-constraints.txt holds
+    (torch, once it is in) a later dependency cannot quietly replace."""
+    words = [str(interpreter()), "-m", "pip", "install", "--no-input"]
+    constraints = Path.cwd() / "env-constraints.txt"
+    if constraints.is_file():
+        words += ["-c", str(constraints)]
+    call([*words, *options, *packages], cwd=cwd)
+
+
+def install_torch(recipe, extra=(), call=subprocess.check_call):
+    """torch at its pin from the pinned index, then held there. `extra`
+    names more pins from the same index (torchvision, torchaudio)."""
+    wanted = [f"{name}=={pin(recipe, name, VERSION)}" for name in ("torch", *extra)]
+    pip(*wanted, options=["--index-url", pin(recipe, "torch_index", URL)], call=call)
+    (Path.cwd() / "env-constraints.txt").write_text("\n".join(wanted) + "\n")
+    return wanted
+
+
+def file_name(recipe, name):
+    """The file a URL pin names."""
+    return urllib.parse.unquote(pin(recipe, name, URL).rsplit("/", 1)[1])
+
+
+def download(url, target):
+    partial = Path(str(target) + ".part")
+    with urllib.request.urlopen(url) as source, partial.open("wb") as sink:
+        shutil.copyfileobj(source, sink)
+    os.replace(partial, target)
+
+
+def fetch_url(recipe, name, folder, fetch=download):
+    """Download the file a URL pin names and hold it to `NAME_sha256`.
+    Returns (path, facts)."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / file_name(recipe, name)
+    fetch(pin(recipe, name, URL), target)
+    return target, check_digest(recipe, name + "_sha256", target)
+
+
+def fetch_drive(recipe, name, target, call=subprocess.check_call):
+    """One Google Drive file by the id upstream's own script names, with
+    gdown in the environment, held to `NAME_sha256`. Drive has no
+    revisions: the digest is the only thing that says which file came."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # The id alone, which every gdown release takes; `--id` came and went.
+    call([str(interpreter()), "-m", "gdown", pin(recipe, name, DRIVE_ID), "-O", str(target)])
+    return check_digest(recipe, name + "_sha256", target)
+
+
+def measure(modules=("torch",), output=subprocess.check_output):
+    """Versions read from the environment itself: result.json states what
+    ran, not what was asked for."""
+    probe = (
+        "import json, platform, importlib\n"
+        f"found = {{'python': platform.python_version()}}\n"
+        f"for name in {list(modules)!r}:\n"
+        "    try:\n"
+        "        found[name] = getattr(importlib.import_module(name), '__version__', 'no version')\n"
+        "    except Exception as error:\n"
+        "        found[name] = 'not importable: ' + type(error).__name__\n"
+        "try:\n"
+        "    import torch\n"
+        "    found['cuda'] = torch.version.cuda\n"
+        "except Exception:\n"
+        "    pass\n"
+        "print(json.dumps(found))\n"
+    )
+    lines = output([str(interpreter()), "-c", probe]).decode().strip().splitlines()
+    found = json.loads(lines[-1])
+    found["interpreter"] = str(interpreter())
+    return found
+
+
+def held(recipe, found, names=("python", "torch")):
+    """Refuse an environment that is not the pinned one."""
+    wrong = [
+        f"{name} {found.get(name)} (pinned {pin(recipe, name, VERSION)})" for name in names
+        if not (str(found.get(name, "")).split("+")[0] + ".").startswith(pin(recipe, name, VERSION) + ".")
+    ]
+    if wrong:
+        raise RuntimeError(f"the environment is not the pinned one: {', '.join(wrong)}")
+    return found
+
+
+def use_environment():
+    """Put env/bin first on PATH, for an upstream shell script that calls
+    plain `python`."""
+    os.environ["PATH"] = str(interpreter().parent) + os.pathsep + os.environ.get("PATH", "")
+    os.environ["VIRTUAL_ENV"] = str(interpreter().parent.parent)
