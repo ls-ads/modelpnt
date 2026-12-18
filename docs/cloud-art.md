@@ -2,13 +2,15 @@
 
 Two batch recipes turn one image into one GLB on a personal Colab GPU: [TRELLIS.2 at 512](../recipes/trellis2-512/README.md) (textured) and [Hunyuan3D 2.1](../recipes/hunyuan3d-21/README.md) (shape only). **Neither has finished a run.** TRELLIS.2's first run failed installing into the Colab image's own Python; its install stage now builds its own pinned Python, torch and CUDA toolkit instead ([what it builds](../recipes/trellis2-512/README.md)), and that has not run. The launcher, the stage bookkeeping and the recipe parsing are tested offline. The install, the inference, the peak memory and the preview render are not, and every such value is marked `UNVERIFIED` in the recipe and repeated in `result.json`. Both recipes are `owner-accepted`: each licence has a restriction the owner has knowingly taken on, stated in the recipe and repeated in every `result.json`.
 
-Sixteen more recipes were written from model cards alone and are listed, with their licences, gates and what each produces, in [the recipe table](../recipes/README.md). None has run. None has its upstream code commit pinned, and each refuses to start, before installing or writing anything, while a pin it needs still begins with `UNVERIFIED`. Five of them describe a model whose upstream has no one-shot command, and refuse as not implemented. Gated weights are never fetched by the runtime. Where a recipe pins the exact files (`trellis2-512` and `pixal3d` do), modelpnt downloads them on your own machine with your Hugging Face key and puts them in the bucket; for the rest you stage your own approved copy as an input. Either way the run goes offline before inference, so nothing unpinned can arrive.
+Sixteen more recipes were written from model cards alone and are listed, with their licences, gates and what each produces, in [the recipe table](../recipes/README.md). None has run. None of those sixteen has its upstream code commit pinned, and each refuses to start, before installing or writing anything, while a pin it needs still begins with `UNVERIFIED`. Five of them describe a model whose upstream has no one-shot command, and refuse as not implemented. Gated weights are never fetched by the runtime. Where a recipe pins the exact files (`trellis2-512` and `pixal3d` do), modelpnt downloads them on your own machine with your Hugging Face key and puts them in the bucket; for the rest you stage your own approved copy as an input. Either way the run goes offline before inference, so nothing unpinned can arrive.
+
+Four further recipes take a mesh instead of an image and rebuild it with far fewer faces: [chaining a retopology recipe](#chaining-a-retopology-recipe-after-an-image-to-3d-one). None has run either.
 
 The candidate is a starting point. It has no rig, animation or sockets. Finalize it in Blender for scale, origin, topology and triangle budget, then validate it in the game.
 
 ## What a batch recipe is
 
-A recipe with `kind = batch` runs a script to completion instead of serving an endpoint. It has no `port`, `context`, `[tokenizer]`, `[runtime.NAME]` or `[compute]`. Its `[batch]` section states the entry script, the inputs it reads, the outputs it writes, `min_vram_gb`, the accelerators to try in order, `licence`, `licence_url`, `output_use`, `gated` (the Hugging Face repositories the person must have been granted) and optionally `produces` (`object-mesh` unless given; also `refiner`, `splat`, `scene`, `hair`, `hands`).
+A recipe with `kind = batch` runs a script to completion instead of serving an endpoint. It has no `port`, `context`, `[tokenizer]`, `[runtime.NAME]` or `[compute]`. Its `[batch]` section states the entry script, the inputs it reads, the outputs it writes, `min_vram_gb`, the accelerators to try in order, `licence`, `licence_url`, `output_use`, `gated` (the Hugging Face repositories the person must have been granted) and optionally `produces` (`object-mesh` unless given; also `refiner`, `retopology`, `splat`, `scene`, `hair`, `hands`).
 
 | `output_use` | Meaning | Outputs |
 | --- | --- | --- |
@@ -128,6 +130,42 @@ The script writes a marker when a stage finishes. A later run with the same buck
 | preview | Never skipped | It is cheap, and a skipped preview proves nothing. |
 
 A runtime reclaimed during install or generate loses that stage. If the upload never happened, by token expiry with no `show --upload` or by reclaim before a stage finished, nothing survives. When generate is restored instead of rerun, `result.json` says so and carries the original run's peak memory and timings.
+
+## Chaining a retopology recipe after an image-to-3D one
+
+An image-to-3D recipe's GLB is dense: TRELLIS.2 decimates to `decimation_target` faces, 50,000 as shipped. A recipe that `produces = retopology` takes such a mesh as `mesh.glb` and writes `retopo.glb`, a low-poly mesh in the style an artist would draw. It comes after the first recipe and does not replace it. **No retopology recipe has run**, and no TRELLIS.2 mesh has been tried as its input.
+
+| Recipe | Most faces | Upstream's memory figure | Use |
+| --- | --- | --- | --- |
+| [meshanything](../recipes/meshanything/README.md) | 800 | about 7 GB | non-commercial (S-Lab License 1.0) |
+| [meshanything-v2](../recipes/meshanything-v2/README.md) | 1600 | about 8 GB | non-commercial (S-Lab License 1.0 on the code; the weights' card says MIT) |
+| [bpt](../recipes/bpt/README.md) | about 8000, not a hard limit | about 12 GB | Tencent Hunyuan 3D 2.0 Community License on the code: not in the EU, UK or South Korea; the weights' card says MIT |
+| [edgerunner](../recipes/edgerunner/README.md) | 4000 | about 16 GB | refuses: NVIDIA has published no checkpoint |
+
+The two runs are separate: each has its own prefix, its own runtime and its own `result.json`. Nothing links them but the file you copy.
+
+1. Run the first recipe to the end and stop its runtime. Its GLB is at `gs://BUCKET/art/stump-01/out/candidate.glb`.
+2. Copy that object to the second run's inputs under the name the recipe declares. modelpnt does not do this for you: `mesh.glb` is your own input, like `source.png`.
+3. Look at what modelpnt would stage, then run. The weights are public files pinned under `[fetch]`, so `colab run --yes` downloads them on your machine, checks them and puts them in the bucket before it allocates anything.
+
+```sh
+gcloud storage cp gs://BUCKET/art/stump-01/out/candidate.glb gs://BUCKET/art/stump-01-retopo/inputs/mesh.glb
+R=recipes/meshanything-v2/recipe.ini
+modelpnt --recipe "$R" input plan --bucket BUCKET --prefix art/stump-01-retopo
+modelpnt --recipe "$R" colab run --project PROJECT --detach --max-run-s 3600 \
+  --bucket BUCKET --prefix art/stump-01-retopo
+```
+
+Add `--yes` to spend, then `colab show` and `colab stop` as for any run. `bpt` also needs `eligible_territory = confirmed` written in its recipe first.
+
+What comes out, under `gs://BUCKET/art/stump-01-retopo/out/`:
+
+- `retopo.glb`: geometry only. It has no texture, UVs or materials; the first run's `candidate.glb` keeps those. Upstream returns a unit-sized mesh at the origin, and the recipe scales and moves it back over the input's bounding box unless `fit_to_input = false`.
+- `retopology.json`: the input's and output's vertex and face counts and bounds, the scale and move applied, and upstream's arguments.
+- `validation.json`: the geometry check, with `face_limit`. A MeshAnything result over its limit is refused; a BPT result over 8000 is reported.
+- `result.json`: as for any recipe, with the second recipe's own licence and restriction. It does not repeat the first run's: a mesh made by chaining is bound by both, and both `result.json` files are its record.
+
+These recipes build their own Python and torch, as TRELLIS.2 does, because upstream documents torch 2.1 and the two MeshAnything models need flash-attn, which has no wheel for the Colab image's versions. Upstream warns that a soft, blobby input cannot be drawn well in a few hundred faces; whether a 512 TRELLIS.2 mesh is sharp enough is not known.
 
 ## Outputs
 
