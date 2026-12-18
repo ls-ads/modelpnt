@@ -303,8 +303,112 @@ pub struct BatchRecipe {
     pub gated: Vec<String>,
     /// Every other pinned commit or version the script uses, by name.
     pub pins: BTreeMap<String, String>,
+    /// Inputs modelpnt may download from Hugging Face on the person's own
+    /// machine and put in the bucket, each pinned. (`[fetch]`)
+    pub fetch: Vec<Fetch>,
     /// Choices the script reads, such as which background model to use.
     pub params: BTreeMap<String, String>,
+}
+
+/// One file a batch recipe lets modelpnt download for the person: where it
+/// is on Hugging Face, the input it becomes, and what its bytes must hash
+/// to. A `[fetch]` line is `input = repository revision path pin [pin]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fetch {
+    /// The name under the run's input folder, one of `[batch] inputs`.
+    pub input: String,
+    pub repo: String,
+    /// One full commit, so the file cannot change under the pin.
+    pub revision: String,
+    /// The file's path inside the repository.
+    pub path: String,
+    /// The file's SHA-256: what Hugging Face lists for a large (LFS) file.
+    pub sha256: Option<String>,
+    /// The file's Git blob id: what Hugging Face lists for a small file.
+    pub blob: Option<String>,
+}
+
+impl Fetch {
+    pub fn summary(&self) -> Value {
+        json!({"input": self.input, "repo": self.repo, "revision": self.revision, "path": self.path,
+               "sha256": self.sha256, "blob": self.blob})
+    }
+}
+
+fn lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A Hugging Face repository id as a download may name it: `owner/name`,
+/// each starting with a letter or digit, so neither can be `.` or `..`.
+fn fetch_repository(value: &str) -> bool {
+    let part = |part: &str| {
+        part.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    value.len() <= 200
+        && value
+            .split_once('/')
+            .is_some_and(|(owner, name)| part(owner) && part(name))
+}
+
+/// The `[fetch]` section. Every line is checked before anything is asked
+/// of the network: nothing here is a guess the download would settle.
+fn parse_fetch(section: Option<&BTreeMap<String, String>>, inputs: &[String]) -> Result<Vec<Fetch>> {
+    let mut files = Vec::new();
+    for (input, value) in section.into_iter().flatten() {
+        if value.split_whitespace().any(|word| word.starts_with(UNVERIFIED)) {
+            bail!(
+                "[fetch] `{input}` is {UNVERIFIED}: a file is downloaded only once its repository, revision and pin are verified"
+            );
+        }
+        if !inputs.contains(input) {
+            bail!("[fetch] `{input}` is not one of [batch] `inputs`");
+        }
+        let words: Vec<&str> = value.split_whitespace().collect();
+        let [repo, revision, path, pins @ ..] = words.as_slice() else {
+            bail!(
+                "[fetch] `{input}` is `repository revision path pin`, such as `owner/name <40 hex> model.safetensors sha256:<64 hex>`"
+            );
+        };
+        if !fetch_repository(repo) {
+            bail!("[fetch] `{input}`: the repository is a Hugging Face id, `owner/name`");
+        }
+        if !full_commit(revision) {
+            bail!("[fetch] `{input}`: the revision is one full commit, 40 lower-case hex digits");
+        }
+        if path.starts_with('/') || path.contains('\\') || !inside(path) {
+            bail!(
+                "[fetch] `{input}`: the path is relative, of plain names, without `..`, a leading `/` or a backslash"
+            );
+        }
+        let (mut sha256, mut blob) = (None, None);
+        for pin in pins {
+            let slot = match pin.split_once(':') {
+                Some(("sha256", hex)) if lower_hex(hex, 64) => &mut sha256,
+                Some(("blob", hex)) if lower_hex(hex, 40) => &mut blob,
+                _ => bail!("[fetch] `{input}`: a pin is `sha256:` with 64 hex digits or `blob:` with 40"),
+            };
+            if slot
+                .replace(pin.split_once(':').expect("matched above").1.to_string())
+                .is_some()
+            {
+                bail!("[fetch] `{input}` states the same kind of pin twice");
+            }
+        }
+        if sha256.is_none() && blob.is_none() {
+            bail!("[fetch] `{input}` has no pin: add `sha256:<64 hex>` or `blob:<40 hex>`");
+        }
+        files.push(Fetch {
+            input: input.clone(),
+            repo: repo.to_string(),
+            revision: revision.to_string(),
+            path: path.to_string(),
+            sha256,
+            blob,
+        });
+    }
+    Ok(files)
 }
 
 /// A path inside a folder: plain segments only, so a recipe cannot name a
@@ -352,9 +456,9 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
     // endpoint's sections would only say something untrue.
     if let Some(extra) = all
         .keys()
-        .find(|name| !["recipe", "batch", "pins", "params"].contains(&name.as_str()))
+        .find(|name| !["recipe", "batch", "pins", "params", "fetch"].contains(&name.as_str()))
     {
-        bail!("a batch recipe has [recipe], [batch], [pins] and [params], not [{extra}]");
+        bail!("a batch recipe has [recipe], [batch], [pins], [params] and [fetch], not [{extra}]");
     }
     let head = &all["recipe"];
     if let Some(key) = ["port", "default_runtime"].iter().find(|key| head.contains_key(**key)) {
@@ -438,6 +542,7 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
     if !gated.iter().all(|repo| repository(repo)) {
         bail!("[batch] `gated` lists Hugging Face repositories, `owner/name`");
     }
+    let fetch = parse_fetch(all.get("fetch"), &inputs)?;
     Ok(BatchRecipe {
         name: field(head, "name", "recipe")?,
         title: head.get("title").cloned().unwrap_or_default(),
@@ -458,6 +563,7 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         produces,
         gated,
         pins: all.get("pins").cloned().unwrap_or_default(),
+        fetch,
         params: all.get("params").cloned().unwrap_or_default(),
     })
 }
@@ -522,6 +628,7 @@ impl BatchRecipe {
             "output_use": self.output_use, "restriction": self.restriction,
             "produces": self.produces, "output_folder": self.output_folder(),
             "gated": self.gated, "pins": self.pins, "params": self.params,
+            "fetch": self.fetch.iter().map(Fetch::summary).collect::<Vec<_>>(),
             "unverified": self.unverified(),
         })
     }
@@ -862,6 +969,176 @@ mod tests {
         // One folder up is allowed for a script shared between recipes.
         assert!(parse_batch(&BATCH.replace("entry = run.py", "entry = run.py\nsupport = ../common/lib.py")).is_ok());
         assert!(parse_batch(&BATCH.replace("entry = run.py", "entry = run.py\nsupport = ../../lib.py")).is_err());
+    }
+
+    #[test]
+    fn a_fetch_line_names_a_pinned_file_and_anything_looser_is_refused() {
+        const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
+        let sha = "a".repeat(64);
+        let blob = "b".repeat(40);
+        let batch = BATCH.replace("inputs = source.png", "inputs = source.png, w/model.bin, w/config.json");
+        let with = |lines: &str| parse_batch(&format!("{batch}[fetch]\n{lines}\n"));
+        let recipe = with(&format!(
+            "w/model.bin = owner/model.v2 {REVISION} sub/model.bin sha256:{sha}\n\
+             w/config.json = Owner-1/m_x {REVISION} config.json blob:{blob} sha256:{sha}"
+        ))
+        .unwrap();
+        assert_eq!(
+            recipe.fetch,
+            [
+                Fetch {
+                    input: "w/config.json".into(),
+                    repo: "Owner-1/m_x".into(),
+                    revision: REVISION.into(),
+                    path: "config.json".into(),
+                    sha256: Some(sha.clone()),
+                    blob: Some(blob.clone()),
+                },
+                Fetch {
+                    input: "w/model.bin".into(),
+                    repo: "owner/model.v2".into(),
+                    revision: REVISION.into(),
+                    path: "sub/model.bin".into(),
+                    sha256: Some(sha.clone()),
+                    blob: None,
+                },
+            ]
+        );
+        let summary = recipe.summary();
+        assert_eq!(summary["fetch"][1]["path"], "sub/model.bin");
+        assert_eq!(summary["fetch"][1]["sha256"], sha.as_str());
+        assert!(summary["fetch"][1]["blob"].is_null());
+        // No section, or an empty one, is a recipe whose inputs are staged by hand.
+        assert!(parse_batch(BATCH).unwrap().fetch.is_empty());
+        assert!(with("").unwrap().fetch.is_empty());
+        let pin = format!("sha256:{sha}");
+        for (line, why) in [
+            (format!("w/model.bin = owner/model main model.bin {pin}"), "full commit"),
+            (
+                format!("w/model.bin = owner/model {} model.bin {pin}", &REVISION[..39]),
+                "full commit",
+            ),
+            (
+                format!("w/model.bin = owner/model {} model.bin {pin}", REVISION.to_uppercase()),
+                "full commit",
+            ),
+            (
+                format!("w/model.bin = owner/model {REVISION} ../model.bin {pin}"),
+                "without `..`",
+            ),
+            (
+                format!("w/model.bin = owner/model {REVISION} a/../model.bin {pin}"),
+                "without `..`",
+            ),
+            (
+                format!("w/model.bin = owner/model {REVISION} /model.bin {pin}"),
+                "leading `/`",
+            ),
+            (
+                format!("w/model.bin = owner/model {REVISION} a\\model.bin {pin}"),
+                "backslash",
+            ),
+            (format!("w/model.bin = owner/model {REVISION} model.bin"), "has no pin"),
+            (
+                format!("w/model.bin = owner/model {REVISION} model.bin sha256:{}", &sha[..63]),
+                "a pin is",
+            ),
+            (
+                format!("w/model.bin = owner/model {REVISION} model.bin md5:{blob}"),
+                "a pin is",
+            ),
+            (
+                format!("w/model.bin = owner/model {REVISION} model.bin {pin} {pin}"),
+                "twice",
+            ),
+            (
+                format!("w/model.bin = owner/model {REVISION}"),
+                "repository revision path pin",
+            ),
+            (
+                format!("other.bin = owner/model {REVISION} model.bin {pin}"),
+                "not one of [batch] `inputs`",
+            ),
+            (format!("w/model.bin = model {REVISION} model.bin {pin}"), "owner/name"),
+            (
+                format!("w/model.bin = owner/model/extra {REVISION} model.bin {pin}"),
+                "owner/name",
+            ),
+            (
+                format!("w/model.bin = ../model {REVISION} model.bin {pin}"),
+                "owner/name",
+            ),
+            (
+                format!("w/model.bin = owner/.model {REVISION} model.bin {pin}"),
+                "owner/name",
+            ),
+            (
+                format!("w/model.bin = owner/mo?del {REVISION} model.bin {pin}"),
+                "owner/name",
+            ),
+            (
+                format!("w/model.bin = https://huggingface.co/owner/model {REVISION} model.bin {pin}"),
+                "owner/name",
+            ),
+            (
+                "w/model.bin = UNVERIFIED: nobody has pinned this snapshot".to_string(),
+                "UNVERIFIED",
+            ),
+            (
+                format!("w/model.bin = owner/model UNVERIFIED model.bin {pin}"),
+                "UNVERIFIED",
+            ),
+            (
+                format!("w/model.bin = owner/model {REVISION} model.bin UNVERIFIED:sha"),
+                "UNVERIFIED",
+            ),
+        ] {
+            let error = with(&line).unwrap_err().to_string();
+            assert!(error.contains(why), "{line}: {error}");
+            assert!(error.starts_with("[fetch] `") && !error.contains('\n'), "{error}");
+        }
+    }
+
+    /// The recipes whose gated files are all pinned declare them; the rest
+    /// still leave their gated snapshots to the person.
+    #[test]
+    fn only_recipes_with_every_pin_verified_declare_files_to_fetch() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
+        let mut declaring = Vec::new();
+        for entry in fs::read_dir(&folder).unwrap() {
+            let file = entry.unwrap().path().join("recipe.ini");
+            let Ok((recipe, _)) = load_batch(file.to_str().unwrap()) else {
+                continue;
+            };
+            if recipe.fetch.is_empty() {
+                continue;
+            }
+            // The three DINOv3 files, from the repository and commit the
+            // recipe already pins by name.
+            let inputs: Vec<&str> = recipe.fetch.iter().map(|f| f.input.as_str()).collect();
+            assert_eq!(
+                inputs,
+                [
+                    "dino/config.json",
+                    "dino/model.safetensors",
+                    "dino/preprocessor_config.json"
+                ],
+                "{}",
+                recipe.name
+            );
+            for file in &recipe.fetch {
+                assert_eq!(file.repo, recipe.pins["dino_repo"], "{}", recipe.name);
+                assert_eq!(file.revision, recipe.pins["dino"], "{}", recipe.name);
+                assert!(recipe.gated.contains(&file.repo), "{}", recipe.name);
+                assert_eq!(file.input, format!("dino/{}", file.path));
+                // Large files by SHA-256, small ones by Git blob id.
+                assert_eq!(file.sha256.is_some(), file.path == "model.safetensors");
+                assert_eq!(file.blob.is_some(), file.path != "model.safetensors");
+            }
+            declaring.push(recipe.name);
+        }
+        declaring.sort();
+        assert_eq!(declaring, ["pixal3d", "trellis2-512"]);
     }
 
     #[test]

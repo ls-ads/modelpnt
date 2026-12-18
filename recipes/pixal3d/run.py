@@ -21,9 +21,8 @@ import stages
 ALPHA = "alpha-only"
 URL = "https://github.com/TencentARC/Pixal3D.git"
 TRELLIS = "https://github.com/microsoft/TRELLIS.2.git"
-ALWAYS = ("code", "trellis_code", "dino_repo", "dino", "dino_sha256", "dino_config_blob", "dino_preprocessor_blob",
-          "utils3d", "nvdiffrast", "nvdiffrec", "cumesh", "flexgemm", "flash_attn", "transformers", "natten")
-DINO_BLOBS = {"config.json": "dino_config_blob", "preprocessor_config.json": "dino_preprocessor_blob"}
+ALWAYS = ("code", "trellis_code", "dino_repo", "dino", "utils3d", "nvdiffrast", "nvdiffrec", "cumesh", "flexgemm", "flash_attn", "transformers", "natten")
+DINO_FILES = ("dino/config.json", "dino/preprocessor_config.json", "dino/model.safetensors")
 
 
 def background(recipe):
@@ -43,13 +42,10 @@ def check(recipe):
     batch.flag(recipe, "low_vram")
 
 
-def check_dino(recipe, folder):
-    """The staged DINOv3 files are the pinned snapshot's, byte for byte."""
-    for name, key in DINO_BLOBS.items():
-        if batch.git_blob(folder / name) != batch.pin(recipe, key):
-            raise ValueError(f"wrong DINOv3 Git blob for {name}")
-    if stages.sha256(folder / "model.safetensors") != batch.pin(recipe, "dino_sha256"):
-        raise ValueError("wrong DINOv3 weights")
+def check_dino(recipe, inputs):
+    """The staged DINOv3 files are the pinned snapshot's, byte for byte:
+    the pins are the recipe's [fetch] lines, the ones modelpnt staged by."""
+    stages.check_fetched(recipe, inputs, needed=DINO_FILES)
 
 
 def command(recipe, source, target):
@@ -92,7 +88,7 @@ def stage_install(run, _inputs):
 def stage_weights(run, inputs):
     recipe = run.recipe
     dino = inputs / "dino"
-    check_dino(recipe, dino)
+    check_dino(recipe, inputs)
     names = [*DINO_BLOBS, "model.safetensors"]
     batch.seed_files(batch.pin(recipe, "dino_repo"), batch.commit(recipe, "dino"), {n: dino / n for n in names})
     batch.fetch_snapshot(recipe["checkpoint"], recipe["revision"])
