@@ -275,10 +275,25 @@ def activate():
         # A standalone CPython may name a compiler the image does not have.
         os.environ.setdefault("CC", "gcc")
         os.environ.setdefault("CXX", "g++")
+        # torch's own headers include cusparse.h, cublas and the rest. The
+        # unpacked toolkit has only the compiler and runtime, but the CUDA
+        # wheels torch depends on ship those headers and libraries (measured:
+        # a live build stopped at `cusparse.h: No such file`).
+        wheels = sorted(env.glob("lib/python*/site-packages/nvidia/*"))
+        _prepend("CPATH", [w / "include" for w in wheels])
+        _prepend("LIBRARY_PATH", [w / "lib" for w in wheels])
     if (cuda / "bin").is_dir():
         os.environ["CUDA_HOME"] = str(cuda)
         paths = [str(cuda / "bin")] + [p for p in paths if p != str(cuda / "bin")]
     os.environ["PATH"] = os.pathsep.join(paths)
+
+
+def _prepend(name, folders):
+    """Put the folders that exist at the front of a search-path variable."""
+    have = [p for p in os.environ.get(name, "").split(os.pathsep) if p]
+    new = [str(f) for f in folders if f.is_dir() and str(f) not in have]
+    if new or have:
+        os.environ[name] = os.pathsep.join(new + have)
 
 
 def checkout(folder, url, revision, call=subprocess.check_call):
@@ -310,6 +325,9 @@ def build_native(package, call=subprocess.check_call):
     """Compile one native extension as upstream does, without build
     isolation. -v makes pip pass the compiler's own output through as it
     happens: without it a failed build can say nothing at all."""
+    # Again, now that torch's CUDA wheels are installed: their header and
+    # library folders did not exist when the environment was first made.
+    activate()
     try:
         pip(package, options=["-v", "--no-build-isolation"], call=call)
     except subprocess.CalledProcessError as error:
