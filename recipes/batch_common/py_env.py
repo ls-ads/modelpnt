@@ -175,6 +175,20 @@ def fetch_drive(recipe, name, target, call=subprocess.check_call):
     return check_digest(recipe, name + "_sha256", target)
 
 
+def fetch_drive_folder(recipe, name, target, wanted, call=subprocess.check_call):
+    """A Google Drive folder by the id upstream's instructions link, with
+    gdown in the environment. A folder has no digest and its file list is
+    not something a recipe can pin, so each of the `wanted` files must be
+    there afterwards and is reported with the SHA-256 that arrived."""
+    target = Path(target)
+    target.mkdir(parents=True, exist_ok=True)
+    call([str(interpreter()), "-m", "gdown", "--folder", pin(recipe, name, DRIVE_ID), "-O", str(target)])
+    missing = [path for path in wanted if not (target / path).is_file()]
+    if missing:
+        raise RuntimeError(f"the Drive folder did not hold {', '.join(missing)} where upstream's layout puts them")
+    return {path: {"sha256": stages.sha256(target / path), "pinned": False} for path in wanted}
+
+
 def measure(modules=("torch",), output=subprocess.check_output):
     """Versions read from the environment itself: result.json states what
     ran, not what was asked for."""
