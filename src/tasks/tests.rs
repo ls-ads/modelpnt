@@ -727,6 +727,14 @@ fn a_plan_estimates_and_reads_but_never_writes() {
     // Without a credential the plan still stands, and says what it could not see.
     let offline = plan_task(&ops, &args, |_, _| bail!("no Google Cloud credential is configured")).unwrap();
     assert_eq!(offline["worker_status"], "unknown");
+    let keyless = plan_task(&ops, &args, |_, _| {
+        Err(crate::settings::KeyProblem("run `modelpnt config set google`".into()).into())
+    })
+    .unwrap();
+    assert!(
+        !keyless.to_string().contains("config set"),
+        "machine setup stays out of a result"
+    );
     assert_eq!(offline["source_sha256"], plan["source_sha256"]);
     // The plan names the task that already holds this work.
     args["confirm"] = json!(true);

@@ -161,6 +161,15 @@ fn clean(value: &Value, most: usize) -> Value {
     }
 }
 
+/// An error as a result may carry it. What is wrong with a key is the
+/// person's to read at a terminal: a result says only that one is needed.
+fn said(error: &anyhow::Error) -> String {
+    if error.downcast_ref::<crate::settings::KeyProblem>().is_some() {
+        return "a Google Cloud key needs the person's attention".into();
+    }
+    format!("{error:#}")
+}
+
 fn count(value: &Value) -> Value {
     value.as_u64().map_or(Value::Null, |n| json!(n))
 }
@@ -377,7 +386,7 @@ fn heartbeat(store: &dyn Store, worker: &str) -> Result<Value> {
 fn show_worker(worker: &Worker, remote: &Remote) -> Value {
     let mut shown = worker.summary();
     let mut problems = Vec::new();
-    let mut note = |what: &str, error: anyhow::Error| problems.push(format!("{what}: {error:#}"));
+    let mut note = |what: &str, error: anyhow::Error| problems.push(format!("{what}: {}", said(&error)));
     match remote.vm.status() {
         Ok(status) => shown["instance_status"] = json!(status),
         Err(e) => note("instance", e),
@@ -417,7 +426,7 @@ fn switch_worker(ops: &Ops, tool: &str, worker: &Worker, remote: &Remote) -> Res
 fn ensure_running(ops: &Ops, worker: &str, remote: &Remote, why: &str) -> Value {
     let status = match remote.vm.status() {
         Ok(status) => status,
-        Err(e) => return json!({"worker_status": "unknown", "worker_problem": format!("{e:#}")}),
+        Err(e) => return json!({"worker_status": "unknown", "worker_problem": said(&e)}),
     };
     if matches!(status.as_str(), "RUNNING" | "PROVISIONING" | "STAGING") {
         return json!({"worker_status": status, "worker_started": false});
@@ -429,7 +438,7 @@ fn ensure_running(ops: &Ops, worker: &str, remote: &Remote, why: &str) -> Value 
             json!({"worker_status": status, "worker_started": true})
         }
         // A VM still stopping refuses a start; the next read tries again.
-        Err(e) => json!({"worker_status": status, "worker_started": false, "worker_problem": format!("{e:#}")}),
+        Err(e) => json!({"worker_status": status, "worker_started": false, "worker_problem": said(&e)}),
     }
 }
 
@@ -475,7 +484,7 @@ fn plan_task(ops: &Ops, args: &Value, open: impl FnOnce(&Worker, &str) -> Result
     // What the cloud says is a courtesy in a plan: without a credential the
     // plan still stands, and says what it could not see.
     let seen = open(&p.worker, &shot.sha256)
-        .unwrap_or_else(|e| json!({"worker_status": "unknown", "worker_problem": format!("{e:#}")}));
+        .unwrap_or_else(|e| json!({"worker_status": "unknown", "worker_problem": said(&e)}));
     for (key, value) in seen.as_object().into_iter().flatten() {
         plan[key] = value.clone();
     }
