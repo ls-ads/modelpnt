@@ -1,83 +1,91 @@
-# Private single-prop TRELLIS.2 trial
+# Image-to-3D batch recipes on Colab
 
-This experimental recipe takes a cutout of an original static prop and returns a textured GLB candidate. The first fixture is Zombie Zoo's `art/hybrid/stump.png`. It produces no rig, animation or FPS grip sockets. Finalize the candidate through Blender MCP for scale, origin, topology, triangle budget and GLB export, then validate it in Bevy. The GPU build and inference still need a live smoke test.
+Two batch recipes turn one image into one GLB on a personal Colab GPU: [TRELLIS.2 at 512](../recipes/trellis2-512/README.md) (textured) and [Hunyuan3D 2.1](../recipes/hunyuan3d-21/README.md) (shape only). **Neither has run yet.** The launcher, the stage bookkeeping and the recipe parsing are tested offline. The install, the inference, the peak memory and the preview render are not, and every such value is marked `UNVERIFIED` in the recipe and repeated in `result.json`. Both recipes are `private-study`: their outputs may not go into a release.
 
-## Decide whether to run
+The candidate is a starting point. It has no rig, animation or sockets. Finalize it in Blender for scale, origin, topology and triangle budget, then validate it in the game.
 
-- [Google's trial rules](https://cloud.google.com/free/docs/free-cloud-features) prevent GPU provisioning on a Free Trial account. A paid account can incur real charges. Verify the project's eligible credits, expiry, GPU quota, zone, price, public IP and disk costs independently. Stop here if credit-only spending is required and coverage is uncertain. A duration limit cannot enforce a dollar cap.
-- Review [TRELLIS.2](https://github.com/microsoft/TRELLIS.2/tree/75fbf0183001ed9876c8dbb35de6b68552ee08bd), the [512 pipeline](https://huggingface.co/microsoft/TRELLIS.2-4B/tree/af44b45f2e35a493886929c6d786e563ec68364d) and [decoder](https://huggingface.co/microsoft/TRELLIS-image-large/tree/25e0d31ffbebe4b5a97464dd851910efc3002d96). Microsoft's MIT terms do not cover every dependency. Review the native libraries and [gated DINOv3 terms](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m) separately, including intended use and storage on rented hardware. Use only an approved DINOv3 snapshot at `ea8dc2863c51be0a264bab82070e3e8836b02d51`. Use an RGBA cutout with fully transparent background and opaque subject. The adapter reuses the project's alpha-only processing and skips background-removal weights.
-- Use a dedicated trusted project and clean modelpnt settings. The Google provider puts the container environment in readable VM metadata. Configure a disposable endpoint key only, with **no HF_TOKEN** in settings, credential store or environment. Restrict SSH to the operator and verify host keys. Keep the VM free of other workloads and privileged service accounts. Only proceed if comfortable installing reviewed third-party code online. The adapter pins the Zoo worker, but its pip dependency tree is not fully locked.
-- Target a single 40 GB A100 on `a2-highgpu-1g` with `nvidia-tesla-a100`. Upstream requires at least 24 GB and recommends CUDA 12.4. Confirm that the selected Google VM image supports Docker, NVIDIA Container Toolkit and the driver. Check the zone and machine combination before allocation.
+## What a batch recipe is
 
-## Prepare locally
+A recipe with `kind = batch` runs a script to completion instead of serving an endpoint. It has no `port`, `context`, `[tokenizer]`, `[runtime.NAME]` or `[compute]`. Its `[batch]` section states the entry script, the inputs it reads, the outputs it writes, `min_vram_gb`, the accelerators to try in order, `licence`, `licence_url`, `output_use` (`releasable` or `private-study`) and `gated`, the Hugging Face repositories the person must have been granted. `[pins]` holds every other commit and version the script uses. `[params]` holds its choices. The script reads all of them from the run's job file and holds no pins of its own.
 
-Use a POSIX shell from modelpnt's root. Set `ZOO` to the authorized game checkout and `DINO` to the approved local snapshot. Keep these paths outside the Docker context.
+Deploy, fanout, cache and the other endpoint operations refuse a batch recipe in one line. `colab run --recipe` refuses an endpoint recipe the same way. Batch recipes load by path only. None is compiled in until it has run for real.
 
-```sh
-R=recipes/trellis2-512
-python "$R/worker.py" check "$DINO"
-docker build --platform linux/amd64 -t trellis-idle:review - < "$R/Dockerfile"
+## Before spending
+
+- Colab bills the signed-in person's compute units for as long as the runtime exists. Nothing reads the remaining balance. Check it in Colab before and after.
+- Read the licences. TRELLIS.2's code and weights are MIT, but the recipe installs nvdiffrast and nvdiffrec under NVIDIA source licences that allow non-commercial use only, and the upstream background model `briaai/RMBG-2.0` is CC BY-NC 4.0. Hunyuan3D 2.1's licence excludes the European Union, the United Kingdom and South Korea, forbids using outputs to improve another model, and needs a separate licence above a million monthly users.
+- Request access to `facebook/dinov3-vitl16-pretrain-lvd1689m` for TRELLIS.2. Request `briaai/RMBG-2.0` only if you change `background` to it. Hunyuan3D 2.1 has no gated weights.
+- Hunyuan3D 2.1 refuses to start until `eligible_territory = confirmed` is written in its recipe. Write it only if you and the runtime are outside the excluded territories.
+
+## Storage
+
+The runtime's disk disappears with the runtime. A Cloud Storage prefix is the only place a run's results survive, and the only way large inputs arrive.
+
+```text
+gs://BUCKET/PREFIX/inputs/...          what the recipe declares as inputs
+gs://BUCKET/PREFIX/out/...             outputs of a releasable recipe
+gs://BUCKET/PREFIX/PRIVATE-study/...   outputs of a private-study recipe
 ```
 
-The Dockerfile pins [PyTorch 2.6 CUDA 12.4 devel](https://hub.docker.com/r/pytorch/pytorch/tags?name=2.6.0-cuda12.4-cudnn9-devel) and starts only sleep. After reviewing redistribution terms and the build, arrange an operator-controlled registry mirror of **only the idle image** accessible to the VM's Docker daemon. The stock startup script does no registry login. Never publish the job directory, weights, game code or inputs. Set `IMAGE` to the verified pushed repository digest, including `@sha256:`. A local image ID or tag cannot substitute for the manifest digest. The generator checks syntax only.
+Stage the inputs yourself. For TRELLIS.2 that is `source.png` and your approved copy of the pinned DINOv3 snapshot as `dino/config.json`, `dino/preprocessor_config.json` and `dino/model.safetensors`. The script checks the two Git blob ids and the weights' SHA-256 against the recipe before using them. No Hugging Face token ever reaches the runtime.
+
+Give modelpnt a short-lived token for the bucket in `COLAB_STORAGE_TOKEN` (the environment or `--env-file`). Mint it for a service account that can read and write objects in that one bucket and nothing else. modelpnt cannot check what a token is allowed to do, and the runtime installs third-party code. The token is sent in the body of one call, handed to the launcher on a pipe and kept in memory. It is not written to the ledger, a result, an error, a file in the run or the workload's environment.
+
+Tokens last about an hour. The launcher uploads after each finished stage while its token works. For anything longer, `colab show --upload` sends a fresh token and copies what is not yet in the bucket.
+
+## Run
 
 ```sh
-python "$R/worker.py" recipe "$IMAGE"
-# In an isolated profile configured per google-cloud.md, with an empty dedicated cache:
-modelpnt config set google --machine-type a2-highgpu-1g --accelerator nvidia-tesla-a100 \
-  --max-run-seconds 3600 --termination-action STOP
-modelpnt deploy --provider google --name art --recipe "$PWD/trellis2.ini"
+R=recipes/trellis2-512/recipe.ini
+modelpnt --recipe "$R" colab run --project PROJECT --detach --max-run-s 7200 \
+  --bucket BUCKET --prefix art/stump-01
 ```
 
-The last command is a plan. Check the exact image, zone, cache size (allow 100 GB), boot disk, price and limit per [Google setup](google-cloud.md) before approving any billed action. Preserve the recipe at its absolute path. Port and context fields satisfy the endpoint schema. No server listens, so skip endpoint readiness, tunneling and chat checks. Verify the VM's termination timestamp independently.
-
-## Private job over SSH
-
-After authorized provisioning, connect via the configured SSH key (default username `modelpnt`). On the VM check the mount and create a **new** job directory. Use a different directory for a different trust boundary.
+That prints the plan: the runtime, the recipe with its licence and unverified fields, the output folder and the stop time. Add `--yes` to spend. The call allocates a runtime, checks the GPU, copies the launcher and scripts, starts them detached and returns a `colab_id`.
 
 ```sh
-set -eu
-J=/mnt/model-cache/art
-mountpoint -q /mnt/model-cache
-sudo mkdir -m 700 "$J"
-sudo chown "$(id -u):$(id -g)" "$J"
-sudo docker inspect --format '{{.Config.Image}}' modelpnt
+modelpnt colab show --project PROJECT --colab-id c-0123456789ab
+modelpnt colab show --project PROJECT --colab-id c-0123456789ab --upload
+modelpnt colab show --project PROJECT --colab-id c-0123456789ab --output PRIVATE-study-result.json
+modelpnt colab list
+modelpnt colab stop --project PROJECT --runtime runtimes/modelpnt-ID --yes
 ```
 
-Compare that image reference to the verified digest. Locally set `HOST` to an authenticated SSH alias for this VM. Stage only the adapters first.
+`show` is one short call: state, stage, seconds elapsed and left, the GPU's name and memory from `nvidia-smi`, the end of the log and the output files. `--output` returns one file of at most 256 KiB as base64. Fetch the GLB from the bucket.
 
-```sh
-scp "$R/worker.py" "$ZOO/tools/colab_art/trellis.py" "$HOST:/mnt/model-cache/art/"
-```
+States: `running`, `finished`, `failed`, `deadline` (stopped at the hard stop time) and `interrupted` (Colab took the runtime back, or the launcher died). **Stop the runtime yourself** once the outputs are in the bucket. A finished run's runtime keeps billing until `colab stop` or until Colab reclaims it.
 
-On the VM, set `IMAGE` to the same verified digest. Keep this shell for both phases. The separate containers receive no endpoint environment. The first phase downloads public code and checkpoints, compiles CUDA extensions and prepares the 512 configuration. Budget time for compilation and monitor the deadline.
+## The stop time
 
-```sh
-job() {
-  network=$1
-  shift
-  sudo docker run --rm --pull never --gpus all --network "$network" \
-    --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
-    -v "$J:/job" -w /job -e HOME=/job -e HF_HOME=/job/hf \
-    -e PATH=/job/venv/bin:/opt/conda/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin \
-    --entrypoint /bin/bash "$IMAGE" -ec "$1"
-}
-job bridge 'python -m venv --system-site-packages venv && venv/bin/python worker.py prepare'
-mkdir -m 700 "$J/dino"
-```
+`max_run_s` is required, at most 21600, and counts from the confirmed call. The ledger records the stop time before the runtime is created. The launcher ends the workload at that time, or after `max_run_s` on its own clock, whichever is earlier.
 
-After preparation succeeds, transfer the cutout and just the three approved files from the local shell.
+The launcher cannot release the runtime, and modelpnt is not running in between calls. After the stop time the runtime sits idle until `colab stop`. `colab list`, `colab show` and `colab status` mark it overdue. Nothing keeps a runtime alive: no pings, no hidden activity. How long Colab leaves an idle runtime made through this API is not something this project has measured.
 
-```sh
-scp "$ZOO/art/hybrid/stump.png" "$HOST:/mnt/model-cache/art/source.png"
-scp "$DINO/config.json" "$DINO/preprocessor_config.json" "$DINO/model.safetensors" \
-  "$HOST:/mnt/model-cache/art/dino/"
-```
+## What a rerun can skip
 
-On the VM run `job none 'venv/bin/python worker.py generate'`. The worker checks the DINOv3 configuration Git blob IDs and weight SHA-256, refuses to overwrite a candidate, checks the GLB header and prints the file digest. The pinned game script uses seed 42, a 50,000-face target and 2048 texture size. Native GPU results can vary.
+The script writes a marker when a stage finishes. A later run with the same bucket and prefix restores the output folder first, then skips a stage only if all of this holds:
 
-Locally retrieve with `scp "$HOST:/mnt/model-cache/art/candidate.glb" ./stump-review.glb` in a fresh directory. Compare SHA-256, inspect silhouette, underside, scale, topology, UVs and material channels. Stop the VM promptly even if setup fails. Verify VM state, then separately account for retained boot disks, cache, snapshots and registry storage. Remove private staged data and release resources under the project's retention policy.
+- the marker's key matches: the same input image, pins and params;
+- every output the marker lists is present with the recorded SHA-256;
+- for a stage whose products stay on the runtime's disk, it is the same boot of the same machine and the paths still exist.
 
-## Supervised Colab alternative
+| Stage | Survives a new runtime | Why |
+| --- | --- | --- |
+| install, weights | No | The checkout, built extensions and checkpoints are on the lost disk. |
+| generate | Yes, once uploaded | The GLB and its marker are in the bucket. |
+| validate | Yes, once uploaded | So is `validation.json`. |
+| preview | Never skipped | It is cheap, and a skipped preview proves nothing. |
 
-In a fresh approved Linux GPU session with a matching PyTorch and CUDA toolkit, put the same two adapters in a new working directory. Run `!python worker.py prepare`, stage the same three local files in `dino/` and the cutout at `source.png`, then run `!python worker.py generate`. Use separate processes to pick up installed packages. Colab lacks the Docker network isolation above. Offline library flags alone do not enforce egress restrictions. Download the candidate and disconnect and delete the runtime even on failure. Colab entitlement and charges are separate from Compute Engine.
+A runtime reclaimed during install or generate loses that stage. If the upload never happened, by token expiry with no `show --upload` or by reclaim before a stage finished, nothing survives. When generate is restored instead of rerun, `result.json` says so and carries the original run's peak memory and timings.
+
+## Outputs
+
+`result.json` records the recipe, licence, licence URL, gated repositories, output use, every revision used, the params, per-stage seconds and whether each was skipped, the GPU name, peak GPU memory from `torch.cuda.max_memory_allocated`, Python and torch versions, each output's size and SHA-256, the geometry check and the preview report.
+
+The geometry check reads the GLB back: header, vertex and face counts, bounds, watertightness and degenerate faces. Without trimesh it reports the header and says the rest was skipped. The preview tries pyrender over EGL, then an untextured matplotlib silhouette. If neither runs it writes no image and lists the reasons.
+
+## Quarantine
+
+Outputs of a `private-study` recipe go under a `PRIVATE-study` folder, in the run and in the bucket, and each file's own name starts with `PRIVATE-study-`. modelpnt chooses the folder from the recipe; no argument changes it. The launcher refuses a private-study job aimed anywhere else, and the script refuses to write outside it.
+
+A name is a warning, not provenance. Renaming or converting a file removes it. Keep these files and anything derived from them out of repositories, depots and shipping assets. A later artifact store should refuse to promote any object whose path contains `PRIVATE-study` or whose `result.json` says `"private": true`. That check does not exist yet.
