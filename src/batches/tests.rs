@@ -13,6 +13,9 @@ use crate::fanout::stand_in::{self, Seen};
 /// Planted wherever a storage token is configured: it may reach a Pod's
 /// standard input and nothing else.
 const TOKEN: &str = "ya29.SENTINEL-storage-token";
+/// A recipe with no territorial licence, 11 GB and nothing to stage.
+const PLAIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/stable-point-aware-3d/recipe.ini");
+/// One whose licence excludes territories: 10 GB.
 const HUNYUAN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/hunyuan3d-21/recipe.ini");
 const PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStandInPublicKeyStandInPublicKeyStandIn";
 const RTX4090: &str = "NVIDIA GeForce RTX 4090";
@@ -29,6 +32,11 @@ struct Account {
     refuse: Option<(u16, Value)>,
     /// Make the Pod but lose the answer.
     lose_answer: bool,
+    /// Where a created Pod lands whatever was asked; else the first data
+    /// center the create names, or Romania when it names none.
+    land: Option<Value>,
+    /// A data center RunPod's by-country listing leaves out.
+    unlisted: Option<&'static str>,
 }
 
 fn catalog() -> Value {
@@ -46,6 +54,57 @@ fn catalog() -> Value {
     ]})
 }
 
+/// Where Secure Cloud has each GPU, as the catalog names it for that cloud
+/// only. The A4000, the cheapest that fits, is in the Union alone.
+fn secure_sites(gpu: &str) -> Vec<(&'static str, &'static str)> {
+    match gpu {
+        "NVIDIA RTX A2000" => vec![("US-KS-2", "HIGH")],
+        RTX4090 => vec![
+            ("EU-RO-1", "HIGH"),
+            ("US-TX-3", "LOW"),
+            ("US-IL-1", "NONE"),
+            ("CA-MTL-1", "LOW"),
+        ],
+        "NVIDIA RTX A4000" => vec![("EU-RO-1", "LOW"), ("EU-SE-1", "LOW")],
+        // Iceland is in Europe and not in the Union; the last has an id
+        // that names no country.
+        "NVIDIA A40" => vec![("EUR-IS-1", "LOW"), ("UK-LON-1", "HIGH")],
+        _ => Vec::new(),
+    }
+}
+
+/// The catalog as one request sees it: Secure Cloud names data centers,
+/// and `countryCodes` narrows them, dropping a GPU left with none.
+fn catalog_for(path: &str, unlisted: Option<&str>) -> Value {
+    let mut catalog = catalog();
+    if !path.contains("cloud=SECURE") {
+        return catalog;
+    }
+    let countries: Option<Vec<&str>> = path
+        .split('&')
+        .find_map(|part| part.strip_prefix("countryCodes="))
+        .map(|list| list.split(',').collect());
+    let gpus = catalog["gpus"].as_array_mut().unwrap();
+    for gpu in gpus.iter_mut() {
+        let sites: Vec<Value> = secure_sites(gpu["id"].as_str().unwrap())
+            .into_iter()
+            .filter(|(id, _)| match &countries {
+                Some(countries) => {
+                    Some(*id) != unlisted
+                        && crate::territory::runpod_country(id).is_some_and(|c| countries.contains(&c.as_str()))
+                }
+                None => true,
+            })
+            .map(|(id, stock)| json!({"id": id, "name": id, "availability": stock}))
+            .collect();
+        gpu["dataCenters"] = json!(sites);
+    }
+    if countries.is_some() {
+        gpus.retain(|gpu| !gpu["dataCenters"].as_array().unwrap().is_empty());
+    }
+    catalog
+}
+
 fn serve(account: Arc<Mutex<Account>>) -> (String, Seen) {
     stand_in::serve(move |method, path, body| {
         let mut account = account.lock().unwrap();
@@ -53,7 +112,7 @@ fn serve(account: Arc<Mutex<Account>>) -> (String, Seen) {
             .strip_prefix("/pods/")
             .map(|rest| rest.split('/').next().unwrap().to_string());
         match (method, path) {
-            ("GET", path) if path.starts_with("/catalog/gpus?") => (200, catalog()),
+            ("GET", path) if path.starts_with("/catalog/gpus?") => (200, catalog_for(path, account.unlisted)),
             ("GET", "/pods") => (200, json!({"pods": account.pods})),
             ("POST", "/pods") => {
                 if let Some(refusal) = account.refuse.clone() {
@@ -69,7 +128,11 @@ fn serve(account: Arc<Mutex<Account>>) -> (String, Seen) {
                 account.made += 1;
                 let pod = json!({
                     "id": format!("pod{}", account.made), "name": body["name"], "status": "RUNNING",
-                    "image": body["image"], "dataCenterId": "EU-RO-1", "stopAt": body["stopAt"],
+                    "image": body["image"], "stopAt": body["stopAt"],
+                    "dataCenterId": account.land.clone().unwrap_or_else(|| match body["dataCenterIds"][0].is_string() {
+                        true => body["dataCenterIds"][0].clone(),
+                        false => json!("EU-RO-1"),
+                    }),
                     "cost": account.cost.map_or(listed.unwrap_or(Value::Null), |cost| json!(cost)),
                     "ssh": {"direct": {"host": "203.0.113.7", "port": 40022, "username": "root"}},
                 });
@@ -201,7 +264,7 @@ fn world() -> World {
 }
 
 fn args(extra: Value) -> Value {
-    let mut args = json!({"recipe": HUNYUAN, "bucket": "art-bucket", "prefix": "zoo/stump-01", "max_run_s": 3600});
+    let mut args = json!({"recipe": PLAIN, "bucket": "art-bucket", "prefix": "zoo/stump-01", "max_run_s": 3600});
     args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     args
 }
@@ -259,7 +322,7 @@ impl World {
 }
 
 fn offers_of(world: &World, secure: bool) -> Vec<GpuType> {
-    offers(&world.runpod, secure).unwrap()
+    anywhere(&world.runpod, secure).unwrap()
 }
 
 #[test]
@@ -267,7 +330,7 @@ fn the_cheapest_gpu_with_the_memory_is_chosen_preferring_community_cloud() {
     let world = world();
     let all = offers_of(&world, false);
     let pick = |extra: Value, offers: &[GpuType]| choose(&job(&args(extra)).unwrap(), offers);
-    // Hunyuan needs 10 GB: the 6 GB card is too small, the A5000 is out of
+    // The recipe needs 11 GB: the 6 GB card is too small, the A5000 is out of
     // stock, and the A40 is on Secure only. The 4090 beats the dearer A4000.
     let choice = pick(json!({}), &all).unwrap();
     let best = &choice.chosen;
@@ -303,7 +366,9 @@ fn the_cheapest_gpu_with_the_memory_is_chosen_preferring_community_cloud() {
         ("NVIDIA RTX A4000", 0.34)
     );
     let refused = |extra: Value| pick(extra, &all).err().unwrap().to_string();
-    assert!(refused(json!({"gpu": "NVIDIA RTX A2000"})).contains("has 6 GB and recipe hunyuan3d-21 needs 10 GB"));
+    assert!(
+        refused(json!({"gpu": "NVIDIA RTX A2000"})).contains("has 6 GB and recipe stable-point-aware-3d needs 11 GB")
+    );
     assert!(refused(json!({"gpu": "NVIDIA RTX A5000"})).contains("no `NVIDIA RTX A5000` with stock"));
     assert!(refused(json!({"gpu": "H900"})).contains("no `H900`"));
     // A recipe's own list narrows the search.
@@ -313,7 +378,7 @@ fn the_cheapest_gpu_with_the_memory_is_chosen_preferring_community_cloud() {
     hinted.recipe.runpod_gpus = vec!["NVIDIA RTX A2000".into()];
     let error = choose(&hinted, &all).err().unwrap().to_string();
     assert!(
-        error.contains("10 GB") && error.contains("runpod_gpus (NVIDIA RTX A2000)"),
+        error.contains("11 GB") && error.contains("runpod_gpus (NVIDIA RTX A2000)"),
         "{error}"
     );
     // More memory than anything offered: refused, not rounded down.
@@ -382,7 +447,10 @@ fn a_plan_shows_the_gpu_its_price_the_runner_up_and_the_most_it_can_cost_and_cre
     assert!(planned["image_note"].as_str().unwrap().starts_with("UNVERIFIED"));
     assert_eq!(planned["recipe"]["output_use"], "owner-accepted");
     let name = planned["pod_name"].as_str().unwrap();
-    assert!(name.starts_with("modelpnt-batch-hunyuan3d-21-b-RUN-until-"), "{name}");
+    assert!(
+        name.starts_with("modelpnt-batch-stable-point-aware-3d-b-RUN-until-"),
+        "{name}"
+    );
     // The scripts are named by their digest, never copied into a plan.
     assert_eq!(planned["sha256"].as_str().unwrap().len(), 64);
     assert!(!planned.to_string().contains("import "));
@@ -576,7 +644,7 @@ fn the_pod_is_named_for_its_owner_run_and_delete_by_time_and_ends_itself() {
     assert_eq!(
         name,
         format!(
-            "modelpnt-batch-hunyuan3d-21-{batch_id}-until-{}",
+            "modelpnt-batch-stable-point-aware-3d-{batch_id}-until-{}",
             until.to_ascii_lowercase()
         )
     );
@@ -936,4 +1004,196 @@ fn a_recipes_pinned_inputs_are_staged_before_any_pod_is_paid_for() {
     let error = run(&bare.ops, &runpod, &fake, &work, Duration::ZERO).unwrap_err();
     assert!(error.is::<crate::settings::KeyProblem>());
     assert_eq!(seen.lock().unwrap().len(), before);
+}
+
+#[test]
+fn a_run_with_countries_goes_to_named_secure_data_centers_in_them() {
+    let world = world();
+    // Asked for North America: Community Cloud cannot be placed, so the
+    // 4090 on Secure in Texas or Montreal it is; Illinois has no stock.
+    let work = job(&args(json!({"countries": "us, ca"}))).unwrap();
+    let planned = plan(&world.ops, &world.runpod, &world.fake, &work).unwrap();
+    assert_eq!(
+        (&planned["gpu"]["gpu"], &planned["gpu"]["cloud"]),
+        (&json!(RTX4090), &json!("SECURE"))
+    );
+    assert_eq!(planned["gpu"]["usd_per_hour"], 0.44);
+    let placement = &planned["placement"];
+    assert_eq!(placement["constrained"], true);
+    assert_eq!(placement["data_centers"], json!(["US-TX-3", "CA-MTL-1"]));
+    assert_eq!(placement["countries"], json!(["CA", "US"]));
+    assert!(
+        placement["why"]
+            .as_str()
+            .unwrap()
+            .contains("the caller asked for CA, US")
+    );
+    assert!(placement["excluded_countries"].is_null());
+    // What it costs over the cheapest anywhere: the 4090 on Community.
+    assert_eq!(placement["unconstrained"]["usd_per_hour"], 0.31);
+    assert_eq!(
+        (&placement["extra_usd_per_hour"], &placement["extra_max_cost_usd"]),
+        (&json!(0.13), &json!(0.13))
+    );
+    assert_eq!(planned["max_cost_usd"], 0.44);
+    assert!(
+        world.asked().contains("cloud=SECURE&countryCodes=CA,US"),
+        "RunPod's own listing is asked too"
+    );
+    // The run names exactly those data centers, and records where it landed.
+    let started = world.run(json!({"countries": "US,CA"})).unwrap();
+    let created = &world.created()[0];
+    assert_eq!(
+        (&created["cloud"], &created["dataCenterIds"]),
+        (&json!("SECURE"), &json!(["US-TX-3", "CA-MTL-1"]))
+    );
+    let listed = &runs(&world.ops).unwrap()[0];
+    assert_eq!(listed["location"]["data_center"], "US-TX-3");
+    assert_eq!(
+        (&listed["location"]["country"], &listed["location"]["constrained"]),
+        (&json!("US"), &json!(true))
+    );
+    let events = world.events();
+    assert!(events.contains("US-TX-3") && events.contains("CA-MTL-1"), "{events}");
+    // The launcher is told, so the run's own status carries it.
+    let detail = &find_run(&world.ops, started["batch_id"].as_str().unwrap())
+        .unwrap()
+        .detail;
+    let file = job_file(detail, &work.recipe, "run.py");
+    assert_eq!(file["runtime_location"]["country"], "US");
+    // A country RunPod has nothing in is refused, with no Pod.
+    let nowhere = self::world();
+    let error = format!("{:#}", nowhere.run(json!({"countries": "JP"})).unwrap_err());
+    assert!(
+        error.contains("no Secure Cloud data center") && error.contains("no Pod was created"),
+        "{error}"
+    );
+    assert!(nowhere.created().is_empty());
+    assert!(job(&args(json!({"countries": "USA"}))).is_err());
+}
+
+#[test]
+fn an_unconstrained_run_says_its_place_is_not_chosen_and_records_what_runpod_reports() {
+    let world = world();
+    let planned = plan(&world.ops, &world.runpod, &world.fake, &job(&args(json!({}))).unwrap()).unwrap();
+    assert_eq!(planned["placement"]["constrained"], false);
+    assert!(
+        planned["placement"]["where"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be chosen")
+    );
+    world.run(json!({})).unwrap();
+    assert!(world.created()[0].get("dataCenterIds").is_none());
+    let location = runs(&world.ops).unwrap()[0]["location"].clone();
+    assert_eq!(
+        (&location["data_center"], &location["country"]),
+        (&json!("EU-RO-1"), &json!("RO"))
+    );
+    assert_eq!(
+        (&location["constrained"], &location["excluded"]),
+        (&json!(false), &json!(false))
+    );
+    // A Community host RunPod names no data center for: unknown, said so.
+    let vague = self::world();
+    vague.account.lock().unwrap().land = Some(Value::Null);
+    vague.run(json!({})).unwrap();
+    let location = runs(&vague.ops).unwrap()[0]["location"].clone();
+    assert_eq!(
+        (&location["data_center"], &location["country"]),
+        (&Value::Null, &json!("unknown"))
+    );
+    assert!(location["excluded"].is_null());
+}
+
+#[test]
+fn a_recipe_under_a_territorial_licence_is_kept_out_of_the_excluded_countries_unasked() {
+    let world = world();
+    let gated = |extra: Value| {
+        let mut args = args(extra);
+        args["recipe"] = json!(HUNYUAN);
+        job(&args)
+    };
+    // Unconstrained, this 10 GB recipe would take the 4090 on Community at
+    // 0.31, anywhere. Its licence rules out the Union, the Kingdom and
+    // Korea, so: Secure Cloud, and of the 4090's data centers only Texas
+    // and Montreal. The cheaper A4000 is in the Union alone and is out.
+    let work = gated(json!({})).unwrap();
+    let planned = plan(&world.ops, &world.runpod, &world.fake, &work).unwrap();
+    assert_eq!(
+        (&planned["gpu"]["gpu"], &planned["gpu"]["usd_per_hour"]),
+        (&json!("NVIDIA A40"), &json!(0.40))
+    );
+    // Iceland is not in the Union, so the A40 there is the cheapest left;
+    // its other data center has an id that names no country and is unused.
+    assert_eq!(planned["placement"]["data_centers"], json!(["EUR-IS-1"]));
+    assert_eq!(planned["placement"]["countries"], json!(["IS"]));
+    assert_eq!(planned["runner_up"]["gpu"], RTX4090);
+    let why = planned["placement"]["why"].as_str().unwrap();
+    assert!(
+        why.contains("hunyuan3d-21") && why.contains("United Kingdom") && why.contains("Secure Cloud"),
+        "{why}"
+    );
+    let excluded = planned["placement"]["excluded_countries"].as_array().unwrap();
+    assert!(excluded.contains(&json!("RO")) && excluded.contains(&json!("GB")) && excluded.contains(&json!("KR")));
+    assert_eq!(planned["placement"]["unconstrained"]["cloud"], "COMMUNITY");
+    assert_eq!(planned["placement"]["extra_usd_per_hour"], 0.09);
+    // With the owner's country as well: the 4090 in Texas.
+    let home = gated(json!({"countries": "US"})).unwrap();
+    let planned = plan(&world.ops, &world.runpod, &world.fake, &home).unwrap();
+    assert_eq!(planned["placement"]["data_centers"], json!(["US-TX-3"]));
+    assert!(
+        planned["placement"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("the caller asked for US")
+    );
+    // Asking for an excluded country outright is refused before RunPod is asked.
+    let before = world.asked_count();
+    let error = gated(json!({"countries": "US,FR"})).err().unwrap().to_string();
+    assert!(error.contains("grants nothing in FR"), "{error}");
+    assert_eq!(world.asked_count(), before);
+    // The run: placed, checked and recorded.
+    run(&world.ops, &world.runpod, &world.fake, &home, Duration::ZERO).unwrap();
+    assert_eq!(world.created()[0]["dataCenterIds"], json!(["US-TX-3"]));
+    let location = runs(&world.ops).unwrap()[0]["location"].clone();
+    assert_eq!(
+        (&location["country"], &location["excluded"]),
+        (&json!("US"), &json!(false))
+    );
+    // A data center whose id says Iceland but that RunPod's own listing
+    // for Iceland does not have is not trusted on the id alone.
+    let doubt = self::world();
+    doubt.account.lock().unwrap().unlisted = Some("EUR-IS-1");
+    let planned = plan(&doubt.ops, &doubt.runpod, &doubt.fake, &work).unwrap();
+    assert_eq!(planned["gpu"]["gpu"], RTX4090);
+    assert_eq!(planned["placement"]["data_centers"], json!(["US-TX-3", "CA-MTL-1"]));
+}
+
+#[test]
+fn a_constrained_pod_that_lands_elsewhere_is_terminated_at_once() {
+    for landed in [json!("EU-RO-1"), Value::Null] {
+        let world = world();
+        world.account.lock().unwrap().land = Some(landed);
+        let mut args = args(json!({"countries": "US"}));
+        args["recipe"] = json!(HUNYUAN);
+        let error = run(
+            &world.ops,
+            &world.runpod,
+            &world.fake,
+            &job(&args).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("not one of the data centers asked for (US-TX-3)"),
+            "{error}"
+        );
+        assert!(error.contains("its Pod was terminated"), "{error}");
+        assert_eq!(world.created().len(), 1);
+        assert!(world.pods().is_empty(), "nothing is left billing");
+        assert_eq!(world.states(), ["failed"]);
+        assert!(world.fake.calls.borrow().is_empty(), "nothing was handed to it");
+    }
 }

@@ -155,6 +155,59 @@ def check_quarantine(job):
         raise ValueError("unexpected output folder")
 
 
+def gce_zone(opener=urllib.request.urlopen):
+    """The zone of the Google machine this runs on, from the machine's own
+    metadata server, or None anywhere else. Nothing outside the machine is
+    asked, and a machine with no such server just says nothing."""
+    url = "http://metadata.google.internal/computeMetadata/v1/instance/zone"
+    try:
+        request = urllib.request.Request(url, headers={"Metadata-Flavor": "Google"})
+        with opener(request, timeout=3) as answer:
+            if answer.headers.get("Metadata-Flavor") != "Google":
+                return None
+            zone = answer.read(200).decode("ascii").strip().rsplit("/", 1)[-1]
+        return zone if re.fullmatch(r"[a-z]+-[a-z]+[0-9]+-[a-z]", zone) else None
+    except (OSError, ValueError):
+        return None
+
+
+def runtime_location(job, zone=None):
+    """Where this machine is, as far as that can be known from here: what
+    modelpnt saw when it placed the machine (a RunPod data center), or a
+    Google zone. `excluded` is whether a licence with excluded territories
+    (the European Union, the United Kingdom, South Korea) rules the place
+    out; None when the place is unknown. The country list itself is
+    modelpnt's (src/territory.rs); only Google's regions are mapped here:
+    every europe-* region is treated as excluded, and asia-northeast3 is
+    Seoul."""
+    given = job.get("runtime_location")
+    if isinstance(given, dict) and given.get("country", "unknown") != "unknown":
+        return dict(given, source="modelpnt")
+    found = (zone or gce_zone)()
+    if not found:
+        return {"state": "unknown", "country": "unknown", "excluded": None, "source": "none"}
+    region = found.rsplit("-", 1)[0]
+    return {
+        "provider": "google", "zone": found, "region": region, "source": "gce-metadata",
+        "excluded": region.startswith("europe-") or region == "asia-northeast3",
+    }
+
+
+def check_territory(job, location):
+    """A recipe whose licence excludes territories does not start on a
+    machine known to be in one. A machine whose place cannot be read is
+    let through, and the record says on what ground."""
+    if "eligible_territory" not in ((job.get("recipe") or {}).get("params") or {}):
+        return
+    if location.get("excluded"):
+        raise ValueError("this runtime is in a territory the recipe's licence excludes: the entry script was not run")
+    if location.get("excluded") is None:
+        location["note"] = (
+            "the runtime's location could not be read; the run continues only because the owner confirmed their "
+            "own location, and nothing here shows where the runtime is"
+        )
+
+
 def pull(store, job, run):
     """Fetch the declared inputs, and whatever an earlier run of this
     prefix already uploaded, so finished stages can be proven and skipped."""
@@ -296,6 +349,12 @@ def watch(run, token, tick=None, limit=None):
     store = cache = None
     save()
     try:
+        # Recorded before anything runs, and kept beside the outputs.
+        status["runtime_location"] = location = runtime_location(job)
+        write_json(out / "runtime_location.json", location)
+        check_territory(job, location)
+        write_json(out / "runtime_location.json", location)
+        save()
         check_quarantine(job)
         if job.get("bucket") and bearer(token):
             store = Store(job["bucket"], job["prefix"], token)
@@ -311,7 +370,7 @@ def watch(run, token, tick=None, limit=None):
     environment = dict(
         os.environ, PYTHONUNBUFFERED="1", MODELPNT_JOB=str(run / "job.json"), MODELPNT_RUN_DIR=str(run),
         MODELPNT_OUT_DIR=str(out), MODELPNT_INPUT_DIR=str(run / "inputs"),
-        MODELPNT_OUTPUT_USE=job.get("output_use", ""),
+        MODELPNT_OUTPUT_USE=job.get("output_use", ""), MODELPNT_RUNTIME_LOCATION=json.dumps(location),
     )
     if store and job.get("cache_prefix"):
         # The workload asks for a built environment by leaving a file in
@@ -396,6 +455,7 @@ def report(run, log_bytes=0, output=""):
         "remaining_s": max(0, int(status.get("deadline_unix", now) - now)),
         "exit_code": status.get("exit_code"), "reason": status.get("reason"),
         "storage": status.get("storage"), "gpu": gpu(), "outputs": files,
+        "runtime_location": status.get("runtime_location"),
     }
     if status.get("env_cache"):
         result["env_cache"] = status["env_cache"]

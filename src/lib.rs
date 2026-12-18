@@ -40,6 +40,9 @@
 //!   queue of detached runs, and releases any runtime past its time.
 //! - `batches` — batch recipes on a RunPod Pod that ends itself: the GPU is
 //!   the cheapest with the recipe's memory, and `max_run_s` is a hard limit.
+//! - `territory` — the countries some licences exclude, and the country a
+//!   RunPod data center is in; a run under such a licence is placed outside
+//!   them
 //! - `inputs` — the pinned files a batch recipe declares, downloaded on this
 //!   machine with the person's Hugging Face key (`huggingface`), checked
 //!   against their pins and put in the run's bucket.
@@ -91,6 +94,7 @@ mod standin;
 mod storage;
 pub mod table;
 pub mod tasks;
+pub mod territory;
 pub mod text;
 pub mod tooluse;
 pub mod tui;

@@ -287,7 +287,7 @@ const SESSION_PARAMS: [Param; 4] = [
 ];
 const BATCH_ID: Param = must("batch_id", TEXT, "The batch_id run_batch returned.");
 /// What a RunPod batch run is: the same for its plan and for the run.
-const BATCH_PARAMS: [Param; 6] = [
+const BATCH_PARAMS: [Param; 7] = [
     INPUT_RECIPE,
     must(
         "bucket",
@@ -315,14 +315,22 @@ const BATCH_PARAMS: [Param; 6] = [
         Default::Bool(false),
         "Use Secure Cloud only. Otherwise Community Cloud is preferred and Secure is the fallback.",
     ),
+    p(
+        "countries",
+        TEXT,
+        "ISO country codes, comma separated (US,CA): the Pod is placed only in Secure Cloud data centers in \
+         them, since a Community Cloud host's country cannot be chosen. A recipe whose licence excludes \
+         territories is kept out of those without this.",
+    ),
 ];
-const RUN_BATCH_PARAMS: [Param; 7] = [
+const RUN_BATCH_PARAMS: [Param; 8] = [
     BATCH_PARAMS[0],
     BATCH_PARAMS[1],
     BATCH_PARAMS[2],
     BATCH_PARAMS[3],
     BATCH_PARAMS[4],
     BATCH_PARAMS[5],
+    BATCH_PARAMS[6],
     CONFIRM,
 ];
 /// The states `list_tasks` filters by: the worker's, and `unsent` for a

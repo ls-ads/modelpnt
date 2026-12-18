@@ -655,6 +655,7 @@ pub(crate) fn launcher_line(printed: &str) -> Result<Value> {
 /// on to a caller, whatever else a machine printed.
 pub(crate) const REPORTED: &[&str] = &[
     "state",
+    "runtime_location",
     "stage",
     "stages_done",
     "elapsed_s",

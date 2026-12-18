@@ -35,7 +35,7 @@ use crate::{
         runpod::{BatchPod, GpuType, Runpod},
     },
     recipe::{self, BatchRecipe},
-    storage,
+    storage, territory,
 };
 
 /// RunPod's own PyTorch image: public, with CUDA, Python, git, a compiler
@@ -116,6 +116,9 @@ struct Job {
     /// A GPU type the caller chose, instead of the cheapest.
     gpu: Option<String>,
     secure: bool,
+    /// The only countries the Pod may be placed in, when the caller named
+    /// any. A recipe under a territorial licence is constrained without it.
+    countries: Vec<String>,
 }
 
 fn job(args: &Value) -> Result<Job> {
@@ -146,6 +149,15 @@ fn job(args: &Value) -> Result<Job> {
             .all(|(name, _)| name != "launcher.py" && name.ends_with(".py")),
         "a run's scripts are .py files, none named launcher.py"
     );
+    let countries = territory::countries(text("countries").unwrap_or_default())?;
+    if let Some(barred) = countries.iter().find(|country| territory::excluded(country))
+        && recipe.params.contains_key(territory::GATE)
+    {
+        bail!(
+            "recipe {}'s licence grants nothing in {barred}: a run of it is never placed there",
+            recipe.name
+        );
+    }
     Ok(Job {
         recipe,
         recipe_path: recipe_path.to_string(),
@@ -155,6 +167,7 @@ fn job(args: &Value) -> Result<Job> {
         max_run_s,
         gpu: text("gpu").map(str::to_string),
         secure: args["secure"] == true,
+        countries,
     })
 }
 
@@ -169,6 +182,43 @@ impl Job {
             hash.update([0]);
         }
         format!("{:x}", hash.finalize())
+    }
+
+    /// Whether the recipe's licence excludes territories.
+    fn gated(&self) -> bool {
+        self.recipe.params.contains_key(territory::GATE)
+    }
+
+    /// Whether where the Pod lands is restricted at all.
+    fn constrained(&self) -> bool {
+        self.gated() || !self.countries.is_empty()
+    }
+
+    /// Whether a run may be placed in this country.
+    fn admits(&self, country: &str) -> bool {
+        (self.countries.is_empty() || self.countries.iter().any(|c| c == country))
+            && !(self.gated() && territory::excluded(country))
+    }
+
+    /// Why placement is restricted, for a plan and the ledger.
+    fn placement_reason(&self) -> String {
+        let mut why = Vec::new();
+        if self.gated() {
+            why.push(format!(
+                "recipe {} is under a licence that grants nothing in the European Union, the United Kingdom or \
+                 South Korea, so those are ruled out",
+                self.recipe.name
+            ));
+        }
+        if !self.countries.is_empty() {
+            why.push(format!("the caller asked for {}", self.countries.join(", ")));
+        }
+        why.push(
+            "RunPod offers no way to choose where a Community Cloud host is, so the Pod goes to named Secure Cloud \
+             data centers"
+                .into(),
+        );
+        why.join("; ")
     }
 
     fn disk_gb(&self) -> u32 {
@@ -250,7 +300,12 @@ fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
     });
     let chosen = fit.first().copied().cloned().with_context(|| {
         format!(
-            "RunPod offers no GPU with {need} GB and stock now{}{}",
+            "RunPod offers no GPU with {need} GB and stock now{}{}{}",
+            if job.constrained() {
+                " in a Secure Cloud data center where this run may be placed"
+            } else {
+                ""
+            },
             if job.secure { " on Secure Cloud" } else { "" },
             if allowed.is_empty() {
                 String::new()
@@ -266,8 +321,63 @@ fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
     })
 }
 
+/// The offers a constrained run may use: Secure Cloud only, each cut down
+/// to the data centers whose country the run admits. A data center counts
+/// only if two things agree: its id names an admitted country, and RunPod's
+/// own listing for those countries (`confirmed`) has it for that GPU. A GPU
+/// left with no data center is dropped.
+fn placed(job: &Job, secure: &[GpuType], confirmed: &[GpuType]) -> Vec<GpuType> {
+    secure
+        .iter()
+        .filter_map(|gpu| {
+            let also = confirmed.iter().find(|other| other.id == gpu.id)?;
+            let mut gpu = gpu.clone();
+            gpu.data_centers.retain(|(id, _)| {
+                territory::runpod_country(id).is_some_and(|country| job.admits(&country))
+                    && also.data_centers.iter().any(|(other, _)| other == id)
+            });
+            (!gpu.data_centers.is_empty()).then_some(gpu)
+        })
+        .collect()
+}
+
+/// The countries of the data centers a constrained run could use at all.
+fn admitted_countries(job: &Job, secure: &[GpuType]) -> Vec<String> {
+    let mut countries: Vec<String> = secure
+        .iter()
+        .flat_map(|gpu| &gpu.data_centers)
+        .filter_map(|(id, _)| territory::runpod_country(id))
+        .filter(|country| job.admits(country))
+        .collect();
+    countries.sort();
+    countries.dedup();
+    countries
+}
+
+/// What a run may choose among now. Unconstrained: both clouds, or Secure
+/// alone when that was asked for. Constrained: see `placed`.
+fn offers(runpod: &Runpod, job: &Job) -> Result<Vec<GpuType>> {
+    if job.constrained() {
+        let secure = runpod
+            .gpu_types("SECURE")
+            .context("cannot read RunPod's GPU types for SECURE")?;
+        let countries = admitted_countries(job, &secure);
+        ensure!(
+            !countries.is_empty(),
+            "RunPod has no Secure Cloud data center with a GPU in stock where this run may be placed ({}): \
+             no Pod was created",
+            job.placement_reason()
+        );
+        let confirmed = runpod
+            .gpu_types_in("SECURE", &countries)
+            .context("cannot read RunPod's GPU types for those countries")?;
+        return Ok(placed(job, &secure, &confirmed));
+    }
+    anywhere(runpod, job.secure)
+}
+
 /// What both clouds offer now, or Secure alone when that was asked for.
-fn offers(runpod: &Runpod, secure: bool) -> Result<Vec<GpuType>> {
+fn anywhere(runpod: &Runpod, secure: bool) -> Result<Vec<GpuType>> {
     let mut all = Vec::new();
     for cloud in if secure {
         &["SECURE"][..]
@@ -296,6 +406,58 @@ fn cents_up(usd: f64) -> f64 {
 fn offer(gpu: &GpuType) -> Value {
     json!({"gpu": gpu.id, "name": gpu.name, "vram_gb": gpu.vram_gb, "cloud": gpu.cloud,
            "usd_per_hour": gpu.usd_per_hour, "stock": gpu.stock})
+}
+
+/// The data centers a constrained run names in its create, with countries.
+fn sites(job: &Job, gpu: &GpuType) -> (Vec<String>, Vec<String>) {
+    if !job.constrained() {
+        return (Vec::new(), Vec::new());
+    }
+    let ids: Vec<String> = gpu.data_centers.iter().map(|(id, _)| id.clone()).collect();
+    let mut countries: Vec<String> = ids.iter().filter_map(|id| territory::runpod_country(id)).collect();
+    countries.sort();
+    countries.dedup();
+    (ids, countries)
+}
+
+/// Where a Pod is, as far as RunPod says: its data center and the country
+/// that names. A Community Cloud host often has neither.
+fn location(job: &Job, data_center: Option<&str>) -> Value {
+    let country = data_center.and_then(territory::runpod_country);
+    json!({
+        "provider": "runpod",
+        "data_center": data_center,
+        "country": country.clone().unwrap_or_else(|| "unknown".into()),
+        "excluded": country.as_deref().map(|country| job.gated() && territory::excluded(country)),
+        "constrained": job.constrained(),
+    })
+}
+
+/// A plan's account of placement: where, why, and what it costs over the
+/// cheapest GPU anywhere.
+fn placement(job: &Job, gpu: &GpuType, unconstrained: Option<&GpuType>) -> Value {
+    if !job.constrained() {
+        return json!({
+            "constrained": false,
+            "where": "anywhere RunPod has the GPU: a Community Cloud host's country cannot be chosen and is \
+                      often not reported; give countries to place the Pod in named Secure Cloud data centers",
+        });
+    }
+    let (data_centers, countries) = sites(job, gpu);
+    let extra = unconstrained.map(|free| gpu.usd_per_hour - free.usd_per_hour);
+    json!({
+        "constrained": true, "why": job.placement_reason(),
+        "cloud": gpu.cloud, "data_centers": data_centers, "countries": countries,
+        "excluded_countries": if job.gated() { json!(territory::EXCLUDED) } else { Value::Null },
+        "unconstrained": unconstrained.map(offer),
+        "extra_usd_per_hour": extra.map(cents_near),
+        "extra_max_cost_usd": extra.map(|extra| cents_near(max_cost_usd(extra, job.max_run_s))),
+    })
+}
+
+/// Dollars to the nearest cent, for a difference that may be negative.
+fn cents_near(usd: f64) -> f64 {
+    (usd * 100.0).round() / 100.0
 }
 
 /// Refuse a run the account cannot pay for. RunPod itself asks for an
@@ -379,6 +541,9 @@ fn job_file(detail: &Value, recipe: &BatchRecipe, entry: &str) -> Value {
         "inputs": recipe.inputs, "output_use": recipe.output_use,
         "recipe": recipe.summary(),
         "release_file": release_file(batch_id),
+        // Where modelpnt saw the Pod placed: the launcher records it, and
+        // refuses a territorial recipe on a machine in an excluded place.
+        "runtime_location": detail["location"],
     })
 }
 
@@ -431,6 +596,7 @@ impl Run {
             "recipe": self.detail["recipe"], "output_use": self.detail["output_use"],
             "bucket": self.detail["bucket"], "prefix": self.detail["prefix"],
             "output_folder": self.detail["output_folder"], "reason": self.detail["reason"],
+            "location": self.detail["location"],
         })
     }
 
@@ -579,8 +745,13 @@ pub fn runs(ops: &Ops) -> Result<Vec<Value>> {
 
 /// What a confirmed run would create and cost. Spends and changes nothing.
 fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job) -> Result<Value> {
-    let choice = choose(job, &offers(runpod, job.secure)?)?;
+    let choice = choose(job, &offers(runpod, job)?)?;
     let gpu = &choice.chosen;
+    // What the same run would use with no restriction, for the difference.
+    let free = match job.constrained() {
+        true => anywhere(runpod, job.secure).ok().and_then(|all| choose(job, &all).ok()),
+        false => None,
+    };
     let most = max_cost_usd(gpu.usd_per_hour, job.max_run_s);
     // A balance that cannot be read is said to be unknown; `run` refuses.
     let balance = outside.balance_usd().ok();
@@ -591,6 +762,7 @@ fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job) -> Result<
         "gpu": offer(gpu),
         "runner_up": choice.runner_up.as_ref().map(offer),
         "candidates": choice.candidates,
+        "placement": placement(job, gpu, free.as_ref().map(|free| &free.chosen)),
         "min_vram_gb": job.recipe.min_vram_gb,
         "max_run_s": job.max_run_s,
         "work_s": job.max_run_s - upload_grace_s(job.max_run_s),
@@ -707,8 +879,9 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
             job.prefix
         );
     }
-    let choice = choose(job, &offers(runpod, job.secure)?)?;
+    let choice = choose(job, &offers(runpod, job)?)?;
     let gpu = choice.chosen;
+    let (data_centers, countries) = sites(job, &gpu);
     let balance = outside
         .balance_usd()
         .context("the RunPod balance could not be read, so the run's cost cannot be checked against it")?;
@@ -745,6 +918,11 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
             "work_stop_at_unix": stop_at - upload_grace_s(job.max_run_s) as f64,
             "gpu": gpu.id, "cloud": gpu.cloud, "usd_per_hour": gpu.usd_per_hour,
             "max_cost_usd": cents_up(most), "image": IMAGE, "disk_gb": job.disk_gb(),
+            "placement": if job.constrained() {
+                json!({"why": job.placement_reason(), "data_centers": data_centers, "countries": countries})
+            } else {
+                Value::Null
+            },
         }),
     };
     interrupt::check()?;
@@ -768,6 +946,7 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
         stop_at: stop_text.clone(),
         command: pod_command(&batch_id, stop_at),
         public_key,
+        data_centers: data_centers.clone(),
     };
     let pod = match runpod.create_batch_pod(&spec) {
         Ok(pod) => pod,
@@ -811,8 +990,23 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
             run.note(
                 ops,
                 Some("booting"),
-                json!({"pod_id": pod.id, "data_center": pod.data_center, "cost_per_hr": pod.cost_per_hr}),
+                json!({
+                    "pod_id": pod.id, "data_center": pod.data_center, "cost_per_hr": pod.cost_per_hr,
+                    "location": location(job, pod.data_center.as_deref()),
+                }),
             )
+        })
+        // A constrained Pod must be where it was asked to be. RunPod's
+        // word for the list is "preferred", so its answer is checked, and
+        // a Pod anywhere else, or nowhere it will name, is terminated.
+        .and_then(|()| {
+            let landed = pod.data_center.as_deref().unwrap_or_default();
+            ensure!(
+                !job.constrained() || data_centers.iter().any(|id| id == landed),
+                "RunPod placed the Pod in `{landed}`, which is not one of the data centers asked for ({})",
+                data_centers.join(", ")
+            );
+            Ok(())
         })
         // The Pod RunPod made must be the one reserved: its stop time and
         // a price no higher than the one the cost was worked out from.

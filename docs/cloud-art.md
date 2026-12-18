@@ -108,6 +108,12 @@ modelpnt colab stop --project PROJECT --runtime runtimes/modelpnt-ID --yes
 
 States: `running`, `finished`, `failed`, `deadline` (stopped at the hard stop time) and `interrupted` (Colab took the runtime back, or the launcher died). A run that came through a session can also be `queued`. Check that the runtime is gone once the outputs are in the bucket: `colab show` says `runtime_present`. The launcher asks Colab to take the runtime back, but that is unverified, and until it or a later command releases the runtime it bills.
 
+## Where a Colab runtime is
+
+Colab gives no choice of location. The launcher asks the machine's own metadata server for its zone (`computeMetadata/v1/instance/zone`, three seconds at most, nothing outside the machine) and records `runtime_location` in `status.json`, in `colab show` and in `runtime_location.json` beside the outputs; the workload gets it as `MODELPNT_RUNTIME_LOCATION`.
+
+For a recipe with `eligible_territory`, a readable zone in any `europe-*` region or in `asia-northeast3` (Seoul) ends the run as `failed` before the entry script starts. Every European region is treated as excluded, including the few outside the Union. When the zone cannot be read, the location is recorded as `unknown` with a note that the run continues only because the owner confirmed their own location: nothing then shows where the runtime was. That it is readable on a Colab runtime is UNVERIFIED until a live run.
+
 ## The stop time
 
 `max_run_s` is required, at most 21600, and counts from the confirmed call. The ledger records the stop time before the runtime is created. The launcher ends the workload at that time, or after `max_run_s` on its own clock, whichever is earlier.
@@ -137,6 +143,14 @@ runpod_disk_gb = 120
 ```
 
 Without `runpod_disk_gb` the container disk is 80 GB. No network volume is created: the disk goes with the Pod, so the bucket is the only place a result survives, and `--bucket` and `--prefix` are required.
+
+**Where it runs.** RunPod's API places a Pod two ways: a create may name data centers (`dataCenterIds`), and the catalog lists which Secure Cloud data centers have a GPU and can be narrowed by country (`countryCodes`). Community Cloud has neither: the catalog names no data center for a Community host, a create has no country field, and the Pod that comes back often names no data center. So the country of a Community Pod cannot be chosen and is usually not even reported.
+
+`--countries US,CA` (ISO codes) therefore moves the run to Secure Cloud and names every data center in those countries that has the GPU in stock. A data center counts only when its id names an admitted country (`US-TX-3`, `CA-MTL-1`, `EU-RO-1`, `EUR-IS-1`: a data center has no country field) and RunPod's own by-country listing has it too. After the create, the Pod's reported data center must be one of those named, or the Pod is terminated at once, because the reference calls the list "preferred" in one place.
+
+A recipe with `eligible_territory` in its params is under a licence that grants nothing in the European Union, the United Kingdom or South Korea. A run of it is placed this way without being asked, with those 29 countries ruled out (the list is `EXCLUDED` in `src/territory.rs`, kept nowhere else), and naming one of them in `--countries` is refused. If no admitted data center has a fitting GPU, the run is refused before a Pod exists. The plan shows `placement`: the data centers and countries, why, the GPU the run would have used with no restriction, and the difference per hour and over `max_run_s`. On 2026-12-18 that difference was +$0.08/h for a 10 or 12 GB recipe (an A4000 in Iceland at $0.25 against $0.17 on Community), +$0.10/h for those with `--countries US`, and -$0.07/h for a 24 GB one, where a Secure A5000 in Illinois was cheaper than the Community 4090.
+
+Every run, constrained or not, records `location` in its ledger events and in `batch show` and `batch list`: the data center RunPod reported, the country its id names or `unknown`, and whether that country is excluded. The launcher is told the same and writes it to `status.json` and to `runtime_location.json` beside the outputs; for a territorial recipe it refuses to start the entry script on a machine known to be in an excluded country.
 
 **What is refused.** A run that can cost more than the account's balance is refused before anything is created, as is one for which the balance cannot be read. modelpnt never adds credit and never touches billing settings. Over MCP the run's whole cost is reserved against the ledger's compute budget first and refused if it does not fit.
 

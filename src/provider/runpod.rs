@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use ureq::Agent;
 
@@ -243,6 +243,9 @@ pub struct GpuType {
     pub usd_per_hour: f64,
     /// NONE, LOW, MEDIUM or HIGH on that cloud, or UNKNOWN.
     pub stock: String,
+    /// The data centers that have it now, each with its own stock signal.
+    /// The catalog names them for Secure Cloud; for Community it names none.
+    pub data_centers: Vec<(String, String)>,
 }
 
 /// The catalog's NVIDIA GPU types a cloud offers, with that cloud's price.
@@ -263,6 +266,16 @@ fn gpu_types(catalog: &Value, cloud: &str) -> Vec<GpuType> {
                 cloud: cloud.to_string(),
                 usd_per_hour: g["price"][side].as_f64().filter(|p| p.is_finite() && *p > 0.0)?,
                 stock: g["availability"].as_str().unwrap_or("UNKNOWN").to_string(),
+                data_centers: g["dataCenters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|site| {
+                        let stock = site["availability"].as_str().unwrap_or("UNKNOWN");
+                        let id = site["id"].as_str()?;
+                        (stock != "NONE").then(|| (id.to_string(), stock.to_string()))
+                    })
+                    .collect(),
             })
         })
         .collect()
@@ -286,6 +299,8 @@ pub struct BatchPod {
     /// The SSH public key the image's start script authorises. Public, so
     /// it may ride in the environment; it is the only thing that does.
     pub public_key: String,
+    /// The only data centers the Pod may be placed in; any when empty.
+    pub data_centers: Vec<String>,
 }
 
 /// The create body for a batch Pod. `restarts` with policy NEVER and
@@ -299,7 +314,7 @@ pub struct BatchPod {
 /// (https://docs.runpod.io/pods/pod-lifecycle,
 /// https://docs.runpod.io/api-reference-v2/pods/create-a-pod)
 pub fn batch_payload(pod: &BatchPod) -> Value {
-    json!({
+    let mut payload = json!({
         "name": pod.name,
         "cloud": pod.cloud,
         "image": pod.image,
@@ -312,14 +327,35 @@ pub fn batch_payload(pod: &BatchPod) -> Value {
         "env": {"PUBLIC_KEY": pod.public_key},
         "stopAt": pod.stop_at,
         "restarts": {"policy": "NEVER", "terminateOnExit": true},
-    })
+    });
+    // RunPod's reference calls these "preferred" in one place and what the
+    // deploy "is limited to" in another, so the caller checks the answer.
+    if !pod.data_centers.is_empty() {
+        payload["dataCenterIds"] = json!(pod.data_centers);
+    }
+    payload
 }
 
 impl Runpod {
     /// The GPU types one cloud offers for a single-GPU Pod, with price and
     /// stock as they are now.
     pub fn gpu_types(&self, cloud: &str) -> Result<Vec<GpuType>> {
-        let path = format!("/catalog/gpus?include=AVAILABILITY&product=POD&count=1&cloud={cloud}");
+        self.gpu_types_in(cloud, &[])
+    }
+
+    /// The same, as RunPod itself narrows it to hosts in the countries
+    /// named (`countryCodes`, ISO codes); every country when none is.
+    pub fn gpu_types_in(&self, cloud: &str, countries: &[String]) -> Result<Vec<GpuType>> {
+        let mut path = format!("/catalog/gpus?include=AVAILABILITY&product=POD&count=1&cloud={cloud}");
+        if !countries.is_empty() {
+            ensure!(
+                countries
+                    .iter()
+                    .all(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase())),
+                "country codes are two capital letters"
+            );
+            path.push_str(&format!("&countryCodes={}", countries.join(",")));
+        }
         Ok(gpu_types(&self.call("GET", &path, None)?, cloud))
     }
 
@@ -675,7 +711,9 @@ mod tests {
         let catalog = json!({"gpus": [
             {"id": "NVIDIA GeForce RTX 4090", "name": "RTX 4090", "manufacturer": "NVIDIA", "memory": 24,
              "secure": true, "community": true, "price": {"secure": 0.44, "community": 0.31},
-             "availability": "HIGH"},
+             "availability": "HIGH", "dataCenters": [
+                {"id": "US-KS-2", "name": "US Kansas 2", "availability": "HIGH"},
+                {"id": "EU-RO-1", "availability": "NONE"}, {"name": "no id"}]},
             {"id": "NVIDIA A40", "name": "A40", "manufacturer": "NVIDIA", "memory": 48,
              "secure": true, "community": false, "price": {"secure": 0.4, "community": 0.0}},
             {"id": "AMD X", "name": "X", "manufacturer": "AMD", "memory": 64,
@@ -693,17 +731,19 @@ mod tests {
             ("NVIDIA GeForce RTX 4090", 24, 0.31)
         );
         assert_eq!(community[0].stock, "HIGH");
+        assert_eq!(community[0].data_centers, [("US-KS-2".to_string(), "HIGH".to_string())]);
         let secure = gpu_types(&catalog, "SECURE");
         assert_eq!(secure.len(), 2);
         assert_eq!(
             (secure[1].id.as_str(), secure[1].stock.as_str()),
             ("NVIDIA A40", "UNKNOWN")
         );
+        assert!(secure[1].data_centers.is_empty());
     }
 
     #[test]
     fn a_batch_pod_ends_itself_and_carries_only_a_public_key_and_no_volume() {
-        let payload = batch_payload(&BatchPod {
+        let pod = BatchPod {
             name: "modelpnt-batch-demo".into(),
             image: "runpod/pytorch:tag".into(),
             gpu: "NVIDIA GeForce RTX 4090".into(),
@@ -712,7 +752,14 @@ mod tests {
             stop_at: "2026-12-18T12:00:00Z".into(),
             command: vec!["/bin/bash".into(), "-c".into(), "wait".into()],
             public_key: "ssh-ed25519 AAAA".into(),
+            data_centers: Vec::new(),
+        };
+        let payload = batch_payload(&pod);
+        let placed = batch_payload(&BatchPod {
+            data_centers: vec!["US-TX-3".into(), "US-IL-1".into()],
+            ..pod
         });
+        assert_eq!(placed["dataCenterIds"], json!(["US-TX-3", "US-IL-1"]));
         assert_eq!(payload["env"], json!({"PUBLIC_KEY": "ssh-ed25519 AAAA"}));
         assert_eq!(payload["restarts"], json!({"policy": "NEVER", "terminateOnExit": true}));
         assert_eq!(payload["stopAt"], "2026-12-18T12:00:00Z");

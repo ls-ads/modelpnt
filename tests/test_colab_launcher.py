@@ -21,6 +21,7 @@ launcher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(launcher)
 
 TOKEN = "ya29.planted-token"
+GCE_ZONE = launcher.gce_zone
 
 
 class Bucket:
@@ -64,6 +65,11 @@ class LauncherTest(unittest.TestCase):
         offline = mock.patch.object(launcher.urllib.request, "urlopen", side_effect=AssertionError("network"))
         offline.start()
         self.addCleanup(offline.stop)
+        # Not a Google machine, unless a test says where it is.
+        self.zone = None
+        nowhere = mock.patch.object(launcher, "gce_zone", lambda: self.zone)
+        nowhere.start()
+        self.addCleanup(nowhere.stop)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.run_dir = Path(folder.name) / "c-1"
@@ -219,6 +225,90 @@ class LauncherTest(unittest.TestCase):
         with mock.patch.object(launcher.urllib.request, "urlopen", Bucket()):
             self.assertNotIn("released", launcher.upload(self.run_dir, TOKEN))
         self.assertFalse(mark.exists())
+
+    def test_the_zone_is_read_from_the_machines_own_metadata_server_or_not_at_all(self):
+        class Answer(io.BytesIO):
+            headers = {"Metadata-Flavor": "Google"}
+
+        seen = []
+
+        def metadata(request, timeout):
+            seen.append((request.full_url, request.get_header("Metadata-flavor"), timeout))
+            return Answer(b"projects/123456/zones/us-central1-b")
+
+        zone = mock.patch.object(launcher, "gce_zone", GCE_ZONE)
+        zone.start()
+        self.addCleanup(zone.stop)
+        self.assertEqual(launcher.gce_zone(metadata), "us-central1-b")
+        self.assertEqual(
+            seen, [("http://metadata.google.internal/computeMetadata/v1/instance/zone", "Google", 3)])
+        # Not Google's server, no server, or an answer that is no zone.
+        Answer.headers = {}
+        self.assertIsNone(launcher.gce_zone(metadata))
+        Answer.headers = {"Metadata-Flavor": "Google"}
+        self.assertIsNone(launcher.gce_zone(lambda request, timeout: Answer(b"<html>captive portal</html>")))
+
+        def absent(request, timeout):
+            raise urllib.error.URLError("no route")
+
+        self.assertIsNone(launcher.gce_zone(absent))
+
+    def test_where_the_machine_is_comes_from_modelpnt_or_the_zone_and_is_unknown_otherwise(self):
+        seoul = launcher.runtime_location({}, lambda: "asia-northeast3-a")
+        self.assertEqual((seoul["region"], seoul["excluded"], seoul["source"]), ("asia-northeast3", True, "gce-metadata"))
+        for zone, excluded in (("europe-west4-a", True), ("europe-west2-c", True), ("us-central1-b", False),
+                               ("asia-northeast1-b", False), ("asia-east1-a", False)):
+            self.assertEqual(launcher.runtime_location({}, lambda: zone)["excluded"], excluded, zone)
+        # What modelpnt saw when it placed a Pod is taken as given.
+        placed = {"provider": "runpod", "data_center": "US-TX-3", "country": "US", "excluded": False}
+        self.assertEqual(launcher.runtime_location({"runtime_location": placed}, lambda: 1 / 0),
+                         dict(placed, source="modelpnt"))
+        # A Pod whose place RunPod did not name is no better than nothing.
+        vague = {"provider": "runpod", "data_center": None, "country": "unknown", "excluded": None}
+        unknown = launcher.runtime_location({"runtime_location": vague}, lambda: None)
+        self.assertEqual((unknown["state"], unknown["excluded"]), ("unknown", None))
+
+    def test_a_territorial_recipe_does_not_start_where_its_licence_excludes(self):
+        gated = {"name": "hunyuan", "params": {"eligible_territory": "confirmed"}}
+        ran = self.run_dir / "ran"
+        workload = f"import os, pathlib\npathlib.Path({str(ran)!r}).write_text(os.environ['MODELPNT_RUNTIME_LOCATION'])\n"
+        # In Europe: refused before the entry script, with the place on record.
+        self.zone = "europe-west4-a"
+        self.job(workload, recipe=gated)
+        self.assertEqual(launcher.watch(self.run_dir, ""), 1)
+        status = self.status()
+        self.assertEqual(status["state"], "failed")
+        self.assertIn("territory the recipe's licence excludes", status["reason"])
+        self.assertEqual(status["runtime_location"]["zone"], "europe-west4-a")
+        self.assertFalse(ran.exists())
+        self.assertEqual(launcher.report(self.run_dir)["runtime_location"]["excluded"], True)
+        # A recipe with no such licence runs there, and the place is kept.
+        self.job(workload, recipe={"name": "open", "params": {}})
+        self.assertEqual(launcher.watch(self.run_dir, ""), 0)
+        self.assertEqual(json.loads(ran.read_text())["region"], "europe-west4")
+        ran.unlink()
+        # Elsewhere the territorial recipe runs, and the evidence is beside its outputs.
+        self.zone = "us-central1-b"
+        self.job(workload, recipe=gated)
+        self.assertEqual(launcher.watch(self.run_dir, ""), 0)
+        kept = json.loads((self.run_dir / "out" / "runtime_location.json").read_text())
+        self.assertEqual((kept["zone"], kept["excluded"]), ("us-central1-b", False))
+        self.assertEqual(json.loads((self.run_dir / "out" / "status.json").read_text())["runtime_location"], kept)
+        ran.unlink()
+        # Unreadable: it runs, and says on what ground.
+        self.zone = None
+        self.job(workload, recipe=gated)
+        self.assertEqual(launcher.watch(self.run_dir, ""), 0)
+        location = self.status()["runtime_location"]
+        self.assertEqual((location["state"], location["country"]), ("unknown", "unknown"))
+        self.assertIn("only because the owner confirmed their own location", location["note"])
+        self.assertNotIn("note", launcher.runtime_location({}, lambda: None))
+        ran.unlink()
+        # A Pod modelpnt placed in an excluded country is refused the same way.
+        placed = {"provider": "runpod", "data_center": "EU-RO-1", "country": "RO", "excluded": True}
+        self.job(workload, recipe=gated, runtime_location=placed)
+        self.assertEqual(launcher.watch(self.run_dir, ""), 1)
+        self.assertFalse(ran.exists())
 
     def test_private_study_outputs_only_go_under_the_marked_folder(self):
         self.job("print('never')\n", output_use="private-study", out_name="out")
