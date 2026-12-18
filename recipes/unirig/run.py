@@ -25,6 +25,10 @@ import stages
 URL = "https://github.com/VAST-AI-Research/UniRig.git"
 SKELETON = "skeleton/articulation-xl_quantization_256/model.ckpt"
 SKIN = "skin/articulation-xl/model.ckpt"
+# What bpy and open3d load from the system. merge.py cannot import open3d
+# without libEGL, which the first live run's image did not have.
+LIBRARIES = ("libEGL.so.1", "libGL.so.1", "libgomp.so.1", "libX11.so.6", "libXrender.so.1", "libXi.so.6",
+             "libSM.so.6", "libxkbcommon.so.0", "libXxf86vm.so.1", "libXfixes.so.3")
 
 
 def needs(_recipe):
@@ -40,20 +44,23 @@ def check(recipe):
 
 
 def commands(recipe, mesh, work):
-    """Upstream's README commands, in its order. Each script calls plain
-    `python`, which is the environment's: see py_env.use_environment."""
+    """Upstream's README commands, in its order, each with the file it
+    must leave: the scripts exit 0 whatever happened inside them. Each
+    calls plain `python`, which is the environment's."""
     skeleton, skin, rigged = work / "skeleton.fbx", work / "skin.fbx", work / "rigged.glb"
     return [
         ("skeleton", ["bash", "launch/inference/generate_skeleton.sh", "--input", str(mesh),
-                      "--output", str(skeleton), "--seed", str(batch.number(recipe, "seed", 0, 2**31 - 1))]),
-        ("skin", ["bash", "launch/inference/generate_skin.sh", "--input", str(skeleton), "--output", str(skin)]),
+                      "--output", str(skeleton), "--seed", str(batch.number(recipe, "seed", 0, 2**31 - 1))], skeleton),
+        ("skin", ["bash", "launch/inference/generate_skin.sh", "--input", str(skeleton), "--output", str(skin)],
+         skin),
         ("merge", ["bash", "launch/inference/merge.sh", "--source", str(skin), "--target", str(mesh),
-                   "--output", str(rigged)]),
+                   "--output", str(rigged)], rigged),
     ]
 
 
 def stage_install(run, _inputs):
     recipe = run.recipe
+    system = py_env.system_libraries(LIBRARIES)
     py_env.make_venv(recipe)
     py_env.install_torch(recipe, extra=("torchvision",))
     batch.checkout("upstream", URL, batch.commit(recipe, "code"))
@@ -65,8 +72,9 @@ def stage_install(run, _inputs):
     py_env.pip(f"spconv-cu124=={py_env.pin(recipe, 'spconv', py_env.VERSION)}")
     py_env.pip("torch_scatter", "torch_cluster", options=["-f", py_env.pin(recipe, "pyg_index", py_env.URL)])
     py_env.pip(f"numpy=={py_env.pin(recipe, 'numpy', py_env.VERSION)}")
-    found = py_env.held(recipe, py_env.measure(("torch", "flash_attn", "spconv", "transformers", "bpy", "numpy")))
-    found["flash_attn_wheel"] = digest
+    found = py_env.held(recipe, py_env.measure(("torch", "flash_attn", "spconv", "transformers", "bpy", "open3d", "numpy")))
+    py_env.importable(found, ("torch", "flash_attn", "spconv", "bpy", "open3d"))
+    found.update(flash_attn_wheel=digest, system_libraries=system)
     return {"environment": found}
 
 
@@ -91,6 +99,12 @@ def stage_generate(run, inputs):
     if any(character.isspace() for character in f"{mesh}{work}"):
         raise ValueError("upstream's shell scripts cannot take a path with a space in it")
     py_env.use_environment()
+    # Lightning restores the skin checkpoint with torch.load's default,
+    # which torch 2.6 made tensors-only; the file holds its config as a
+    # python-box object. Both checkpoints are pinned by SHA-256 and are
+    # hashed again here before the full unpickle is allowed.
+    snapshot = batch.snapshot_folder(run.recipe["checkpoint"], run.recipe["revision"])
+    py_env.trust_checkpoints(run.recipe, {"skeleton_sha256": snapshot / SKELETON, "skin_sha256": snapshot / SKIN})
     facts = anim.run_commands(commands(run.recipe, mesh, work), Path("upstream").resolve())
     anim.report(run, anim.validate_rig(anim.keep(work / "rigged.glb", run, "rigged.glb")))
     return facts

@@ -14,6 +14,7 @@ This is the small general form of trellis_env.py, which stays as it is
 for the TRELLIS.2 recipes. Standard library only. modelpnt copies this
 file next to the entry script of a recipe that names it under `support`.
 """
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -99,6 +100,84 @@ def stage_gpu(run, _inputs=None):
     # The image's own Python, for the record: nothing after install uses it.
     report["image"] = stages.environment_report()
     return report
+
+
+# The shared library a wheel needs, and the Debian/Ubuntu package it is in.
+SYSTEM_PACKAGES = {
+    "libEGL.so.1": "libegl1", "libGL.so.1": "libgl1", "libgomp.so.1": "libgomp1",
+    "libglib-2.0.so.0": "libglib2.0-0", "libX11.so.6": "libx11-6", "libXrender.so.1": "libxrender1",
+    "libXi.so.6": "libxi6", "libSM.so.6": "libsm6", "libXext.so.6": "libxext6",
+    "libxkbcommon.so.0": "libxkbcommon0", "libXxf86vm.so.1": "libxxf86vm1", "libXfixes.so.3": "libxfixes3",
+}
+
+
+def loadable(library, load=ctypes.CDLL):
+    try:
+        load(library)
+    except OSError:
+        return False
+    return True
+
+
+def system_libraries(libraries, call=subprocess.check_call, present=loadable, which=shutil.which, root=None):
+    """The system libraries pip cannot bring: bpy, open3d and OpenCV load
+    OpenGL, EGL and X libraries a GPU image often lacks, and say so only
+    when first imported, minutes into a run. Each is looked for now; the
+    missing ones are installed with apt, and if that cannot be done the
+    stage stops in one line naming the packages. Returns what was done."""
+    missing = [name for name in libraries if not present(name)]
+    packages = sorted({SYSTEM_PACKAGES[name] for name in missing})
+    if not packages:
+        return {"missing": [], "installed": []}
+    if root is None:
+        root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if not root or not which("apt-get"):
+        raise RuntimeError(
+            f"the image lacks {', '.join(missing)} and this run cannot install them "
+            f"(it needs root and apt-get): use an image with {', '.join(packages)}")
+    print(f"installing system packages for {', '.join(missing)}: {' '.join(packages)}", flush=True)
+    os.environ.setdefault("DEBIAN_FRONTEND", "noninteractive")
+    try:
+        call(["apt-get", "update", "-q"])
+        call(["apt-get", "install", "-y", "-q", "--no-install-recommends", *packages])
+    except (OSError, subprocess.CalledProcessError):
+        raise RuntimeError(f"apt-get could not install {', '.join(packages)}, which this recipe needs") from None
+    still = [name for name in missing if not present(name)]
+    if still:
+        raise RuntimeError(f"{', '.join(still)} cannot be loaded even after installing {', '.join(packages)}")
+    return {"missing": missing, "installed": packages}
+
+
+def importable(found, names):
+    """Refuse an environment where a module the commands need does not
+    import: `measure` records that, and this makes it the install
+    stage's failure instead of the generate stage's."""
+    broken = [f"{name} ({found[name]})" for name in names if str(found.get(name, "")).startswith("not importable")]
+    if broken:
+        raise RuntimeError(f"the environment was built but cannot import {', '.join(broken)}")
+    return found
+
+
+def trust_checkpoints(recipe, files):
+    """Let upstream's own loading code unpickle these checkpoints in full.
+
+    torch 2.6 made `torch.load` refuse anything but tensors unless told
+    otherwise, and these checkpoints carry their training configuration
+    as Python objects, loaded by Lightning from inside upstream's
+    command where no argument of ours reaches. A full unpickle runs
+    whatever the file says, so it is allowed only for files whose
+    SHA-256 the recipe pins and which are hashed again here, immediately
+    before the command: `files` maps a digest pin's name to its path. A
+    digest that is still UNVERIFIED is refused, not trusted. The switch
+    is torch's own environment variable, set for this stage's process
+    and its children only; it covers every `torch.load` in them, which
+    with the hub offline can only reach files this run put there."""
+    for name, path in files.items():
+        if digest_pin(recipe, name) is None:
+            raise PermissionError(f"recipe pin `{name}` must be a SHA-256 before its checkpoint is unpickled in full")
+        check_digest(recipe, name, path)
+    os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+    return sorted(files)
 
 
 def find_uv(call=subprocess.check_call, which=shutil.which):
@@ -199,7 +278,7 @@ def measure(modules=("torch",), output=subprocess.check_output):
         "    try:\n"
         "        found[name] = getattr(importlib.import_module(name), '__version__', 'no version')\n"
         "    except Exception as error:\n"
-        "        found[name] = 'not importable: ' + type(error).__name__\n"
+        "        found[name] = 'not importable: ' + type(error).__name__ + ': ' + str(error)[:160]\n"
         "try:\n"
         "    import torch\n"
         "    found['cuda'] = torch.version.cuda\n"

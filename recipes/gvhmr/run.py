@@ -39,6 +39,11 @@ CHECKPOINTS = ("gvhmr/gvhmr_siga24_release.ckpt", "hmr2/epoch=10-step=25000.ckpt
                "vitpose/vitpose-h-multi-coco.pth", "yolo/yolov8x.pt")
 
 
+# What opencv-python, which upstream's requirements install, loads from
+# the system. torch is 2.3.0 here, before torch.load became tensors-only.
+LIBRARIES = ("libGL.so.1", "libglib-2.0.so.0", "libgomp.so.1")
+
+
 def needs(_recipe):
     return ("code", "python", "torch", "torchvision", "weights_folder", "gdown")
 
@@ -56,13 +61,16 @@ def command(recipe, video, target):
 
 def stage_install(run, _inputs):
     recipe = run.recipe
+    system = py_env.system_libraries(LIBRARIES)
     py_env.make_venv(recipe)
     py_env.install_torch(recipe, extra=("torchvision",))
     batch.checkout("upstream", URL, batch.commit(recipe, "code"))
     py_env.pip("-r", "requirements.txt", cwd="upstream")
     py_env.pip("-e", ".", cwd="upstream")
     py_env.pip(f"gdown=={py_env.pin(recipe, 'gdown', py_env.VERSION)}")
-    found = py_env.measure(("torch", "torchvision", "pytorch3d", "lightning", "ultralytics", "smplx", "numpy"))
+    found = py_env.measure(("torch", "torchvision", "pytorch3d", "lightning", "ultralytics", "cv2", "smplx", "numpy"))
+    py_env.importable(found, ("torch", "pytorch3d", "cv2", "ultralytics"))
+    found["system_libraries"] = system
     return {"environment": py_env.held(recipe, found)}
 
 
@@ -98,7 +106,8 @@ def stage_generate(run, inputs):
     made = (Path.cwd() / "motion").resolve()
     shutil.rmtree(made, ignore_errors=True)
     made.mkdir()
-    facts = anim.run_commands([("demo", command(run.recipe, video, made))], Path("upstream").resolve())
+    facts = anim.run_commands([("demo", command(run.recipe, video, made), made / "video" / "hmr4d_results.pt")],
+                              Path("upstream").resolve())
     product = anim.keep(batch.only(made, "hmr4d_results.pt"), run, "motion.pt")
     arrays, joints = measure(product)
     report = anim.validate_arrays(product, arrays, joints)
