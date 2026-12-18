@@ -180,7 +180,10 @@ def build_argv(recipe, params):
         argv.append(f"--target={params['target']}")
     if recipe == "rust-clippy":
         argv.append("--all-targets")
-    elif params["profile"]:
+    if recipe == "rust-test":
+        # Every suite runs: one failing crate must not hide the results of the others.
+        argv.append("--no-fail-fast")
+    if recipe != "rust-clippy" and params["profile"]:
         argv.append(f"--profile={params['profile']}")
     if params["features"]:
         argv.append("--features=" + ",".join(params["features"]))

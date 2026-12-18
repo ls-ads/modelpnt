@@ -165,6 +165,9 @@ TimeoutStopSec=30
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable mp-runner.service
+# Not enabled: only this script starts the runner, after it has fetched the current one.
+# An enabled unit would start the old runner at boot, let it claim a task, and this
+# script would then kill it mid-task (seen on zz-build-1: tasks marked interrupted).
+systemctl disable mp-runner.service >/dev/null 2>&1 || true
 systemctl restart mp-runner.service
 say "done"

@@ -268,7 +268,7 @@ class RunnerCase(unittest.TestCase):
         self.queue(recipe="rust-test", params={"packages": ["game"], "test_args": ["--test-threads=2"]})
         self.launcher.output, self.launcher.code = output, 101
         self.runner.tick()
-        self.assertEqual(self.launcher.started[0][0], ["cargo", "test", "--locked", "--package=game",
+        self.assertEqual(self.launcher.started[0][0], ["cargo", "test", "--locked", "--package=game", "--no-fail-fast",
                                                       "--", "--test-threads=2"])
         result = self.read("result.json")
         self.assertEqual((result["state"], result["exit_code"]), ("failed", 101))
