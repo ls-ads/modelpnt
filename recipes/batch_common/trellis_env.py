@@ -46,13 +46,22 @@ URL = re.compile(r"https://[A-Za-z0-9.-]+/[A-Za-z0-9._/+-]{1,300}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 
 VERSION_PINS = ("python", "torch", "torchvision", "cuda", "flash_attn")
-PLAIN_PINS = VERSION_PINS + ("transformers", "utils3d", "nvdiffrast", "nvdiffrec", "cumesh", "flexgemm")
+# What the native extensions are built with: --no-build-isolation means
+# pip brings no build requirement of its own, so these are the environment's.
+BUILD_PINS = ("setuptools", "wheel")
+PLAIN_PINS = VERSION_PINS + BUILD_PINS + ("transformers", "utils3d", "nvdiffrast", "nvdiffrec", "cumesh", "flexgemm")
 TOOLKIT_PINS = ("cuda_nvcc", "cuda_cudart", "cuda_cccl")
 URL_PINS = ("torch_index", "flash_attn_wheel") + TOOLKIT_PINS
 WHEEL_DIGEST = "flash_attn_wheel_sha256"
 # CUDA 12.4's own host_config.h refuses a newer gcc. Change with `cuda`.
 GCC_NEWEST = 13
 
+BUILD_PROBE = (
+    "import json, setuptools, sysconfig, wheel; "
+    "print(json.dumps({'setuptools': setuptools.__version__, 'wheel': wheel.__version__, "
+    "'CC': sysconfig.get_config_var('CC'), 'CXX': sysconfig.get_config_var('CXX'), "
+    "'include': sysconfig.get_paths()['include']}))"
+)
 PROBE = (
     "import json, platform, torch, torchvision, flash_attn, transformers; "
     "print(json.dumps({'python': platform.python_version(), 'torch': torch.__version__, "
@@ -102,7 +111,7 @@ def check_pins(recipe):
     """Every pin the environment needs is there, and they agree with each
     other: the wheel is the one built for this Python, torch and CUDA."""
     for name in PLAIN_PINS:
-        pin(recipe, name, VERSION if name in VERSION_PINS else PLAIN)
+        pin(recipe, name, VERSION if name in VERSION_PINS + BUILD_PINS else PLAIN)
     for name in URL_PINS:
         pin(recipe, name, URL)
     for name in TOOLKIT_PINS:
@@ -169,12 +178,19 @@ def make_venv(recipe, call=subprocess.check_call, which=shutil.which):
     os.environ.update(UV_PYTHON_INSTALL_DIR=str(work / "python"), UV_PYTHON_PREFERENCE="only-managed")
     shutil.rmtree(work / ENV, ignore_errors=True)
     call([uv, "venv", "--seed", "--python", pin(recipe, "python", VERSION), str(work / ENV)])
+    held = [f"{name}=={pin(recipe, name, VERSION)}" for name in ("torch", "torchvision") + BUILD_PINS]
+    (work / "env-constraints.txt").write_text("\n".join(held) + "\n")
+    activate()
+    # uv seeds whatever setuptools is newest that day. The build tools are
+    # pinned instead, with ninja, which torch's extension builder runs.
+    pip(*held[2:], "ninja", call=call)
     return uv
 
 
 def pip(*packages, options=(), call=subprocess.check_call):
-    """Install into the environment. torch and torchvision are held at
-    their pins, so a dependency cannot quietly replace them."""
+    """Install into the environment. torch, torchvision and the build
+    tools are held at their pins, so a dependency cannot quietly replace
+    them."""
     words = [str(interpreter()), "-m", "pip", "install", "--no-input"]
     constraints = Path.cwd() / "env-constraints.txt"
     if constraints.is_file():
@@ -244,14 +260,25 @@ def make_toolkit(recipe, output=subprocess.check_output, fetch=download):
 
 def activate():
     """What every stage's process needs: the attention backend both
-    TRELLIS.2 paths accept, and the toolkit the extensions were built
-    with, in case one compiles something more when it is first used."""
+    TRELLIS.2 paths accept, the environment as an activated one, and the
+    toolkit the extensions were built with, in case one compiles
+    something more when it is first used."""
     # Sparse attention has no sdpa or naive path, so there is no choice.
     os.environ.update(ATTN_BACKEND="flash_attn", SPARSE_ATTN_BACKEND="flash_attn")
-    cuda = Path.cwd() / "cuda"
+    paths = os.environ.get("PATH", "").split(os.pathsep)
+    env, cuda = Path.cwd() / ENV, Path.cwd() / "cuda"
+    if (env / "bin").is_dir():
+        # Upstream builds inside an activated environment: a build looks
+        # for `ninja` and `python` on PATH, not beside the interpreter.
+        os.environ["VIRTUAL_ENV"] = str(env)
+        paths = [str(env / "bin")] + [p for p in paths if p != str(env / "bin")]
+        # A standalone CPython may name a compiler the image does not have.
+        os.environ.setdefault("CC", "gcc")
+        os.environ.setdefault("CXX", "g++")
     if (cuda / "bin").is_dir():
         os.environ["CUDA_HOME"] = str(cuda)
-        os.environ["PATH"] = str(cuda / "bin") + os.pathsep + os.environ.get("PATH", "")
+        paths = [str(cuda / "bin")] + [p for p in paths if p != str(cuda / "bin")]
+    os.environ["PATH"] = os.pathsep.join(paths)
 
 
 def checkout(folder, url, revision, call=subprocess.check_call):
@@ -264,6 +291,32 @@ def checkout(folder, url, revision, call=subprocess.check_call):
     call(git + ["fetch", "--depth=1", url, revision])
     call(git + ["checkout", "--detach", revision])
     call(git + ["submodule", "update", "--init", "--recursive"])
+
+
+def build_tools(output=subprocess.check_output):
+    """What the native extensions are about to be built with, in the log
+    before the first one starts and in result.json afterwards."""
+    found = {"ninja": said(output, ["ninja", "--version"])}
+    probe = said(output, [str(interpreter()), "-c", BUILD_PROBE])
+    try:
+        found.update(json.loads(probe.rsplit("; ", 1)[-1]))
+    except ValueError:
+        found["python"] = probe
+    print("native extensions build with:", json.dumps(found, sort_keys=True), flush=True)
+    return found
+
+
+def build_native(package, call=subprocess.check_call):
+    """Compile one native extension as upstream does, without build
+    isolation. -v makes pip pass the compiler's own output through as it
+    happens: without it a failed build can say nothing at all."""
+    try:
+        pip(package, options=["-v", "--no-build-isolation"], call=call)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            f"the native extension {package} did not build (pip exit {error.returncode}): "
+            "the compiler's output is above this line in run.log"
+        ) from None
 
 
 def measure(recipe, output=subprocess.check_output):
@@ -292,11 +345,10 @@ def install(recipe, code="code", call=subprocess.check_call, output=subprocess.c
     facts["uv"] = said(output, [uv, "--version"])
     torch = [f"torch=={pin(recipe, 'torch')}", f"torchvision=={pin(recipe, 'torchvision')}"]
     pip(*torch, options=["--index-url", pin(recipe, "torch_index", URL)], call=call)
-    (Path.cwd() / "env-constraints.txt").write_text("\n".join(torch) + "\n")
     checkout("trellis", "https://github.com/microsoft/TRELLIS.2.git", pin(recipe, code), call)
     pip(
-        "setuptools", "wheel", "pillow", "imageio", "imageio-ffmpeg", "tqdm", "easydict", "opencv-python-headless",
-        "ninja", "trimesh", "matplotlib", "einops", f"transformers=={pin(recipe, 'transformers')}", "tensorboard",
+        "pillow", "imageio", "imageio-ffmpeg", "tqdm", "easydict", "opencv-python-headless",
+        "trimesh", "matplotlib", "einops", f"transformers=={pin(recipe, 'transformers')}", "tensorboard",
         "pandas", "lpips", "zstandard", "kornia", "timm",
         f"git+https://github.com/EasternJournalist/utils3d.git@{pin(recipe, 'utils3d')}",
         call=call,
@@ -307,6 +359,7 @@ def install(recipe, code="code", call=subprocess.check_call, output=subprocess.c
     if not pinned:
         print(f"{WHEEL_DIGEST} observed: {digest} (pin it in recipe.ini after this run succeeds)", flush=True)
     pip(str(wheel), options=["--no-deps"], call=call)
+    facts["build"] = build_tools(output)
     for package in (
         f"git+https://github.com/NVlabs/nvdiffrast.git@{pin(recipe, 'nvdiffrast')}",
         f"git+https://github.com/JeffreyXiang/nvdiffrec.git@{pin(recipe, 'nvdiffrec')}",
@@ -314,7 +367,7 @@ def install(recipe, code="code", call=subprocess.check_call, output=subprocess.c
         f"git+https://github.com/JeffreyXiang/FlexGEMM.git@{pin(recipe, 'flexgemm')}",
         "./trellis/o-voxel",
     ):
-        pip(package, options=["--no-build-isolation"], call=call)
+        build_native(package, call)
     facts.update(measure(recipe, output))
     facts.update({"interpreter": str(interpreter()), WHEEL_DIGEST: digest, WHEEL_DIGEST + "_pinned": pinned})
     return {"environment": facts}
