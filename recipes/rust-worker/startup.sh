@@ -1,0 +1,170 @@
+#!/bin/bash
+# Startup script of a modelpnt Rust worker VM (Debian 12). Runs as root at every boot.
+# Safe to run again: the slow installs are guarded by marker files, the rest converge.
+# Tracing (set -x) must stay off: this script handles an access token.
+set -euo pipefail
+
+SCCACHE_VERSION="0.10.0"
+# SHA-256 of sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz from the official
+# GitHub release. Empty means "not pinned yet": sccache is then NOT installed, and the
+# runner works without it. Fill this in from a checked download; never guess it.
+SCCACHE_SHA256=""
+
+WORK=/work
+DATA_DISK=/dev/disk/by-id/google-mp-work
+STATE=/var/lib/mp-worker
+RUNNER_DIR=/opt/mp-runner
+METADATA=http://metadata.google.internal/computeMetadata/v1
+
+say() { echo "mp-startup: $*"; }
+
+# attribute NAME DEFAULT: an instance metadata attribute, or the default when it is unset.
+attribute() {
+  curl -sf --max-time 5 -H 'Metadata-Flavor: Google' "$METADATA/instance/attributes/$1" || echo "$2"
+}
+
+mkdir -p "$STATE" "$RUNNER_DIR"
+
+BUCKET=$(attribute mp-bucket "")
+PREFIX=$(attribute mp-prefix mp)
+PREFIX=${PREFIX#/}
+PREFIX=${PREFIX%/}
+TOOLCHAIN=$(attribute mp-rust-toolchain 1.100.1)
+RUNNER_SHA256=$(attribute mp-runner-sha256 "")
+
+[[ $BUCKET =~ ^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$ ]] || { say "mp-bucket is missing or invalid"; exit 1; }
+[[ $PREFIX =~ ^[A-Za-z0-9_-][A-Za-z0-9_./-]*$ && $PREFIX != *..* ]] || { say "mp-prefix is invalid"; exit 1; }
+[[ $TOOLCHAIN =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || { say "mp-rust-toolchain is invalid"; exit 1; }
+
+# --- packages (once) ---------------------------------------------------------------
+if [[ ! -e $STATE/apt-v1 ]]; then
+  say "installing packages"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -q
+  apt-get install -y -q --no-install-recommends \
+    build-essential pkg-config clang lld mold git curl ca-certificates python3 sudo \
+    mingw-w64 libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libx11-dev
+  touch "$STATE/apt-v1"
+fi
+
+# --- data disk -----------------------------------------------------------------------
+if ! mountpoint -q "$WORK"; then
+  [[ -b $DATA_DISK ]] || { say "data disk $DATA_DISK is not attached"; exit 1; }
+  # Format only a disk with no filesystem at all. An existing one holds the warm caches.
+  if [[ -z $(blkid -o value -s TYPE "$DATA_DISK" || true) ]]; then
+    say "formatting the data disk"
+    mkfs.ext4 -q -m 0 -E lazy_itable_init=0,lazy_journal_init=0,discard "$DATA_DISK"
+  fi
+  mkdir -p "$WORK"
+  if ! grep -q "^$DATA_DISK " /etc/fstab; then
+    echo "$DATA_DISK $WORK ext4 discard,defaults,nofail 0 2" >> /etc/fstab
+  fi
+  mount "$WORK"
+fi
+
+# --- user and folders -----------------------------------------------------------------
+if ! id mp >/dev/null 2>&1; then
+  useradd --create-home --shell /bin/bash mp
+fi
+# Only the top folders: a recursive chown over warm caches would take minutes at every boot.
+install -d -o mp -g mp "$WORK" "$WORK/_cargo" "$WORK/_rustup" "$WORK/_sccache" "$WORK/_tmp"
+
+cat > /etc/sudoers.d/mp-runner <<'EOF'
+mp ALL=(root) NOPASSWD: /sbin/shutdown -h now
+EOF
+chmod 0440 /etc/sudoers.d/mp-runner
+visudo -cf /etc/sudoers.d/mp-runner >/dev/null
+
+# --- Rust toolchain (once per toolchain version) -----------------------------------------
+as_mp() {
+  sudo -u mp -H env CARGO_HOME="$WORK/_cargo" RUSTUP_HOME="$WORK/_rustup" \
+    PATH="$WORK/_cargo/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+}
+if [[ ! -x $WORK/_cargo/bin/rustup ]]; then
+  say "installing rustup"
+  curl --proto '=https' --tlsv1.2 -sSf -o "$STATE/rustup-init.sh" https://sh.rustup.rs
+  chmod 0644 "$STATE/rustup-init.sh"
+  as_mp sh "$STATE/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain none
+fi
+if [[ ! -e $WORK/_rustup/.mp-toolchain-$TOOLCHAIN ]]; then
+  say "installing Rust $TOOLCHAIN"
+  as_mp rustup toolchain install "$TOOLCHAIN" --profile minimal \
+    --component clippy --component rustfmt --target x86_64-pc-windows-gnu
+  as_mp rustup default "$TOOLCHAIN"
+  as_mp touch "$WORK/_rustup/.mp-toolchain-$TOOLCHAIN"
+fi
+
+# --- sccache (once per version, only with a pinned checksum) --------------------------------
+if [[ -z $SCCACHE_SHA256 ]]; then
+  say "SCCACHE_SHA256 is not pinned: skipping sccache"
+elif [[ ! -e $STATE/sccache-$SCCACHE_VERSION ]]; then
+  say "installing sccache $SCCACHE_VERSION"
+  name="sccache-v$SCCACHE_VERSION-x86_64-unknown-linux-musl"
+  tmp=$(mktemp -d)
+  curl --proto '=https' --tlsv1.2 -sSfL -o "$tmp/sccache.tar.gz" \
+    "https://github.com/mozilla/sccache/releases/download/v$SCCACHE_VERSION/$name.tar.gz"
+  echo "$SCCACHE_SHA256  $tmp/sccache.tar.gz" | sha256sum -c --quiet -
+  tar -xzf "$tmp/sccache.tar.gz" -C "$tmp" "$name/sccache"
+  install -o root -g root -m 0755 "$tmp/$name/sccache" /usr/local/bin/sccache
+  rm -rf "$tmp"
+  touch "$STATE/sccache-$SCCACHE_VERSION"
+fi
+
+# --- runner (fetched at every boot, so a restart picks up a new one) ---------------------------
+fetch_runner() {
+  local token encoded
+  token=$(curl -sf --max-time 10 -H 'Metadata-Flavor: Google' \
+    "$METADATA/instance/service-accounts/default/token" |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])') || return 1
+  encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' \
+    "$PREFIX/runner/runner.py")
+  # The header goes through stdin so the token never shows in the process list.
+  printf 'Authorization: Bearer %s\n' "$token" |
+    curl -sSf --max-time 60 -H @- -o "$RUNNER_DIR/runner.py.new" \
+      "https://storage.googleapis.com/storage/v1/b/$BUCKET/o/$encoded?alt=media" || return 1
+  if [[ -n $RUNNER_SHA256 ]]; then
+    echo "$RUNNER_SHA256  $RUNNER_DIR/runner.py.new" | sha256sum -c --quiet - || return 1
+  fi
+  # A file that does not even compile must not replace a working runner.
+  python3 -B -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' \
+    "$RUNNER_DIR/runner.py.new" || return 1
+  install -o root -g root -m 0644 "$RUNNER_DIR/runner.py.new" "$RUNNER_DIR/runner.py"
+}
+if fetch_runner; then
+  say "runner installed from gs://$BUCKET/$PREFIX/runner/runner.py"
+elif [[ -f $RUNNER_DIR/runner.py ]]; then
+  say "could not fetch the runner: keeping the installed copy"
+else
+  say "could not fetch the runner and none is installed"
+  rm -f "$RUNNER_DIR/runner.py.new"
+  exit 1
+fi
+rm -f "$RUNNER_DIR/runner.py.new"
+
+# --- service -------------------------------------------------------------------------------
+# The runner is root-owned and read-only to mp. Exit code 0 means it asked for a power-off.
+cat > /etc/systemd/system/mp-runner.service <<'EOF'
+[Unit]
+Description=modelpnt worker runner
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/work
+
+[Service]
+User=mp
+Group=mp
+WorkingDirectory=/work
+Environment=HOME=/home/mp
+ExecStart=/usr/bin/python3 -B /opt/mp-runner/runner.py
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable mp-runner.service
+systemctl restart mp-runner.service
+say "done"
