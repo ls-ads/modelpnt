@@ -32,6 +32,7 @@ Use `gt` or `gT` to change views, `3gt` to jump to Benchmarks, and `j` or `k` to
 ## Guides
 
 - [Cloud jobs and queues](gpu-queue.md)
+- [Tasks on a worker VM](tasks.md)
 - [Private 3D asset trial](cloud-art.md)
 
 - [agents](agents.md)
