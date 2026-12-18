@@ -97,6 +97,8 @@ def stage_install(run, _inputs):
 def stage_weights(run, _inputs):
     recipe = run.recipe
     folder = Path("upstream") / "checkpoints" / "t2m"
+    # The marker for this stage names hf/ as its proof on this disk.
+    Path("hf").mkdir(exist_ok=True)
     shutil.rmtree(folder, ignore_errors=True)
     archive = Path.cwd() / "weights" / "humanml3d_models.zip"
     facts = {"archive": py_env.fetch_drive(recipe, "weights_drive", archive)}

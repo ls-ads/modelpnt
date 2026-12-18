@@ -69,6 +69,8 @@ def stage_install(run, _inputs):
 def stage_weights(run, inputs):
     recipe = run.recipe
     anim.missing_licensed(recipe, inputs, LICENSED)
+    # The marker for this stage names hf/ as its proof on this disk.
+    Path("hf").mkdir(exist_ok=True)
     folder = Path("upstream") / "inputs" / "checkpoints"
     facts = {"checkpoints": py_env.fetch_drive_folder(recipe, "weights_folder", folder, CHECKPOINTS)}
     for name in LICENSED:

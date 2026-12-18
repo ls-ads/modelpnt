@@ -69,6 +69,8 @@ def stage_weights(run, _inputs):
 
     recipe = run.recipe
     repo, revision = recipe["checkpoint"], recipe["revision"]
+    # The marker for this stage names hf/ as its proof on this disk.
+    Path("hf").mkdir(exist_ok=True)
     facts = {}
     for label, name in (("tokenrig", TOKENRIG), ("skin_vae", SKIN_VAE)):
         path = hf_hub_download(repo, name, revision=revision, local_dir="upstream", token=False)

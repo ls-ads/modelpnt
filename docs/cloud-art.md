@@ -8,7 +8,7 @@ The candidate is a starting point. It has no rig, animation or sockets. Finalize
 
 ## What a batch recipe is
 
-A recipe with `kind = batch` runs a script to completion instead of serving an endpoint. It has no `port`, `context`, `[tokenizer]`, `[runtime.NAME]` or `[compute]`. Its `[batch]` section states the entry script, the inputs it reads, the outputs it writes, `min_vram_gb`, the accelerators to try in order, `licence`, `licence_url`, `output_use`, `gated` (the Hugging Face repositories the person must have been granted) and optionally `produces` (`object-mesh` unless given; also `refiner`, `splat`, `scene`, `hair`, `hands`).
+A recipe with `kind = batch` runs a script to completion instead of serving an endpoint. It has no `port`, `context`, `[tokenizer]`, `[runtime.NAME]` or `[compute]`. Its `[batch]` section states the entry script, the inputs it reads, the outputs it writes, `min_vram_gb`, the accelerators to try in order, `licence`, `licence_url`, `output_use`, `gated` (the Hugging Face repositories the person must have been granted) and optionally `produces` (`object-mesh` unless given; also `refiner`, `splat`, `scene`, `hair`, `hands`, `rig`, `motion`).
 
 | `output_use` | Meaning | Outputs |
 | --- | --- | --- |
@@ -142,3 +142,36 @@ Neither shipped recipe is quarantined now. Accepting a restriction does not remo
 Outputs of a `private-study` recipe go under a `PRIVATE-study` folder, in the run and in the bucket, and each file's own name starts with `PRIVATE-study-`. modelpnt chooses the folder from the recipe; no argument changes it. The launcher refuses a private-study job aimed anywhere else, and the script refuses to write outside it.
 
 A name is a warning, not provenance. Renaming or converting a file removes it. Keep these files and anything derived from them out of repositories, depots and shipping assets. A later artifact store should refuse to promote any object whose path contains `PRIVATE-study` or whose `result.json` says `"private": true`. It should also copy `licence`, `licence_url`, `output_use` and `restriction` from `result.json` into each artifact's provenance, for every use. Neither exists yet: `result.json` is the hook.
+
+## Rigging and motion recipes
+
+Eight batch recipes take the pipeline past a static mesh. None has run. [The recipe table](../recipes/README.md#rigging-and-motion-recipes) lists licences and what each needs; each recipe's README has the detail.
+
+| Step | Recipes | In | Out |
+| --- | --- | --- | --- |
+| Rig a mesh | `unirig`, `skintokens` (`puppeteer` refuses) | `mesh.glb` | `rigged.glb`: skeleton and skin weights |
+| Motion from text | `hy-motion-1`, `momask` (`mdm` refuses) | `prompt.txt` | `motion.fbx`, or `motion.bvh` with joint positions |
+| Motion from video | `gvhmr` (`wham` refuses) | `video.mp4` and your body-model files | `motion.pt`: SMPL-X parameters per frame |
+
+`produces` is `rig` for the first row and `motion` for the other two.
+
+**The mesh.** `mesh.glb` is an input like `source.png`: upload it to `inputs/` yourself, from another recipe's output or from Blender. The rigging recipes read the result back and refuse a GLB without joints or without a mesh weighted to them. They do not judge the rig: check it in Blender, where a wrong skeleton is quicker to fix than a wrong skin.
+
+**The prompt.** A text-to-motion recipe reads its text from `prompt.txt`, one line, staged in `inputs/` like any file. There is no prompt argument, so the text is in no command, plan, ledger row or `result.json`: the run records only that the input's hash changed. One prompt makes one motion; a second motion is a second run under another prefix.
+
+**The video.** `video.mp4` is yours and should show one person. It is read on the runtime and not copied to the outputs, and neither are the overlay videos upstream renders from it.
+
+**Body models.** `gvhmr` (and `mdm` and `wham`, if they are ever written) needs SMPL or SMPL-X. Max Planck licenses those to the person who registers, for non-commercial research, education and artistic projects, and forbids passing the files on. So modelpnt never downloads them, no recipe has a `[fetch]` line for them, and no output contains them. Register at `smpl.is.tue.mpg.de` and `smpl-x.is.tue.mpg.de`, download the neutral models and stage them:
+
+```text
+gs://BUCKET/PREFIX/inputs/body_models/smplx/SMPLX_NEUTRAL.npz
+gs://BUCKET/PREFIX/inputs/body_models/smpl/SMPL_NEUTRAL.pkl
+```
+
+A run without one stops before the weights are downloaded and says this. The files then sit in a bucket and on a rented disk that are both yours to clear.
+
+**Weights.** Nothing here is gated, so no Hugging Face key is involved. Weights on Hugging Face are fetched by the run at a pinned revision, without a token, and checked against the SHA-256 the recipe pins. `momask` and `gvhmr` take theirs from Google Drive, as upstream does: a Drive file has no revision, so the recipe pins the id from upstream's own script at the pinned commit, and the first run records the digest for the recipe to pin afterwards.
+
+**Environment.** Each of these builds its own Python and torch in the run's folder (`recipes/batch_common/py_env.py`) and asks `nvidia-smi`, not the image's torch, about the GPU. `momask` pins torch 1.12.0 for CUDA 11.3, as upstream does; whether that runs on a current card is one of the things a first run will show.
+
+**From motion to a game animation.** `hy-motion-1` writes an FBX on its own humanoid skeleton and `momask` a BVH on the 22-joint HumanML3D skeleton; both import into Blender and retarget onto a rigged character there. `gvhmr` writes SMPL-X parameters, and upstream has no BVH or FBX export: that conversion is not part of any recipe yet. No recipe retargets, and none checks that a motion suits a rig.

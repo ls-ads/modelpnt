@@ -43,3 +43,26 @@ for d in recipes/*/; do ls "$d"test_*.py >/dev/null 2>&1 && python -B -m unittes
 ```
 
 `cargo test` loads every `recipes/*/recipe.ini` of kind batch and fails on one that does not parse or lacks a full revision, a licence, a valid `output_use` with its `restriction`, or a valid `produces`.
+
+## Rigging and motion recipes
+
+Eight more batch recipes cover the character pipeline after a mesh exists: a rig, a motion from text, a motion from video. **None has run.** Unlike the rows above, each has its upstream code commit pinned, read from GitHub on 2026-12-18, and each builds its own Python environment with `batch_common/py_env.py` instead of installing into the image. See [rigging and motion recipes](../docs/cloud-art.md#rigging-and-motion-recipes) for inputs, the prompt file and the body models.
+
+| Recipe | Model | Produces | Input | Output | Licence | `output_use` | Min VRAM (GB) | You must supply | `run.py` | Verified |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [unirig](unirig/README.md) | `VAST-AI/UniRig` | rig | `mesh.glb` | `rigged.glb` | MIT | releasable | 8 | nothing | inference | no |
+| [skintokens](skintokens/README.md) | `VAST-AI/SkinTokens` | rig | `mesh.glb` | `rigged.glb` | MIT | releasable | 14 | nothing | inference | no |
+| [puppeteer](puppeteer/README.md) | `Seed3D/Puppeteer` | rig | `mesh.glb` | `rigged.fbx` | Apache-2.0; PartField and Michelangelo deps | owner-accepted | 24 (guard) | nothing | refuses | no |
+| [hy-motion-1](hy-motion-1/README.md) | `tencent/HY-Motion-1.0` | motion | `prompt.txt` | `motion.fbx` | Tencent HY-Motion 1.0 Community | owner-accepted | 26 | territory confirmation | inference | no |
+| [momask](momask/README.md) | MoMask (Google Drive) | motion | `prompt.txt` | `motion.bvh`, `motion-joints.npy` | MIT code; HumanML3D-trained weights | owner-accepted | 8 (guard) | nothing | inference | no |
+| [mdm](mdm/README.md) | MDM (Google Drive) | motion | `prompt.txt`, SMPL | `motion-joints.npy` | MIT code; SMPL | owner-accepted | 8 (guard) | SMPL | refuses | no |
+| [gvhmr](gvhmr/README.md) | GVHMR (Google Drive) | motion | `video.mp4`, SMPL-X, SMPL | `motion.pt` | GVHMR PRL 1.0; SMPL, SMPL-X | owner-accepted | 24 (guard) | SMPL-X and SMPL | inference | no |
+| [wham](wham/README.md) | WHAM (Google Drive) | motion | `video.mp4`, SMPL | `motion.pkl` | MIT code; SMPL | owner-accepted | 24 (guard) | SMPL | refuses | no |
+
+Reading this table:
+
+- Nothing here is gated on Hugging Face and no recipe has a `[fetch]` section. Public weights are downloaded by the run itself, without a token, at a pinned revision and held to the SHA-256 Hugging Face lists. Weights that upstream keeps on Google Drive have no revision: the recipe pins the Drive id from upstream's own script and records the digest of what arrived, to be pinned after a first run. For those rows `checkpoint` in `recipe.ini` is the code repository.
+- "You must supply" is what modelpnt will not obtain for you. SMPL and SMPL-X are licensed by Max Planck to the person who registered, for non-commercial use, and may not be passed on: they are inputs you stage, never downloaded, never in an output.
+- `refuses` here has a different cause from the rows above. Upstream has a command; what is missing is an environment or a dependency that could be written down credibly without running it. Each README says which.
+
+`batch_common/py_env.py` builds the environment: a standalone CPython and virtual environment by uv, torch from its pinned index, and files named by URL or Drive id held to a digest. `batch_common/anim.py` reads the prompt file, refuses a run without a body model it needs, and checks that a product is a rig (joints, and a mesh weighted to them) or a motion (frames, joints, finite values). `batch_common/anim_cases.py` is the set of tests these recipes pass.

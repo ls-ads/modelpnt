@@ -97,6 +97,8 @@ def stage_weights(run, _inputs):
 
     recipe = run.recipe
     name = model(recipe)
+    # The marker for this stage names hf/ as its proof on this disk.
+    Path("hf").mkdir(exist_ok=True)
     ckpts = Path("upstream") / "ckpts"
     snapshot_download(recipe["checkpoint"], revision=recipe["revision"], token=False,
                       allow_patterns=[f"{name}/*"], local_dir=str(ckpts / "tencent"))
