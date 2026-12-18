@@ -229,6 +229,9 @@ enum Command {
     /// Manage Colab runtimes and Python jobs.
     #[command(subcommand)]
     Colab(ColabCommand),
+    /// Keep one Colab A100 runtime for a bounded time and queue runs on it.
+    #[command(subcommand)]
+    Session(SessionCommand),
     /// Run a batch recipe on a RunPod Pod that ends itself; the recipe is --recipe.
     #[command(subcommand)]
     Batch(BatchCommand),
@@ -745,6 +748,12 @@ enum ColabCommand {
         #[arg(long)]
         prefix: Option<String>,
         #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        renew: bool,
+        #[arg(long)]
+        cache_prefix: Option<String>,
+        #[arg(long)]
         yes: bool,
     },
     Show {
@@ -801,6 +810,9 @@ impl ColabCommand {
                 max_run_s,
                 bucket,
                 prefix,
+                session_id,
+                renew,
+                cache_prefix,
                 yes,
             } => {
                 // Paths and stdin belong to the CLI. MCP only receives source text.
@@ -820,7 +832,8 @@ impl ColabCommand {
                     modelpnt::table::compact(
                         json!({"project":project, "code":code, "recipe":recipe, "accelerator":accelerator,
                         "highmem":highmem, "detach":detach, "max_run_s":max_run_s, "bucket":bucket,
-                        "prefix":prefix, "confirm":yes}),
+                        "prefix":prefix, "session_id":session_id, "renew":renew, "cache_prefix":cache_prefix,
+                        "confirm":yes}),
                     ),
                 )
             }
@@ -848,6 +861,87 @@ impl BatchSpec {
     fn args(self, recipe: Option<&str>) -> Value {
         modelpnt::table::compact(json!({"recipe": recipe, "bucket": self.bucket, "prefix": self.prefix,
             "max_run_s": self.max_run_s, "gpu": self.gpu, "secure": self.secure}))
+    }
+}
+
+/// What a Colab session is, for its plan and its start.
+#[derive(clap::Args)]
+struct SessionSpec {
+    #[arg(long)]
+    max_life_s: i64,
+    #[arg(long, default_value_t = modelpnt::colab_sessions::IDLE_S)]
+    idle_s: i64,
+    #[arg(long)]
+    highmem: bool,
+    #[arg(long)]
+    purpose: Option<String>,
+}
+
+impl SessionSpec {
+    fn args(self) -> Value {
+        modelpnt::table::compact(json!({"max_life_s": self.max_life_s, "idle_s": self.idle_s,
+            "highmem": self.highmem, "purpose": self.purpose}))
+    }
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    Plan(SessionSpec),
+    Start {
+        #[arg(long)]
+        project: String,
+        #[command(flatten)]
+        spec: SessionSpec,
+        #[arg(long)]
+        yes: bool,
+    },
+    Show {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        upload: bool,
+    },
+    List(Page),
+    Stop {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl SessionCommand {
+    fn arguments(self) -> (&'static str, Value) {
+        match self {
+            Self::Plan(spec) => ("plan_session", spec.args()),
+            Self::Start { project, spec, yes } => {
+                let mut args = spec.args();
+                args["project"] = json!(project);
+                args["confirm"] = json!(yes);
+                ("start_session", args)
+            }
+            Self::Show {
+                project,
+                session_id,
+                upload,
+            } => (
+                "show_session",
+                json!({"project": project, "session_id": session_id, "upload": upload}),
+            ),
+            Self::List(page) => ("list_sessions", page.args()),
+            Self::Stop {
+                project,
+                session_id,
+                yes,
+            } => (
+                "stop_session",
+                json!({"project": project, "session_id": session_id, "confirm": yes}),
+            ),
+        }
     }
 }
 
@@ -1224,11 +1318,25 @@ fn check(ops: &Ops) -> Result<Vec<String>> {
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(code) => ExitCode::from(code),
-        Err(error) => {
-            let line = format!("{error:#}").split_whitespace().collect::<Vec<_>>().join(" ");
-            eprintln!("modelpnt: {line}");
+    // The command tree is large: parsing it in an unoptimized build needs
+    // more than the 1 MiB a main thread gets on Windows, so the work runs
+    // on a thread that is given room.
+    let work = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| match run() {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                let line = format!("{error:#}").split_whitespace().collect::<Vec<_>>().join(" ");
+                eprintln!("modelpnt: {line}");
+                ExitCode::FAILURE
+            }
+        });
+    match work.map(std::thread::JoinHandle::join) {
+        Ok(Ok(code)) => code,
+        // A panic has already said what it was; exit as a panic does.
+        Ok(Err(_)) => ExitCode::from(101),
+        Err(_) => {
+            eprintln!("modelpnt: cannot start a thread to work on");
             ExitCode::FAILURE
         }
     }
@@ -1272,6 +1380,7 @@ fn run() -> Result<u8> {
         Some(
             Command::Deploy { .. }
                 | Command::Colab(ColabCommand::Run { .. })
+                | Command::Session(SessionCommand::Start { .. })
                 | Command::Batch(BatchCommand::Run { .. })
                 | Command::Wait { .. }
                 | Command::Fanout { .. }
@@ -1378,6 +1487,10 @@ fn run() -> Result<u8> {
         }
         Command::Colab(command) => {
             let (tool, arguments) = command.arguments(args.recipe.as_deref())?;
+            print(&call(tool, arguments)?)
+        }
+        Command::Session(command) => {
+            let (tool, arguments) = command.arguments();
             print(&call(tool, arguments)?)
         }
         Command::Batch(command) => {
@@ -2111,7 +2224,8 @@ mod tests {
         assert_eq!(tool, "run_colab");
         assert_eq!(
             fields,
-            json!({"project":"quota-project","code":"print(42)","highmem":false,"detach":false,"confirm":false})
+            json!({"project":"quota-project","code":"print(42)","highmem":false,"detach":false,"renew":false,
+                "confirm":false})
         );
         let (_, fields) = run(&["--detach", "--max-run-s", "3600", "--bucket", "b", "--prefix", "p"])
             .arguments(Some("recipe.ini"))
@@ -2119,7 +2233,7 @@ mod tests {
         assert_eq!(
             fields,
             json!({"project":"quota-project","recipe":"recipe.ini","highmem":false,"detach":true,
-                "max_run_s":3600,"bucket":"b","prefix":"p","confirm":false})
+                "max_run_s":3600,"bucket":"b","prefix":"p","renew":false,"confirm":false})
         );
     }
 

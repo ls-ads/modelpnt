@@ -253,6 +253,38 @@ const INPUT_BUCKET: Param = must(
 );
 const INPUT_PREFIX: Param = must("prefix", TEXT, "Path inside the bucket that is the run's folder.");
 pub const COLAB_ACCELERATORS: &[&str] = &["A100", "L4", "T4"];
+const SESSION_ID: Param = must("session_id", TEXT, "The session_id start_session returned.");
+/// What a Colab session is: the same for its plan and for its start.
+const SESSION_PARAMS: [Param; 4] = [
+    must(
+        "max_life_s",
+        Kind::Int {
+            min: crate::colab_sessions::MIN_LIFE_S,
+            max: crate::colab_sessions::MAX_LIFE_S,
+        },
+        "Hard limit on how long the runtime exists, in seconds from the call, whatever is queued or running.",
+    ),
+    or(
+        "idle_s",
+        Kind::Int {
+            min: crate::colab_sessions::MIN_IDLE_S,
+            max: crate::colab_sessions::MAX_IDLE_S,
+        },
+        Default::Int(crate::colab_sessions::IDLE_S),
+        "Give the runtime back once the queue has been empty this long. Reading status does not restart it.",
+    ),
+    or(
+        "highmem",
+        Kind::Bool,
+        Default::Bool(false),
+        "Request extra host memory, for recipes that need it.",
+    ),
+    p(
+        "purpose",
+        TEXT,
+        "What the session is for, in a few plain words: recorded with it. Never a secret.",
+    ),
+];
 const BATCH_ID: Param = must("batch_id", TEXT, "The batch_id run_batch returned.");
 /// What a RunPod batch run is: the same for its plan and for the run.
 const BATCH_PARAMS: [Param; 6] = [
@@ -543,6 +575,7 @@ pub const OPS: &[Op] = &[
         name: "run_colab",
         summary: "Plan Python code or a batch recipe on Colab. Confirm to allocate a runtime and run it: held until \
                   done and released, or with detach left running until max_run_s for show_colab and stop_colab. \
+                  With session_id the detached run is queued on that session's runtime and nothing is allocated. \
                   A recipe's pinned files are staged first, as add_input does: when it answers staged false, no \
                   runtime was allocated; call it again.",
         params: &[
@@ -572,7 +605,8 @@ pub const OPS: &[Op] = &[
                     min: 60,
                     max: crate::colab_jobs::MAX_RUN_S,
                 },
-                "Hard stop for a detached run, in seconds from this call. Required with detach.",
+                "Hard stop for a detached run, in seconds from this call, or from its own start when queued on a \
+                 session. Required with detach.",
             ),
             p(
                 "bucket",
@@ -580,6 +614,25 @@ pub const OPS: &[Op] = &[
                 "Cloud Storage bucket a detached run reads inputs from and uploads outputs to.",
             ),
             p("prefix", TEXT, "Path inside the bucket that is this run's folder."),
+            p(
+                "session_id",
+                TEXT,
+                "Queue a detached run on this session's runtime instead of allocating one. Refused if the \
+                 session has ended.",
+            ),
+            or(
+                "renew",
+                Kind::Bool,
+                Default::Bool(false),
+                "With session_id: if that session has ended, start a new one with the same lifetime and idle \
+                 window and queue the run on it.",
+            ),
+            p(
+                "cache_prefix",
+                TEXT,
+                "A folder of the bucket for a batch recipe's built environment: restored from there instead of \
+                 installed when one matches the recipe's pins and the runtime image, stored there after a build.",
+            ),
             or(
                 "confirm",
                 Kind::Bool,
@@ -611,8 +664,9 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "show_colab",
-        summary: "Read a detached Colab run in one short call: state, stage, GPU, time left and the end of its log. \
-                  Reports interrupted when Colab has taken the runtime back.",
+        summary: "Read a detached Colab run in one short call: state, stage, GPU, time left and the end of its log, \
+                  or its place in a session's queue. Once the runtime is gone, says how the run ended from the \
+                  bucket. Releases any runtime past its stop time first.",
         params: &[
             COLAB_PROJECT,
             must("colab_id", TEXT, "The colab_id run_colab returned."),
@@ -652,6 +706,65 @@ pub const OPS: &[Op] = &[
             must("runtime", TEXT, "Full Colab runtime resource name."),
             CONFIRM,
         ],
+        powers: &[Power::Deploy],
+        hints: acts(true, false, true),
+    },
+    Op {
+        name: "plan_session",
+        summary: "What start_session would allocate: one A100 runtime, its hard lifetime, its idle window, how it \
+                  is released and that compute units are consumed the whole time it is up, idle time included. \
+                  Allocates and spends nothing.",
+        params: &SESSION_PARAMS,
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "start_session",
+        summary: "Allocate one A100 Colab runtime with a queue that run_colab submits detached runs to by \
+                  session_id, so a recipe's environment is installed once. Runs start in order, one at a time. \
+                  The runtime is given back when the queue has been empty for idle_s and at max_life_s at the \
+                  latest. One session at a time.",
+        params: &[
+            COLAB_PROJECT,
+            SESSION_PARAMS[0],
+            SESSION_PARAMS[1],
+            SESSION_PARAMS[2],
+            SESSION_PARAMS[3],
+            CONFIRM,
+        ],
+        powers: &[Power::Deploy],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "show_session",
+        summary: "Read a Colab session in one short call: what is running, what is queued, time left in its idle \
+                  window and its lifetime. Reading does not restart the idle window. Releases a runtime past its \
+                  time first.",
+        params: &[
+            COLAB_PROJECT,
+            SESSION_ID,
+            or(
+                "upload",
+                Kind::Bool,
+                Default::Bool(false),
+                "First hand the session a fresh storage token, for queued runs that outlast the last one.",
+            ),
+        ],
+        powers: &[],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "list_sessions",
+        summary: "Colab sessions as the ledger last recorded them, newest first. No provider call.",
+        params: &[LIMIT, CURSOR],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "stop_session",
+        summary: "Release a Colab session's runtime now. Queued and running work is lost; outputs already in the \
+                  bucket stay.",
+        params: &[COLAB_PROJECT, SESSION_ID, CONFIRM],
         powers: &[Power::Deploy],
         hints: acts(true, false, true),
     },

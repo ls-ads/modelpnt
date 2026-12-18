@@ -584,6 +584,31 @@ impl Ledger {
         self.run_events("run_colab", "colab_id")
     }
 
+    /// Every event of a Colab session, oldest first, as `colab_events`.
+    pub(crate) fn session_events(&self) -> Result<Vec<(f64, String, Value)>> {
+        self.run_events("start_session", "session_id")
+    }
+
+    /// Keep two callers from allocating a session's runtime at once: a
+    /// request made in the last ten minutes that nothing has answered yet
+    /// refuses the next. Every later record of that request answers it.
+    pub(crate) fn claim_session(&self, actor: &str, detail: &Value) -> Result<()> {
+        let count = self.db.execute(
+            "INSERT INTO events (time, actor, kind, outcome, detail)
+             SELECT ?1, ?2, 'start_session', 'requested', ?3 WHERE NOT EXISTS (
+               SELECT 1 FROM events e WHERE e.kind='start_session' AND e.outcome='requested'
+                 AND e.time>?1-600 AND NOT EXISTS (
+                   SELECT 1 FROM events t WHERE t.id>e.id AND t.kind='start_session'
+                   AND json_extract(t.detail,'$.request_id')=json_extract(e.detail,'$.request_id')))",
+            params![now(), actor, detail.to_string()],
+        )?;
+        anyhow::ensure!(
+            count == 1,
+            "another session is being started, check session list and colab status"
+        );
+        Ok(())
+    }
+
     /// Every event of a RunPod batch run, oldest first, as `colab_events`.
     pub(crate) fn batch_events(&self) -> Result<Vec<(f64, String, Value)>> {
         self.run_events("run_batch", "batch_id")

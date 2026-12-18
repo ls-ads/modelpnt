@@ -59,6 +59,7 @@ mod cloud_build;
 mod cloud_run;
 pub mod colab;
 pub mod colab_jobs;
+pub mod colab_sessions;
 pub mod config;
 pub mod dispatch;
 pub mod endpoint;

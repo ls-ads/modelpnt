@@ -219,6 +219,7 @@ fn allowed_under_compute_budget(tool: &str, args: &Value) -> bool {
             | "cancel_job"
             | "remove_job"
             | "stop_colab"
+            | "stop_session"
             // A batch run reserves its own cost; stopping one is cleanup.
             | "run_batch"
             | "stop_batch"
