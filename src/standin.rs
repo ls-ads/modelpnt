@@ -118,20 +118,23 @@ pub(crate) fn serve(answer: impl Fn(&Request) -> Reply + Send + 'static) -> (Str
     (url, seen)
 }
 
+/// An open upload: the object's name, its metadata and the bytes so far.
+type Session = (String, BTreeMap<String, String>, Vec<u8>);
+
 /// What a stand-in bucket holds and was asked.
 #[derive(Default)]
 pub(crate) struct BucketState {
     /// Object name (with its prefix) to bytes and custom metadata.
     pub objects: BTreeMap<String, (Vec<u8>, BTreeMap<String, String>)>,
-    /// Open upload sessions: id to object name, metadata and bytes so far.
-    sessions: BTreeMap<String, (String, BTreeMap<String, String>, Vec<u8>)>,
+    /// Open upload sessions, by id.
+    sessions: BTreeMap<String, Session>,
     /// `METHOD PATH`, with the `Content-Range` of an upload's piece.
     pub asked: Vec<String>,
     /// Every header value received, to search for what must not be there.
     pub header_values: Vec<String>,
     /// Record a finished upload one byte short, as a faulty store would.
     pub corrupt: bool,
-    /// Forget every open session, as Cloud Storage does after a week.
+    /// Forget every open session once, as Cloud Storage does after a week.
     pub drop_sessions: bool,
 }
 
@@ -190,7 +193,7 @@ pub(crate) fn bucket() -> (String, Arc<Mutex<BucketState>>) {
                 .map(|(_, value)| unescape(value))
         };
         if let Some(id) = param("upload_id") {
-            if state.drop_sessions {
+            if std::mem::take(&mut state.drop_sessions) {
                 state.sessions.clear();
             }
             let Some((name, metadata, mut bytes)) = state.sessions.get(&id).cloned() else {

@@ -8,7 +8,7 @@
 //! short calls and `stop_colab` releases it.
 use crate::{
     colab::{Client, Colab},
-    interrupt,
+    inputs, interrupt,
     ledger::{now, rfc3339},
     ops::Ops,
     recipe::{self, BatchRecipe},
@@ -199,6 +199,34 @@ impl Job {
     /// Every output goes under this folder, in the run and in the bucket.
     fn output_folder(&self) -> &'static str {
         self.recipe.as_ref().map_or("out", BatchRecipe::output_folder)
+    }
+
+    /// The recipe's declared files, when it has any, and where they go.
+    fn fetched(&self) -> Option<(&BatchRecipe, &str, &str)> {
+        let recipe = self.recipe.as_ref().filter(|recipe| !recipe.fetch.is_empty())?;
+        Some((recipe, self.bucket.as_deref()?, self.prefix.as_deref()?))
+    }
+
+    /// What the bucket holds of the recipe's declared files. Refuses when
+    /// one still has to be downloaded and there is no Hugging Face key.
+    fn survey(&self, ops: &Ops) -> Result<Option<inputs::Survey>> {
+        self.fetched()
+            .map(|(recipe, bucket, prefix)| inputs::survey(&ops.settings, recipe, bucket, prefix))
+            .transpose()
+    }
+
+    /// For a plan: which declared files a confirmed run would stage first.
+    /// A bucket that cannot be read leaves that unknown, and the plan says so.
+    fn staging_plan(&self, ops: &Ops) -> Option<Value> {
+        let (recipe, bucket, prefix) = self.fetched()?;
+        Some(
+            inputs::plan_for(&ops.settings, recipe, bucket, prefix).unwrap_or_else(|_| {
+                json!({
+                    "files": recipe.fetch.iter().map(recipe::Fetch::summary).collect::<Vec<_>>(),
+                    "state": "unknown: the bucket could not be read, so what is already staged is not known",
+                })
+            }),
+        )
     }
 
     /// What a confirmed call would do. Never the source itself.
@@ -565,7 +593,9 @@ fn show(ops: &Ops, client: &dyn Colab, args: &Value) -> Result<Value> {
     Ok(result)
 }
 
-pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
+/// `time` is how long this call may spend staging a recipe's declared
+/// files before it must answer: short for an agent, long for a person.
+pub fn call(ops: &Ops, tool: &str, args: &Value, time: Duration) -> Result<Value> {
     let project = args["project"].as_str().context("missing quota project")?;
     ensure!(!project.is_empty(), "missing quota project");
     // Everything that can be refused without the network is refused first.
@@ -574,7 +604,9 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
         "run_colab" => {
             let job = job(args)?;
             if args["confirm"] != true {
-                return Ok(json!({"dry_run":true,"plan":job.plan()}));
+                let mut plan = job.plan();
+                plan["inputs"] = json!(job.staging_plan(ops));
+                return Ok(json!({"dry_run":true,"plan":plan}));
             }
             work = Some(job);
         }
@@ -596,13 +628,26 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
         .key_command("COLAB_ACCESS_TOKEN")
         .context("configure a Colab key command first")?;
     let client = Client::from_command(command, project)?;
-    call_with(ops, &client, tool, args, work)
+    call_with(ops, &client, tool, args, work, time)
 }
 
-fn call_with(ops: &Ops, client: &dyn Colab, tool: &str, args: &Value, work: Option<Job>) -> Result<Value> {
+fn call_with(
+    ops: &Ops,
+    client: &dyn Colab,
+    tool: &str,
+    args: &Value,
+    work: Option<Job>,
+    time: Duration,
+) -> Result<Value> {
     if tool == "show_colab" {
         return show(ops, client, args);
     }
+    // A recipe's declared files: what the bucket holds is read, and a
+    // missing Hugging Face key refused, before anything is asked of Colab.
+    let survey = match &work {
+        Some(job) => job.survey(ops)?,
+        None => None,
+    };
     let live = client.runtimes()?;
     if tool == "stop_colab" {
         let name = args["runtime"].as_str().unwrap();
@@ -661,6 +706,20 @@ fn call_with(ops: &Ops, client: &dyn Colab, tool: &str, args: &Value, work: Opti
         (Some(_), true) => Some(storage_token(ops)?.context("configure COLAB_STORAGE_TOKEN for this bucket first")?),
         _ => None,
     };
+    // Stage what is not verified in the bucket yet, on this machine, before
+    // a runtime is paid for. Out of time: say so, allocate nothing, and
+    // let the next call resume.
+    let mut staged = Value::Null;
+    if let Some(survey) = survey.as_ref().filter(|survey| survey.pending()) {
+        staged = inputs::stage(ops, survey, &inputs::Budget::time(time))?;
+        if staged["done"] != true {
+            return Ok(json!({
+                "staged": false, "state": "staging", "inputs": staged,
+                "next": "no runtime was allocated: call run_colab again with the same arguments; staging resumes \
+                         and the run starts once every input is verified",
+            }));
+        }
+    }
     let id = request_id();
     let short = format!("modelpnt-{}", id.replace('-', ""));
     let name = format!("runtimes/{short}");
@@ -740,7 +799,7 @@ fn call_with(ops: &Ops, client: &dyn Colab, tool: &str, args: &Value, work: Opti
                 return Ok(json!({
                     "colab_id": colab_id, "runtime": name, "detached": true, "state": "running",
                     "device": device, "stop_at": detail["stop_at"], "max_run_s": job.max_run_s,
-                    "output_folder": job.output_folder(),
+                    "output_folder": job.output_folder(), "inputs": staged,
                     "next": "show_colab reads progress; stop_colab releases the runtime, which bills until then",
                 }));
             }
@@ -888,7 +947,7 @@ mod tests {
 
     fn run(ops: &Ops, fake: &Fake, args: Value) -> Result<Value> {
         let work = job(&args)?;
-        call_with(ops, fake, "run_colab", &args, Some(work))
+        call_with(ops, fake, "run_colab", &args, Some(work), inputs::PERSON_TIME)
     }
 
     fn detached(ops: &Ops, fake: &Fake) -> Value {
@@ -1070,17 +1129,17 @@ mod tests {
         let (ops, fake) = (ops(&[]), Fake::new());
         let started = detached(&ops, &fake);
         let args = json!({"runtime":started["runtime"],"confirm":true});
-        let stopped = call_with(&ops, &fake, "stop_colab", &args, None).unwrap();
+        let stopped = call_with(&ops, &fake, "stop_colab", &args, None, inputs::PERSON_TIME).unwrap();
         assert_eq!(stopped["deleted"], true);
         assert!(fake.live.borrow().is_empty());
         assert_eq!(runs(&ops).unwrap()[0]["state"], "stopped");
         // Stopping what is already gone and closed is still refused.
-        assert!(call_with(&ops, &fake, "stop_colab", &args, None).is_err());
+        assert!(call_with(&ops, &fake, "stop_colab", &args, None, inputs::PERSON_TIME).is_err());
         // A run whose runtime vanished is closed, not refused.
         let started = detached(&ops, &fake);
         fake.live.borrow_mut().clear();
         let args = json!({"runtime":started["runtime"],"confirm":true});
-        let stopped = call_with(&ops, &fake, "stop_colab", &args, None).unwrap();
+        let stopped = call_with(&ops, &fake, "stop_colab", &args, None, inputs::PERSON_TIME).unwrap();
         assert_eq!(
             (&stopped["deleted"], &stopped["state"]),
             (&json!(false), &json!("interrupted"))
@@ -1098,7 +1157,7 @@ mod tests {
             .record("mcp:test", None, "run_colab", "started", detail)
             .unwrap();
         assert_eq!(runs(&ops).unwrap()[0]["overdue"], true);
-        let status = call_with(&ops, &fake, "status_colab", &json!({}), None).unwrap();
+        let status = call_with(&ops, &fake, "status_colab", &json!({}), None, inputs::PERSON_TIME).unwrap();
         assert_eq!(status["overdue"], json!([name]));
         let shown = show(&ops, &fake, &json!({"colab_id":"c-0123456789ab"})).unwrap();
         assert!(shown["release"].as_str().unwrap().contains(name));
@@ -1200,9 +1259,138 @@ mod tests {
         assert!(format!("{error:#}").contains("recipe.ini"), "{error}");
     }
 
+    /// A recipe run's arguments for the stand-in world of `inputs::tests`.
+    fn recipe_args(world: &inputs::tests::World) -> Value {
+        json!({"recipe":world.path,"detach":true,"max_run_s":7200,"bucket":"art-bucket",
+            "prefix":"zoo/stump-01","confirm":true})
+    }
+
+    #[test]
+    fn a_recipe_run_without_a_hugging_face_key_is_refused_before_anything_is_spent() {
+        let world = inputs::tests::world_with("colab-nokey", None, false, &[("COLAB_STORAGE_TOKEN", TOKEN)]);
+        let fake = Fake::new();
+        let error = run(&world.ops, &fake, recipe_args(&world)).unwrap_err();
+        assert!(error.is::<crate::settings::KeyProblem>());
+        let text = error.to_string();
+        assert!(text.contains("modelpnt secret set HF_TOKEN"), "{text}");
+        assert!(
+            text.contains("modelpnt config set huggingface --key-store HF_TOKEN"),
+            "{text}"
+        );
+        assert!(!text.contains('\n'));
+        // No runtime, no kernel call, no claim, no download, no upload.
+        assert!(fake.live.borrow().is_empty() && fake.cells.borrow().is_empty());
+        assert!(world.events().is_empty());
+        assert!(world.hf_seen.lock().unwrap().is_empty() && world.cdn_seen.lock().unwrap().is_empty());
+        assert_eq!(world.store.lock().unwrap().count("POST"), 0);
+        // Files the bucket already holds verified need no key at all.
+        for file in &world.recipe.fetch {
+            inputs::tests::mark_verified(&world.store, "zoo/stump-01", file, b"staged earlier");
+        }
+        let started = run(&world.ops, &fake, recipe_args(&world)).unwrap();
+        assert_eq!(started["state"], "running");
+        assert!(started["inputs"].is_null(), "nothing was staged by this call");
+        assert!(world.hf_seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_recipe_run_stages_its_declared_files_itself_before_it_allocates() {
+        let world = inputs::tests::world_with("colab-stage", None, true, &[("COLAB_STORAGE_TOKEN", TOKEN)]);
+        let fake = Fake::new();
+        let args = recipe_args(&world);
+        // Out of time: it says so, and no runtime exists.
+        let work = job(&args).unwrap();
+        let waiting = call_with(&world.ops, &fake, "run_colab", &args, Some(work), Duration::ZERO).unwrap();
+        assert_eq!(waiting["staged"], false);
+        assert_eq!(waiting["state"], "staging");
+        assert_eq!(waiting["inputs"]["done"], false);
+        assert!(waiting["next"].as_str().unwrap().contains("no runtime was allocated"));
+        assert!(fake.live.borrow().is_empty() && fake.cells.borrow().is_empty());
+        assert!(runs(&world.ops).unwrap().is_empty());
+        // Given time, the same call finishes the staging and starts the run.
+        let started = run(&world.ops, &fake, args).unwrap();
+        assert_eq!(started["state"], "running");
+        assert_eq!(started["inputs"]["done"], true);
+        assert_eq!(fake.live.borrow().len(), 1);
+        {
+            let store = world.store.lock().unwrap();
+            assert!(store.objects["zoo/stump-01/inputs/w/model.bin"].0 == world.model);
+            assert!(store.objects["zoo/stump-01/inputs/w/config.json"].0 == world.config);
+        }
+        // Staged first, then started: both are on the ledger, in that order.
+        let mut kinds: Vec<String> = world
+            .events()
+            .iter()
+            .map(|e| format!("{} {}", e["kind"].as_str().unwrap(), e["outcome"].as_str().unwrap()))
+            .collect();
+        kinds.reverse();
+        assert_eq!(kinds[..2], ["add_input ok", "add_input ok"]);
+        assert_eq!(kinds.last().unwrap(), "run_colab started");
+        // The Hugging Face key went to Hugging Face: not into a result, a
+        // ledger row, a kernel cell, the job file, the bucket or the
+        // download host.
+        let key = inputs::tests::TOKEN;
+        for text in [
+            waiting.to_string(),
+            started.to_string(),
+            format!("{:?}", world.events()),
+        ] {
+            assert!(!text.contains(key), "{text}");
+        }
+        assert!(fake.cells.borrow().iter().all(|cell| !cell.contains(key)));
+        assert!(
+            world
+                .store
+                .lock()
+                .unwrap()
+                .header_values
+                .iter()
+                .all(|v| !v.contains(key))
+        );
+        for request in world.cdn_seen.lock().unwrap().iter() {
+            assert!(request.header("authorization").is_none());
+        }
+    }
+
+    #[test]
+    fn a_recipe_plan_shows_what_would_be_staged_or_says_it_cannot_know() {
+        let world = inputs::tests::world_with("colab-plan", None, true, &[]);
+        let work = job(&recipe_args(&world)).unwrap();
+        let plan = work.staging_plan(&world.ops).unwrap();
+        assert_eq!(plan["to_stage"], 2);
+        assert_eq!(plan["key_configured"], true);
+        assert_eq!(plan["files"][1]["state"], "missing");
+        assert_eq!(world.store.lock().unwrap().count("POST"), 0);
+        // With no way to read the bucket the plan still lists the files.
+        let offline = ops(&[]);
+        let plan = work.staging_plan(&offline).unwrap();
+        assert!(plan["state"].as_str().unwrap().starts_with("unknown"));
+        assert_eq!(plan["files"][1]["input"], "w/model.bin");
+        // Code, or a recipe that declares nothing, has nothing to stage.
+        assert!(
+            job(&json!({"code":"print(1)"}))
+                .unwrap()
+                .staging_plan(&offline)
+                .is_none()
+        );
+        let hunyuan = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/hunyuan3d-21/recipe.ini");
+        let plain = job(&json!({"recipe":hunyuan,"detach":true,"max_run_s":600,"bucket":"art-bucket","prefix":"p"}));
+        assert!(plain.unwrap().staging_plan(&offline).is_none());
+    }
+
     #[test]
     fn a_recipe_run_starts_on_the_first_eligible_accelerator_and_records_its_output_use() {
-        let ops = ops(&[("COLAB_STORAGE_TOKEN", TOKEN)]);
+        // The three DINOv3 files are in the bucket, verified, as an
+        // earlier staging left them.
+        let (gcs, store) = crate::standin::bucket();
+        for file in &recipe::load_batch(TRELLIS).unwrap().0.fetch {
+            inputs::tests::mark_verified(&store, "zoo/stump-01", file, b"staged earlier");
+        }
+        let ops = ops(&[
+            ("COLAB_STORAGE_TOKEN", TOKEN),
+            ("GOOGLE_ACCESS_TOKEN", "google-stand-in"),
+            ("MODELPNT_GOOGLE_STORAGE_API", &gcs),
+        ]);
         let fake = Fake::new();
         let args = json!({"recipe":TRELLIS,"detach":true,"max_run_s":7200,"bucket":"art-bucket",
             "prefix":"zoo/stump-01","confirm":true});

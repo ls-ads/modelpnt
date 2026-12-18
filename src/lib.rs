@@ -64,6 +64,7 @@ pub mod fanout;
 pub mod folders;
 pub mod http;
 mod huggingface;
+pub mod inputs;
 pub mod install;
 pub mod interrupt;
 mod jobs;

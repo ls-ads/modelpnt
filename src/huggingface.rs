@@ -139,6 +139,13 @@ pub struct Download {
     response: ureq::http::Response<ureq::Body>,
 }
 
+/// What asking for a file from some byte onwards gave.
+pub enum Opened {
+    Bytes(Download),
+    /// Nothing lies at or past that byte: the file ends before it.
+    PastEnd,
+}
+
 impl Download {
     /// The bytes, as a stream: a file of any size is never held in memory.
     pub fn reader(&mut self) -> impl Read + '_ {
@@ -262,7 +269,7 @@ impl Hub {
     }
 
     /// Start downloading a pinned file from byte `from`.
-    pub fn open(&self, file: &Fetch, from: u64) -> Result<Download> {
+    pub fn open(&self, file: &Fetch, from: u64) -> Result<Opened> {
         let (response, ours) = self.ask("GET", file, from, true)?;
         let status = response.status().as_u16();
         let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok());
@@ -281,10 +288,11 @@ impl Hub {
                 );
                 (from, range.1.parse().ok())
             }
+            416 if from > 0 => return Ok(Opened::PastEnd),
             _ if ours => return Err(refusal(status, file)),
             other => bail!("the Hugging Face download host answered HTTP {other}"),
         };
-        Ok(Download { start, total, response })
+        Ok(Opened::Bytes(Download { start, total, response }))
     }
 
     /// A file's size, asked of Hugging Face alone with no body and no
@@ -312,7 +320,7 @@ mod tests {
     use super::*;
     use crate::standin::{self, Reply, Request};
 
-    pub(crate) const TOKEN: &str = "hf_sentinel_token_never_to_be_seen";
+    const TOKEN: &str = "hf_sentinel_token_never_to_be_seen";
 
     fn file() -> Fetch {
         Fetch {
@@ -335,6 +343,13 @@ mod tests {
             on_this_machine: false,
             auth: format!("Bearer {TOKEN}"),
             agent: http::direct(STALL, true),
+        }
+    }
+
+    fn open(hub: &Hub, from: u64) -> Download {
+        match hub.open(&file(), from).unwrap() {
+            Opened::Bytes(download) => download,
+            Opened::PastEnd => panic!("past the end"),
         }
     }
 
@@ -470,6 +485,9 @@ mod tests {
             match request.header("range").and_then(|r| r.strip_prefix("bytes=")) {
                 Some(range) => {
                     let from: usize = range.trim_end_matches('-').parse().unwrap();
+                    if from >= body.len() {
+                        return Reply::new(416);
+                    }
                     Reply::new(206)
                         .header("Content-Range", &format!("bytes {from}-9/10"))
                         .body(&body[from..])
@@ -487,24 +505,26 @@ mod tests {
                 .header("X-Linked-Size", "10")
         });
         let hub = hub(&hf);
-        assert_eq!(read(hub.open(&file(), 0).unwrap()), b"0123456789");
-        let resumed = hub.open(&file(), 4).unwrap();
+        assert_eq!(read(open(&hub, 0)), b"0123456789");
+        let resumed = open(&hub, 4);
         assert_eq!((resumed.start, resumed.total), (4, Some(10)));
         assert_eq!(read(resumed), b"456789");
         assert_eq!(hub.size(&file()).unwrap(), Some(10));
+        // Asking from the file's end is an answer, not a failure.
+        assert!(matches!(hub.open(&file(), 10).unwrap(), Opened::PastEnd));
 
         let hf_seen = hf_seen.lock().unwrap();
-        assert_eq!(hf_seen.len(), 3);
+        assert_eq!(hf_seen.len(), 4);
         assert_eq!(
             hf_seen[0].path,
             "/owner/gated-model/resolve/0123456789abcdef0123456789abcdef01234567/sub/model.safetensors"
         );
         assert_eq!(hf_seen[2].method, "HEAD");
         assert!(hf_seen.iter().all(|r| r.header("authorization").is_some()));
-        // The download host was asked twice (the size probe follows nothing),
+        // The download host was asked each time but for the size probe,
         // each time without the key in any header, and with the range.
         let cdn_seen = cdn_seen.lock().unwrap();
-        assert_eq!(cdn_seen.len(), 2);
+        assert_eq!(cdn_seen.len(), 3);
         for request in cdn_seen.iter() {
             assert_eq!(request.path, "/repos/ab/cd?X-Signature=signed");
             assert!(request.header("authorization").is_none(), "{:?}", request.headers);
