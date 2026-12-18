@@ -367,6 +367,16 @@ struct Stager<'a> {
 }
 
 impl Stager<'_> {
+    /// Between steps: whether this call's time is up. Ctrl-C ends the work
+    /// here too, with what is on disk kept for the next run.
+    fn pause(&self) -> Result<bool> {
+        ensure!(
+            !crate::interrupt::requested(),
+            "staging interrupted: run it again and it resumes"
+        );
+        Ok(self.budget.spent())
+    }
+
     /// Download what is not on disk yet, resuming from what is. True once
     /// the whole file is there and matches its pin.
     fn download(&self, file: &Fetch, local: &Local, progress: &mut Progress) -> Result<bool> {
@@ -417,7 +427,7 @@ impl Stager<'_> {
                 if let Some(ended) = end {
                     break ended;
                 }
-                if self.budget.spent() {
+                if self.pause()? {
                     return Ok(false);
                 }
             };
@@ -431,7 +441,7 @@ impl Stager<'_> {
                 "{}: the download from Hugging Face stalled; run this again to resume it",
                 file.input
             );
-            if self.budget.spent() {
+            if self.pause()? {
                 return Ok(false);
             }
         }
@@ -533,7 +543,7 @@ impl Stager<'_> {
                     file.input
                 );
                 progress.uploaded = Some(now);
-                if self.budget.spent() {
+                if self.pause()? {
                     return Ok(false);
                 }
             }

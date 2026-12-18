@@ -30,7 +30,7 @@ Reading the table:
 - `output_use`: `releasable` has no licence restriction found; `owner-accepted` has one the owner has taken on, written as one sentence in `recipe.ini` and copied into every `result.json`. Accepting a restriction does not remove it.
 - Min VRAM is `min_vram_gb`, which the GPU stage enforces. `(guard)` means the model card gives no figure: 24 keeps the run off a T4 until a peak is measured, and is not a measurement. `grog3d` asks for 48 GB, more than any Colab accelerator modelpnt knows.
 - Smallest documented GPU is what upstream names, not what was tried here.
-- Gates are Hugging Face repositories the person must be granted. No token reaches the runtime: the person stages their own approved copy as inputs, and the recipe's README says how.
+- Gates are Hugging Face repositories the person must be granted. No token reaches the runtime. `trellis2-512` and `pixal3d` pin their gated DINOv3 files in a `[fetch]` section, and modelpnt downloads those on the person's machine with the person's key and stages them in the bucket. Every other recipe's gated snapshot is not pinned yet (`UNVERIFIED`), so the person stages their own approved copy as inputs, and the recipe's README says how.
 - `run.py`: `inference` means the stages are written, ending in upstream's own command line or pipeline. `refuses` means the recipe is a complete description and the script stops with "not implemented", because upstream has no one-shot command that could be written credibly without reading its code.
 - `direct3d-v3` covers both `wushuang98/Direct3D-V3` and `wushuang98/Direct3D-V3-1.1` through its `variant` param. `Comfy-Org/Direct3D-v3` is a ComfyUI packaging of the same weights and has no recipe.
 
