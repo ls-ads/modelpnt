@@ -102,9 +102,14 @@ impl Google {
     }
 
     pub fn new(settings: &Settings) -> Result<Google> {
+        Google::in_project(settings, settings.required("GOOGLE_PROJECT")?)
+    }
+
+    /// The same client for a project named by the caller: a task worker's
+    /// VM is in the project its ledger row says, whatever the default is.
+    fn in_project(settings: &Settings, project: &str) -> Result<Google> {
         // Operations are waited on inside the request, up to two minutes.
         let timeout = Duration::from_secs(150);
-        let project = settings.required("GOOGLE_PROJECT")?;
         if !project
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
@@ -386,6 +391,50 @@ fn vm_name(name: &str) -> String {
         cleaned.to_string()
     } else {
         format!("modelpnt-{cleaned}")
+    }
+}
+
+/// One VM the person made and a task worker's ledger row names. It is
+/// only ever read, started and stopped: never created, changed or deleted.
+pub struct NamedVm {
+    google: Google,
+    at: String,
+    name: String,
+}
+
+impl NamedVm {
+    pub fn new(settings: &Settings, project: &str, zone: &str, name: &str) -> Result<NamedVm> {
+        let at = format!("/zones/{}/instances/{}", checked(zone)?, checked(name)?);
+        Ok(NamedVm {
+            google: Google::in_project(settings, project)?,
+            at,
+            name: name.to_string(),
+        })
+    }
+
+    /// Compute Engine's own status word, such as RUNNING or TERMINATED.
+    pub fn status(&self) -> Result<String> {
+        let vm = self.google.call("GET", &self.at, None)?;
+        if vm["name"] != self.name.as_str() {
+            bail!("Google Cloud answered about a different VM");
+        }
+        Ok(safe(vm["status"].as_str().unwrap_or("UNKNOWN")))
+    }
+
+    /// Ask for a start or a stop and return once it is accepted. The
+    /// operation is not waited on: a stop can take minutes, and the
+    /// status says where it stands.
+    pub fn request(&self, action: Action) -> Result<()> {
+        let verb = match action {
+            Action::Start => "start",
+            Action::Stop => "stop",
+            Action::Restart | Action::Terminate => bail!("a worker VM is only started and stopped"),
+        };
+        let operation = self.google.call("POST", &format!("{}/{verb}", self.at), None)?;
+        if !operation["error"].is_null() {
+            return Err(failed(&operation["error"]).into());
+        }
+        Ok(())
     }
 }
 
@@ -854,6 +903,68 @@ mod tests {
 
     fn done() -> Value {
         json!({"name": "op1", "zone": "zones/us-central1-a", "status": "DONE"})
+    }
+
+    #[test]
+    fn a_worker_vm_is_read_started_and_stopped_in_its_own_project_and_nothing_else() {
+        let (url, seen) = stand_in(vec![
+            (
+                "GET",
+                "/zones/us-east1-b/instances/zz-build-1",
+                json!({"name": "zz-build-1", "status": "TERMINATED"}),
+            ),
+            (
+                "POST",
+                "/instances/zz-build-1/start",
+                json!({"name": "op1", "status": "RUNNING"}),
+            ),
+            (
+                "POST",
+                "/instances/zz-build-1/stop",
+                json!({"name": "op2", "status": "RUNNING"}),
+            ),
+        ]);
+        let settings = Settings::from_pairs(&[
+            ("GOOGLE_PROJECT", "default-project"),
+            ("GOOGLE_ACCESS_TOKEN", "token"),
+            ("MODELPNT_GOOGLE_API", &url),
+            ("SSH_KEY_PATH", "/nonexistent/key"),
+        ]);
+        let vm = NamedVm::new(&settings, "worker-project", "us-east1-b", "zz-build-1").unwrap();
+        assert_eq!(vm.status().unwrap(), "TERMINATED");
+        vm.request(Action::Start).unwrap();
+        vm.request(Action::Stop).unwrap();
+        assert!(vm.request(Action::Terminate).is_err());
+        assert!(vm.request(Action::Restart).is_err());
+        let asked: Vec<String> = seen.lock().unwrap().iter().map(|(what, _)| what.clone()).collect();
+        // The worker's project, not the default one; no wait, no delete.
+        assert_eq!(
+            asked,
+            vec![
+                "GET /projects/worker-project/zones/us-east1-b/instances/zz-build-1",
+                "POST /projects/worker-project/zones/us-east1-b/instances/zz-build-1/start",
+                "POST /projects/worker-project/zones/us-east1-b/instances/zz-build-1/stop",
+            ]
+        );
+        for (project, zone, name) in [
+            ("Bad Project", "us-east1-b", "vm"),
+            ("p", "us-east1-b/../x", "vm"),
+            ("p", "us-east1-b", "vm/start"),
+            ("p", "", "vm"),
+        ] {
+            assert!(
+                NamedVm::new(&settings, project, zone, name).is_err(),
+                "{project} {zone} {name}"
+            );
+        }
+        // An answer about another VM is refused.
+        let (url, _) = stand_in(vec![(
+            "GET",
+            "/instances/mine",
+            json!({"name": "other", "status": "RUNNING"}),
+        )]);
+        let settings = Settings::from_pairs(&[("GOOGLE_ACCESS_TOKEN", "token"), ("MODELPNT_GOOGLE_API", &url)]);
+        assert!(NamedVm::new(&settings, "p", "z", "mine").unwrap().status().is_err());
     }
 
     #[test]

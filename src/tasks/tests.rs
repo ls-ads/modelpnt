@@ -1,0 +1,843 @@
+//! Tasks against a bucket held in memory and a VM that only remembers what
+//! was asked of it. Nothing here reaches a network.
+use super::*;
+use crate::{settings::Settings, snapshot::tests::Tree, storage::memory::Memory};
+use std::cell::RefCell;
+
+/// A VM that answers a status and remembers what was asked of it.
+struct Vm {
+    status: RefCell<&'static str>,
+    asked: RefCell<Vec<&'static str>>,
+}
+
+impl Vm {
+    fn new(status: &'static str) -> Vm {
+        Vm {
+            status: RefCell::new(status),
+            asked: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Machine for Vm {
+    fn status(&self) -> Result<String> {
+        Ok(self.status.borrow().to_string())
+    }
+    fn request(&self, action: Action) -> Result<()> {
+        ensure!(
+            *self.status.borrow() != "STOPPING",
+            "provider HTTP 400 (RESOURCE_NOT_READY)"
+        );
+        self.asked.borrow_mut().push(action.word());
+        Ok(())
+    }
+}
+
+fn ops() -> Ops {
+    Ops {
+        settings: Settings::from_pairs(&[("RUNPOD_API_KEY", "rpa_very_secret_value")]),
+        ledger: ledger::Ledger::in_memory().unwrap(),
+        actor: "mcp:claude-code".into(),
+        recipe: None,
+        db_path: std::env::temp_dir().join("modelpnt-tasks-test.sqlite3"),
+    }
+}
+
+fn worker_args() -> Value {
+    json!({"name": "zz-build-1", "project": "my-project", "zone": "us-central1-a", "instance": "zz-build-1",
+           "bucket": "my-bucket", "machine_type": "c2d-highcpu-16", "hourly_cents": 60})
+}
+
+/// A ledger with one worker and one workspace over a small tree.
+fn registered(tree: &Tree) -> Ops {
+    tree.file("Cargo.toml", "[workspace]\n")
+        .file("game/src/main.rs", "fn main() {}\n")
+        .file("target/debug/game", "built")
+        .file(".env", "SECRET=1");
+    let ops = ops();
+    call(&ops, "add_worker", &worker_args()).unwrap();
+    call(
+        &ops,
+        "add_workspace",
+        &json!({"name": "zombie-zoo", "root": tree.0.to_str().unwrap(), "worker": "zz-build-1",
+                "patterns": ["**", "!target/**"]}),
+    )
+    .unwrap();
+    ops
+}
+
+fn build_args() -> Value {
+    json!({"workspace": "zombie-zoo", "recipe": "rust-build", "packages": ["game"], "bin": "game",
+           "profile": "measure", "target": "x86_64-unknown-linux-gnu", "jobs": 0, "confirm": true})
+}
+
+fn run(ops: &Ops, args: &Value, store: &Memory, vm: &Vm) -> Result<Value> {
+    run_task(ops, &prepare(ops, args)?, &Remote { store, vm })
+}
+
+fn run_id(ops: &Ops, args: &Value, store: &Memory, vm: &Vm) -> String {
+    run(ops, args, store, vm).unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn kinds(ops: &Ops) -> Vec<String> {
+    let mut events = ops.ledger.events(None, 100).unwrap();
+    events.reverse();
+    events
+        .iter()
+        .map(|e| format!("{}:{}", e["kind"].as_str().unwrap(), e["outcome"].as_str().unwrap()))
+        .collect()
+}
+
+#[test]
+fn the_manifest_is_exactly_the_protocols() {
+    let row = TaskRow {
+        task_id: new_task_id(1_797_624_900.0, "claim"),
+        workspace: "zombie-zoo".into(),
+        worker: "zz-build-1".into(),
+        recipe: "rust-build".into(),
+        params: task_params("rust-build", &build_args()).unwrap(),
+        source_sha256: "a".repeat(64),
+        claim: "claim".into(),
+        timeout_s: 1800,
+        owner: "mcp:claude-code".into(),
+        submitted_at: 1_797_624_900.0,
+    };
+    let m = manifest(&row);
+    // The protocol's fields and no other: the runner refuses an unknown
+    // top-level field.
+    let mut keys: Vec<&str> = m.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "owner",
+            "params",
+            "protocol",
+            "recipe",
+            "source_sha256",
+            "submitted_at",
+            "task_id",
+            "timeout_s",
+            "workspace"
+        ]
+    );
+    assert_eq!(m["protocol"], 1);
+    assert!(task_id_shape(m["task_id"].as_str().unwrap()), "{}", m["task_id"]);
+    assert!(m["task_id"].as_str().unwrap().starts_with("t-20261218T201500Z-"));
+    assert_eq!(m["submitted_at"], "2026-12-18T20:15:00Z");
+    assert_eq!(
+        m["params"],
+        json!({"packages": ["game"], "bin": "game", "profile": "measure",
+               "target": "x86_64-unknown-linux-gnu", "jobs": 0})
+    );
+    assert_eq!(
+        (&m["timeout_s"], &m["owner"], &m["recipe"]),
+        (&json!(1800), &json!("mcp:claude-code"), &json!("rust-build"))
+    );
+    assert_eq!(m["source_sha256"], "a".repeat(64));
+    // No null and nothing the call did not give.
+    assert!(m["params"].as_object().unwrap().values().all(|v| !v.is_null()));
+    assert!(m["params"].get("features").is_none());
+    for bad in [
+        "t-1",
+        "t-20261218T201500Z-3F9C2A1B",
+        "x-20261218T201500Z-3f9c2a1b",
+        "t-20261218T201500Z-3f9c2a1b/..",
+    ] {
+        assert!(!task_id_shape(bad), "{bad}");
+    }
+    assert!(task_id_shape("t-20261218T201500Z-3f9c2a1b"));
+    assert!(label("zombie-zoo") && label("0a") && !label("-a") && !label("A") && !label(&"a".repeat(41)));
+}
+
+#[test]
+fn every_param_is_checked_as_the_runner_checks_it() {
+    let base = |recipe: &str| json!({"recipe": recipe, "packages": ["game"]});
+    let with = |recipe: &str, key: &str, value: Value| {
+        let mut args = base(recipe);
+        args[key] = value;
+        task_params(recipe, &args)
+    };
+    let long = "a".repeat(81);
+    for recipe in RECIPES {
+        assert_eq!(
+            task_params(recipe, &base(recipe)).unwrap(),
+            json!({"packages": ["game"]})
+        );
+        assert!(
+            task_params(recipe, &json!({"recipe": recipe})).is_err(),
+            "packages are required"
+        );
+        assert!(with(recipe, "packages", json!([])).is_err());
+        for bad in ["-p", "a b", "a/b", "a;b", "", "$(x)", &long] {
+            assert!(with(recipe, "packages", json!([bad])).is_err(), "{recipe} {bad:?}");
+            assert!(with(recipe, "features", json!([bad])).is_err(), "{recipe} {bad:?}");
+        }
+        assert!(with(recipe, "features", json!(["dev_tools", "fast-math"])).is_ok());
+        assert!(with(recipe, "jobs", json!(256)).is_ok());
+        assert!(with(recipe, "jobs", json!(257)).is_err());
+        assert!(with(recipe, "jobs", json!(-1)).is_err());
+        // An empty list is a flag left out, whatever the recipe.
+        assert_eq!(
+            with(recipe, "test_args", json!([])).unwrap(),
+            json!({"packages": ["game"]})
+        );
+    }
+    assert!(task_params("rust-deploy", &base("rust-deploy")).is_err());
+    // Each recipe takes only its own params.
+    assert!(with("rust-build", "bin", json!("game")).is_ok());
+    assert!(with("rust-build", "bin", json!("-game")).is_err());
+    assert!(with("rust-test", "bin", json!("game")).is_err());
+    assert!(with("rust-clippy", "bin", json!("game")).is_err());
+    assert!(with("rust-build", "test_args", json!(["x"])).is_err());
+    assert!(with("rust-clippy", "test_args", json!(["x"])).is_err());
+    assert!(with("rust-clippy", "profile", json!("release")).is_err());
+    assert!(with("rust-test", "target", json!(TARGETS[0])).is_err());
+    for target in TARGETS {
+        assert!(with("rust-build", "target", json!(target)).is_ok());
+    }
+    // Reserved until its licence terms are accepted.
+    assert!(with("rust-build", "target", json!("x86_64-pc-windows-msvc")).is_err());
+    for profile in ["dev", "release", "measure", "ci-fast"] {
+        assert!(with("rust-build", "profile", json!(profile)).is_ok(), "{profile}");
+        assert!(with("rust-test", "profile", json!(profile)).is_ok(), "{profile}");
+    }
+    for profile in ["Release", "9x", "-x", "a b", &long[..33]] {
+        assert!(with("rust-build", "profile", json!(profile)).is_err(), "{profile}");
+    }
+    for ok in [
+        "--nocapture",
+        "--test-threads=1",
+        "module::test_name",
+        "--skip",
+        "slow,fast",
+    ] {
+        assert!(with("rust-test", "test_args", json!([ok])).is_ok(), "{ok}");
+    }
+    for bad in ["--format=json", "--format", "--logfile=x", "a b", "$(x)", "a/b", &long] {
+        assert!(with("rust-test", "test_args", json!([bad])).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_run_uploads_once_queues_once_and_starts_a_stopped_worker() {
+    let tree = Tree::new("run");
+    let ops = registered(&tree);
+    let (store, vm) = (Memory::default(), Vm::new("TERMINATED"));
+    // A timeout outside the protocol's range is refused before anything
+    // is read or written.
+    for timeout in [0, 86401] {
+        let mut args = build_args();
+        args["timeout_s"] = json!(timeout);
+        assert!(run(&ops, &args, &store, &vm).is_err());
+    }
+    assert!(store.names().is_empty());
+
+    let first = run(&ops, &build_args(), &store, &vm).unwrap();
+    let id = first["task_id"].as_str().unwrap().to_string();
+    let sha = first["source_sha256"].as_str().unwrap().to_string();
+    assert_eq!(first["state"], "queued");
+    assert_eq!((&first["source_uploaded"], &first["files"]), (&json!(true), &json!(2)));
+    assert_eq!(first["estimated_max_cents"], 30);
+    // The bucket holds the snapshot, the status and the manifest, and
+    // nothing else; each was written create-only, status before manifest.
+    let (source, status, queue) = (
+        format!("source/{sha}.tar.gz"),
+        format!("tasks/{id}/status.json"),
+        format!("queue/zz-build-1/{id}.json"),
+    );
+    assert_eq!(store.names(), vec![queue.clone(), source.clone(), status.clone()]);
+    assert_eq!(
+        *store.puts.borrow(),
+        vec![(source.clone(), true), (status.clone(), true), (queue.clone(), true)]
+    );
+    let queued = store.json(&queue);
+    assert_eq!(queued["task_id"], id.as_str());
+    assert_eq!(
+        (&queued["source_sha256"], &queued["owner"]),
+        (&json!(sha), &json!("mcp:claude-code"))
+    );
+    assert_eq!(
+        store.json(&status),
+        json!({"protocol": 1, "task_id": id, "state": "queued", "worker": "zz-build-1",
+               "updated_at": queued["submitted_at"], "log_bytes": 0})
+    );
+    // Only allow-listed files travelled: no build output, no .env.
+    let archive = store.objects.borrow()[&source].clone();
+    assert_eq!(format!("{:x}", Sha256::digest(&archive)), sha);
+    let names: Vec<String> = crate::snapshot::tests::unpack(&archive)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, vec!["Cargo.toml", "game/src/main.rs"]);
+    // The VM was looked at after queueing, and started.
+    assert_eq!(
+        (&first["worker_status"], &first["worker_started"]),
+        (&json!("TERMINATED"), &json!(true))
+    );
+    assert_eq!(*vm.asked.borrow(), vec!["start"]);
+    assert_eq!(kinds(&ops)[2..], ["run_task:queued", "start_worker:requested"]);
+
+    // The same work again is the same task: nothing uploaded or queued.
+    *vm.status.borrow_mut() = "RUNNING";
+    let again = run(&ops, &build_args(), &store, &vm).unwrap();
+    assert_eq!((&again["task_id"], &again["already"]), (&json!(id), &json!(true)));
+    assert_eq!(store.names().len(), 3);
+    assert_eq!(store.puts.borrow().len(), 3);
+    // Different params are different work, on the same snapshot.
+    let mut other = build_args();
+    other["profile"] = json!("release");
+    let second = run(&ops, &other, &store, &vm).unwrap();
+    assert_ne!(second["task_id"], id.as_str());
+    assert_eq!(
+        (&second["source_uploaded"], &second["worker_started"]),
+        (&json!(false), &json!(false))
+    );
+    assert_eq!(*vm.asked.borrow(), vec!["start"]);
+    // Once the first has ended, the same work can be queued again.
+    ops.ledger.update_task(&id, "passed", Some(0), None, None).unwrap();
+    let rerun = run(&ops, &build_args(), &store, &vm).unwrap();
+    assert!(rerun["already"].is_null() && rerun["task_id"] != id.as_str());
+    // Changed source is different work too.
+    tree.file("game/src/main.rs", "fn main() { loop {} }\n");
+    let changed = run(&ops, &other, &store, &vm).unwrap();
+    assert!(changed["already"].is_null());
+    assert_ne!(changed["source_sha256"], sha.as_str());
+    assert_eq!(changed["source_uploaded"], true);
+    // Nothing recorded names the bucket, the project or a secret.
+    let recorded = format!(
+        "{:?}{:?}",
+        ops.ledger.events(None, 100).unwrap(),
+        ops.ledger.tasks(None, None, 100).unwrap()
+    );
+    for private in ["my-bucket", "my-project", "rpa_very_secret_value", "SECRET"] {
+        assert!(!recorded.contains(private), "{private}");
+    }
+}
+
+#[test]
+fn a_queue_write_that_fails_leaves_the_task_unsent_and_the_work_free_to_ask_again() {
+    let tree = Tree::new("unsent");
+    let ops = registered(&tree);
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    *store.broken.borrow_mut() = Some("queue/".into());
+    let error = format!("{:#}", run(&ops, &build_args(), &store, &vm).unwrap_err());
+    assert!(
+        error.contains("may not have been queued") && error.contains("outcome unknown"),
+        "{error}"
+    );
+    let row = ops.ledger.tasks(None, None, 10).unwrap().remove(0);
+    let id = row["task_id"].as_str().unwrap().to_string();
+    assert!(error.contains(&id));
+    assert_eq!(row["state"], "unsent");
+    assert!(kinds(&ops).contains(&"run_task:unconfirmed".to_string()));
+    // Our own status object does not make it queued: only a manifest does.
+    let remote = Remote { store: &store, vm: &vm };
+    let shown = refresh(&ops, &id, &remote).unwrap();
+    assert_eq!((&shown["state"], &shown["done"]), (&json!("unsent"), &json!(true)));
+    // If the write landed after all, the task is the worker's.
+    store.set(&format!("claimed/zz-build-1/{id}.json"), &json!({}));
+    assert_eq!(refresh(&ops, &id, &remote).unwrap()["state"], "queued");
+    // And the claim was free meanwhile: asking again queues a new task.
+    ops.ledger.update_task(&id, "unsent", None, None, None).unwrap();
+    *store.broken.borrow_mut() = None;
+    let retry = run(&ops, &build_args(), &store, &vm).unwrap();
+    assert!(retry["already"].is_null() && retry["task_id"] != id.as_str());
+}
+
+#[test]
+fn a_task_is_read_from_the_worker_recorded_and_its_log_scrubbed() {
+    let tree = Tree::new("show");
+    let ops = registered(&tree);
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let remote = Remote { store: &store, vm: &vm };
+    let id = run_id(&ops, &build_args(), &store, &vm);
+    let sha = ops.ledger.task(&id).unwrap().unwrap()["source_sha256"].clone();
+
+    // Still queued and the worker has powered off: it is started again.
+    *vm.status.borrow_mut() = "TERMINATED";
+    let queued = refresh(&ops, &id, &remote).unwrap();
+    assert_eq!((&queued["state"], &queued["done"]), (&json!("queued"), &json!(false)));
+    assert_eq!((&queued["worker_started"], vm.asked.borrow().len()), (&json!(true), 1));
+    // A VM still stopping refuses the start; that is said, not raised.
+    *vm.status.borrow_mut() = "STOPPING";
+    let stopping = refresh(&ops, &id, &remote).unwrap();
+    assert_eq!(stopping["worker_started"], false);
+    assert!(
+        stopping["worker_problem"]
+            .as_str()
+            .unwrap()
+            .contains("RESOURCE_NOT_READY")
+    );
+
+    store.set(
+        &format!("tasks/{id}/status.json"),
+        &json!({"protocol": 1, "task_id": id, "state": "running", "worker": "zz-build-1",
+                "step": "cargo build\u{7}", "started_at": "2026-12-18T20:16:00Z",
+                "updated_at": "2026-12-18T20:16:30Z", "log_bytes": 18234}),
+    );
+    let running = refresh(&ops, &id, &remote).unwrap();
+    assert_eq!(
+        (&running["state"], &running["step"]),
+        (&json!("running"), &json!("cargo build"))
+    );
+    assert_eq!(
+        (&running["log_bytes"], &running["done"]),
+        (&json!(18234), &json!(false))
+    );
+    assert!(
+        running["worker_started"].is_null(),
+        "a running task's worker is left alone"
+    );
+    assert_eq!(ops.ledger.task(&id).unwrap().unwrap()["state"], "running");
+
+    store.objects.borrow_mut().insert(
+        format!("tasks/{id}/log.txt"),
+        b"line one\nkey rpa_very_secret_value\x1b[0m\nlast line\n".to_vec(),
+    );
+    let tail = log_tail(&ops, &id, 4096, &store).unwrap();
+    assert_eq!(tail, "line one\nkey [redacted][0m\nlast line\n");
+    assert_eq!(log_tail(&ops, &id, 10, &store).unwrap(), "last line\n");
+
+    store.set(
+        &format!("tasks/{id}/result.json"),
+        &json!({"protocol": 1, "task_id": id, "state": "passed", "exit_code": 0, "worker": "zz-build-1",
+                "machine_type": "c2d-highcpu-16", "source_sha256": sha, "recipe": "rust-build", "params": {},
+                "started_at": "2026-12-18T20:16:00Z", "finished_at": "2026-12-18T20:18:22Z", "duration_s": 142.3,
+                "toolchain": {"rustc": "1.100.1", "cargo": "1.100.1"},
+                "cache": {"target_dir_warm": true, "sccache_hits": 0, "sccache_misses": 0},
+                "artifacts": [{"name": "game", "sha256": "b".repeat(64), "bytes": 123456},
+                              {"name": "../../evil", "sha256": "b".repeat(64), "bytes": 1},
+                              {"name": "short-hash", "sha256": "abc", "bytes": 1}],
+                "refusal": null}),
+    );
+    let done = refresh(&ops, &id, &remote).unwrap();
+    assert_eq!(
+        (&done["state"], &done["done"], &done["exit_code"]),
+        (&json!("passed"), &json!(true), &json!(0))
+    );
+    assert_eq!(done["duration_s"], 142.3);
+    assert_eq!(done["toolchain"]["rustc"], "1.100.1");
+    assert_eq!(done["cache"]["target_dir_warm"], true);
+    assert_eq!(
+        done["artifacts"],
+        json!([{"name": "game", "sha256": "b".repeat(64), "bytes": 123456}])
+    );
+    assert_eq!(done["artifacts_refused"], 2);
+    let row = ops.ledger.task(&id).unwrap().unwrap();
+    assert_eq!((&row["state"], &row["exit_code"]), (&json!("passed"), &json!(0)));
+    assert_eq!(row["artifacts"][0]["name"], "game");
+    // Each change of state was recorded once.
+    let states = || -> Vec<String> {
+        kinds(&ops)
+            .into_iter()
+            .filter(|k| k.starts_with("task-state"))
+            .collect()
+    };
+    assert_eq!(states(), ["task-state:running", "task-state:passed"]);
+    refresh(&ops, &id, &remote).unwrap();
+    assert_eq!(states().len(), 2);
+
+    // An interrupted task has a result with no exit code.
+    let mut release = build_args();
+    release["profile"] = json!("release");
+    let other = run_id(&ops, &release, &store, &vm);
+    let result = format!("tasks/{other}/result.json");
+    store.set(
+        &result,
+        &json!({"protocol": 1, "task_id": other, "state": "interrupted", "exit_code": null, "artifacts": []}),
+    );
+    let cut = refresh(&ops, &other, &remote).unwrap();
+    assert_eq!((&cut["state"], &cut["done"]), (&json!("interrupted"), &json!(true)));
+    assert!(cut["exit_code"].is_null());
+
+    // What is not about this task, or not a known state, is refused.
+    for bad in [
+        json!({"protocol": 1, "task_id": id, "state": "passed"}),
+        json!({"protocol": 2, "task_id": other, "state": "passed"}),
+        json!({"protocol": 1, "task_id": other, "state": "exploded"}),
+        json!({"protocol": 1, "task_id": other, "state": "passed", "source_sha256": "c".repeat(64)}),
+    ] {
+        store.set(&result, &bad);
+        assert!(refresh(&ops, &other, &remote).is_err(), "{bad}");
+    }
+    assert!(
+        refresh(&ops, "t-20000101T000000Z-00000000", &remote).is_err(),
+        "unknown to this ledger"
+    );
+    assert!(refresh(&ops, "../../etc", &remote).is_err());
+}
+
+#[test]
+fn a_wait_is_bounded_and_a_cancel_is_one_object() {
+    let tree = Tree::new("wait");
+    let ops = registered(&tree);
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let remote = Remote { store: &store, vm: &vm };
+    let id = run_id(&ops, &build_args(), &store, &vm);
+    let began = Instant::now();
+    let waiting = wait_task(
+        &ops,
+        &id,
+        Duration::from_millis(120),
+        Duration::from_millis(20),
+        &remote,
+    )
+    .unwrap();
+    assert_eq!((&waiting["state"], &waiting["done"]), (&json!("queued"), &json!(false)));
+    assert!(began.elapsed() >= Duration::from_millis(120) && began.elapsed() < Duration::from_secs(5));
+    // The table caps one call well under a minute.
+    let limit = crate::table::find("wait_task")
+        .unwrap()
+        .param("timeout_s")
+        .unwrap()
+        .kind;
+    assert!(matches!(limit, crate::table::Kind::Int { min: 1, max: 50 }));
+
+    let cancelled = cancel_task(&ops, &id, &remote).unwrap();
+    assert_eq!(cancelled["cancel_requested"], true);
+    assert_eq!(store.objects.borrow()[&format!("tasks/{id}/cancel")], b"");
+    cancel_task(&ops, &id, &remote).unwrap();
+    store.set(
+        &format!("tasks/{id}/result.json"),
+        &json!({"protocol": 1, "task_id": id, "state": "cancelled", "exit_code": null}),
+    );
+    let began = Instant::now();
+    let ended = wait_task(&ops, &id, Duration::from_secs(30), Duration::from_secs(3), &remote).unwrap();
+    assert_eq!((&ended["state"], &ended["done"]), (&json!("cancelled"), &json!(true)));
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "an ended task returns at once"
+    );
+    assert!(cancel_task(&ops, &id, &remote).is_err(), "nothing left to cancel");
+}
+
+#[test]
+fn artifacts_are_pulled_by_hash_into_one_folder_and_nowhere_else() {
+    let tree = Tree::new("pull");
+    let ops = registered(&tree);
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let id = run_id(&ops, &build_args(), &store, &vm);
+    let out = Tree::new("pull-out");
+    let dir = out.0.join("bin");
+    let args = |names: Value| json!({"task_id": id, "dir": dir.to_str().unwrap(), "names": names});
+    let pull = |names: Value| pull_artifacts(&ops, &args(names), &store);
+    assert!(pull(json!([])).is_err(), "no result yet");
+
+    let (game, tool) = (b"game binary".to_vec(), b"tool binary".to_vec());
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let object = |name: &str| format!("tasks/{id}/artifacts/{name}");
+    store.objects.borrow_mut().insert(object("game"), game.clone());
+    store.objects.borrow_mut().insert(object("tool.exe"), tool.clone());
+    let result = |game_sha: &str| {
+        let odd = |name: &str| json!({"name": name, "sha256": sha(&tool), "bytes": tool.len()});
+        json!({"protocol": 1, "task_id": id, "state": "passed", "exit_code": 0,
+               "artifacts": [{"name": "game", "sha256": game_sha, "bytes": game.len()}, odd("tool.exe"),
+                             odd("../escape"), odd("sub/dir"), odd(".hidden"), odd("NUL"), odd("C:evil")]})
+    };
+    let result_object = format!("tasks/{id}/result.json");
+    store.set(&result_object, &result(&sha(&game)));
+    // Only plain file names are artifacts at all.
+    assert_eq!(artifacts_of(&ops, &id, &store).unwrap().len(), 2);
+    for name in [
+        "../escape",
+        "sub/dir",
+        ".hidden",
+        "NUL",
+        "C:evil",
+        "..",
+        "/abs",
+        "a\\b",
+        "com1.txt",
+        "x.",
+    ] {
+        assert!(!artifact_name(name), "{name}");
+        assert!(pull(json!([name])).is_err(), "{name}");
+    }
+    assert!(pull_artifacts(&ops, &json!({"task_id": id, "dir": "relative/dir"}), &store).is_err());
+    assert!(!dir.exists(), "a refused pull makes nothing");
+
+    let pulled = pull(json!(["game"])).unwrap();
+    assert_eq!(
+        pulled["artifacts"],
+        json!([{"name": "game", "sha256": sha(&game), "bytes": game.len(), "outcome": "pulled"}])
+    );
+    assert_eq!(fs::read(dir.join("game")).unwrap(), game);
+    // All of them: the one already there is left alone.
+    let all = pull(json!([])).unwrap();
+    let outcomes: Vec<&str> = all["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(outcomes, ["present", "pulled"]);
+    // A stale file is replaced by the recorded one.
+    fs::write(dir.join("game"), b"old build").unwrap();
+    assert_eq!(pull(json!(["game"])).unwrap()["artifacts"][0]["outcome"], "replaced");
+    assert_eq!(fs::read(dir.join("game")).unwrap(), game);
+    let files = || -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(files(), ["game", "tool.exe"], "no partial file is left");
+    assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1, "nothing outside the folder");
+
+    // Bytes that do not match the recorded hash are not kept.
+    store.set(&result_object, &result(&"0".repeat(64)));
+    let error = pull(json!(["game"])).unwrap_err().to_string();
+    assert!(error.contains("does not match"), "{error}");
+    assert_eq!(
+        fs::read(dir.join("game")).unwrap(),
+        game,
+        "the file there before is untouched"
+    );
+    assert_eq!(files(), ["game", "tool.exe"]);
+    // Listed but missing from the bucket.
+    store.set(&result_object, &result(&sha(&game)));
+    store.objects.borrow_mut().remove(&object("game"));
+    fs::remove_file(dir.join("game")).unwrap();
+    assert!(pull(json!(["game"])).is_err());
+    assert_eq!(files(), ["tool.exe"]);
+}
+
+#[test]
+fn workspaces_and_workers_are_checked_when_registered() {
+    let tree = Tree::new("register");
+    let ops = registered(&tree);
+    let root = tree.0.to_str().unwrap();
+    // A workspace: a name, a real directory, patterns inside it, a known worker.
+    let space = |key: &str, value: Value| {
+        let mut args = json!({"name": "other", "root": root, "worker": "zz-build-1", "patterns": ["src/**"]});
+        args[key] = value;
+        call(&ops, "add_workspace", &args)
+    };
+    for (key, bad) in [
+        ("name", json!("Has Space")),
+        ("name", json!("-lead")),
+        ("name", json!("a".repeat(41))),
+        ("name", json!("zombie-zoo")),
+        ("root", json!("relative/path")),
+        ("root", json!(tree.0.join("missing").to_str().unwrap())),
+        ("root", json!(tree.0.join("Cargo.toml").to_str().unwrap())),
+        ("patterns", json!([])),
+        ("patterns", json!(["../**"])),
+        ("patterns", json!(["/etc/**"])),
+        ("patterns", json!(["!only/exclusions"])),
+        ("worker", json!("no-such-worker")),
+    ] {
+        assert!(space(key, bad.clone()).is_err(), "{key} {bad}");
+    }
+    assert_eq!(ops.ledger.workspaces().unwrap().len(), 1);
+    let shown = call(&ops, "show_workspace", &json!({"name": "zombie-zoo"})).unwrap();
+    assert_eq!(shown["patterns"], json!(["**", "!target/**"]));
+    assert!(!shown["root"].as_str().unwrap().starts_with(r"\\?\"));
+
+    let plan = call(&ops, "plan_workspace", &json!({"name": "zombie-zoo"})).unwrap();
+    assert_eq!(
+        (&plan["files"], &plan["bytes"], &plan["dry_run"]),
+        (&json!(2), &json!(25), &json!(true))
+    );
+    assert_eq!(plan["source_sha256"].as_str().unwrap().len(), 64);
+    assert!(!plan.to_string().contains("main.rs"), "a plan names no file");
+    assert_eq!(
+        call(&ops, "plan_workspace", &json!({"name": "zombie-zoo"})).unwrap(),
+        plan
+    );
+
+    // A worker: every part a name that is safe in a URL.
+    let worker = |key: &str, value: Value| {
+        let mut args = worker_args();
+        args["name"] = json!("second");
+        args[key] = value;
+        call(&ops, "add_worker", &args)
+    };
+    for (key, bad) in [
+        ("name", json!("Bad_Name")),
+        ("name", json!("zz-build-1")),
+        ("project", json!("short")),
+        ("project", json!("my-project/other")),
+        ("zone", json!("us-central1-a/../x")),
+        ("instance", json!("vm?x=1")),
+        ("instance", json!("")),
+        ("bucket", json!("gs://my-bucket")),
+        ("bucket", json!("b")),
+        ("prefix", json!("../mp")),
+        ("prefix", json!("")),
+        ("machine_type", json!("c2d highcpu")),
+    ] {
+        assert!(worker(key, bad.clone()).is_err(), "{key} {bad}");
+    }
+    let added = worker("prefix", json!("team/mp")).unwrap();
+    assert_eq!(
+        (&added["prefix"], &added["idle_shutdown_s"]),
+        (&json!("team/mp"), &json!(900))
+    );
+    let listed = call(&ops, "list_workers", &json!({})).unwrap();
+    assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+    // A worker a workspace names stays until the workspace goes.
+    let gone = json!({"name": "zz-build-1", "confirm": true});
+    let error = call(&ops, "remove_worker", &gone).unwrap_err();
+    assert!(error.to_string().contains("zombie-zoo"));
+    call(
+        &ops,
+        "remove_workspace",
+        &json!({"name": "zombie-zoo", "confirm": true}),
+    )
+    .unwrap();
+    call(&ops, "remove_worker", &gone).unwrap();
+    assert!(call(&ops, "remove_worker", &gone).is_err());
+    assert!(call(&ops, "show_workspace", &json!({"name": "zombie-zoo"})).is_err());
+}
+
+#[test]
+fn a_plan_estimates_and_reads_but_never_writes() {
+    let tree = Tree::new("plan");
+    let ops = registered(&tree);
+    let (store, vm) = (Memory::default(), Vm::new("TERMINATED"));
+    let remote = Remote { store: &store, vm: &vm };
+    let mut args = build_args();
+    args.as_object_mut().unwrap().remove("confirm");
+    args["timeout_s"] = json!(3600);
+    let events = ops.ledger.last_event_id().unwrap();
+    let plan = plan_task(&ops, &args, |_, sha| plan_remote(&remote, sha)).unwrap();
+    assert_eq!(
+        (&plan["dry_run"], &plan["worker"]),
+        (&json!(true), &json!("zz-build-1"))
+    );
+    assert_eq!(
+        (&plan["estimated_max_cents"], &plan["idle_tail_cents"]),
+        (&json!(60), &json!(15))
+    );
+    assert_eq!(
+        (&plan["worker_needs_start"], &plan["source_uploaded"]),
+        (&json!(true), &json!(false))
+    );
+    assert!(plan["already_queued"].is_null());
+    assert!(store.names().is_empty() && vm.asked.borrow().is_empty());
+    assert_eq!(ops.ledger.last_event_id().unwrap(), events);
+    assert!(ops.ledger.tasks(None, None, 10).unwrap().is_empty());
+    // Without a credential the plan still stands, and says what it could not see.
+    let offline = plan_task(&ops, &args, |_, _| bail!("no Google Cloud credential is configured")).unwrap();
+    assert_eq!(offline["worker_status"], "unknown");
+    assert_eq!(offline["source_sha256"], plan["source_sha256"]);
+    // The plan names the task that already holds this work.
+    args["confirm"] = json!(true);
+    let id = json!(run_id(&ops, &args, &store, &vm));
+    let after = plan_task(&ops, &args, |_, sha| plan_remote(&remote, sha)).unwrap();
+    assert_eq!(
+        (&after["already_queued"], &after["source_uploaded"]),
+        (&id, &json!(true))
+    );
+    // An unknown workspace, worker or recipe is refused in the plan too.
+    for (key, bad) in [("workspace", "nope"), ("worker", "nope"), ("recipe", "nope")] {
+        let mut wrong = args.clone();
+        wrong[key] = json!(bad);
+        assert!(
+            plan_task(&ops, &wrong, |_, sha| plan_remote(&remote, sha)).is_err(),
+            "{key}"
+        );
+    }
+    // Listing pages and filters from the ledger alone.
+    let listed = call(
+        &ops,
+        "list_tasks",
+        &json!({"workspace": "zombie-zoo", "state": "queued", "limit": 1}),
+    )
+    .unwrap();
+    assert_eq!(listed["items"][0]["task_id"], id);
+    assert!(listed["next_cursor"].is_null());
+    let passed = call(&ops, "list_tasks", &json!({"state": "passed"})).unwrap();
+    assert!(passed["items"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_worker_is_shown_with_what_could_be_read_and_switched_by_request() {
+    let tree = Tree::new("worker");
+    let ops = registered(&tree);
+    let worker = ops.ledger.worker("zz-build-1").unwrap().unwrap();
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let remote = Remote { store: &store, vm: &vm };
+    let bare = show_worker(&worker, &remote);
+    assert_eq!(
+        (&bare["instance_status"], &bare["queued"]),
+        (&json!("RUNNING"), &json!(0))
+    );
+    assert!(bare["heartbeat"].is_null());
+    store.set(
+        "workers/zz-build-1/heartbeat.json",
+        &json!({"protocol": 1, "worker": "zz-build-1", "updated_at": "2026-12-18T20:15:00Z", "state": "idle",
+                "task_id": null, "idle_since": "2026-12-18T20:10:00Z", "runner_version": "1",
+                "recipes": ["rust-build", "rust-test", "rust-clippy"], "machine_type": "c2d-highcpu-16",
+                "vcpus": 16, "disk_free_gb": 71, "token": "should never be relayed"}),
+    );
+    store.set("queue/zz-build-1/t-20261218T201500Z-3f9c2a1b.json", &json!({}));
+    let shown = show_worker(&worker, &remote);
+    assert_eq!(
+        (&shown["heartbeat"]["state"], &shown["heartbeat"]["vcpus"]),
+        (&json!("idle"), &json!(16))
+    );
+    assert_eq!(shown["heartbeat"]["recipes"].as_array().unwrap().len(), 3);
+    assert_eq!(shown["queued"], 1);
+    assert!(!shown.to_string().contains("should never be relayed"));
+    // A heartbeat for another worker is a problem, not a result.
+    store.set(
+        "workers/zz-build-1/heartbeat.json",
+        &json!({"protocol": 1, "worker": "other", "state": "idle"}),
+    );
+    let wrong = show_worker(&worker, &remote);
+    assert!(wrong["heartbeat"].is_null());
+    assert!(wrong["problems"][0].as_str().unwrap().starts_with("heartbeat"));
+
+    let stopped = switch_worker(&ops, "stop_worker", &worker, &remote).unwrap();
+    assert_eq!(
+        (&stopped["requested"], &stopped["instance_status_before"]),
+        (&json!("stop"), &json!("RUNNING"))
+    );
+    switch_worker(&ops, "start_worker", &worker, &remote).unwrap();
+    assert_eq!(*vm.asked.borrow(), vec!["stop", "start"]);
+    assert_eq!(kinds(&ops)[2..], ["stop_worker:requested", "start_worker:requested"]);
+}
+
+#[test]
+fn the_table_gives_each_operation_the_power_its_consequence_needs() {
+    use crate::table::{Power, TASK_STATES, find};
+    let powers = |name: &str| find(name).unwrap().powers.to_vec();
+    // Naming a local tree, uploading it and writing local files are content.
+    assert_eq!(powers("add_workspace"), [Power::Content]);
+    assert_eq!(powers("run_task"), [Power::Deploy, Power::Content]);
+    assert_eq!(powers("pull_artifact"), [Power::Content]);
+    for name in [
+        "run_task",
+        "cancel_task",
+        "start_worker",
+        "stop_worker",
+        "remove_worker",
+        "remove_workspace",
+    ] {
+        assert!(find(name).unwrap().needs_confirm(), "{name}");
+    }
+    for name in [
+        "plan_task",
+        "plan_workspace",
+        "list_tasks",
+        "list_artifacts",
+        "list_workers",
+        "list_workspaces",
+    ] {
+        let op = find(name).unwrap();
+        assert!(
+            op.powers.is_empty() && op.hints.read_only && !op.needs_confirm(),
+            "{name}"
+        );
+    }
+    assert_eq!(STATES.len() + 1, TASK_STATES.len());
+    assert!(STATES.iter().all(|s| TASK_STATES.contains(s)));
+}

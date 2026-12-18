@@ -32,6 +32,9 @@
 //!   from an empty environment, the person's own program keeps theirs.
 //! - `interrupt` — Ctrl-C raises a flag the wait loops obey, so a command
 //!   tears down what it made instead of dying with it billing.
+//! - `tasks` — durable tasks on a persistent worker VM: workspaces, workers,
+//!   tasks and their artifacts, exchanged through a bucket. `snapshot` builds
+//!   the deterministic source archive; `storage` is the bucket.
 //! - `provider` — the provider interface, and Runpod and Google Cloud behind it.
 //! - `recipe` — what to deploy, pinned.
 //! - `ledger` — SQLite: deployments, events, configs, benchmarks, experiments,
@@ -70,7 +73,10 @@ pub mod recipe;
 mod runpod_balance;
 pub mod secrets;
 pub mod settings;
+mod snapshot;
+mod storage;
 pub mod table;
+pub mod tasks;
 pub mod text;
 pub mod tooluse;
 pub mod tui;

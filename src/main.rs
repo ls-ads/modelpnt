@@ -12,6 +12,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::{Value, json};
 
 mod config_cli;
+mod task_cli;
 
 use modelpnt::{
     dispatch, fanout, folders, install,
@@ -225,6 +226,18 @@ enum Command {
     /// Manage Colab runtimes and Python jobs.
     #[command(subcommand)]
     Colab(ColabCommand),
+    /// Register source trees and what of each may be uploaded to a worker.
+    #[command(subcommand)]
+    Workspace(task_cli::WorkspaceCommand),
+    /// Record, inspect, start and stop task worker VMs.
+    #[command(subcommand)]
+    Worker(task_cli::WorkerCommand),
+    /// Plan, queue, watch and cancel tasks on a worker; the recipe is --recipe.
+    #[command(subcommand)]
+    Task(task_cli::TaskCommand),
+    /// List and download what a task produced.
+    #[command(subcommand)]
+    Artifact(task_cli::ArtifactCommand),
     /// Inspect Google Cloud resources.
     #[command(name = "google", subcommand)]
     GoogleCloud(GoogleCommand),
@@ -1190,6 +1203,23 @@ fn run() -> Result<u8> {
         }
         Command::Colab(command) => {
             let (tool, arguments) = command.arguments()?;
+            print(&call(tool, arguments)?)
+        }
+        Command::Workspace(command) => {
+            let (tool, arguments) = command.arguments();
+            print(&call(tool, arguments)?)
+        }
+        Command::Worker(command) => {
+            let (tool, arguments) = command.arguments();
+            print(&call(tool, arguments)?)
+        }
+        Command::Task(command) => {
+            // A task's recipe is the global --recipe, as a deployment's is.
+            let (tool, arguments) = command.arguments(args.recipe.clone());
+            print(&call(tool, arguments)?)
+        }
+        Command::Artifact(command) => {
+            let (tool, arguments) = command.arguments();
             print(&call(tool, arguments)?)
         }
         Command::GoogleCloud(GoogleCommand::Quota { region }) => {
