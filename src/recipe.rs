@@ -262,7 +262,16 @@ pub fn parse(text: &str) -> Result<Recipe> {
 /// every output quarantined under the mark below.
 pub const OUTPUT_USES: &[&str] = &["releasable", "owner-accepted", "private-study"];
 /// What a batch recipe makes, so a pipeline can tell a mesh from a splat.
-pub const PRODUCES: &[&str] = &["object-mesh", "refiner", "splat", "scene", "hair", "hands"];
+pub const PRODUCES: &[&str] = &[
+    "object-mesh",
+    "refiner",
+    "splat",
+    "scene",
+    "hair",
+    "hands",
+    "rig",
+    "motion",
+];
 /// Every file a `private-study` recipe writes carries this in its name, so
 /// one that strays into a release is recognised on sight.
 pub const PRIVATE_MARK: &str = "PRIVATE-study";
@@ -1308,21 +1317,62 @@ mod tests {
                 "dust-research",
                 "flito",
                 "grog3d",
+                "gvhmr",
                 "h3-image-to-splat",
                 "hairdeck",
                 "hi3d-refine",
                 "hunyuan3d-2",
                 "hunyuan3d-21",
+                "hy-motion-1",
                 "idol",
                 "lingbot-map",
+                "mdm",
                 "mirohand",
+                "momask",
                 "pixal3d",
+                "puppeteer",
+                "skintokens",
                 "stable-fast-3d",
                 "stable-point-aware-3d",
                 "trellis2-512",
+                "unirig",
                 "vggt",
+                "wham",
             ]
         );
+    }
+
+    /// A rig and a motion are not meshes: a pipeline that chains recipes
+    /// has to be able to tell them apart from the recipe alone.
+    #[test]
+    fn rigging_and_motion_recipes_say_what_they_make() {
+        for produces in ["rig", "motion"] {
+            let recipe = parse_batch(&format!("{BATCH}produces = {produces}\n")).unwrap();
+            assert_eq!(recipe.produces, produces);
+            assert_eq!(recipe.summary()["produces"], produces);
+        }
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
+        for (name, produces) in [
+            ("unirig", "rig"),
+            ("skintokens", "rig"),
+            ("puppeteer", "rig"),
+            ("hy-motion-1", "motion"),
+            ("momask", "motion"),
+            ("mdm", "motion"),
+            ("gvhmr", "motion"),
+            ("wham", "motion"),
+        ] {
+            let file = folder.join(name).join("recipe.ini");
+            let (recipe, _) = load_batch(file.to_str().unwrap()).unwrap();
+            assert_eq!(recipe.produces, produces, "{name}");
+            // Public or caller-staged weights only: nothing gated, nothing fetched with a key.
+            assert!(recipe.gated.is_empty() && recipe.fetch.is_empty(), "{name}");
+            // A body model is the caller's own input, never an output.
+            assert!(
+                recipe.outputs.iter().all(|o| !o.to_lowercase().contains("smpl")),
+                "{name}"
+            );
+        }
     }
 
     #[test]
