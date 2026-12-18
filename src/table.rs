@@ -494,15 +494,16 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "run_colab",
-        summary: "Plan a Python job on Colab. Confirm to allocate a runtime, execute the code and release it.",
+        summary: "Plan Python code or a batch recipe on Colab. Confirm to allocate a runtime and run it: held until \
+                  done and released, or with detach left running until max_run_s for show_colab and stop_colab.",
         params: &[
             COLAB_PROJECT,
-            must("code", TEXT, "Python source text. Never include secrets."),
-            or(
+            p("code", TEXT, "Python source text. Never include secrets."),
+            p("recipe", TEXT, "Path to a batch recipe's recipe.ini, instead of code."),
+            p(
                 "accelerator",
                 Kind::Choice(COLAB_ACCELERATORS),
-                Default::Text("A100"),
-                "GPU type.",
+                "GPU type. A100 unless given, or the first a recipe prefers that the account may use.",
             ),
             or(
                 "highmem",
@@ -510,6 +511,26 @@ pub const OPS: &[Op] = &[
                 Default::Bool(false),
                 "Request extra host memory.",
             ),
+            or(
+                "detach",
+                Kind::Bool,
+                Default::Bool(false),
+                "Return once the work has started; the runtime stays and bills until stopped.",
+            ),
+            p(
+                "max_run_s",
+                Kind::Int {
+                    min: 60,
+                    max: crate::colab_jobs::MAX_RUN_S,
+                },
+                "Hard stop for a detached run, in seconds from this call. Required with detach.",
+            ),
+            p(
+                "bucket",
+                TEXT,
+                "Cloud Storage bucket a detached run reads inputs from and uploads outputs to.",
+            ),
+            p("prefix", TEXT, "Path inside the bucket that is this run's folder."),
             or(
                 "confirm",
                 Kind::Bool,
@@ -519,6 +540,41 @@ pub const OPS: &[Op] = &[
         ],
         powers: &[Power::Deploy, Power::Content],
         hints: acts(false, false, true),
+    },
+    Op {
+        name: "show_colab",
+        summary: "Read a detached Colab run in one short call: state, stage, GPU, time left and the end of its log. \
+                  Reports interrupted when Colab has taken the runtime back.",
+        params: &[
+            COLAB_PROJECT,
+            must("colab_id", TEXT, "The colab_id run_colab returned."),
+            or(
+                "log_bytes",
+                Kind::Int { min: 0, max: 16384 },
+                Default::Int(2000),
+                "How much of the end of the log to return.",
+            ),
+            p(
+                "output",
+                TEXT,
+                "A small output file to return, base64, by its name in the run.",
+            ),
+            or(
+                "upload",
+                Kind::Bool,
+                Default::Bool(false),
+                "First copy the run's outputs to its bucket with a fresh storage token.",
+            ),
+        ],
+        powers: &[],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "list_colabs",
+        summary: "Detached Colab runs as the ledger last recorded them, newest first. No provider call.",
+        params: &[LIMIT, CURSOR],
+        powers: &[],
+        hints: LOCAL,
     },
     Op {
         name: "stop_colab",

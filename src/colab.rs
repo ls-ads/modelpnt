@@ -14,6 +14,19 @@ enum Auth {
     Command(String),
 }
 
+/// What a Colab job needs from the service. `Client` is the real one; the
+/// job code is tested against a stand-in, so no test reaches the network.
+pub trait Colab {
+    fn subscription(&self) -> Result<Value>;
+    fn runtimes(&self) -> Result<Vec<Value>>;
+    fn eligible_specs(&self) -> Result<Vec<Value>>;
+    fn create_runtime(&self, runtime_id: &str, key: &Value, request_id: &str) -> Result<Value>;
+    fn create_session(&self, runtime: &str, session_id: &str) -> Result<String>;
+    /// Only return stdout to the trusted caller writing the user's result file.
+    fn execute(&self, session: &str, code: &str) -> Result<Value>;
+    fn delete(&self, runtime: &str) -> Result<()>;
+}
+
 pub struct Client {
     auth: Auth,
     project: String,
@@ -122,15 +135,17 @@ impl Client {
             .map_err(|_| anyhow!("cannot read Colab response"))?;
         decode(&text, stream, name == "delete_runtime").with_context(|| format!("Colab {name} failed"))
     }
+}
 
-    pub fn subscription(&self) -> Result<Value> {
+impl Colab for Client {
+    fn subscription(&self) -> Result<Value> {
         let data = self.call("get_subscription", json!({}))?;
         let tier = field(&data, "tier")?;
         ensure!(tier.starts_with("SUBSCRIPTION_TIER_"), "invalid subscription tier");
         Ok(json!({"tier": tier}))
     }
 
-    pub fn runtimes(&self) -> Result<Vec<Value>> {
+    fn runtimes(&self) -> Result<Vec<Value>> {
         let data = self.call("list_runtimes", json!({}))?;
         if data == json!({}) {
             return Ok(vec![]);
@@ -143,7 +158,7 @@ impl Client {
             .collect()
     }
 
-    pub fn eligible_specs(&self) -> Result<Vec<Value>> {
+    fn eligible_specs(&self) -> Result<Vec<Value>> {
         let data = self.call("list_runtime_specs", json!({}))?;
         data["runtimeSpecs"]
             .as_array()
@@ -154,7 +169,7 @@ impl Client {
             .collect()
     }
 
-    pub fn create_runtime(&self, runtime_id: &str, key: &Value, request_id: &str) -> Result<Value> {
+    fn create_runtime(&self, runtime_id: &str, key: &Value, request_id: &str) -> Result<Value> {
         let mut args = json!({"runtime": {"runtimeSpec": spec(key)?}, "requestId": request_id});
         if !runtime_id.is_empty() {
             ensure!(segment(runtime_id), "invalid runtime ID");
@@ -163,7 +178,7 @@ impl Client {
         runtime(&self.call("create_runtime", args)?)
     }
 
-    pub fn create_session(&self, runtime: &str, session_id: &str) -> Result<String> {
+    fn create_session(&self, runtime: &str, session_id: &str) -> Result<String> {
         ensure!(runtime_name(runtime), "invalid runtime name");
         let mut args = json!({"parent": runtime});
         if !session_id.is_empty() {
@@ -179,8 +194,7 @@ impl Client {
         Ok(name.to_owned())
     }
 
-    /// Only return stdout to the trusted caller writing the user's result file.
-    pub fn execute(&self, session: &str, code: &str) -> Result<Value> {
+    fn execute(&self, session: &str, code: &str) -> Result<Value> {
         let data = self.call(
             "execute_code",
             json!({
@@ -190,7 +204,7 @@ impl Client {
         execution(&data)
     }
 
-    pub fn delete(&self, runtime: &str) -> Result<()> {
+    fn delete(&self, runtime: &str) -> Result<()> {
         ensure!(runtime_name(runtime), "invalid runtime name");
         self.call("delete_runtime", json!({"name": runtime, "allowMissing": true}))?;
         Ok(())

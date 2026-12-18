@@ -1,5 +1,18 @@
 //! Short-lived Colab batch deployments. Never reuse someone else's kernel.
-use crate::{colab::Client, interrupt, ops::Ops};
+//!
+//! A run is either held or detached. A held run keeps the call open while
+//! the code executes and releases the runtime before it returns, so it must
+//! finish inside the transport's limit. A detached run starts the workload
+//! under a launcher inside the runtime, records the runtime and its hard
+//! stop time in the ledger and returns; `show_colab` reads it afterwards in
+//! short calls and `stop_colab` releases it.
+use crate::{
+    colab::{Client, Colab},
+    interrupt,
+    ledger::{now, rfc3339},
+    ops::Ops,
+    recipe::{self, BatchRecipe},
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -21,26 +34,196 @@ pub(crate) fn request_id() -> String {
     format!("{}-{}-{}-{}-{}", &s[..8], &s[8..12], &s[12..16], &s[16..20], &s[20..])
 }
 
-fn plan(args: &Value) -> Result<Value> {
-    let gpu = args["accelerator"].as_str().unwrap_or("A100");
-    ensure!(matches!(gpu, "A100" | "L4" | "T4"), "unsupported accelerator");
-    let shape = if args["highmem"] == true {
-        "SHAPE_HIGHMEM"
-    } else {
-        "SHAPE_STANDARD"
+/// The launcher copied into every detached run. See its own header.
+const LAUNCHER: &str = include_str!("colab_launcher.py");
+/// Where detached runs live on the runtime's disk, which the runtime's
+/// release erases.
+const RUN_ROOT: &str = "/content/modelpnt";
+/// The longest a detached run may be given. (table: `max_run_s`)
+pub const MAX_RUN_S: i64 = 21_600;
+
+/// One run, worked out from the arguments before anything is allocated.
+struct Job {
+    /// The scripts to copy, the one to start first, each under its file name.
+    scripts: Vec<(String, String)>,
+    /// Accelerators to try, best first.
+    accelerators: Vec<String>,
+    highmem: bool,
+    /// Outlive the call: start, record, return.
+    detach: bool,
+    max_run_s: i64,
+    /// Where inputs come from and outputs go, when the run has a bucket.
+    bucket: Option<String>,
+    prefix: Option<String>,
+    recipe: Option<BatchRecipe>,
+}
+
+fn bucket_name(name: &str) -> bool {
+    (3..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+/// A path of plain names: a bucket prefix, or a file inside a run.
+fn plain_path(path: &str) -> bool {
+    path.len() <= 200
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+fn job(args: &Value) -> Result<Job> {
+    let text = |name: &str| args[name].as_str().filter(|s| !s.is_empty());
+    let detach = args["detach"] == true;
+    let recipe = text("recipe").map(recipe::load_batch).transpose()?;
+    let (scripts, recipe) = match (recipe, args["code"].as_str()) {
+        (Some(_), Some(_)) => bail!("give code or a batch recipe, not both"),
+        (Some((recipe, scripts)), None) => {
+            ensure!(detach, "a batch recipe runs detached: add detach and max_run_s");
+            (scripts, Some(recipe))
+        }
+        (None, Some(code)) => (vec![("workload.py".to_string(), code.to_string())], None),
+        (None, None) => bail!("Python code or a batch recipe required"),
     };
-    let code = args["code"].as_str().context("Python code required")?;
+    let bytes: usize = scripts.iter().map(|(_, text)| text.len()).sum();
     ensure!(
-        !code.trim().is_empty() && code.len() <= 4_194_304,
+        !scripts[0].1.trim().is_empty() && bytes <= 4_194_304,
         "expected 1 to 4194304 bytes of Python"
     );
-    Ok(json!({
-        "runtimeSpec": {"variant":"VARIANT_GPU","accelerator":gpu,"shape":shape},
-        "bytes": code.len(),
-        "sha256": format!("{:x}",Sha256::digest(code)),
-        "billing": "personal Colab compute units",
-        "delete_after_run": true
-    }))
+    ensure!(
+        scripts
+            .iter()
+            .all(|(name, _)| name != "launcher.py" && name.ends_with(".py")),
+        "a run's scripts are .py files, none named launcher.py"
+    );
+    let asked = text("accelerator");
+    if let Some(gpu) = asked {
+        ensure!(
+            crate::table::COLAB_ACCELERATORS.contains(&gpu),
+            "unsupported accelerator"
+        );
+    }
+    let accelerators = match (&recipe, asked) {
+        (Some(recipe), Some(gpu)) => {
+            ensure!(
+                recipe.accelerators.iter().any(|a| a == gpu),
+                "recipe {} runs on {}, not {gpu}",
+                recipe.name,
+                recipe.accelerators.join(", ")
+            );
+            vec![gpu.to_string()]
+        }
+        (Some(recipe), None) => recipe.accelerators.clone(),
+        (None, gpu) => vec![gpu.unwrap_or("A100").to_string()],
+    };
+    let (bucket, prefix) = (text("bucket"), text("prefix"));
+    let max_run_s = args["max_run_s"].as_i64();
+    if !detach {
+        ensure!(
+            max_run_s.is_none() && bucket.is_none() && prefix.is_none(),
+            "max_run_s, bucket and prefix belong to a detached run: add detach"
+        );
+    }
+    let max_run_s = match (detach, max_run_s) {
+        (true, None) => bail!("a detached run needs max_run_s, its hard stop time"),
+        (true, Some(seconds)) => {
+            ensure!((60..=MAX_RUN_S).contains(&seconds), "max_run_s is 60 to {MAX_RUN_S}");
+            seconds
+        }
+        (false, _) => 0,
+    };
+    ensure!(bucket.is_some() == prefix.is_some(), "give bucket and prefix together");
+    if let (Some(bucket), Some(prefix)) = (bucket, prefix) {
+        ensure!(
+            bucket_name(bucket),
+            "bucket is a Cloud Storage bucket name, without gs://"
+        );
+        ensure!(
+            plain_path(prefix),
+            "prefix is a path of plain names, such as art/stump-01"
+        );
+    }
+    if let Some(recipe) = &recipe {
+        ensure!(
+            bucket.is_some() || recipe.inputs.is_empty(),
+            "recipe {} reads its inputs from a bucket: give bucket and prefix",
+            recipe.name
+        );
+    }
+    Ok(Job {
+        highmem: args["highmem"] == true || recipe.as_ref().is_some_and(|r| r.highmem),
+        scripts,
+        accelerators,
+        detach,
+        max_run_s,
+        bucket: bucket.map(str::to_string),
+        prefix: prefix.map(str::to_string),
+        recipe,
+    })
+}
+
+impl Job {
+    fn spec(&self, gpu: &str) -> Value {
+        let shape = if self.highmem {
+            "SHAPE_HIGHMEM"
+        } else {
+            "SHAPE_STANDARD"
+        };
+        json!({"variant":"VARIANT_GPU","accelerator":gpu,"shape":shape})
+    }
+
+    /// What identifies this work: the scripts, and where their results go.
+    /// Two sessions may not allocate for the same one at once.
+    fn digest(&self) -> String {
+        // A single script and no bucket hashes as the source alone did.
+        if self.scripts.len() == 1 && self.bucket.is_none() {
+            return format!("{:x}", Sha256::digest(&self.scripts[0].1));
+        }
+        let mut hash = Sha256::new();
+        for (name, text) in &self.scripts {
+            hash.update(name.as_bytes());
+            hash.update([0]);
+            hash.update(text.as_bytes());
+            hash.update([0]);
+        }
+        if let (Some(bucket), Some(prefix)) = (&self.bucket, &self.prefix) {
+            hash.update(format!("gs://{bucket}/{prefix}"));
+        }
+        format!("{:x}", hash.finalize())
+    }
+
+    /// Every output goes under this folder, in the run and in the bucket.
+    fn output_folder(&self) -> &'static str {
+        self.recipe.as_ref().map_or("out", BatchRecipe::output_folder)
+    }
+
+    /// What a confirmed call would do. Never the source itself.
+    fn plan(&self) -> Value {
+        let mut plan = json!({
+            "runtimeSpec": self.spec(&self.accelerators[0]),
+            "bytes": self.scripts.iter().map(|(_, text)| text.len()).sum::<usize>(),
+            "sha256": self.digest(),
+            "billing": "personal Colab compute units",
+            "delete_after_run": !self.detach
+        });
+        if self.detach {
+            plan["detach"] = json!(true);
+            plan["max_run_s"] = json!(self.max_run_s);
+            plan["accelerators"] = json!(self.accelerators);
+            plan["output_folder"] = json!(self.output_folder());
+            plan["bucket"] = json!(self.bucket);
+            plan["prefix"] = json!(self.prefix);
+            plan["release"] = json!("the runtime bills until stop_colab or Colab reclaims it");
+        }
+        if let Some(recipe) = &self.recipe {
+            plan["recipe"] = recipe.summary();
+        }
+        plan
+    }
 }
 
 fn owned(name: &str) -> bool {
@@ -48,7 +231,7 @@ fn owned(name: &str) -> bool {
         .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn release(client: &Client, name: &str) -> Result<()> {
+fn release(client: &dyn Colab, name: &str) -> Result<()> {
     for delay in [0, 2, 5] {
         std::thread::sleep(Duration::from_secs(delay));
         let _ = client.delete(name);
@@ -63,7 +246,7 @@ fn release(client: &Client, name: &str) -> Result<()> {
 }
 
 struct Lease<'a> {
-    client: &'a Client,
+    client: &'a dyn Colab,
     name: &'a str,
     active: bool,
 }
@@ -97,7 +280,8 @@ fn cells(source: &str) -> Vec<String> {
     parts
 }
 
-fn execute(client: &Client, name: &str, code: &str, gpu: &str) -> Result<Value> {
+/// A fresh session on the runtime, once its GPU is seen to be the one asked for.
+fn open(client: &dyn Colab, name: &str, gpu: &str) -> Result<(String, String)> {
     check_interrupt()?;
     let session = client.create_session(name, "")?;
     let probe = client.execute(
@@ -106,30 +290,293 @@ fn execute(client: &Client, name: &str, code: &str, gpu: &str) -> Result<Value> 
          cmd = ['nvidia-smi', '--query-gpu=name', '--format=csv,noheader']\n\
          print(subprocess.check_output(cmd, text=True).splitlines()[0])",
     )?;
-    let device = probe["stdout"].as_str().unwrap_or_default().trim();
+    let device = probe["stdout"].as_str().unwrap_or_default().trim().to_string();
     ensure!(
         device.split([' ', '-']).any(|s| s == gpu),
         "allocated GPU does not match request"
     );
+    Ok((session, device))
+}
+
+fn upload(client: &dyn Colab, session: &str, source: &str) -> Result<Value> {
     let mut output = Value::Null;
-    for cell in cells(code) {
+    for cell in cells(source) {
         check_interrupt()?;
-        output = client.execute(&session, &cell)?;
+        output = client.execute(session, &cell)?;
     }
+    Ok(output)
+}
+
+fn execute(client: &dyn Colab, name: &str, code: &str, gpu: &str) -> Result<Value> {
+    let (session, device) = open(client, name, gpu)?;
+    let output = upload(client, &session, code)?;
     Ok(json!({"device":device,"stdout":output["stdout"]}))
+}
+
+/// A bearer token is put into one Python string literal, in the body of
+/// one call. Anything that could end the literal is refused.
+fn token_ok(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+}
+
+/// The person's short-lived storage token, when one is configured. It goes
+/// to the runtime in a call body and nowhere else: not the ledger, not a
+/// result, not an error.
+fn storage_token(ops: &Ops) -> Result<Option<String>> {
+    let token = match ops.settings.key_command("COLAB_STORAGE_TOKEN") {
+        Some(command) => Some(crate::machine::run_key_command(command)?),
+        None => ops.settings.get("COLAB_STORAGE_TOKEN").map(str::to_string),
+    };
+    ensure!(token.as_deref().is_none_or(token_ok), "invalid storage token");
+    Ok(token)
+}
+
+fn run_dir(colab_id: &str) -> String {
+    format!("{RUN_ROOT}/{colab_id}")
+}
+
+/// The Python that lays out a run folder and starts its launcher detached.
+/// The token, if any, was set by the call before and is handed to the
+/// launcher on its standard input, then forgotten by the kernel.
+fn bootstrap(colab_id: &str, files: &[(String, String)]) -> String {
+    let map: serde_json::Map<String, Value> = files.iter().map(|(name, text)| (name.clone(), json!(text))).collect();
+    let packed = STANDARD.encode(Value::Object(map).to_string());
+    format!(
+        "import base64, json, os, subprocess, sys\n\
+         _mp_run = '{run}'\n\
+         os.makedirs(_mp_run)\n\
+         for _mp_name, _mp_text in json.loads(base64.b64decode('{packed}')).items():\n\
+         \x20   with open(os.path.join(_mp_run, _mp_name), 'w', encoding='utf-8', newline='') as _mp_file:\n\
+         \x20       _mp_file.write(_mp_text)\n\
+         _mp_child = subprocess.Popen(\n\
+         \x20   [sys.executable, os.path.join(_mp_run, 'launcher.py'), _mp_run], stdin=subprocess.PIPE,\n\
+         \x20   stdout=open(os.path.join(_mp_run, 'launcher.log'), 'ab'), stderr=subprocess.STDOUT,\n\
+         \x20   start_new_session=True)\n\
+         _mp_child.stdin.write((globals().pop('_mp_token', '') + '\\n').encode())\n\
+         _mp_child.stdin.close()\n\
+         print(json.dumps({{'launcher_pid': _mp_child.pid}}))\n",
+        run = run_dir(colab_id)
+    )
+}
+
+/// The Python that asks a run's launcher for its status, or to upload.
+fn ask(colab_id: &str, mode: &str, extra: &[String], with_token: bool) -> String {
+    let run = run_dir(colab_id);
+    let mut words = format!("sys.executable, '{run}/launcher.py', '{run}', '{mode}'");
+    for word in extra {
+        words += &format!(", '{word}'");
+    }
+    let input = if with_token {
+        "input=globals().pop('_mp_token', '') + '\\n', "
+    } else {
+        ""
+    };
+    format!(
+        "import subprocess, sys\n\
+         print(subprocess.run([{words}], {input}capture_output=True, text=True, timeout=240).stdout)\n"
+    )
+}
+
+fn give_token(client: &dyn Colab, session: &str, token: &str) -> Result<()> {
+    client.execute(session, &format!("_mp_token = '{token}'"))?;
+    Ok(())
+}
+
+/// job.json: everything the launcher and the workload are told. No secret.
+fn job_file(job: &Job, colab_id: &str, stop_at: f64) -> Value {
+    let mut file = json!({
+        "colab_id": colab_id, "entry": job.scripts[0].0, "stop_at_unix": stop_at,
+        "max_run_s": job.max_run_s, "out_name": job.output_folder(),
+        "bucket": job.bucket, "prefix": job.prefix,
+        "inputs": [], "output_use": "",
+    });
+    if let Some(recipe) = &job.recipe {
+        file["inputs"] = json!(recipe.inputs);
+        file["output_use"] = json!(recipe.output_use);
+        file["recipe"] = recipe.summary();
+    }
+    file
+}
+
+/// One detached run as the ledger knows it: its first record, and the
+/// outcome of its last.
+struct Run {
+    detail: Value,
+    outcome: String,
+    time: f64,
+}
+
+impl Run {
+    fn text(&self, key: &str) -> &str {
+        self.detail[key].as_str().unwrap_or_default()
+    }
+
+    /// The last state the ledger saw. `running` means only that no end
+    /// was recorded: `show_colab` asks the runtime.
+    fn state(&self) -> &str {
+        match self.outcome.as_str() {
+            "started" => "running",
+            "ok" => "finished",
+            other => other,
+        }
+    }
+
+    fn overdue(&self) -> bool {
+        self.outcome == "started" && self.detail["stop_at_unix"].as_f64().is_some_and(|at| now() > at)
+    }
+
+    fn summary(&self) -> Value {
+        json!({
+            "colab_id": self.text("colab_id"), "runtime": self.text("runtime"), "state": self.state(),
+            "started": rfc3339(self.time), "stop_at": self.detail["stop_at"],
+            "overdue": self.overdue(), "accelerator": self.detail["runtimeSpec"]["accelerator"],
+            "recipe": self.detail["recipe"], "output_use": self.detail["output_use"],
+            "bucket": self.detail["bucket"], "prefix": self.detail["prefix"],
+            "output_folder": self.detail["output_folder"],
+        })
+    }
+}
+
+fn ledger_runs(ops: &Ops) -> Result<Vec<Run>> {
+    let mut runs: Vec<Run> = Vec::new();
+    for (time, outcome, detail) in ops.ledger.colab_events()? {
+        match runs.iter_mut().find(|run| run.detail["colab_id"] == detail["colab_id"]) {
+            Some(run) => run.outcome = outcome,
+            None if outcome == "started" => runs.push(Run { detail, outcome, time }),
+            None => {}
+        }
+    }
+    Ok(runs)
+}
+
+/// Every detached run in the ledger, newest first. No provider call.
+pub fn runs(ops: &Ops) -> Result<Vec<Value>> {
+    Ok(ledger_runs(ops)?.iter().rev().map(Run::summary).collect())
+}
+
+fn find_run(ops: &Ops, colab_id: &str) -> Result<Run> {
+    ledger_runs(ops)?
+        .into_iter()
+        .find(|run| run.text("colab_id") == colab_id)
+        .with_context(|| format!("there is no detached Colab run `{colab_id}` in this ledger: see colab list"))
+}
+
+/// Record how a run ended, once.
+fn end_run(ops: &Ops, run: &Run, outcome: &str) -> Result<()> {
+    if run.outcome == "started" {
+        ops.ledger
+            .record(&ops.actor, None, "run_colab", outcome, run.detail.clone())?;
+    }
+    Ok(())
+}
+
+/// The launcher's one line of JSON, from a call's printed output.
+fn launcher_reply(output: &Value) -> Result<Value> {
+    let line = output["stdout"].as_str().unwrap_or_default().trim();
+    serde_json::from_str(line)
+        .ok()
+        .filter(Value::is_object)
+        .context("the run's launcher did not answer")
+}
+
+fn show(ops: &Ops, client: &dyn Colab, args: &Value) -> Result<Value> {
+    let run = find_run(ops, args["colab_id"].as_str().unwrap_or_default())?;
+    let name = run.text("runtime");
+    let mut result = run.summary();
+    if client.runtimes()?.iter().all(|r| r["name"] != name) {
+        // The runtime is gone. If no end was recorded, nobody stopped it
+        // here: Colab took it back, or it was released elsewhere.
+        end_run(ops, &run, "interrupted")?;
+        result["state"] = json!(if run.outcome == "started" {
+            "interrupted"
+        } else {
+            run.state()
+        });
+        result["runtime_present"] = json!(false);
+        result["overdue"] = json!(false);
+        return Ok(result);
+    }
+    let colab_id = run.text("colab_id");
+    // The session recorded at the start, or a new one if its kernel is
+    // gone: the run's files are on the runtime's disk either way.
+    let output = args["output"].as_str().unwrap_or_default().to_string();
+    ensure!(
+        output.is_empty() || plain_path(&output),
+        "output is a file name in the run"
+    );
+    let log_bytes = args["log_bytes"].as_i64().unwrap_or(2000).to_string();
+    // A long run outlives the token it started with, so the upload that
+    // matters is this one, made with a token minted now.
+    let token = if args["upload"] == true {
+        ensure!(run.detail["bucket"].is_string(), "this run has no bucket");
+        Some(storage_token(ops)?.context("configure COLAB_STORAGE_TOKEN to upload")?)
+    } else {
+        None
+    };
+    let status = |session: &str| -> Result<Value> {
+        if let Some(token) = &token {
+            give_token(client, session, token)?;
+            launcher_reply(&client.execute(session, &ask(colab_id, "--upload", &[], true))?)?;
+        }
+        let words = [log_bytes.clone(), output.clone()];
+        launcher_reply(&client.execute(session, &ask(colab_id, "--status", &words, false))?)
+    };
+    let seen = status(run.text("session"))
+        .or_else(|_| status(&client.create_session(name, "")?))
+        .with_context(|| format!("cannot read run {colab_id} on {name}: check colab status"))?;
+    // Only what the launcher is known to report is passed on.
+    for key in [
+        "state",
+        "stage",
+        "stages_done",
+        "elapsed_s",
+        "remaining_s",
+        "exit_code",
+        "reason",
+        "storage",
+        "gpu",
+        "outputs",
+        "stdout",
+        "file",
+    ] {
+        if !seen[key].is_null() {
+            result[key] = seen[key].clone();
+        }
+    }
+    let state = result["state"].as_str().unwrap_or_default().to_string();
+    let ended = match state.as_str() {
+        "finished" => Some("ok"),
+        "failed" | "deadline" | "interrupted" => Some(state.as_str()),
+        _ => None,
+    };
+    if let Some(outcome) = ended {
+        end_run(ops, &run, outcome)?;
+        result["overdue"] = json!(false);
+    }
+    result["runtime_present"] = json!(true);
+    if ended.is_some() || run.overdue() {
+        result["release"] = json!(format!(
+            "the runtime still bills: colab stop --runtime {name} once outputs are uploaded or fetched"
+        ));
+    }
+    Ok(result)
 }
 
 pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
     let project = args["project"].as_str().context("missing quota project")?;
     ensure!(!project.is_empty(), "missing quota project");
-    let mut spec = Value::Null;
+    // Everything that can be refused without the network is refused first.
+    let mut work = None;
     match tool {
         "run_colab" => {
-            let preview = plan(args)?;
+            let job = job(args)?;
             if args["confirm"] != true {
-                return Ok(json!({"dry_run":true,"plan":preview}));
+                return Ok(json!({"dry_run":true,"plan":job.plan()}));
             }
-            spec = preview["runtimeSpec"].clone();
+            work = Some(job);
         }
         "stop_colab" => {
             ensure!(args["confirm"] == true, "confirm termination");
@@ -137,6 +584,9 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
                 owned(args["runtime"].as_str().unwrap_or_default()),
                 "only named Modelpnt runtimes can be stopped"
             );
+        }
+        "show_colab" => {
+            find_run(ops, args["colab_id"].as_str().unwrap_or_default())?;
         }
         "status_colab" => {}
         _ => bail!("unknown Colab operation"),
@@ -146,13 +596,32 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
         .key_command("COLAB_ACCESS_TOKEN")
         .context("configure a Colab key command first")?;
     let client = Client::from_command(command, project)?;
+    call_with(ops, &client, tool, args, work)
+}
+
+fn call_with(ops: &Ops, client: &dyn Colab, tool: &str, args: &Value, work: Option<Job>) -> Result<Value> {
+    if tool == "show_colab" {
+        return show(ops, client, args);
+    }
     let live = client.runtimes()?;
     if tool == "stop_colab" {
         let name = args["runtime"].as_str().unwrap();
-        ensure!(live.iter().any(|r| r["name"] == name), "runtime is not active");
+        let run = ledger_runs(ops)?.into_iter().find(|run| run.text("runtime") == name);
+        if live.iter().all(|r| r["name"] != name) {
+            // A detached run whose runtime is already gone has nothing to
+            // stop; say how it ended instead of refusing.
+            let run = run
+                .filter(|run| run.outcome == "started")
+                .context("runtime is not active")?;
+            end_run(ops, &run, "interrupted")?;
+            return Ok(json!({"runtime":name,"deleted":false,"state":"interrupted"}));
+        }
         ops.ledger
             .record(&ops.actor, None, tool, "requested", json!({"runtime":name}))?;
-        release(&client, name)?;
+        release(client, name)?;
+        if let Some(run) = &run {
+            end_run(ops, run, "stopped")?;
+        }
         let result = json!({"runtime":name,"deleted":true});
         ops.ledger.record(&ops.actor, None, tool, "ok", result.clone())?;
         return Ok(result);
@@ -160,11 +629,18 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
     let subscription = client.subscription()?;
     let eligible = client.eligible_specs()?;
     if tool == "status_colab" {
+        // Runs past their hard stop time whose runtime is still there.
+        let overdue: Vec<Value> = ledger_runs(ops)?
+            .iter()
+            .filter(|run| run.overdue() && live.iter().any(|r| r["name"] == run.text("runtime")))
+            .map(|run| json!(run.text("runtime")))
+            .collect();
         return Ok(json!({
             "subscription": subscription, "runtimes": live, "active_count": live.len(),
-            "eligible": eligible, "unit_balance_available": false
+            "eligible": eligible, "unit_balance_available": false, "overdue": overdue
         }));
     }
+    let job = work.context("missing Colab job")?;
     ensure!(
         matches!(
             subscription["tier"].as_str(),
@@ -172,13 +648,43 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
         ),
         "expected personal Colab Pro or Pro+"
     );
-    ensure!(eligible.contains(&spec), "requested Colab spec is ineligible");
+    // The first accelerator the account may use, in the order preferred.
+    let spec = job
+        .accelerators
+        .iter()
+        .map(|gpu| job.spec(gpu))
+        .find(|spec| eligible.contains(spec))
+        .context("requested Colab spec is ineligible")?;
+    // A detached run that reads or writes a bucket needs its token now,
+    // before a runtime is paid for.
+    let token = match (&job.bucket, job.detach) {
+        (Some(_), true) => Some(storage_token(ops)?.context("configure COLAB_STORAGE_TOKEN for this bucket first")?),
+        _ => None,
+    };
     let id = request_id();
     let short = format!("modelpnt-{}", id.replace('-', ""));
     let name = format!("runtimes/{short}");
     ensure!(live.iter().all(|r| r["name"] != name), "runtime name collision");
-    let detail = json!({"runtime":name,"runtimeSpec":spec,"request_id":id,
-        "claim":format!("{:x}",Sha256::digest(args["code"].as_str().context("missing code")?))});
+    let mut detail = json!({"runtime":name,"runtimeSpec":spec,"request_id":id,"claim":job.digest()});
+    let colab_id = format!("c-{}", &short[9..21]);
+    // The hard stop time counts from the request, so allocation and setup
+    // come out of the run's allowance and never extend it.
+    let stop_at = now() + job.max_run_s as f64;
+    if job.detach {
+        for (key, value) in [
+            ("colab_id", json!(colab_id)),
+            ("max_run_s", json!(job.max_run_s)),
+            ("stop_at_unix", json!(stop_at.floor())),
+            ("stop_at", json!(rfc3339(stop_at))),
+            ("bucket", json!(job.bucket)),
+            ("prefix", json!(job.prefix)),
+            ("output_folder", json!(job.output_folder())),
+            ("recipe", json!(job.recipe.as_ref().map(|r| r.name.as_str()))),
+            ("output_use", json!(job.recipe.as_ref().map(|r| r.output_use.as_str()))),
+        ] {
+            detail[key] = value;
+        }
+    }
     check_interrupt()?;
     ops.ledger.claim_colab(&ops.actor, &detail, &live)?;
     // The server may allocate even if the response is lost. Reconcile this
@@ -200,32 +706,70 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
     };
     ensure!(runtime["name"] == name, "unexpected runtime name, inspect colab status");
     let mut lease = Lease {
-        client: &client,
+        client,
         name: &name,
         active: true,
     };
-    let job = if runtime["runtimeSpec"] == spec {
-        execute(
-            &client,
-            &name,
-            args["code"].as_str().unwrap(),
-            spec["accelerator"].as_str().unwrap(),
-        )
+    let gpu = spec["accelerator"].as_str().unwrap();
+    let matched = runtime["runtimeSpec"] == spec;
+    if job.detach && matched {
+        let started = (|| -> Result<(String, String)> {
+            let (session, device) = open(client, &name, gpu)?;
+            if let Some(token) = &token {
+                give_token(client, &session, token)?;
+            }
+            let mut files = vec![
+                ("launcher.py".to_string(), LAUNCHER.to_string()),
+                (
+                    "job.json".to_string(),
+                    job_file(&job, &colab_id, stop_at.floor()).to_string(),
+                ),
+            ];
+            files.extend(job.scripts.iter().cloned());
+            let reply = launcher_reply(&upload(client, &session, &bootstrap(&colab_id, &files))?)?;
+            ensure!(reply["launcher_pid"].is_number(), "the run's launcher did not start");
+            Ok((session, device))
+        })();
+        // Started: the runtime now outlives this call, on the ledger's
+        // record of it. Not started: release it like any failed run.
+        let error = match started {
+            Ok((session, device)) => {
+                detail["session"] = json!(session);
+                ops.ledger.record(&ops.actor, None, tool, "started", detail.clone())?;
+                lease.active = false;
+                return Ok(json!({
+                    "colab_id": colab_id, "runtime": name, "detached": true, "state": "running",
+                    "device": device, "stop_at": detail["stop_at"], "max_run_s": job.max_run_s,
+                    "output_folder": job.output_folder(),
+                    "next": "show_colab reads progress; stop_colab releases the runtime, which bills until then",
+                }));
+            }
+            Err(error) => error,
+        };
+        let cleanup = release(client, &name);
+        lease.active = false;
+        let outcome = if cleanup.is_err() { "cleanup_failed" } else { "failed" };
+        ops.ledger.record(&ops.actor, None, tool, outcome, detail)?;
+        cleanup?;
+        return Err(error);
+    }
+    let held = if matched {
+        execute(client, &name, &job.scripts[0].1, gpu)
     } else {
         Err(anyhow::anyhow!("allocated Colab spec did not match"))
     };
-    let cleanup = release(&client, &name);
+    let cleanup = release(client, &name);
     lease.active = false;
     let outcome = if cleanup.is_err() {
         "cleanup_failed"
-    } else if job.is_err() {
+    } else if held.is_err() {
         "failed"
     } else {
         "ok"
     };
     ops.ledger.record(&ops.actor, None, tool, outcome, detail)?;
     cleanup?;
-    Ok(json!({"runtime":name,"deleted":true,"result":job?}))
+    Ok(json!({"runtime":name,"deleted":true,"result":held?}))
 }
 
 #[cfg(test)]
@@ -249,12 +793,429 @@ mod tests {
     }
     #[test]
     fn preview_never_copies_source() {
-        let p = plan(&json!({"code":"secret_code"})).unwrap();
+        let p = job(&json!({"code":"secret_code"})).unwrap().plan();
         assert!(!p.to_string().contains("secret_code"));
         assert_eq!(p["runtimeSpec"]["accelerator"], "A100");
-        assert!(plan(&json!({"code":" ","accelerator":"L4"})).is_err());
-        assert!(plan(&json!({"code":"print(1)","accelerator":"unknown"})).is_err());
+        assert_eq!(p["sha256"], format!("{:x}", Sha256::digest("secret_code")));
+        assert_eq!(p["delete_after_run"], true);
+        assert!(job(&json!({"code":" ","accelerator":"L4"})).is_err());
+        assert!(job(&json!({"code":"print(1)","accelerator":"unknown"})).is_err());
     }
+    use std::cell::RefCell;
+
+    const TOKEN: &str = "ya29.planted-token";
+    const TRELLIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/trellis2-512/recipe.ini");
+
+    /// Colab, as far as the job code can tell: runtimes that exist until
+    /// deleted, and a kernel that answers the launcher's questions.
+    struct Fake {
+        live: RefCell<Vec<Value>>,
+        cells: RefCell<Vec<String>>,
+        status: RefCell<Value>,
+        /// What the uploaded source prints when it runs.
+        printed: RefCell<String>,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            Fake {
+                live: RefCell::new(Vec::new()),
+                cells: RefCell::new(Vec::new()),
+                status: RefCell::new(
+                    json!({"state":"running","stage":"install","elapsed_s":5,"remaining_s":595,
+                    "gpu":{"name":"NVIDIA A100-SXM4-40GB","memory_used_mib":10,"memory_total_mib":40960},
+                    "stdout":"log line","connectionInfo":"private"}),
+                ),
+                printed: RefCell::new(json!({"launcher_pid":77}).to_string()),
+            }
+        }
+    }
+
+    impl Colab for Fake {
+        fn subscription(&self) -> Result<Value> {
+            Ok(json!({"tier":"SUBSCRIPTION_TIER_PRO"}))
+        }
+        fn runtimes(&self) -> Result<Vec<Value>> {
+            Ok(self.live.borrow().clone())
+        }
+        fn eligible_specs(&self) -> Result<Vec<Value>> {
+            Ok(["A100", "L4"]
+                .iter()
+                .flat_map(|gpu| {
+                    ["SHAPE_STANDARD", "SHAPE_HIGHMEM"]
+                        .map(|shape| json!({"variant":"VARIANT_GPU","accelerator":gpu,"shape":shape}))
+                })
+                .collect())
+        }
+        fn create_runtime(&self, runtime_id: &str, key: &Value, _: &str) -> Result<Value> {
+            let runtime = json!({"name":format!("runtimes/{runtime_id}"),"runtimeSpec":key});
+            self.live.borrow_mut().push(runtime.clone());
+            Ok(runtime)
+        }
+        fn create_session(&self, runtime: &str, _: &str) -> Result<String> {
+            Ok(format!("{runtime}/sessions/s1"))
+        }
+        fn execute(&self, _: &str, code: &str) -> Result<Value> {
+            self.cells.borrow_mut().push(code.to_string());
+            let stdout = if code.contains("--query-gpu=name") {
+                "NVIDIA A100-SXM4-40GB\n".to_string()
+            } else if code.contains("'--status'") {
+                self.status.borrow().to_string()
+            } else if code.contains("'--upload'") {
+                json!({"state":"ok","uploaded":2}).to_string()
+            } else if code.contains("exec(compile(") {
+                self.printed.borrow().clone()
+            } else {
+                String::new()
+            };
+            Ok(json!({"stdout":stdout}))
+        }
+        fn delete(&self, runtime: &str) -> Result<()> {
+            self.live.borrow_mut().retain(|r| r["name"] != runtime);
+            Ok(())
+        }
+    }
+
+    fn ops(settings: &[(&str, &str)]) -> Ops {
+        Ops {
+            settings: crate::settings::Settings::from_pairs(settings),
+            ledger: crate::ledger::Ledger::in_memory().unwrap(),
+            actor: "mcp:test".into(),
+            recipe: None,
+            db_path: "unused.sqlite3".into(),
+        }
+    }
+
+    fn run(ops: &Ops, fake: &Fake, args: Value) -> Result<Value> {
+        let work = job(&args)?;
+        call_with(ops, fake, "run_colab", &args, Some(work))
+    }
+
+    fn detached(ops: &Ops, fake: &Fake) -> Value {
+        let args = json!({"code":"print('work')","detach":true,"max_run_s":600,"confirm":true});
+        run(ops, fake, args).unwrap()
+    }
+
+    fn outcomes(ops: &Ops) -> Vec<String> {
+        ops.ledger
+            .colab_events()
+            .unwrap()
+            .into_iter()
+            .map(|(_, outcome, _)| outcome)
+            .collect()
+    }
+
+    #[test]
+    fn a_detached_run_returns_at_once_and_leaves_its_runtime_recorded_with_a_stop_time() {
+        let (ops, fake) = (ops(&[]), Fake::new());
+        let before = now();
+        let started = detached(&ops, &fake);
+        assert_eq!(started["detached"], true);
+        assert_eq!(started["state"], "running");
+        let colab_id = started["colab_id"].as_str().unwrap();
+        assert!(colab_id.starts_with("c-") && colab_id.len() == 14, "{colab_id}");
+        // The runtime outlives the call, and the ledger says until when.
+        assert_eq!(fake.live.borrow().len(), 1);
+        assert_eq!(outcomes(&ops), ["requested", "started"]);
+        let (_, _, detail) = ops.ledger.colab_events().unwrap().pop().unwrap();
+        assert_eq!(detail["runtime"], started["runtime"]);
+        assert_eq!(
+            detail["session"],
+            format!("{}/sessions/s1", started["runtime"].as_str().unwrap())
+        );
+        let stop_at = detail["stop_at_unix"].as_f64().unwrap();
+        assert!((before + 599.0..=now() + 600.0).contains(&stop_at), "{stop_at}");
+        assert_eq!(detail["stop_at"], started["stop_at"]);
+        assert_eq!(detail["max_run_s"], 600);
+        // What the runtime was sent: the launcher, the job and the work.
+        let sent = fake.cells.borrow().join("\n");
+        assert!(sent.contains("exec(compile(") && !sent.contains("_mp_token ="));
+        let listed = runs(&ops).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["state"], "running");
+        assert_eq!(listed[0]["overdue"], false);
+        // The same work cannot be allocated twice while its runtime lives.
+        let again = json!({"code":"print('work')","detach":true,"max_run_s":600,"confirm":true});
+        assert!(run(&ops, &fake, again).is_err());
+        assert_eq!(fake.live.borrow().len(), 1);
+    }
+
+    #[test]
+    fn the_run_folder_holds_the_launcher_the_job_and_the_scripts_but_no_secret() {
+        let work = job(&json!({"code":"print('work')","detach":true,"max_run_s":900,
+            "bucket":"art-bucket","prefix":"zoo/stump-01"}))
+        .unwrap();
+        let file = job_file(&work, "c-0123456789ab", 1_800_000_000.0);
+        assert_eq!(file["entry"], "workload.py");
+        assert_eq!(file["out_name"], "out");
+        assert_eq!(file["bucket"], "art-bucket");
+        assert_eq!(file["max_run_s"], 900);
+        assert_eq!(file["stop_at_unix"], 1_800_000_000.0);
+        let files = vec![
+            ("launcher.py".to_string(), LAUNCHER.to_string()),
+            ("job.json".to_string(), file.to_string()),
+        ];
+        let code = bootstrap("c-0123456789ab", &files);
+        assert!(code.contains("'/content/modelpnt/c-0123456789ab'"));
+        assert!(code.contains("start_new_session=True"));
+        // The token is taken from the kernel and handed over on a pipe.
+        assert!(code.contains("globals().pop('_mp_token', '')"));
+        // The launcher has no way to hold a runtime open, only to end work.
+        assert!(LAUNCHER.contains("stop_at_unix") && !LAUNCHER.to_lowercase().contains("keepalive"));
+        let ask = ask(
+            "c-0123456789ab",
+            "--status",
+            &["2000".into(), "result.json".into()],
+            false,
+        );
+        assert!(ask.contains("'--status', '2000', 'result.json'") && !ask.contains("input="));
+    }
+
+    #[test]
+    fn a_storage_token_travels_in_one_call_body_and_reaches_no_record() {
+        let ops = ops(&[("COLAB_STORAGE_TOKEN", TOKEN)]);
+        let fake = Fake::new();
+        let args = json!({"code":"print('work')","detach":true,"max_run_s":600,"bucket":"art-bucket",
+            "prefix":"zoo/stump-01","confirm":true});
+        let started = run(&ops, &fake, args.clone()).unwrap();
+        let with_token: Vec<String> = fake
+            .cells
+            .borrow()
+            .iter()
+            .filter(|cell| cell.contains(TOKEN))
+            .cloned()
+            .collect();
+        assert_eq!(with_token, [format!("_mp_token = '{TOKEN}'")]);
+        assert!(!started.to_string().contains(TOKEN));
+        assert!(!format!("{:?}", ops.ledger.events(None, 100).unwrap()).contains(TOKEN));
+        // A later short call uploads with a token minted then.
+        fake.cells.borrow_mut().clear();
+        let shown = show(&ops, &fake, &json!({"colab_id":started["colab_id"],"upload":true})).unwrap();
+        assert_eq!(fake.cells.borrow().iter().filter(|c| c.contains(TOKEN)).count(), 1);
+        assert!(
+            fake.cells
+                .borrow()
+                .iter()
+                .any(|c| c.contains("'--upload'") && c.contains("input="))
+        );
+        assert!(!shown.to_string().contains(TOKEN));
+        // No token configured: refused before a runtime is paid for.
+        let (bare, other) = (super::tests::ops(&[]), Fake::new());
+        assert!(
+            run(&bare, &other, args)
+                .unwrap_err()
+                .to_string()
+                .contains("COLAB_STORAGE_TOKEN")
+        );
+        assert!(other.live.borrow().is_empty());
+        assert!(token_ok(TOKEN) && !token_ok("a'b") && !token_ok("a\\nb") && !token_ok(""));
+    }
+
+    #[test]
+    fn show_reads_a_run_in_one_call_and_records_its_end_once() {
+        let (ops, fake) = (ops(&[]), Fake::new());
+        let started = detached(&ops, &fake);
+        let args = json!({"colab_id":started["colab_id"]});
+        let shown = show(&ops, &fake, &args).unwrap();
+        assert_eq!(shown["state"], "running");
+        assert_eq!(shown["stage"], "install");
+        assert_eq!(shown["gpu"]["memory_total_mib"], 40960);
+        assert_eq!(shown["stdout"], "log line");
+        assert_eq!(shown["runtime_present"], true);
+        // Only what the launcher is known to report is passed on.
+        assert!(shown.get("connectionInfo").is_none() && shown.get("release").is_none());
+        fake.status.borrow_mut()["state"] = json!("finished");
+        for _ in 0..2 {
+            let shown = show(&ops, &fake, &args).unwrap();
+            assert_eq!(shown["state"], "finished");
+            assert!(shown["release"].as_str().unwrap().contains("colab stop"));
+        }
+        assert_eq!(outcomes(&ops), ["requested", "started", "ok"]);
+        assert_eq!(runs(&ops).unwrap()[0]["state"], "finished");
+        assert!(show(&ops, &fake, &json!({"colab_id":started["colab_id"],"output":"../x"})).is_err());
+        // Released afterwards: the ledger's last word stands.
+        fake.live.borrow_mut().clear();
+        let shown = show(&ops, &fake, &args).unwrap();
+        assert_eq!(
+            (&shown["state"], &shown["runtime_present"]),
+            (&json!("finished"), &json!(false))
+        );
+        assert!(show(&ops, &fake, &json!({"colab_id":"c-nope"})).is_err());
+    }
+
+    #[test]
+    fn a_runtime_colab_took_back_is_reported_interrupted() {
+        let (ops, fake) = (ops(&[]), Fake::new());
+        let started = detached(&ops, &fake);
+        fake.live.borrow_mut().clear();
+        fake.cells.borrow_mut().clear();
+        for _ in 0..2 {
+            let shown = show(&ops, &fake, &json!({"colab_id":started["colab_id"]})).unwrap();
+            assert_eq!(shown["state"], "interrupted");
+            assert_eq!(shown["runtime_present"], false);
+        }
+        // Nothing was executed against a runtime that is not there.
+        assert!(fake.cells.borrow().is_empty());
+        assert_eq!(outcomes(&ops), ["requested", "started", "interrupted"]);
+        // The launcher's own word, when the machine is there but the work is not.
+        let started = detached(&ops, &fake);
+        fake.status.borrow_mut()["state"] = json!("interrupted");
+        let shown = show(&ops, &fake, &json!({"colab_id":started["colab_id"]})).unwrap();
+        assert_eq!(shown["state"], "interrupted");
+        assert!(shown["release"].is_string());
+    }
+
+    #[test]
+    fn stop_releases_a_detached_runtime_and_closes_its_record() {
+        let (ops, fake) = (ops(&[]), Fake::new());
+        let started = detached(&ops, &fake);
+        let args = json!({"runtime":started["runtime"],"confirm":true});
+        let stopped = call_with(&ops, &fake, "stop_colab", &args, None).unwrap();
+        assert_eq!(stopped["deleted"], true);
+        assert!(fake.live.borrow().is_empty());
+        assert_eq!(runs(&ops).unwrap()[0]["state"], "stopped");
+        // Stopping what is already gone and closed is still refused.
+        assert!(call_with(&ops, &fake, "stop_colab", &args, None).is_err());
+        // A run whose runtime vanished is closed, not refused.
+        let started = detached(&ops, &fake);
+        fake.live.borrow_mut().clear();
+        let args = json!({"runtime":started["runtime"],"confirm":true});
+        let stopped = call_with(&ops, &fake, "stop_colab", &args, None).unwrap();
+        assert_eq!(
+            (&stopped["deleted"], &stopped["state"]),
+            (&json!(false), &json!("interrupted"))
+        );
+    }
+
+    #[test]
+    fn a_run_past_its_stop_time_is_shown_as_overdue() {
+        let (ops, fake) = (ops(&[]), Fake::new());
+        let name = "runtimes/modelpnt-0123456789abcdef0123456789abcdef";
+        fake.live.borrow_mut().push(json!({"name":name}));
+        let detail = json!({"colab_id":"c-0123456789ab","runtime":name,"session":format!("{name}/sessions/s1"),
+            "stop_at_unix":now() - 10.0,"stop_at":rfc3339(now() - 10.0),"request_id":"r","claim":"c"});
+        ops.ledger
+            .record("mcp:test", None, "run_colab", "started", detail)
+            .unwrap();
+        assert_eq!(runs(&ops).unwrap()[0]["overdue"], true);
+        let status = call_with(&ops, &fake, "status_colab", &json!({}), None).unwrap();
+        assert_eq!(status["overdue"], json!([name]));
+        let shown = show(&ops, &fake, &json!({"colab_id":"c-0123456789ab"})).unwrap();
+        assert!(shown["release"].as_str().unwrap().contains(name));
+    }
+
+    #[test]
+    fn a_launcher_that_does_not_start_costs_no_runtime() {
+        let (ops, fake) = (ops(&[]), Fake::new());
+        fake.printed.borrow_mut().clear();
+        let args = json!({"code":"print('work')","detach":true,"max_run_s":600,"confirm":true});
+        assert!(run(&ops, &fake, args).is_err());
+        assert!(fake.live.borrow().is_empty());
+        assert!(runs(&ops).unwrap().is_empty());
+        let events = ops.ledger.events(None, 10).unwrap();
+        assert_eq!(events[0]["outcome"], "failed");
+    }
+
+    #[test]
+    fn a_held_run_still_executes_and_releases_before_returning() {
+        let (ops, fake) = (ops(&[]), Fake::new());
+        *fake.printed.borrow_mut() = "42\n".to_string();
+        let done = run(
+            &ops,
+            &fake,
+            json!({"code":"print(42)","accelerator":"A100","confirm":true}),
+        )
+        .unwrap();
+        assert_eq!(done["deleted"], true);
+        assert_eq!(done["result"]["stdout"], "42\n");
+        assert!(fake.live.borrow().is_empty());
+        assert!(runs(&ops).unwrap().is_empty());
+    }
+
+    #[test]
+    fn detached_runs_need_a_bounded_stop_time_and_held_runs_take_none() {
+        let refused = |args: Value| job(&args).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(refused(json!({"code":"x","detach":true})).contains("max_run_s"));
+        assert!(refused(json!({"code":"x","detach":true,"max_run_s":59})).contains("60 to 21600"));
+        assert!(refused(json!({"code":"x","detach":true,"max_run_s":MAX_RUN_S + 1})).contains("60 to 21600"));
+        assert!(refused(json!({"code":"x","max_run_s":600})).contains("detach"));
+        assert!(refused(json!({"code":"x","bucket":"b-1","prefix":"p"})).contains("detach"));
+        let long = json!({"code":"x","detach":true,"max_run_s":600});
+        let with = |extra: Value| {
+            let mut args = long.clone();
+            args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            refused(args)
+        };
+        assert!(with(json!({"bucket":"art-bucket"})).contains("together"));
+        assert!(with(json!({"bucket":"gs://art","prefix":"p"})).contains("bucket"));
+        assert!(with(json!({"bucket":"art-bucket","prefix":"../p"})).contains("prefix"));
+        assert_eq!(with(json!({"bucket":"art-bucket","prefix":"zoo/stump-01"})), "");
+        assert!(refused(json!({})).contains("required"));
+    }
+
+    #[test]
+    fn a_batch_recipe_runs_detached_on_its_own_accelerators_carrying_its_restriction() {
+        let base = json!({"recipe":TRELLIS,"detach":true,"max_run_s":7200,
+            "bucket":"art-bucket","prefix":"zoo/stump-01"});
+        let with = |extra: Value| {
+            let mut args = base.clone();
+            args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            job(&args)
+        };
+        let work = with(json!({})).unwrap();
+        assert_eq!(work.accelerators, ["A100", "L4"]);
+        assert_eq!(work.output_folder(), "out");
+        assert_eq!(work.scripts[0].0, "run.py");
+        assert_eq!(work.scripts[1].0, "stages.py");
+        let plan = work.plan();
+        assert_eq!(plan["output_folder"], "out");
+        assert_eq!(plan["recipe"]["output_use"], "owner-accepted");
+        assert!(
+            plan["recipe"]["restriction"]
+                .as_str()
+                .unwrap()
+                .contains("non-commercial")
+        );
+        assert_eq!(plan["runtimeSpec"]["shape"], "SHAPE_HIGHMEM");
+        assert!(!plan.to_string().contains("def orchestrate"));
+        let file = job_file(&work, "c-0123456789ab", 0.0);
+        assert_eq!(file["out_name"], "out");
+        assert_eq!(file["output_use"], "owner-accepted");
+        assert_eq!(file["recipe"]["restriction"], plan["recipe"]["restriction"]);
+        assert_eq!(file["inputs"][0], "source.png");
+        assert_eq!(
+            file["recipe"]["licence"],
+            work.recipe.as_ref().unwrap().licence.as_str()
+        );
+        // The recipe decides what it can run on, and how.
+        assert_eq!(with(json!({"accelerator":"L4"})).unwrap().accelerators, ["L4"]);
+        let refused = |extra: Value| with(extra).err().unwrap().to_string();
+        assert!(refused(json!({"accelerator":"T4"})).contains("A100, L4"));
+        assert!(refused(json!({"code":"x"})).contains("not both"));
+        assert!(refused(json!({"detach":false,"max_run_s":null,"bucket":null,"prefix":null})).contains("detached"));
+        assert!(refused(json!({"bucket":null,"prefix":null})).contains("bucket"));
+        // An endpoint recipe is not something to run this way.
+        let endpoint = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/qwen4-35b-a3b/recipe.ini");
+        let error = refused(json!({"recipe":endpoint}));
+        assert!(format!("{error:#}").contains("recipe.ini"), "{error}");
+    }
+
+    #[test]
+    fn a_recipe_run_starts_on_the_first_eligible_accelerator_and_records_its_output_use() {
+        let ops = ops(&[("COLAB_STORAGE_TOKEN", TOKEN)]);
+        let fake = Fake::new();
+        let args = json!({"recipe":TRELLIS,"detach":true,"max_run_s":7200,"bucket":"art-bucket",
+            "prefix":"zoo/stump-01","confirm":true});
+        let started = run(&ops, &fake, args).unwrap();
+        assert_eq!(started["output_folder"], "out");
+        assert_eq!(fake.live.borrow()[0]["runtimeSpec"]["accelerator"], "A100");
+        let listed = &runs(&ops).unwrap()[0];
+        assert_eq!(listed["recipe"], "trellis2-512");
+        assert_eq!(listed["output_use"], "owner-accepted");
+        assert_eq!(listed["output_folder"], "out");
+        assert_eq!(listed["prefix"], "zoo/stump-01");
+    }
+
     #[test]
     fn unique_and_scoped() {
         let id = request_id();

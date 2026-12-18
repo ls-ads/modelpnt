@@ -718,18 +718,39 @@ enum ColabCommand {
     Run {
         #[arg(long)]
         project: String,
-        #[arg(long, required_unless_present = "code_file", conflicts_with = "code_file")]
+        #[arg(long, conflicts_with = "code_file")]
         code: Option<String>,
         /// Read trusted Python source from this local file.
         #[arg(long)]
         code_file: Option<PathBuf>,
-        #[arg(long, default_value = "A100", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::COLAB_ACCELERATORS))]
-        accelerator: String,
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::COLAB_ACCELERATORS))]
+        accelerator: Option<String>,
         #[arg(long)]
         highmem: bool,
         #[arg(long)]
+        detach: bool,
+        #[arg(long)]
+        max_run_s: Option<i64>,
+        #[arg(long)]
+        bucket: Option<String>,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
         yes: bool,
     },
+    Show {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        colab_id: String,
+        #[arg(long, default_value_t = 2000)]
+        log_bytes: i64,
+        #[arg(long)]
+        output: Option<String>,
+        #[arg(long)]
+        upload: bool,
+    },
+    List(Page),
     Stop {
         #[arg(long)]
         project: String,
@@ -741,12 +762,25 @@ enum ColabCommand {
 }
 
 impl ColabCommand {
-    fn arguments(self) -> Result<(&'static str, Value)> {
+    /// `recipe` is the global `--recipe`: for `run`, a batch recipe's file.
+    fn arguments(self, recipe: Option<&str>) -> Result<(&'static str, Value)> {
         Ok(match self {
             Self::Status { project } => ("status_colab", json!({"project":project})),
             Self::Stop { project, runtime, yes } => (
                 "stop_colab",
                 json!({"project":project, "runtime":runtime, "confirm":yes}),
+            ),
+            Self::List(page) => ("list_colabs", page.args()),
+            Self::Show {
+                project,
+                colab_id,
+                log_bytes,
+                output,
+                upload,
+            } => (
+                "show_colab",
+                modelpnt::table::compact(json!({"project":project, "colab_id":colab_id, "log_bytes":log_bytes,
+                    "output":output, "upload":upload})),
             ),
             Self::Run {
                 project,
@@ -754,20 +788,31 @@ impl ColabCommand {
                 code_file,
                 accelerator,
                 highmem,
+                detach,
+                max_run_s,
+                bucket,
+                prefix,
                 yes,
             } => {
                 // Paths and stdin belong to the CLI. MCP only receives source text.
-                let code = match (code, code_file) {
-                    (Some(code), None) if code == "-" => {
-                        io::read_to_string(io::stdin().lock()).context("cannot read Python source from stdin")?
+                let code = match (code, code_file, recipe) {
+                    (Some(code), None, None) if code == "-" => {
+                        Some(io::read_to_string(io::stdin().lock()).context("cannot read Python source from stdin")?)
                     }
-                    (Some(code), None) => code,
-                    (None, Some(path)) => fs::read_to_string(path).context("cannot read Python source file")?,
-                    _ => bail!("give either --code or --code-file"),
+                    (Some(code), None, None) => Some(code),
+                    (None, Some(path), None) => {
+                        Some(fs::read_to_string(path).context("cannot read Python source file")?)
+                    }
+                    (None, None, Some(_)) => None,
+                    _ => bail!("give one of --code, --code-file or a batch --recipe"),
                 };
                 (
                     "run_colab",
-                    json!({"project":project, "code":code, "accelerator":accelerator, "highmem":highmem, "confirm":yes}),
+                    modelpnt::table::compact(
+                        json!({"project":project, "code":code, "recipe":recipe, "accelerator":accelerator,
+                        "highmem":highmem, "detach":detach, "max_run_s":max_run_s, "bucket":bucket,
+                        "prefix":prefix, "confirm":yes}),
+                    ),
                 )
             }
         })
@@ -1202,7 +1247,7 @@ fn run() -> Result<u8> {
             print(&call(tool, arguments)?)
         }
         Command::Colab(command) => {
-            let (tool, arguments) = command.arguments()?;
+            let (tool, arguments) = command.arguments(args.recipe.as_deref())?;
             print(&call(tool, arguments)?)
         }
         Command::Workspace(command) => {
@@ -1873,17 +1918,30 @@ mod tests {
                     .chain(extra.iter().copied()),
             )
         };
-        assert!(parse(&[]).is_err());
         assert!(parse(&["--code", "x", "--code-file", "x.py"]).is_err());
-        let args = Args::from_arg_matches(&parse(&["--code", "print(42)"]).unwrap()).unwrap();
-        let Some(Command::Colab(run)) = args.command else {
-            panic!()
+        let run = |extra: &[&str]| {
+            let args = Args::from_arg_matches(&parse(extra).unwrap()).unwrap();
+            let Some(Command::Colab(run)) = args.command else {
+                panic!()
+            };
+            run
         };
-        let (tool, fields) = run.arguments().unwrap();
+        // Source or a batch recipe, exactly one.
+        assert!(run(&[]).arguments(None).is_err());
+        assert!(run(&["--code", "x"]).arguments(Some("recipe.ini")).is_err());
+        let (tool, fields) = run(&["--code", "print(42)"]).arguments(None).unwrap();
         assert_eq!(tool, "run_colab");
         assert_eq!(
             fields,
-            json!({"project":"quota-project","code":"print(42)","accelerator":"A100","highmem":false,"confirm":false})
+            json!({"project":"quota-project","code":"print(42)","highmem":false,"detach":false,"confirm":false})
+        );
+        let (_, fields) = run(&["--detach", "--max-run-s", "3600", "--bucket", "b", "--prefix", "p"])
+            .arguments(Some("recipe.ini"))
+            .unwrap();
+        assert_eq!(
+            fields,
+            json!({"project":"quota-project","recipe":"recipe.ini","highmem":false,"detach":true,
+                "max_run_s":3600,"bucket":"b","prefix":"p","confirm":false})
         );
     }
 
@@ -1968,9 +2026,7 @@ mod tests {
                 };
                 assert_eq!(defaults.join(","), want, "{}.{}: defaults differ", op.name, param.name);
                 // An experiment's text may come from a file instead.
-                let required = arg.is_required_set()
-                    || (param.name == "text" && op.name.ends_with("_experiment"))
-                    || (param.name == "code" && op.name == "run_colab");
+                let required = arg.is_required_set() || (param.name == "text" && op.name.ends_with("_experiment"));
                 assert_eq!(required, param.required, "{}.{}: required differs", op.name, param.name);
                 if let Kind::Choice(choices) = param.kind {
                     let values: Vec<String> = arg

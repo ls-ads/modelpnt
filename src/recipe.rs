@@ -5,8 +5,18 @@
 //! compute and storage it needs, and the tokenizer files it was published
 //! with, pinned as provenance. The built-in recipes are compiled in so the binary works on its
 //! own; `--recipe PATH` loads another.
+//!
+//! A recipe is one of two kinds. The default serves a model on a port. A
+//! `kind = batch` recipe runs a script to completion on a rented GPU and
+//! leaves files: it has no port, context or tokenizer, and states instead
+//! what it reads and writes, the memory it needs, and what its licences
+//! let the outputs be used for. Each kind's operations refuse the other.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -126,8 +136,31 @@ fn sections(text: &str) -> Result<Sections> {
     Ok(sections)
 }
 
+/// Whether the recipe says `kind = batch`. Anything else but the default
+/// is refused, so a misspelt kind is not quietly served as an endpoint.
+fn is_batch(all: &Sections) -> Result<bool> {
+    let head = all.get("recipe");
+    match head.and_then(|h| h.get("kind")).map(String::as_str) {
+        None | Some("endpoint") => Ok(false),
+        Some("batch") => Ok(true),
+        Some(other) => bail!("[recipe] `kind` is endpoint or batch, not `{other}`"),
+    }
+}
+
+fn recipe_name(all: &Sections) -> &str {
+    all.get("recipe")
+        .and_then(|h| h.get("name"))
+        .map_or("?", String::as_str)
+}
+
 pub fn parse(text: &str) -> Result<Recipe> {
     let all = sections(text)?;
+    if is_batch(&all)? {
+        bail!(
+            "recipe `{}` is a batch recipe: run it with `colab run --recipe`, it serves no endpoint",
+            recipe_name(&all)
+        );
+    }
     let section = |name: &str| {
         all.get(name)
             .ok_or_else(|| anyhow!("the recipe has no [{name}] section"))
@@ -221,6 +254,277 @@ pub fn parse(text: &str) -> Result<Recipe> {
         recipe.runtime(&cache.runtime)?;
     }
     Ok(recipe)
+}
+
+/// What a batch recipe's licences let its outputs be used for:
+/// `releasable` has no restriction; `owner-accepted` has one the owner has
+/// knowingly taken on for this recipe; `private-study` has one that keeps
+/// every output quarantined under the mark below.
+pub const OUTPUT_USES: &[&str] = &["releasable", "owner-accepted", "private-study"];
+/// What a batch recipe makes, so a pipeline can tell a mesh from a splat.
+pub const PRODUCES: &[&str] = &["object-mesh", "refiner", "splat", "scene", "hair", "hands"];
+/// Every file a `private-study` recipe writes carries this in its name, so
+/// one that strays into a release is recognised on sight.
+pub const PRIVATE_MARK: &str = "PRIVATE-study";
+/// The value a recipe gives for something nobody has measured or checked.
+pub const UNVERIFIED: &str = "UNVERIFIED";
+
+/// A recipe that runs a script to completion instead of serving. (REC-001)
+#[derive(Clone, Debug)]
+pub struct BatchRecipe {
+    pub name: String,
+    pub title: String,
+    pub model_id: String,
+    /// The main weights: a Hugging Face repository and one full commit.
+    pub checkpoint: String,
+    pub revision: String,
+    /// The Python script the run starts, beside the recipe file.
+    pub entry: String,
+    /// Other files the entry imports, copied next to it by base name.
+    pub support: Vec<String>,
+    /// Files the script reads, relative to the run's input folder.
+    pub inputs: Vec<String>,
+    /// Files the script promises to write, before any quarantine prefix.
+    pub outputs: Vec<String>,
+    pub min_vram_gb: u32,
+    /// Accelerators to try, best first.
+    pub accelerators: Vec<String>,
+    pub highmem: bool,
+    pub licence: String,
+    pub licence_url: String,
+    /// One of `OUTPUT_USES`.
+    pub output_use: String,
+    /// One plain sentence naming the licence restriction. Stated whenever
+    /// the outputs are not releasable, and carried into every result.
+    pub restriction: String,
+    /// One of `PRODUCES`; `object-mesh` unless the recipe says.
+    pub produces: String,
+    /// Hugging Face repositories the person must have been granted.
+    pub gated: Vec<String>,
+    /// Every other pinned commit or version the script uses, by name.
+    pub pins: BTreeMap<String, String>,
+    /// Choices the script reads, such as which background model to use.
+    pub params: BTreeMap<String, String>,
+}
+
+/// A path inside a folder: plain segments only, so a recipe cannot name a
+/// file outside its own folder or the run's.
+fn inside(path: &str) -> bool {
+    !path.is_empty()
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+fn words(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn full_commit(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn repository(value: &str) -> bool {
+    value.split_once('/').is_some_and(|(owner, repo)| {
+        [owner, repo]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+    })
+}
+
+pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
+    let all = sections(text)?;
+    if !is_batch(&all)? {
+        bail!(
+            "recipe `{}` serves an endpoint: deploy it, it is not a batch recipe",
+            recipe_name(&all)
+        );
+    }
+    // A batch recipe has no container to pin and nothing listening, so the
+    // endpoint's sections would only say something untrue.
+    if let Some(extra) = all
+        .keys()
+        .find(|name| !["recipe", "batch", "pins", "params"].contains(&name.as_str()))
+    {
+        bail!("a batch recipe has [recipe], [batch], [pins] and [params], not [{extra}]");
+    }
+    let head = &all["recipe"];
+    if let Some(key) = ["port", "default_runtime"].iter().find(|key| head.contains_key(**key)) {
+        bail!("a batch recipe serves nothing: remove `{key}` from [recipe]");
+    }
+    let body = all
+        .get("batch")
+        .ok_or_else(|| anyhow!("the recipe has no [batch] section"))?;
+    let field = |section: &BTreeMap<String, String>, key: &str, where_: &str| {
+        section
+            .get(key)
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .ok_or_else(|| anyhow!("[{where_}] needs `{key}`"))
+    };
+    // A list the recipe must state even when it is empty, so "none" is a
+    // decision somebody made and not a line left out.
+    let stated = |key: &str| -> Result<Vec<String>> {
+        body.get(key)
+            .map(|value| words(value))
+            .ok_or_else(|| anyhow!("[batch] needs `{key}`"))
+    };
+    let checkpoint = field(head, "checkpoint", "recipe")?;
+    let revision = field(head, "revision", "recipe")?;
+    if !repository(&checkpoint) {
+        bail!("[recipe] `checkpoint` is a Hugging Face repository, `owner/name`");
+    }
+    if !full_commit(&revision) {
+        bail!("[recipe] `revision` is one full commit, 40 lower-case hex digits");
+    }
+    let entry = field(body, "entry", "batch")?;
+    let support = body.get("support").map(|v| words(v)).unwrap_or_default();
+    let inputs = stated("inputs")?;
+    let outputs = stated("outputs")?;
+    if outputs.is_empty() {
+        bail!("[batch] `outputs` names at least one file");
+    }
+    // A support file may sit one folder up, shared between recipes.
+    let support_ok = support
+        .iter()
+        .all(|path| inside(path.strip_prefix("../").unwrap_or(path)));
+    if !inside(&entry) || !support_ok || !inputs.iter().chain(&outputs).all(|path| inside(path)) {
+        bail!("[batch] files are relative paths of plain names, without `..`");
+    }
+    let min_vram_gb: u32 = field(body, "min_vram_gb", "batch")?
+        .parse()
+        .ok()
+        .filter(|gb| *gb >= 1)
+        .ok_or_else(|| anyhow!("[batch] `min_vram_gb` must be a number"))?;
+    let accelerators = stated("accelerators")?;
+    if accelerators.is_empty()
+        || !accelerators
+            .iter()
+            .all(|a| crate::table::COLAB_ACCELERATORS.contains(&a.as_str()))
+    {
+        bail!(
+            "[batch] `accelerators` lists, best first, any of {}",
+            crate::table::COLAB_ACCELERATORS.join(", ")
+        );
+    }
+    let licence_url = field(body, "licence_url", "batch")?;
+    if !licence_url.starts_with("https://") {
+        bail!("[batch] `licence_url` is an https address");
+    }
+    let output_use = field(body, "output_use", "batch")?;
+    if !OUTPUT_USES.contains(&output_use.as_str()) {
+        bail!("[batch] `output_use` is one of {}", OUTPUT_USES.join(", "));
+    }
+    let restriction = body.get("restriction").cloned().unwrap_or_default();
+    if output_use == "releasable" && !restriction.is_empty() {
+        bail!("[batch] a releasable recipe has no `restriction`: state the output_use the restriction calls for");
+    }
+    if output_use != "releasable" && restriction.is_empty() {
+        bail!("[batch] needs `restriction`: one sentence naming what the licence restricts");
+    }
+    let produces = body.get("produces").cloned().unwrap_or_else(|| PRODUCES[0].to_string());
+    if !PRODUCES.contains(&produces.as_str()) {
+        bail!("[batch] `produces` is one of {}", PRODUCES.join(", "));
+    }
+    let gated = stated("gated")?;
+    if !gated.iter().all(|repo| repository(repo)) {
+        bail!("[batch] `gated` lists Hugging Face repositories, `owner/name`");
+    }
+    Ok(BatchRecipe {
+        name: field(head, "name", "recipe")?,
+        title: head.get("title").cloned().unwrap_or_default(),
+        model_id: field(head, "model_id", "recipe")?,
+        checkpoint,
+        revision,
+        entry,
+        support,
+        inputs,
+        outputs,
+        min_vram_gb,
+        accelerators,
+        highmem: body.get("highmem").is_some_and(|v| v == "true"),
+        licence: field(body, "licence", "batch")?,
+        licence_url,
+        output_use,
+        restriction,
+        produces,
+        gated,
+        pins: all.get("pins").cloned().unwrap_or_default(),
+        params: all.get("params").cloned().unwrap_or_default(),
+    })
+}
+
+/// A batch recipe file, with the scripts it names: the entry first, each
+/// under the base name it is copied to. Batch recipes are loaded by path
+/// only; none is compiled in until it has run for real.
+pub fn load_batch(path: &str) -> Result<(BatchRecipe, Vec<(String, String)>)> {
+    let file = PathBuf::from(path);
+    if !file.is_file() {
+        bail!("there is no batch recipe file `{path}`: give the path to its recipe.ini");
+    }
+    let text = fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
+    let recipe = parse_batch(&text).with_context(|| format!("in {}", file.display()))?;
+    let folder = file.parent().unwrap_or(Path::new("."));
+    let mut scripts = Vec::new();
+    for relative in std::iter::once(&recipe.entry).chain(&recipe.support) {
+        let source = folder.join(relative);
+        let name = relative.rsplit('/').next().unwrap_or(relative).to_string();
+        if scripts.iter().any(|(taken, _)| *taken == name) {
+            bail!("recipe {} names two scripts called `{name}`", recipe.name);
+        }
+        let text = fs::read_to_string(&source).with_context(|| format!("cannot read {}", source.display()))?;
+        scripts.push((name, text));
+    }
+    Ok((recipe, scripts))
+}
+
+impl BatchRecipe {
+    pub fn private(&self) -> bool {
+        self.output_use == "private-study"
+    }
+
+    /// The folder, in the run and in the bucket, that every output goes
+    /// under. A private-study recipe's carries the mark, and nothing in
+    /// the run can choose another. An owner-accepted recipe's outputs are
+    /// not renamed: its restriction travels in result.json instead.
+    pub fn output_folder(&self) -> &'static str {
+        if self.private() { PRIVATE_MARK } else { "out" }
+    }
+
+    /// What the recipe itself says nobody has verified, by field.
+    pub fn unverified(&self) -> Vec<String> {
+        let mut fields: Vec<String> = [("licence", &self.licence), ("licence_url", &self.licence_url)]
+            .into_iter()
+            .chain(self.pins.iter().map(|(k, v)| (k.as_str(), v)))
+            .chain(self.params.iter().map(|(k, v)| (k.as_str(), v)))
+            .filter(|(_, value)| value.contains(UNVERIFIED))
+            .map(|(key, _)| key.to_string())
+            .collect();
+        fields.sort();
+        fields
+    }
+
+    pub fn summary(&self) -> Value {
+        json!({
+            "name": self.name, "kind": "batch", "title": self.title, "model_id": self.model_id,
+            "checkpoint": self.checkpoint, "revision": self.revision,
+            "entry": self.entry, "inputs": self.inputs, "outputs": self.outputs,
+            "min_vram_gb": self.min_vram_gb, "accelerators": self.accelerators,
+            "licence": self.licence, "licence_url": self.licence_url,
+            "output_use": self.output_use, "restriction": self.restriction,
+            "produces": self.produces, "output_folder": self.output_folder(),
+            "gated": self.gated, "pins": self.pins, "params": self.params,
+            "unverified": self.unverified(),
+        })
+    }
 }
 
 /// Images are pinned by digest so a deployment is repeatable.
@@ -433,6 +737,224 @@ mod tests {
             ":latest",
         );
         assert!(parse(&tagged).unwrap_err().to_string().contains("sha256"));
+    }
+
+    const TRELLIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/trellis2-512/recipe.ini");
+    const HUNYUAN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/hunyuan3d-21/recipe.ini");
+
+    const BATCH: &str = "[recipe]\nkind = batch\nname = demo\nmodel_id = demo\ncheckpoint = owner/model\n\
+        revision = 0123456789abcdef0123456789abcdef01234567\n[batch]\nentry = run.py\ninputs = source.png\n\
+        outputs = candidate.glb, result.json\nmin_vram_gb = 16\naccelerators = L4, T4\nlicence = MIT\n\
+        licence_url = https://example.test/licence\noutput_use = releasable\ngated =\n";
+
+    #[test]
+    fn a_batch_recipe_needs_no_port_context_or_tokenizer() {
+        let recipe = parse_batch(BATCH).unwrap();
+        assert_eq!(recipe.entry, "run.py");
+        assert_eq!(recipe.inputs, ["source.png"]);
+        assert_eq!(recipe.outputs, ["candidate.glb", "result.json"]);
+        assert_eq!(recipe.min_vram_gb, 16);
+        assert_eq!(recipe.accelerators, ["L4", "T4"]);
+        assert_eq!(
+            (recipe.licence.as_str(), recipe.output_use.as_str()),
+            ("MIT", "releasable")
+        );
+        assert!(recipe.gated.is_empty() && !recipe.private() && !recipe.highmem);
+        assert_eq!(recipe.output_folder(), "out");
+        let summary = recipe.summary();
+        assert_eq!(summary["kind"], "batch");
+        assert_eq!(summary["licence_url"], "https://example.test/licence");
+        assert_eq!(summary["unverified"], json!([]));
+        assert_eq!(summary["produces"], "object-mesh");
+        assert_eq!(summary["restriction"], "");
+    }
+
+    #[test]
+    fn a_restricted_recipe_names_its_restriction_and_only_private_study_is_quarantined() {
+        let restricted = |output_use: &str, restriction: &str| {
+            let mut text = BATCH.replace("output_use = releasable", &format!("output_use = {output_use}"));
+            if !restriction.is_empty() {
+                text += &format!("restriction = {restriction}\n");
+            }
+            parse_batch(&text)
+        };
+        let accepted = restricted("owner-accepted", "A dependency is non-commercial.").unwrap();
+        assert_eq!(accepted.restriction, "A dependency is non-commercial.");
+        assert!(!accepted.private());
+        assert_eq!(accepted.output_folder(), "out");
+        let summary = accepted.summary();
+        assert_eq!(summary["output_use"], "owner-accepted");
+        assert_eq!(summary["restriction"], "A dependency is non-commercial.");
+        let private = restricted("private-study", "Outputs may not leave the study.").unwrap();
+        assert!(private.private());
+        assert_eq!(private.output_folder(), PRIVATE_MARK);
+        // Accepting a restriction means saying which one.
+        for output_use in ["owner-accepted", "private-study"] {
+            let error = restricted(output_use, "").unwrap_err().to_string();
+            assert!(error.contains("`restriction`"), "{output_use}: {error}");
+        }
+        let error = restricted("releasable", "Something.").unwrap_err().to_string();
+        assert!(error.contains("releasable recipe has no `restriction`"), "{error}");
+        // What a recipe makes is one of a known few, a mesh unless said.
+        let splat = parse_batch(&(BATCH.to_string() + "produces = splat\n")).unwrap();
+        assert_eq!(splat.produces, "splat");
+        let error = parse_batch(&(BATCH.to_string() + "produces = sculpture\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("object-mesh, refiner, splat, scene, hair, hands"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_batch_recipe_states_its_script_files_memory_licence_and_use() {
+        let without = |line_start: &str| -> String {
+            BATCH
+                .lines()
+                .filter(|l| !l.starts_with(line_start))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for key in [
+            "entry",
+            "inputs",
+            "outputs",
+            "min_vram_gb",
+            "accelerators",
+            "licence",
+            "licence_url",
+            "output_use",
+            "gated",
+            "checkpoint",
+            "revision",
+        ] {
+            let error = parse_batch(&without(&format!("{key} ="))).unwrap_err().to_string();
+            assert!(error.contains(&format!("`{key}`")), "{key}: {error}");
+        }
+        for (from, to, says) in [
+            (
+                "output_use = releasable",
+                "output_use = commercial",
+                "releasable, owner-accepted, private-study",
+            ),
+            ("accelerators = L4, T4", "accelerators = L4, H100", "A100, L4, T4"),
+            ("accelerators = L4, T4", "accelerators =", "A100, L4, T4"),
+            ("entry = run.py", "entry = ../run.py", "plain names"),
+            ("inputs = source.png", "inputs = /etc/passwd", "plain names"),
+            ("outputs = candidate.glb, result.json", "outputs =", "at least one"),
+            ("min_vram_gb = 16", "min_vram_gb = lots", "number"),
+            ("licence_url = https://", "licence_url = ftp://", "https"),
+            ("gated =", "gated = not-a-repository", "owner/name"),
+            (
+                "revision = 0123456789abcdef0123456789abcdef01234567",
+                "revision = main",
+                "full commit",
+            ),
+            ("checkpoint = owner/model", "checkpoint = model", "owner/name"),
+            ("kind = batch", "kind = batch\nport = 8000", "serves nothing"),
+            ("[batch]", "[tokenizer]\n[batch]", "not [tokenizer]"),
+        ] {
+            assert!(BATCH.contains(from), "{from}");
+            let error = parse_batch(&BATCH.replace(from, to)).unwrap_err().to_string();
+            assert!(error.contains(says), "{to}: {error}");
+        }
+        // One folder up is allowed for a script shared between recipes.
+        assert!(parse_batch(&BATCH.replace("entry = run.py", "entry = run.py\nsupport = ../common/lib.py")).is_ok());
+        assert!(parse_batch(&BATCH.replace("entry = run.py", "entry = run.py\nsupport = ../../lib.py")).is_err());
+    }
+
+    #[test]
+    fn each_kind_of_recipe_is_refused_by_the_other_kinds_operations() {
+        // Whatever loads a recipe to serve it refuses a batch one, in a line.
+        for path in [TRELLIS, HUNYUAN] {
+            let error = format!("{:#}", load(path).unwrap_err());
+            assert!(
+                error.contains("is a batch recipe") && error.contains("serves no endpoint"),
+                "{error}"
+            );
+            assert!(!error.contains('\n'), "{error}");
+        }
+        assert!(
+            parse(BATCH)
+                .unwrap_err()
+                .to_string()
+                .contains("recipe `demo` is a batch recipe")
+        );
+        // And a batch run refuses a recipe that serves.
+        let endpoint = include_str!("../recipes/qwen4-35b-a3b/recipe.ini");
+        let error = parse_batch(endpoint).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "recipe `qwen4-35b-a3b` serves an endpoint: deploy it, it is not a batch recipe"
+        );
+        assert!(parse(&endpoint.replace("[recipe]", "[recipe]\nkind = endpoint")).is_ok());
+        let error = parse(&endpoint.replace("[recipe]", "[recipe]\nkind = job"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("endpoint or batch"), "{error}");
+        assert!(
+            load_batch("no-such-recipe")
+                .unwrap_err()
+                .to_string()
+                .contains("recipe.ini")
+        );
+    }
+
+    #[test]
+    fn the_shipped_batch_recipes_are_pinned_restricted_and_not_built_in() {
+        for (path, name, gated) in [
+            (
+                TRELLIS,
+                "trellis2-512",
+                &["facebook/dinov3-vitl16-pretrain-lvd1689m", "briaai/RMBG-2.0"][..],
+            ),
+            (HUNYUAN, "hunyuan3d-21", &[][..]),
+        ] {
+            let (recipe, scripts) = load_batch(path).unwrap();
+            assert_eq!(recipe.name, name);
+            // Neither has run for real, so neither is compiled in.
+            assert!(!built_in_names().contains(&name));
+            assert!(load(name).is_err());
+            // Both carry a restriction the owner accepted: said in a
+            // sentence, not enforced by renaming.
+            assert_eq!(recipe.output_use, "owner-accepted", "{name}");
+            assert!(!recipe.private() && recipe.output_folder() == "out", "{name}");
+            assert!(
+                recipe.restriction.len() > 40 && recipe.restriction.ends_with('.'),
+                "{name}"
+            );
+            assert_eq!(recipe.produces, "object-mesh", "{name}");
+            assert_eq!(recipe.gated, gated, "{name}");
+            assert!(recipe.licence_url.starts_with("https://github.com/"), "{name}");
+            assert!(
+                full_commit(&recipe.revision) && full_commit(&recipe.pins["code"]),
+                "{name}"
+            );
+            assert!(recipe.outputs.iter().any(|o| o == "result.json"), "{name}");
+            // What nobody has measured is said, not guessed.
+            let unverified = recipe.unverified();
+            assert!(unverified.iter().any(|k| k == "runtime"), "{name}: {unverified:?}");
+            assert!(recipe.pins.values().all(|v| !v.is_empty()), "{name}");
+            let names: Vec<&str> = scripts.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["run.py", "stages.py"], "{name}");
+            assert!(scripts[1].1.contains(PRIVATE_MARK), "the shared stages know the mark");
+        }
+        let (trellis, _) = load_batch(TRELLIS).unwrap();
+        for word in ["RMBG-2.0", "CC BY-NC", "nvdiffrast", "nvdiffrec", "non-commercial"] {
+            assert!(trellis.restriction.contains(word), "{word}");
+        }
+        assert_eq!(trellis.checkpoint, "microsoft/TRELLIS.2-4B");
+        assert_eq!(trellis.revision, "af44b45f2e35a493886929c6d786e563ec68364d");
+        assert_eq!(trellis.min_vram_gb, 24);
+        assert_eq!(trellis.accelerators, ["A100", "L4"]);
+        assert_eq!(trellis.params["background"], "alpha-only");
+        let (hunyuan, _) = load_batch(HUNYUAN).unwrap();
+        for word in ["European Union", "United Kingdom", "South Korea", "improve"] {
+            assert!(hunyuan.restriction.contains(word), "{word}");
+        }
+        assert_eq!(hunyuan.revision, "0b94677654c57bb9a6b6845cd7b704ccf551d327");
+        assert_eq!(hunyuan.params["eligible_territory"], "unconfirmed");
     }
 
     #[test]

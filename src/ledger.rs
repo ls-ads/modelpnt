@@ -567,7 +567,7 @@ impl Ledger {
                  AND (json_extract(e.detail,'$.runtime') IN (SELECT value FROM json_each(?4))
                    OR (e.time>?1-600 AND NOT EXISTS (
                      SELECT 1 FROM events t WHERE t.id>e.id AND t.kind='run_colab'
-                     AND t.outcome IN ('ok','failed')
+                     AND t.outcome IN ('ok','failed','interrupted','stopped','deadline')
                      AND json_extract(t.detail,'$.request_id')=json_extract(e.detail,'$.request_id')))))",
             params![now(), actor, detail.to_string(), serde_json::to_string(&names)?],
         )?;
@@ -576,6 +576,24 @@ impl Ledger {
             "matching worker is pending or running, check colab status and event list"
         );
         Ok(())
+    }
+
+    /// Every event of a detached Colab run, oldest first: time, outcome and
+    /// detail. A run's state is its last event.
+    pub(crate) fn colab_events(&self) -> Result<Vec<(f64, String, Value)>> {
+        let mut statement = self.db.prepare(
+            "SELECT time, outcome, detail FROM events WHERE kind='run_colab'
+             AND json_extract(detail,'$.colab_id') IS NOT NULL ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let detail: String = row.get(2)?;
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                serde_json::from_str(&detail).unwrap_or(Value::Null),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Include claims not yet visible to builds.list. The single INSERT

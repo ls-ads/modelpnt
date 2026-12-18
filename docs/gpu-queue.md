@@ -42,6 +42,20 @@ Wait for readiness after creation. Use the same region and name for all calls, a
 
 ## Colab and RunPod
 
-Use `status_colab` (CLI `colab status`) to check personal subscription and current runtime assignments. Eligibility does not guarantee capacity. Use `run_colab` with a self-contained reviewed worker and no confirmation for an offline preview. A confirmed call holds its connection through execution and cleanup. Another connection can check status concurrently. The shared ledger reserves the worker digest before allocation. A lost creation response may still leave a runtime. Check the exact runtime ID against the ledger and use `stop_colab` only for an abandoned Modelpnt runtime. Verify shutdown separately. Never rely on a terminal disconnect as cleanup.
+| CLI | MCP | Purpose |
+| --- | --- | --- |
+| colab status | status_colab | Subscription, live runtimes, eligible GPUs and runs past their stop time |
+| colab run | run_colab | Plan, then with confirmation run Python code or a batch recipe |
+| colab show | show_colab | Read one detached run in a short call, and optionally upload its outputs |
+| colab list | list_colabs | Detached runs as the ledger last recorded them |
+| colab stop | stop_colab | Release a Modelpnt runtime |
+
+Use `status_colab` to check personal subscription and current runtime assignments. Eligibility does not guarantee capacity. Use `run_colab` without confirmation for an offline preview. The shared ledger reserves the work's digest before allocation. A lost creation response may still leave a runtime. Check the exact runtime ID against the ledger and use `stop_colab` only for an abandoned Modelpnt runtime. Verify shutdown separately. Never rely on a terminal disconnect as cleanup.
+
+A held run is the default. The call stays open through execution and cleanup, each step must finish inside the 300 second transport limit, and the runtime is released before the call returns.
+
+A detached run (`detach: true`) is for work that takes longer. It needs `max_run_s`, at most 21600. The call allocates the runtime, starts the work under a launcher inside it, records the runtime, the session and the stop time in the ledger and returns a `colab_id`. Poll with `show_colab`: state, stage, time left, GPU memory and the end of the log, in one short call. The states are `running`, `finished`, `failed`, `deadline` and `interrupted`. The launcher ends the work at the stop time. It does not release the runtime and does nothing to keep it alive. **A detached runtime bills until `stop_colab` or until Colab reclaims it**, so the coordinator that started a run owns stopping it. `status_colab` and `list_colabs` flag runs past their stop time.
+
+Give `bucket` and `prefix` for inputs and outputs. The runtime's disk is lost with the runtime. A short-lived, bucket-scoped token in `COLAB_STORAGE_TOKEN` travels in one call body and is never recorded. It lasts about an hour, so finish long runs with `show_colab` and `upload: true`, which sends a fresh one. A batch recipe (`recipe`, or `--recipe` on the CLI) supplies the scripts, accelerators and licence terms. See [image-to-3D batch recipes](cloud-art.md) for the layout, what a rerun can skip and the `PRIVATE-study` quarantine.
 
 Use `balance`, `list_instances` and `list_volumes` before considering RunPod. Check the balance and current burn against the owner's authorized cap. Use `plan_deploy` first for a supported deployment. Confirm the price, deadlines and storage cleanup before any spend. Terminate only the named resources owned by the work. Recheck running instances and retained volumes afterward. The Cloud Run L4 recipe does not automatically launch a RunPod instance.
