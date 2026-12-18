@@ -24,7 +24,8 @@ def job(recipe_dir, colab_id="c-test"):
             "inputs": words(batch["inputs"]), "outputs": words(batch["outputs"]),
             "min_vram_gb": int(batch["min_vram_gb"]), "accelerators": words(batch["accelerators"]),
             "licence": batch["licence"], "licence_url": batch["licence_url"],
-            "output_use": batch["output_use"], "gated": words(batch["gated"]),
+            "output_use": batch["output_use"], "restriction": batch.get("restriction", ""),
+            "produces": batch.get("produces", "object-mesh"), "gated": words(batch["gated"]),
             "pins": pins, "params": params, "unverified": unverified,
         },
     }

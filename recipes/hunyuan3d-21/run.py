@@ -1,4 +1,5 @@
-"""Hunyuan3D 2.1 shape: one image to one untextured GLB. Private study only.
+"""Hunyuan3D 2.1 shape: one image to one untextured GLB, under a licence
+whose restrictions the owner has accepted.
 
 modelpnt starts this inside a Colab runtime (`colab run --recipe`). Every
 pin comes from recipe.ini through the run's job file. The script refuses to
@@ -6,9 +7,8 @@ start until the recipe's `eligible_territory` says `confirmed`: the licence
 does not cover the European Union, the United Kingdom or South Korea, and
 nothing here can check where the person or the runtime is.
 
-Every output is written under a PRIVATE-study folder with PRIVATE-study in
-its own name, and the mesh's metadata says so too. A name is a warning,
-not proof: converting the file elsewhere removes it.
+The restriction is carried in result.json and in the mesh's metadata, not
+in file names. Only a recipe marked private-study is quarantined by name.
 
 Stages: gpu, install, generate, validate, preview, result. The texture
 model (hunyuan3d-paintpbr-v2-1) is not run.
@@ -34,12 +34,12 @@ def parse_args(argv=None):
 
 
 def check_eligible(recipe):
-    if recipe["output_use"] != "private-study":
-        raise PermissionError("Hunyuan3D 2.1 outputs are private study only")
+    if recipe["output_use"] == "releasable" or not recipe.get("restriction"):
+        raise PermissionError("Hunyuan3D 2.1's licence restricts its outputs: the recipe must say how")
     if recipe["params"].get("eligible_territory") != "confirmed":
         raise PermissionError(
             "set eligible_territory = confirmed in the recipe only if you and the runtime are outside the "
-            "EU, the UK and South Korea and the use is private study"
+            "EU, the UK and South Korea, where the licence grants nothing"
         )
 
 
@@ -121,7 +121,8 @@ def stage_generate(run, inputs):
         generator=torch.Generator(device="cuda").manual_seed(number(recipe, "seed", 0, 2**31 - 1)),
     )[0]
     times["sample_s"], mark = round(clock() - mark, 3), clock()
-    mesh.metadata.update(private_only=True, licence=recipe["licence"])
+    mesh.metadata.update(private_only=run.private, licence=recipe["licence"], output_use=recipe["output_use"],
+                         restriction=recipe["restriction"])
     mesh.export(str(run.path("candidate.glb")))
     times["export_s"] = round(clock() - mark, 3)
     return {"peak_vram_bytes": int(torch.cuda.max_memory_allocated()), "timings": times,

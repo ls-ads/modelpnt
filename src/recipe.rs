@@ -256,8 +256,13 @@ pub fn parse(text: &str) -> Result<Recipe> {
     Ok(recipe)
 }
 
-/// What a batch recipe's licences let its outputs be used for.
-pub const OUTPUT_USES: &[&str] = &["releasable", "private-study"];
+/// What a batch recipe's licences let its outputs be used for:
+/// `releasable` has no restriction; `owner-accepted` has one the owner has
+/// knowingly taken on for this recipe; `private-study` has one that keeps
+/// every output quarantined under the mark below.
+pub const OUTPUT_USES: &[&str] = &["releasable", "owner-accepted", "private-study"];
+/// What a batch recipe makes, so a pipeline can tell a mesh from a splat.
+pub const PRODUCES: &[&str] = &["object-mesh", "refiner", "splat", "scene", "hair", "hands"];
 /// Every file a `private-study` recipe writes carries this in its name, so
 /// one that strays into a release is recognised on sight.
 pub const PRIVATE_MARK: &str = "PRIVATE-study";
@@ -287,8 +292,13 @@ pub struct BatchRecipe {
     pub highmem: bool,
     pub licence: String,
     pub licence_url: String,
-    /// `releasable` or `private-study`.
+    /// One of `OUTPUT_USES`.
     pub output_use: String,
+    /// One plain sentence naming the licence restriction. Stated whenever
+    /// the outputs are not releasable, and carried into every result.
+    pub restriction: String,
+    /// One of `PRODUCES`; `object-mesh` unless the recipe says.
+    pub produces: String,
     /// Hugging Face repositories the person must have been granted.
     pub gated: Vec<String>,
     /// Every other pinned commit or version the script uses, by name.
@@ -413,6 +423,17 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
     if !OUTPUT_USES.contains(&output_use.as_str()) {
         bail!("[batch] `output_use` is one of {}", OUTPUT_USES.join(", "));
     }
+    let restriction = body.get("restriction").cloned().unwrap_or_default();
+    if output_use == "releasable" && !restriction.is_empty() {
+        bail!("[batch] a releasable recipe has no `restriction`: state the output_use the restriction calls for");
+    }
+    if output_use != "releasable" && restriction.is_empty() {
+        bail!("[batch] needs `restriction`: one sentence naming what the licence restricts");
+    }
+    let produces = body.get("produces").cloned().unwrap_or_else(|| PRODUCES[0].to_string());
+    if !PRODUCES.contains(&produces.as_str()) {
+        bail!("[batch] `produces` is one of {}", PRODUCES.join(", "));
+    }
     let gated = stated("gated")?;
     if !gated.iter().all(|repo| repository(repo)) {
         bail!("[batch] `gated` lists Hugging Face repositories, `owner/name`");
@@ -433,6 +454,8 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         licence: field(body, "licence", "batch")?,
         licence_url,
         output_use,
+        restriction,
+        produces,
         gated,
         pins: all.get("pins").cloned().unwrap_or_default(),
         params: all.get("params").cloned().unwrap_or_default(),
@@ -470,7 +493,8 @@ impl BatchRecipe {
 
     /// The folder, in the run and in the bucket, that every output goes
     /// under. A private-study recipe's carries the mark, and nothing in
-    /// the run can choose another.
+    /// the run can choose another. An owner-accepted recipe's outputs are
+    /// not renamed: its restriction travels in result.json instead.
     pub fn output_folder(&self) -> &'static str {
         if self.private() { PRIVATE_MARK } else { "out" }
     }
@@ -495,7 +519,8 @@ impl BatchRecipe {
             "entry": self.entry, "inputs": self.inputs, "outputs": self.outputs,
             "min_vram_gb": self.min_vram_gb, "accelerators": self.accelerators,
             "licence": self.licence, "licence_url": self.licence_url,
-            "output_use": self.output_use, "output_folder": self.output_folder(),
+            "output_use": self.output_use, "restriction": self.restriction,
+            "produces": self.produces, "output_folder": self.output_folder(),
             "gated": self.gated, "pins": self.pins, "params": self.params,
             "unverified": self.unverified(),
         })
@@ -740,6 +765,46 @@ mod tests {
         assert_eq!(summary["kind"], "batch");
         assert_eq!(summary["licence_url"], "https://example.test/licence");
         assert_eq!(summary["unverified"], json!([]));
+        assert_eq!(summary["produces"], "object-mesh");
+        assert_eq!(summary["restriction"], "");
+    }
+
+    #[test]
+    fn a_restricted_recipe_names_its_restriction_and_only_private_study_is_quarantined() {
+        let restricted = |output_use: &str, restriction: &str| {
+            let mut text = BATCH.replace("output_use = releasable", &format!("output_use = {output_use}"));
+            if !restriction.is_empty() {
+                text += &format!("restriction = {restriction}\n");
+            }
+            parse_batch(&text)
+        };
+        let accepted = restricted("owner-accepted", "A dependency is non-commercial.").unwrap();
+        assert_eq!(accepted.restriction, "A dependency is non-commercial.");
+        assert!(!accepted.private());
+        assert_eq!(accepted.output_folder(), "out");
+        let summary = accepted.summary();
+        assert_eq!(summary["output_use"], "owner-accepted");
+        assert_eq!(summary["restriction"], "A dependency is non-commercial.");
+        let private = restricted("private-study", "Outputs may not leave the study.").unwrap();
+        assert!(private.private());
+        assert_eq!(private.output_folder(), PRIVATE_MARK);
+        // Accepting a restriction means saying which one.
+        for output_use in ["owner-accepted", "private-study"] {
+            let error = restricted(output_use, "").unwrap_err().to_string();
+            assert!(error.contains("`restriction`"), "{output_use}: {error}");
+        }
+        let error = restricted("releasable", "Something.").unwrap_err().to_string();
+        assert!(error.contains("releasable recipe has no `restriction`"), "{error}");
+        // What a recipe makes is one of a known few, a mesh unless said.
+        let splat = parse_batch(&(BATCH.to_string() + "produces = splat\n")).unwrap();
+        assert_eq!(splat.produces, "splat");
+        let error = parse_batch(&(BATCH.to_string() + "produces = sculpture\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("object-mesh, refiner, splat, scene, hair, hands"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -771,7 +836,7 @@ mod tests {
             (
                 "output_use = releasable",
                 "output_use = commercial",
-                "releasable, private-study",
+                "releasable, owner-accepted, private-study",
             ),
             ("accelerators = L4, T4", "accelerators = L4, H100", "A100, L4, T4"),
             ("accelerators = L4, T4", "accelerators =", "A100, L4, T4"),
@@ -837,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_batch_recipes_are_pinned_quarantined_and_not_built_in() {
+    fn the_shipped_batch_recipes_are_pinned_restricted_and_not_built_in() {
         for (path, name, gated) in [
             (
                 TRELLIS,
@@ -851,9 +916,15 @@ mod tests {
             // Neither has run for real, so neither is compiled in.
             assert!(!built_in_names().contains(&name));
             assert!(load(name).is_err());
-            // Both stay out of releases until their licences allow it.
-            assert!(recipe.private(), "{name}");
-            assert_eq!(recipe.output_folder(), PRIVATE_MARK);
+            // Both carry a restriction the owner accepted: said in a
+            // sentence, not enforced by renaming.
+            assert_eq!(recipe.output_use, "owner-accepted", "{name}");
+            assert!(!recipe.private() && recipe.output_folder() == "out", "{name}");
+            assert!(
+                recipe.restriction.len() > 40 && recipe.restriction.ends_with('.'),
+                "{name}"
+            );
+            assert_eq!(recipe.produces, "object-mesh", "{name}");
             assert_eq!(recipe.gated, gated, "{name}");
             assert!(recipe.licence_url.starts_with("https://github.com/"), "{name}");
             assert!(
@@ -870,12 +941,18 @@ mod tests {
             assert!(scripts[1].1.contains(PRIVATE_MARK), "the shared stages know the mark");
         }
         let (trellis, _) = load_batch(TRELLIS).unwrap();
+        for word in ["RMBG-2.0", "CC BY-NC", "nvdiffrast", "nvdiffrec", "non-commercial"] {
+            assert!(trellis.restriction.contains(word), "{word}");
+        }
         assert_eq!(trellis.checkpoint, "microsoft/TRELLIS.2-4B");
         assert_eq!(trellis.revision, "af44b45f2e35a493886929c6d786e563ec68364d");
         assert_eq!(trellis.min_vram_gb, 24);
         assert_eq!(trellis.accelerators, ["A100", "L4"]);
         assert_eq!(trellis.params["background"], "alpha-only");
         let (hunyuan, _) = load_batch(HUNYUAN).unwrap();
+        for word in ["European Union", "United Kingdom", "South Korea", "improve"] {
+            assert!(hunyuan.restriction.contains(word), "{word}");
+        }
         assert_eq!(hunyuan.revision, "0b94677654c57bb9a6b6845cd7b704ccf551d327");
         assert_eq!(hunyuan.params["eligible_territory"], "unconfirmed");
     }

@@ -179,6 +179,10 @@ impl Job {
     /// What identifies this work: the scripts, and where their results go.
     /// Two sessions may not allocate for the same one at once.
     fn digest(&self) -> String {
+        // A single script and no bucket hashes as the source alone did.
+        if self.scripts.len() == 1 && self.bucket.is_none() {
+            return format!("{:x}", Sha256::digest(&self.scripts[0].1));
+        }
         let mut hash = Sha256::new();
         for (name, text) in &self.scripts {
             hash.update(name.as_bytes());
@@ -188,10 +192,6 @@ impl Job {
         }
         if let (Some(bucket), Some(prefix)) = (&self.bucket, &self.prefix) {
             hash.update(format!("gs://{bucket}/{prefix}"));
-        }
-        // A single script and no bucket hashes as the source alone did.
-        if self.scripts.len() == 1 && self.bucket.is_none() {
-            return format!("{:x}", Sha256::digest(&self.scripts[0].1));
         }
         format!("{:x}", hash.finalize())
     }
@@ -1154,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_recipe_runs_detached_on_its_own_accelerators_under_its_quarantine() {
+    fn a_batch_recipe_runs_detached_on_its_own_accelerators_carrying_its_restriction() {
         let base = json!({"recipe":TRELLIS,"detach":true,"max_run_s":7200,
             "bucket":"art-bucket","prefix":"zoo/stump-01"});
         let with = |extra: Value| {
@@ -1164,17 +1164,24 @@ mod tests {
         };
         let work = with(json!({})).unwrap();
         assert_eq!(work.accelerators, ["A100", "L4"]);
-        assert_eq!(work.output_folder(), recipe::PRIVATE_MARK);
+        assert_eq!(work.output_folder(), "out");
         assert_eq!(work.scripts[0].0, "run.py");
         assert_eq!(work.scripts[1].0, "stages.py");
         let plan = work.plan();
-        assert_eq!(plan["output_folder"], "PRIVATE-study");
-        assert_eq!(plan["recipe"]["output_use"], "private-study");
+        assert_eq!(plan["output_folder"], "out");
+        assert_eq!(plan["recipe"]["output_use"], "owner-accepted");
+        assert!(
+            plan["recipe"]["restriction"]
+                .as_str()
+                .unwrap()
+                .contains("non-commercial")
+        );
         assert_eq!(plan["runtimeSpec"]["shape"], "SHAPE_HIGHMEM");
         assert!(!plan.to_string().contains("def orchestrate"));
         let file = job_file(&work, "c-0123456789ab", 0.0);
-        assert_eq!(file["out_name"], "PRIVATE-study");
-        assert_eq!(file["output_use"], "private-study");
+        assert_eq!(file["out_name"], "out");
+        assert_eq!(file["output_use"], "owner-accepted");
+        assert_eq!(file["recipe"]["restriction"], plan["recipe"]["restriction"]);
         assert_eq!(file["inputs"][0], "source.png");
         assert_eq!(
             file["recipe"]["licence"],
@@ -1194,18 +1201,18 @@ mod tests {
     }
 
     #[test]
-    fn a_recipe_run_starts_on_the_first_eligible_accelerator_and_records_its_quarantine() {
+    fn a_recipe_run_starts_on_the_first_eligible_accelerator_and_records_its_output_use() {
         let ops = ops(&[("COLAB_STORAGE_TOKEN", TOKEN)]);
         let fake = Fake::new();
         let args = json!({"recipe":TRELLIS,"detach":true,"max_run_s":7200,"bucket":"art-bucket",
             "prefix":"zoo/stump-01","confirm":true});
         let started = run(&ops, &fake, args).unwrap();
-        assert_eq!(started["output_folder"], "PRIVATE-study");
+        assert_eq!(started["output_folder"], "out");
         assert_eq!(fake.live.borrow()[0]["runtimeSpec"]["accelerator"], "A100");
         let listed = &runs(&ops).unwrap()[0];
         assert_eq!(listed["recipe"], "trellis2-512");
-        assert_eq!(listed["output_use"], "private-study");
-        assert_eq!(listed["output_folder"], "PRIVATE-study");
+        assert_eq!(listed["output_use"], "owner-accepted");
+        assert_eq!(listed["output_folder"], "out");
         assert_eq!(listed["prefix"], "zoo/stump-01");
     }
 

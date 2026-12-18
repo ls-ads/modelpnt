@@ -38,16 +38,22 @@ class HunyuanTest(unittest.TestCase):
             recipe_run.parse_args(["--stage", "weights"])
 
     def test_the_recipe_ships_unconfirmed_and_the_script_refuses_it(self):
-        self.assertEqual(self.recipe["output_use"], "private-study")
+        self.assertEqual(self.recipe["output_use"], "owner-accepted")
+        for word in ("European Union", "United Kingdom", "South Korea", "improve"):
+            self.assertIn(word, self.recipe["restriction"])
         self.assertEqual(self.recipe["gated"], [])
         self.assertEqual(self.recipe["params"]["eligible_territory"], "unconfirmed")
         with self.assertRaises(PermissionError):
             recipe_run.check_eligible(self.recipe)
         confirmed = dict(self.recipe, params=dict(self.recipe["params"], eligible_territory="confirmed"))
         recipe_run.check_eligible(confirmed)
-        # Confirming the territory never makes the outputs releasable.
+        # Confirming the territory never makes the outputs releasable,
+        # and a restricted use must say what the restriction is.
         with self.assertRaises(PermissionError):
             recipe_run.check_eligible(dict(confirmed, output_use="releasable"))
+        with self.assertRaises(PermissionError):
+            recipe_run.check_eligible(dict(confirmed, restriction=""))
+        recipe_run.check_eligible(dict(confirmed, output_use="private-study"))
         with mock.patch.dict(os.environ, {"MODELPNT_JOB": str(self.root / "job.json"),
                                           "MODELPNT_OUT_DIR": str(self.out),
                                           "MODELPNT_INPUT_DIR": str(self.inputs)}):
@@ -66,10 +72,8 @@ class HunyuanTest(unittest.TestCase):
         self.assertRegex(self.recipe["revision"], r"^[0-9a-f]{40}$")
         self.assertIn("vram_shape", self.recipe["unverified"])
 
-    def test_outputs_are_quarantined_by_folder_and_by_name(self):
-        with self.assertRaises(ValueError):
-            stages.Run(self.job, self.root / "out")
-        run = stages.Run(self.job, self.out)
+    def run_once(self, job, out):
+        run = stages.Run(job, out)
         calls = []
 
         def child(stage):
@@ -86,13 +90,31 @@ class HunyuanTest(unittest.TestCase):
                 mock.patch.object(stages, "render_preview", return_value={"skipped": "none", "frames": []}):
             result = recipe_run.orchestrate(run, self.inputs, child=child)
         self.assertEqual(calls, ["gpu", "install", "generate"])
-        written = [p.name for p in self.out.iterdir() if p.is_file() and p.name != "progress.json"]
-        self.assertTrue(written and all(name.startswith("PRIVATE-study-") for name in written), written)
-        self.assertTrue(result["private"])
+        written = sorted(p.name for p in out.iterdir() if p.is_file() and p.name != "progress.json")
+        return written, result
+
+    def test_an_accepted_restriction_is_recorded_and_outputs_keep_their_names(self):
+        self.assertEqual(self.job["out_name"], "out")
+        written, result = self.run_once(self.job, self.out)
+        self.assertEqual(written, ["candidate.glb", "result.json", "validation.json"])
+        self.assertLessEqual(set(written), set(self.recipe["outputs"]))
+        self.assertFalse(result["private"])
+        self.assertEqual(result["output_use"], "owner-accepted")
+        self.assertEqual(result["restriction"], self.recipe["restriction"])
         self.assertFalse(result["textured"])
         self.assertEqual(result["licence"], "LicenseRef-Tencent-Hunyuan-3D-2.1-Community")
         self.assertTrue(result["licence_url"].startswith("https://github.com/Tencent-Hunyuan/"))
         self.assertEqual(result["revisions"]["tencent/Hunyuan3D-2.1"], self.recipe["revision"])
+
+    def test_marked_private_study_the_same_run_is_quarantined_by_folder_and_name(self):
+        job = dict(self.job, recipe=dict(self.recipe, output_use="private-study"))
+        with self.assertRaises(ValueError):
+            stages.Run(job, self.out)
+        private = self.root / "PRIVATE-study"
+        private.mkdir()
+        written, result = self.run_once(job, private)
+        self.assertTrue(written and all(name.startswith("PRIVATE-study-") for name in written), written)
+        self.assertTrue(result["private"])
 
 
 if __name__ == "__main__":

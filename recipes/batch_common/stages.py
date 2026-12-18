@@ -76,7 +76,8 @@ class Run:
 
     def name(self, filename):
         """An output's file name. A private-study one carries the mark
-        itself, so it is recognised after it leaves its folder."""
+        itself, so it is recognised after it leaves its folder. Any other
+        use, owner-accepted included, keeps the plain name."""
         return f"{PRIVATE_MARK}-{filename}" if self.private else filename
 
     def path(self, filename):
@@ -128,7 +129,8 @@ class Run:
         return info
 
     def result(self, revisions, extra):
-        """result.json: what ran, on what, under which licence."""
+        """result.json: what ran, on what, under which licence and with
+        which restriction, whatever the output's file name says."""
         recipe = self.recipe
         outputs = {
             p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)}
@@ -137,7 +139,8 @@ class Run:
         }
         value = {
             "recipe": recipe["name"], "colab_id": self.job.get("colab_id", ""),
-            "output_use": recipe["output_use"], "private": self.private,
+            "output_use": recipe["output_use"], "restriction": recipe.get("restriction", ""),
+            "produces": recipe.get("produces", "object-mesh"), "private": self.private,
             "licence": recipe["licence"], "licence_url": recipe["licence_url"], "gated": recipe["gated"],
             "revisions": revisions, "params": recipe.get("params", {}),
             "unverified": recipe.get("unverified", []),

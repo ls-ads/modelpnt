@@ -1,12 +1,20 @@
 # Image-to-3D batch recipes on Colab
 
-Two batch recipes turn one image into one GLB on a personal Colab GPU: [TRELLIS.2 at 512](../recipes/trellis2-512/README.md) (textured) and [Hunyuan3D 2.1](../recipes/hunyuan3d-21/README.md) (shape only). **Neither has run yet.** The launcher, the stage bookkeeping and the recipe parsing are tested offline. The install, the inference, the peak memory and the preview render are not, and every such value is marked `UNVERIFIED` in the recipe and repeated in `result.json`. Both recipes are `private-study`: their outputs may not go into a release.
+Two batch recipes turn one image into one GLB on a personal Colab GPU: [TRELLIS.2 at 512](../recipes/trellis2-512/README.md) (textured) and [Hunyuan3D 2.1](../recipes/hunyuan3d-21/README.md) (shape only). **Neither has run yet.** The launcher, the stage bookkeeping and the recipe parsing are tested offline. The install, the inference, the peak memory and the preview render are not, and every such value is marked `UNVERIFIED` in the recipe and repeated in `result.json`. Both recipes are `owner-accepted`: each licence has a restriction the owner has knowingly taken on, stated in the recipe and repeated in every `result.json`.
 
 The candidate is a starting point. It has no rig, animation or sockets. Finalize it in Blender for scale, origin, topology and triangle budget, then validate it in the game.
 
 ## What a batch recipe is
 
-A recipe with `kind = batch` runs a script to completion instead of serving an endpoint. It has no `port`, `context`, `[tokenizer]`, `[runtime.NAME]` or `[compute]`. Its `[batch]` section states the entry script, the inputs it reads, the outputs it writes, `min_vram_gb`, the accelerators to try in order, `licence`, `licence_url`, `output_use` (`releasable` or `private-study`) and `gated`, the Hugging Face repositories the person must have been granted. `[pins]` holds every other commit and version the script uses. `[params]` holds its choices. The script reads all of them from the run's job file and holds no pins of its own.
+A recipe with `kind = batch` runs a script to completion instead of serving an endpoint. It has no `port`, `context`, `[tokenizer]`, `[runtime.NAME]` or `[compute]`. Its `[batch]` section states the entry script, the inputs it reads, the outputs it writes, `min_vram_gb`, the accelerators to try in order, `licence`, `licence_url`, `output_use`, `gated` (the Hugging Face repositories the person must have been granted) and optionally `produces` (`object-mesh` unless given; also `refiner`, `splat`, `scene`, `hair`, `hands`).
+
+| `output_use` | Meaning | Outputs |
+| --- | --- | --- |
+| `releasable` | No licence restriction. A `restriction` is refused. | Plain names under `out/` |
+| `owner-accepted` | A restriction the owner has accepted for this recipe. `restriction` is required: one sentence naming it. | Plain names under `out/` |
+| `private-study` | A restriction that keeps outputs out of everything else. `restriction` is required. | Quarantined under `PRIVATE-study/` |
+
+`licence`, `licence_url`, `output_use` and `restriction` are written into `result.json` whatever the use. `[pins]` holds every other commit and version the script uses. `[params]` holds its choices. The script reads all of them from the run's job file and holds no pins of its own.
 
 Deploy, fanout, cache and the other endpoint operations refuse a batch recipe in one line. `colab run --recipe` refuses an endpoint recipe the same way. Batch recipes load by path only. None is compiled in until it has run for real.
 
@@ -15,7 +23,7 @@ Deploy, fanout, cache and the other endpoint operations refuse a batch recipe in
 - Colab bills the signed-in person's compute units for as long as the runtime exists. Nothing reads the remaining balance. Check it in Colab before and after.
 - Read the licences. TRELLIS.2's code and weights are MIT, but the recipe installs nvdiffrast and nvdiffrec under NVIDIA source licences that allow non-commercial use only, and the upstream background model `briaai/RMBG-2.0` is CC BY-NC 4.0. Hunyuan3D 2.1's licence excludes the European Union, the United Kingdom and South Korea, forbids using outputs to improve another model, and needs a separate licence above a million monthly users.
 - Request access to `facebook/dinov3-vitl16-pretrain-lvd1689m` for TRELLIS.2. Request `briaai/RMBG-2.0` only if you change `background` to it. Hunyuan3D 2.1 has no gated weights.
-- Hunyuan3D 2.1 refuses to start until `eligible_territory = confirmed` is written in its recipe. Write it only if you and the runtime are outside the excluded territories.
+- Hunyuan3D 2.1 refuses to start until `eligible_territory = confirmed` is written in its recipe. Accepting the licence's restrictions does not cover this one: the licence grants nothing inside the excluded territories. Write it only if you and the runtime are outside them.
 
 ## Storage
 
@@ -23,7 +31,7 @@ The runtime's disk disappears with the runtime. A Cloud Storage prefix is the on
 
 ```text
 gs://BUCKET/PREFIX/inputs/...          what the recipe declares as inputs
-gs://BUCKET/PREFIX/out/...             outputs of a releasable recipe
+gs://BUCKET/PREFIX/out/...             outputs of a releasable or owner-accepted recipe
 gs://BUCKET/PREFIX/PRIVATE-study/...   outputs of a private-study recipe
 ```
 
@@ -46,7 +54,7 @@ That prints the plan: the runtime, the recipe with its licence and unverified fi
 ```sh
 modelpnt colab show --project PROJECT --colab-id c-0123456789ab
 modelpnt colab show --project PROJECT --colab-id c-0123456789ab --upload
-modelpnt colab show --project PROJECT --colab-id c-0123456789ab --output PRIVATE-study-result.json
+modelpnt colab show --project PROJECT --colab-id c-0123456789ab --output result.json
 modelpnt colab list
 modelpnt colab stop --project PROJECT --runtime runtimes/modelpnt-ID --yes
 ```
@@ -80,12 +88,14 @@ A runtime reclaimed during install or generate loses that stage. If the upload n
 
 ## Outputs
 
-`result.json` records the recipe, licence, licence URL, gated repositories, output use, every revision used, the params, per-stage seconds and whether each was skipped, the GPU name, peak GPU memory from `torch.cuda.max_memory_allocated`, Python and torch versions, each output's size and SHA-256, the geometry check and the preview report.
+`result.json` records the recipe, licence, licence URL, output use, restriction, gated repositories, what the recipe produces, every revision used, the params, per-stage seconds and whether each was skipped, the GPU name, peak GPU memory from `torch.cuda.max_memory_allocated`, Python and torch versions, each output's size and SHA-256, the geometry check and the preview report.
 
 The geometry check reads the GLB back: header, vertex and face counts, bounds, watertightness and degenerate faces. Without trimesh it reports the header and says the rest was skipped. The preview tries pyrender over EGL, then an untextured matplotlib silhouette. If neither runs it writes no image and lists the reasons.
 
 ## Quarantine
 
+Neither shipped recipe is quarantined now. Accepting a restriction does not remove it: the outputs of both remain non-commercial or territory-bound as their `restriction` says, and that sentence is all that travels with them.
+
 Outputs of a `private-study` recipe go under a `PRIVATE-study` folder, in the run and in the bucket, and each file's own name starts with `PRIVATE-study-`. modelpnt chooses the folder from the recipe; no argument changes it. The launcher refuses a private-study job aimed anywhere else, and the script refuses to write outside it.
 
-A name is a warning, not provenance. Renaming or converting a file removes it. Keep these files and anything derived from them out of repositories, depots and shipping assets. A later artifact store should refuse to promote any object whose path contains `PRIVATE-study` or whose `result.json` says `"private": true`. That check does not exist yet.
+A name is a warning, not provenance. Renaming or converting a file removes it. Keep these files and anything derived from them out of repositories, depots and shipping assets. A later artifact store should refuse to promote any object whose path contains `PRIVATE-study` or whose `result.json` says `"private": true`. It should also copy `licence`, `licence_url`, `output_use` and `restriction` from `result.json` into each artifact's provenance, for every use. Neither exists yet: `result.json` is the hook.

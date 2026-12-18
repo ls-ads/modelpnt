@@ -42,9 +42,11 @@ class TrellisTest(unittest.TestCase):
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             recipe_run.parse_args(["--stage", "result"])
 
-    def test_the_recipe_is_private_study_with_both_gated_repositories(self):
-        self.assertEqual(self.recipe["output_use"], "private-study")
-        self.assertEqual(self.job["out_name"], "PRIVATE-study")
+    def test_the_recipe_carries_an_accepted_restriction_and_both_gated_repositories(self):
+        self.assertEqual(self.recipe["output_use"], "owner-accepted")
+        self.assertEqual(self.job["out_name"], "out")
+        for word in ("RMBG-2.0", "CC BY-NC", "nvdiffrast", "nvdiffrec", "non-commercial"):
+            self.assertIn(word, self.recipe["restriction"])
         self.assertEqual(self.recipe["gated"], ["facebook/dinov3-vitl16-pretrain-lvd1689m", "briaai/RMBG-2.0"])
         self.assertEqual(self.recipe["min_vram_gb"], 24)
         self.assertEqual(self.recipe["accelerators"], ["A100", "L4"])
@@ -118,17 +120,15 @@ class TrellisTest(unittest.TestCase):
                 mock.patch.object(stages, "render_preview", return_value=preview):
             return recipe_run.orchestrate(run, self.inputs, child=child)
 
-    def test_a_run_writes_quarantined_outputs_and_a_complete_result(self):
+    def test_a_run_writes_its_declared_outputs_and_a_complete_result(self):
         calls = []
         result = self.orchestrate(calls)
         self.assertEqual(calls, ["gpu", "install", "weights", "generate"])
         names = sorted(p.name for p in self.out.iterdir() if p.is_file() and p.name != "progress.json")
-        self.assertEqual(names, ["PRIVATE-study-candidate.glb", "PRIVATE-study-result.json",
-                                 "PRIVATE-study-validation.json"])
-        # Every file written is one the recipe declares, under the mark.
-        declared = {"PRIVATE-study-" + name for name in self.recipe["outputs"]}
-        self.assertLessEqual(set(names), declared)
-        saved = json.loads((self.out / "PRIVATE-study-result.json").read_text())
+        self.assertEqual(names, ["candidate.glb", "result.json", "validation.json"])
+        # Every file written is one the recipe declares.
+        self.assertLessEqual(set(names), set(self.recipe["outputs"]))
+        saved = json.loads((self.out / "result.json").read_text())
         self.assertEqual(saved, result)
         self.assertEqual(saved["peak_vram_bytes"], 123)
         self.assertEqual(saved["gpu"]["name"], "Test A100")
@@ -136,7 +136,10 @@ class TrellisTest(unittest.TestCase):
         self.assertEqual(saved["revisions"]["code"], self.recipe["pins"]["code"])
         self.assertNotIn("vram_at_512", saved["revisions"])
         self.assertEqual(saved["licence"], self.recipe["licence"])
-        self.assertEqual(saved["output_use"], "private-study")
+        self.assertEqual(saved["output_use"], "owner-accepted")
+        self.assertEqual(saved["restriction"], self.recipe["restriction"])
+        self.assertFalse(saved["private"])
+        self.assertEqual(saved["produces"], "object-mesh")
         self.assertEqual(saved["generate_timings"], {"sample_s": 1.5})
         self.assertEqual(set(saved["stages"]), {"install", "weights", "generate", "validate", "preview"})
         self.assertIn("skipped", saved["preview"])

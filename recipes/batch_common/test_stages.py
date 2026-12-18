@@ -12,7 +12,8 @@ import stages  # noqa: E402
 
 def recipe(output_use="releasable"):
     return {"name": "demo", "output_use": output_use, "licence": "MIT", "licence_url": "https://example.test/l",
-            "gated": ["owner/gated"], "pins": {"code": "a" * 40}, "params": {"seed": "1"},
+            "restriction": "" if output_use == "releasable" else "A dependency is non-commercial.",
+            "produces": "object-mesh", "gated": ["owner/gated"], "pins": {"code": "a" * 40}, "params": {"seed": "1"},
             "unverified": ["runtime"], "min_vram_gb": 24}
 
 
@@ -47,6 +48,13 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(run.name("candidate.glb"), "PRIVATE-study-candidate.glb")
         self.assertEqual(run.path("result.json").parent.name, "PRIVATE-study")
         self.assertEqual(self.run_in("out").name("candidate.glb"), "candidate.glb")
+        # An accepted restriction is recorded, not enforced by renaming.
+        accepted = self.run_in("out", "owner-accepted")
+        self.assertEqual(accepted.name("candidate.glb"), "candidate.glb")
+        result = accepted.result({}, {})
+        self.assertEqual((result["output_use"], result["private"]), ("owner-accepted", False))
+        self.assertEqual(result["restriction"], "A dependency is non-commercial.")
+        self.assertTrue((accepted.out / "result.json").is_file())
 
     def test_a_stage_is_skipped_only_when_its_outputs_are_proven(self):
         run, calls = self.run_in("out"), []
@@ -94,7 +102,7 @@ class StagesTest(unittest.TestCase):
         value = run.result({"owner/model": "b" * 40}, {"peak_vram_bytes": 5, "gpu": {"name": "Test GPU"}})
         saved = json.loads((run.out / "PRIVATE-study-result.json").read_text())
         self.assertEqual(saved, value)
-        for key in ("recipe", "output_use", "private", "licence", "licence_url", "gated", "revisions",
+        for key in ("recipe", "output_use", "restriction", "produces", "private", "licence", "licence_url", "gated", "revisions",
                     "params", "unverified", "stages", "outputs", "peak_vram_bytes", "gpu"):
             self.assertIn(key, saved)
         self.assertTrue(saved["private"])
