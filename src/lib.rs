@@ -35,6 +35,8 @@
 //! - `tasks` — durable tasks on a persistent worker VM: workspaces, workers,
 //!   tasks and their artifacts, exchanged through a bucket. `snapshot` builds
 //!   the deterministic source archive; `storage` is the bucket.
+//! - `batches` — batch recipes on a RunPod Pod that ends itself: the GPU is
+//!   the cheapest with the recipe's memory, and `max_run_s` is a hard limit.
 //! - `inputs` — the pinned files a batch recipe declares, downloaded on this
 //!   machine with the person's Hugging Face key (`huggingface`), checked
 //!   against their pins and put in the run's bucket.
@@ -48,6 +50,7 @@
 //!   printed.
 //! - `secrets` — the OS credential store: get, set, delete, read hidden.
 
+pub mod batches;
 pub mod bench;
 mod builds;
 pub mod cache;

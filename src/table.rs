@@ -253,6 +253,46 @@ const INPUT_BUCKET: Param = must(
 );
 const INPUT_PREFIX: Param = must("prefix", TEXT, "Path inside the bucket that is the run's folder.");
 pub const COLAB_ACCELERATORS: &[&str] = &["A100", "L4", "T4"];
+const BATCH_ID: Param = must("batch_id", TEXT, "The batch_id run_batch returned.");
+/// What a RunPod batch run is: the same for its plan and for the run.
+const BATCH_PARAMS: [Param; 6] = [
+    INPUT_RECIPE,
+    must(
+        "bucket",
+        TEXT,
+        "Cloud Storage bucket the run reads inputs from and uploads outputs to, without gs://.",
+    ),
+    INPUT_PREFIX,
+    must(
+        "max_run_s",
+        Kind::Int {
+            min: crate::batches::MIN_RUN_S,
+            max: crate::batches::MAX_RUN_S,
+        },
+        "Hard limit in seconds from this call: the Pod is terminated by then whatever it is doing. The most \
+         the run can cost is the GPU's hourly price for this long.",
+    ),
+    p(
+        "gpu",
+        TEXT,
+        "A RunPod GPU type by id or name, instead of the cheapest with the recipe's memory.",
+    ),
+    or(
+        "secure",
+        Kind::Bool,
+        Default::Bool(false),
+        "Use Secure Cloud only. Otherwise Community Cloud is preferred and Secure is the fallback.",
+    ),
+];
+const RUN_BATCH_PARAMS: [Param; 7] = [
+    BATCH_PARAMS[0],
+    BATCH_PARAMS[1],
+    BATCH_PARAMS[2],
+    BATCH_PARAMS[3],
+    BATCH_PARAMS[4],
+    BATCH_PARAMS[5],
+    CONFIRM,
+];
 /// The states `list_tasks` filters by: the worker's, and `unsent` for a
 /// task whose queue write was never confirmed.
 pub const TASK_STATES: &[&str] = &[
@@ -614,6 +654,70 @@ pub const OPS: &[Op] = &[
         ],
         powers: &[Power::Deploy],
         hints: acts(true, false, true),
+    },
+    Op {
+        name: "plan_batch",
+        summary: "What run_batch would create for a batch recipe on RunPod: the cheapest GPU type with the \
+                  recipe's memory and stock now, its price, the runner-up, the most the run can cost \
+                  (price times max_run_s), the account balance, the image and which pinned inputs would be \
+                  staged first. Creates and spends nothing.",
+        params: &BATCH_PARAMS,
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "run_batch",
+        summary: "Run a batch recipe on a RunPod Pod that ends itself. Stages the recipe's pinned inputs first \
+                  (staged false: no Pod was created; call again), refuses a run that can cost more than the \
+                  account balance or the MCP compute budget, then creates the Pod and starts the run. The Pod \
+                  is terminated when the run ends and its outputs are in the bucket, and at max_run_s at the \
+                  latest. Answers booting when the Pod is still starting: show_batch then starts the run.",
+        params: &RUN_BATCH_PARAMS,
+        powers: &[Power::Deploy, Power::Content],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "show_batch",
+        summary: "Read a RunPod batch run in one short call: state, stage, GPU, time left and the end of its \
+                  log. Starts a run whose Pod was still booting, terminates a Pod whose run has ended, and \
+                  reads how a run ended from its bucket once the Pod is gone.",
+        params: &[
+            BATCH_ID,
+            or(
+                "log_bytes",
+                Kind::Int { min: 0, max: 16384 },
+                Default::Int(2000),
+                "How much of the end of the log to return.",
+            ),
+            p(
+                "output",
+                TEXT,
+                "A small output file to return, base64, by its name in the run.",
+            ),
+            or(
+                "upload",
+                Kind::Bool,
+                Default::Bool(false),
+                "First copy the run's outputs to its bucket with a fresh storage token.",
+            ),
+        ],
+        powers: &[],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "list_batches",
+        summary: "RunPod batch runs as the ledger last recorded them, newest first. Asks RunPod nothing, except \
+                  to terminate the Pod of a run that is past its delete-by time.",
+        params: &[LIMIT, CURSOR],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "stop_batch",
+        summary: "Terminate a batch run's Pod now. Outputs not yet in the bucket are lost with its disk.",
+        params: &[BATCH_ID, CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(true, true, true),
     },
     Op {
         name: "add_workspace",

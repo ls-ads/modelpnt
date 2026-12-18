@@ -97,6 +97,10 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
             crate::colab_jobs::call(ops, op.name, args, crate::inputs::time_for(reader))
         }
         "plan_input" | "add_input" => crate::inputs::call(ops, op.name, args, reader),
+        "plan_batch" | "run_batch" | "show_batch" | "stop_batch" => {
+            crate::batches::call(ops, op.name, args, crate::inputs::time_for(reader))
+        }
+        "list_batches" => page(crate::batches::runs(ops)?),
         "list_colabs" => page(crate::colab_jobs::runs(ops)?),
         "quota_google" => crate::provider::google_quota(&ops.settings, args["region"].as_str()),
         "list_recipes" => page(items(ops.recipes()?)),

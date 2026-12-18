@@ -365,6 +365,8 @@ mod tests {
         ("machine.rs", "system", "program"),
         ("tunnel.rs", "ssh", "ssh_program()"),
         ("tunnel.rs", "ssh", "ssh_program()"),
+        // One command on a batch Pod, its input on standard input.
+        ("tunnel.rs", "ssh", "ssh_program()"),
     ];
 
     fn rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {

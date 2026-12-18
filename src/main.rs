@@ -151,7 +151,10 @@ fn cli_path(op: &str) -> Vec<String> {
     // A tool acting on a set takes the plural; the command keeps the
     // singular noun, as `benchmark list` is list_benchmarks. (A13)
     let (verb, noun) = op.split_once('_').unwrap_or((op, ""));
-    let noun = noun.strip_suffix('s').unwrap_or(noun);
+    let noun = match noun {
+        "batches" => "batch",
+        noun => noun.strip_suffix('s').unwrap_or(noun),
+    };
     vec![noun.to_string(), verb.to_string()]
 }
 
@@ -226,6 +229,9 @@ enum Command {
     /// Manage Colab runtimes and Python jobs.
     #[command(subcommand)]
     Colab(ColabCommand),
+    /// Run a batch recipe on a RunPod Pod that ends itself; the recipe is --recipe.
+    #[command(subcommand)]
+    Batch(BatchCommand),
     /// Stage a batch recipe's pinned Hugging Face files in its bucket; the recipe is --recipe.
     #[command(subcommand)]
     Input(InputCommand),
@@ -822,6 +828,84 @@ impl ColabCommand {
     }
 }
 
+/// A RunPod batch run: where its files live, how long it may exist, and
+/// on what.
+#[derive(clap::Args)]
+struct BatchSpec {
+    #[arg(long)]
+    bucket: String,
+    #[arg(long)]
+    prefix: String,
+    #[arg(long)]
+    max_run_s: i64,
+    #[arg(long)]
+    gpu: Option<String>,
+    #[arg(long)]
+    secure: bool,
+}
+
+impl BatchSpec {
+    fn args(self, recipe: Option<&str>) -> Value {
+        modelpnt::table::compact(json!({"recipe": recipe, "bucket": self.bucket, "prefix": self.prefix,
+            "max_run_s": self.max_run_s, "gpu": self.gpu, "secure": self.secure}))
+    }
+}
+
+#[derive(Subcommand)]
+enum BatchCommand {
+    Plan(BatchSpec),
+    Run {
+        #[command(flatten)]
+        spec: BatchSpec,
+        #[arg(long)]
+        yes: bool,
+    },
+    Show {
+        #[arg(long)]
+        batch_id: String,
+        #[arg(long, default_value_t = 2000)]
+        log_bytes: i64,
+        #[arg(long)]
+        output: Option<String>,
+        #[arg(long)]
+        upload: bool,
+    },
+    List(Page),
+    Stop {
+        #[arg(long)]
+        batch_id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl BatchCommand {
+    /// `recipe` is the global `--recipe`: a batch recipe's file.
+    fn arguments(self, recipe: Option<&str>) -> (&'static str, Value) {
+        match self {
+            Self::Plan(spec) => ("plan_batch", spec.args(recipe)),
+            Self::Run { spec, yes } => {
+                let mut args = spec.args(recipe);
+                args["confirm"] = json!(yes);
+                ("run_batch", args)
+            }
+            Self::Show {
+                batch_id,
+                log_bytes,
+                output,
+                upload,
+            } => (
+                "show_batch",
+                modelpnt::table::compact(
+                    json!({"batch_id": batch_id, "log_bytes": log_bytes, "output": output, "upload": upload}),
+                ),
+            ),
+            Self::List(page) => ("list_batches", page.args()),
+            Self::Stop { batch_id, yes } => ("stop_batch", json!({"batch_id": batch_id, "confirm": yes})),
+        }
+    }
+}
+
 /// The bucket folder a batch run reads its inputs from.
 #[derive(clap::Args)]
 struct InputPlace {
@@ -1188,6 +1272,7 @@ fn run() -> Result<u8> {
         Some(
             Command::Deploy { .. }
                 | Command::Colab(ColabCommand::Run { .. })
+                | Command::Batch(BatchCommand::Run { .. })
                 | Command::Wait { .. }
                 | Command::Fanout { .. }
                 | Command::Cache(CacheCommand::Add { .. })
@@ -1293,6 +1378,10 @@ fn run() -> Result<u8> {
         }
         Command::Colab(command) => {
             let (tool, arguments) = command.arguments(args.recipe.as_deref())?;
+            print(&call(tool, arguments)?)
+        }
+        Command::Batch(command) => {
+            let (tool, arguments) = command.arguments(args.recipe.as_deref());
             print(&call(tool, arguments)?)
         }
         Command::Input(command) => {
@@ -1955,6 +2044,46 @@ mod tests {
             }
             assert_eq!(parse(&words), (tool, expected));
         }
+    }
+
+    #[test]
+    fn batch_cli_names_the_run_and_spends_only_with_yes() {
+        modelpnt::folders::sandbox_this_process();
+        let batch = |words: &[&str]| {
+            let matches = cli()
+                .try_get_matches_from(["modelpnt", "batch"].into_iter().chain(words.iter().copied()))
+                .unwrap();
+            let Some(Command::Batch(batch)) = Args::from_arg_matches(&matches).unwrap().command else {
+                panic!()
+            };
+            batch.arguments(Some("recipe.ini"))
+        };
+        let place = ["--bucket", "b", "--prefix", "p", "--max-run-s", "3600"];
+        let plan = json!({"recipe":"recipe.ini","bucket":"b","prefix":"p","max_run_s":3600,"secure":false});
+        assert_eq!(batch(&[&["plan"][..], &place].concat()), ("plan_batch", plan.clone()));
+        let mut run = plan;
+        run["confirm"] = json!(false);
+        assert_eq!(batch(&[&["run"][..], &place].concat()), ("run_batch", run.clone()));
+        run["confirm"] = json!(true);
+        run["secure"] = json!(true);
+        run["gpu"] = json!("NVIDIA L4");
+        let words = [&["run"][..], &place, &["--yes", "--secure", "--gpu", "NVIDIA L4"]].concat();
+        assert_eq!(batch(&words), ("run_batch", run));
+        assert_eq!(
+            batch(&["show", "--batch-id", "b-1", "--upload"]),
+            ("show_batch", json!({"batch_id":"b-1","log_bytes":2000,"upload":true}))
+        );
+        assert_eq!(
+            batch(&["stop", "--batch-id", "b-1"]),
+            ("stop_batch", json!({"batch_id":"b-1","confirm":false}))
+        );
+        assert_eq!(batch(&["list"]).0, "list_batches");
+        // A run with no limit is not a run.
+        assert!(
+            cli()
+                .try_get_matches_from(["modelpnt", "batch", "run", "--bucket", "b", "--prefix", "p"])
+                .is_err()
+        );
     }
 
     #[test]

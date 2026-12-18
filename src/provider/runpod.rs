@@ -229,7 +229,98 @@ pub fn pod_payload(recipe: &Recipe, spec: &InstanceSpec) -> Value {
     payload
 }
 
+/// One GPU type from the catalog, as one cloud offers it for a Pod now.
+/// (`GET /catalog/gpus`, https://docs.runpod.io/api-reference-v2/catalog/list-gpu-types)
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuType {
+    /// What a create names, such as `NVIDIA GeForce RTX 4090`.
+    pub id: String,
+    pub name: String,
+    pub vram_gb: u32,
+    /// `SECURE` or `COMMUNITY`: the cloud the price and stock are for.
+    pub cloud: String,
+    /// USD per hour for one GPU on that cloud.
+    pub usd_per_hour: f64,
+    /// NONE, LOW, MEDIUM or HIGH on that cloud, or UNKNOWN.
+    pub stock: String,
+}
+
+/// The catalog's NVIDIA GPU types a cloud offers, with that cloud's price.
+/// A type the cloud does not have, or with no price, is left out: it could
+/// not be chosen.
+fn gpu_types(catalog: &Value, cloud: &str) -> Vec<GpuType> {
+    let side = if cloud == "COMMUNITY" { "community" } else { "secure" };
+    catalog["gpus"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g[side] == true && g["manufacturer"].as_str().is_none_or(|m| m == "NVIDIA"))
+        .filter_map(|g| {
+            Some(GpuType {
+                id: g["id"].as_str()?.to_string(),
+                name: g["name"].as_str().unwrap_or_default().to_string(),
+                vram_gb: u32::try_from(g["memory"].as_u64()?).ok()?,
+                cloud: cloud.to_string(),
+                usd_per_hour: g["price"][side].as_f64().filter(|p| p.is_finite() && *p > 0.0)?,
+                stock: g["availability"].as_str().unwrap_or("UNKNOWN").to_string(),
+            })
+        })
+        .collect()
+}
+
+/// A Pod that runs one batch recipe and then ends itself: one GPU, SSH,
+/// container disk only, no network volume and nothing in its environment.
+#[derive(Clone, Debug)]
+pub struct BatchPod {
+    pub name: String,
+    pub image: String,
+    pub gpu: String,
+    /// `SECURE` or `COMMUNITY`.
+    pub cloud: String,
+    pub disk_gb: u32,
+    /// When Runpod stops the Pod by itself, whatever is running in it.
+    pub stop_at: String,
+    /// The container's command in exec form. When it exits, the Pod is
+    /// terminated: see `batch_payload`.
+    pub command: Vec<String>,
+}
+
+/// The create body for a batch Pod. `restarts` with policy NEVER and
+/// `terminateOnExit` makes Runpod terminate the Pod when the command (the
+/// container's PID 1) exits, so the Pod can end itself with no credential;
+/// `stopAt` is Runpod's own clock for the case where the command hangs.
+/// No `env` and no `mounts`: a create's environment is readable in the
+/// provider's console and API, so no secret may ride in it.
+/// (https://docs.runpod.io/pods/pod-lifecycle,
+/// https://docs.runpod.io/api-reference-v2/pods/create-a-pod)
+pub fn batch_payload(pod: &BatchPod) -> Value {
+    json!({
+        "name": pod.name,
+        "cloud": pod.cloud,
+        "image": pod.image,
+        "gpu": {"id": pod.gpu, "count": 1},
+        "disk": pod.disk_gb,
+        "ports": ["22/tcp"],
+        "startSsh": true,
+        "entrypoint": &pod.command[..1],
+        "cmd": &pod.command[1..],
+        "stopAt": pod.stop_at,
+        "restarts": {"policy": "NEVER", "terminateOnExit": true},
+    })
+}
+
 impl Runpod {
+    /// The GPU types one cloud offers for a single-GPU Pod, with price and
+    /// stock as they are now.
+    pub fn gpu_types(&self, cloud: &str) -> Result<Vec<GpuType>> {
+        let path = format!("/catalog/gpus?include=AVAILABILITY&product=POD&count=1&cloud={cloud}");
+        Ok(gpu_types(&self.call("GET", &path, None)?, cloud))
+    }
+
+    pub fn create_batch_pod(&self, pod: &BatchPod) -> Result<Instance> {
+        instance(&self.call("POST", "/pods", Some(&batch_payload(pod)))?)
+    }
+
     /// Every item of a listing, across its pages.
     fn every(&self, path: &str, field: &str) -> Result<Vec<Value>> {
         let pages = super::every_page(
@@ -571,6 +662,59 @@ mod tests {
             payload["stopAt"], "2026-12-12T05:00:00Z",
             "the provider ends it even if modelpnt is gone"
         );
+    }
+
+    #[test]
+    fn gpu_types_are_read_for_one_cloud_with_its_price_and_stock() {
+        let catalog = json!({"gpus": [
+            {"id": "NVIDIA GeForce RTX 4090", "name": "RTX 4090", "manufacturer": "NVIDIA", "memory": 24,
+             "secure": true, "community": true, "price": {"secure": 0.44, "community": 0.31},
+             "availability": "HIGH"},
+            {"id": "NVIDIA A40", "name": "A40", "manufacturer": "NVIDIA", "memory": 48,
+             "secure": true, "community": false, "price": {"secure": 0.4, "community": 0.0}},
+            {"id": "AMD X", "name": "X", "manufacturer": "AMD", "memory": 64,
+             "secure": true, "community": true, "price": {"secure": 0.1, "community": 0.1}},
+            {"name": "no id", "secure": true, "community": true}
+        ]});
+        let community = gpu_types(&catalog, "COMMUNITY");
+        assert_eq!(community.len(), 1);
+        assert_eq!(
+            (
+                community[0].id.as_str(),
+                community[0].vram_gb,
+                community[0].usd_per_hour
+            ),
+            ("NVIDIA GeForce RTX 4090", 24, 0.31)
+        );
+        assert_eq!(community[0].stock, "HIGH");
+        let secure = gpu_types(&catalog, "SECURE");
+        assert_eq!(secure.len(), 2);
+        assert_eq!(
+            (secure[1].id.as_str(), secure[1].stock.as_str()),
+            ("NVIDIA A40", "UNKNOWN")
+        );
+    }
+
+    #[test]
+    fn a_batch_pod_ends_itself_and_carries_no_environment_or_volume() {
+        let payload = batch_payload(&BatchPod {
+            name: "modelpnt-batch-demo".into(),
+            image: "runpod/pytorch:tag".into(),
+            gpu: "NVIDIA GeForce RTX 4090".into(),
+            cloud: "COMMUNITY".into(),
+            disk_gb: 80,
+            stop_at: "2026-12-18T12:00:00Z".into(),
+            command: vec!["/bin/bash".into(), "-c".into(), "wait".into()],
+        });
+        assert_eq!(payload["restarts"], json!({"policy": "NEVER", "terminateOnExit": true}));
+        assert_eq!(payload["stopAt"], "2026-12-18T12:00:00Z");
+        assert_eq!(payload["gpu"], json!({"id": "NVIDIA GeForce RTX 4090", "count": 1}));
+        assert_eq!(payload["entrypoint"], json!(["/bin/bash"]));
+        assert_eq!(payload["cmd"], json!(["-c", "wait"]));
+        assert_eq!((&payload["disk"], &payload["cloud"]), (&json!(80), &json!("COMMUNITY")));
+        for absent in ["env", "mounts", "dataCenterIds", "registry"] {
+            assert!(payload.get(absent).is_none(), "{absent}");
+        }
     }
 
     #[test]
