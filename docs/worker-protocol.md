@@ -1,0 +1,145 @@
+# Worker task protocol (draft 1)
+
+The contract between modelpnt (the submitting side) and a persistent worker VM (the runner).
+Everything travels through one Cloud Storage bucket. The worker opens no inbound port and
+modelpnt never needs SSH. Both sides are written against this file; change it only through
+the lead.
+
+## Words
+
+- **workspace**: a registered source tree (for example `zombie-zoo`). Not called "project",
+  which already means a Google Cloud project in modelpnt.
+- **task**: one durable, asynchronous unit of work with a `task_id`. Not called "job",
+  which already means a Cloud Run GPU job in modelpnt.
+- **worker**: a persistent VM that runs tasks of the kinds its image supports.
+- **artifact**: a file a task produced, named by its SHA-256.
+
+## Bucket layout
+
+`gs://<bucket>/<prefix>/` where prefix defaults to `mp`.
+
+```
+source/<sha256>.tar.gz              content-addressed source snapshot (gzip tar, deterministic)
+queue/<worker>/<task_id>.json       a task waiting for that worker
+claimed/<worker>/<task_id>.json     the same manifest after the runner took it
+tasks/<task_id>/status.json         current state, rewritten by the runner
+tasks/<task_id>/log.txt             combined stdout and stderr, rewritten at least every 15 s while running
+tasks/<task_id>/result.json         written once, last, when the task ends
+tasks/<task_id>/artifacts/<name>    output files
+tasks/<task_id>/cancel              empty object; its presence asks the runner to stop the task
+workers/<worker>/heartbeat.json     rewritten every 30 s while the runner is alive
+```
+
+## Task manifest (`queue/<worker>/<task_id>.json`)
+
+```json
+{
+  "protocol": 1,
+  "task_id": "t-20261218T201500Z-3f9c2a1b",
+  "workspace": "zombie-zoo",
+  "recipe": "rust-build",
+  "source_sha256": "<64 hex>",
+  "params": { "packages": ["game"], "bin": "game", "profile": "measure",
+              "target": "x86_64-unknown-linux-gnu", "features": [], "jobs": 0 },
+  "timeout_s": 1800,
+  "submitted_at": "2026-12-18T20:15:00Z",
+  "owner": "mcp:claude-code"
+}
+```
+
+- `task_id` matches `^t-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$`.
+- `workspace` matches `^[a-z0-9][a-z0-9-]{0,39}$`.
+- The manifest carries no command line, no environment, no secret and no credential.
+  A recipe is a fixed sequence of steps built into the runner; `params` only fills in
+  validated values. The runner refuses unknown recipes, unknown params and values that
+  fail validation, with state `refused`.
+
+## Recipes (runner side, version 1)
+
+| recipe | what it runs | params |
+|---|---|---|
+| `rust-build` | `cargo build --locked` | `packages` (list, required), `bin` (optional), `profile` (`dev`, `release` or a name matching `^[a-z][a-z0-9-]{0,31}$`), `target`, `features` (list), `jobs` (0 = runner default) |
+| `rust-test` | `cargo test --locked` | `packages` (required), `profile`, `features`, `jobs`, `test_args` (list of strings matching `^[A-Za-z0-9_:=.,-]{1,80}$`) |
+| `rust-clippy` | `cargo clippy --locked --all-targets -- -D warnings` | `packages` (required), `features`, `jobs` |
+
+- `target` is one of `x86_64-unknown-linux-gnu` (default) or `x86_64-pc-windows-gnu`.
+  `x86_64-pc-windows-msvc` is reserved and refused until the owner has accepted the
+  Microsoft SDK licence terms.
+- Package, bin and feature names match `^[A-Za-z0-9_-]{1,64}$`.
+- `rust-build` uploads the built binaries it was asked for as artifacts. `rust-test`
+  uploads a `tests.json` summary (suites, passed, failed, ignored, names of failures).
+
+## Runner behaviour
+
+1. Poll `queue/<worker>/` every 5 s. Take the oldest manifest by `submitted_at`.
+2. Claim it by copying to `claimed/<worker>/` with `ifGenerationMatch=0`, then deleting
+   the queue object. If the copy fails the task is already claimed: skip it.
+3. Fetch `source/<sha256>.tar.gz`, verify the SHA-256, unpack into
+   `/work/<workspace>/src` (replace the tree; never reuse files from another workspace).
+4. Run with `CARGO_TARGET_DIR=/work/<workspace>/target` (kept between tasks), a shared
+   `CARGO_HOME`, and sccache if installed. One task at a time per worker.
+5. While running: rewrite `status.json` and `log.txt`; check for `cancel` every 5 s.
+6. At the end: upload artifacts, then `result.json`, then a final `status.json`.
+7. With an empty queue for `idle_shutdown_s` (default 900), power the VM off
+   (`shutdown -h now`). A stopped VM bills only for its disk. modelpnt starts the VM
+   again when it queues a task for a worker that is not running.
+8. On start, any manifest left in `claimed/<worker>/` without a `result.json` is marked
+   `interrupted` (the VM stopped mid-task); it is not rerun automatically.
+
+## `status.json`
+
+```json
+{ "protocol": 1, "task_id": "...", "state": "running", "worker": "zz-build-1",
+  "step": "cargo build", "started_at": "...", "updated_at": "...", "log_bytes": 18234 }
+```
+
+`state` is one of `queued` (written by modelpnt at submission), `running`, `passed`,
+`failed`, `cancelled`, `timed_out`, `refused`, `interrupted`.
+
+## `result.json`
+
+```json
+{ "protocol": 1, "task_id": "...", "state": "passed", "exit_code": 0,
+  "worker": "zz-build-1", "machine_type": "c2d-highcpu-16",
+  "source_sha256": "...", "recipe": "rust-build", "params": { },
+  "started_at": "...", "finished_at": "...", "duration_s": 142.3,
+  "toolchain": { "rustc": "1.100.1", "cargo": "1.100.1" },
+  "cache": { "target_dir_warm": true, "sccache_hits": 0, "sccache_misses": 0 },
+  "artifacts": [ { "name": "game", "sha256": "<64 hex>", "bytes": 123456 } ],
+  "refusal": null }
+```
+
+`result.json` is the provenance record: source hash, recipe, params, toolchain, machine
+and producing task for every artifact listed.
+
+## `heartbeat.json`
+
+```json
+{ "protocol": 1, "worker": "zz-build-1", "updated_at": "...", "state": "idle",
+  "task_id": null, "idle_since": "...", "runner_version": "1", "recipes": ["rust-build","rust-test","rust-clippy"],
+  "machine_type": "c2d-highcpu-16", "vcpus": 16, "disk_free_gb": 71 }
+```
+
+## Amendments (draft 2)
+
+- A bad snapshot hash, a missing snapshot or an unsafe archive member ends the task as `refused` with a reason.
+- An interrupted task gets a `result.json` as well as a final `status.json`, so it is terminal.
+- Heartbeat `state` is `idle`, `running` or `stopping` (the last beat before power-off).
+- Shutdown race: after queueing, the submitter checks the instance state again and starts
+  the worker if it is not running. `task show` and `task wait` do the same while a task is
+  still `queued`.
+- `timeout_s` is 1 to 86400 and covers the cargo step. `exit_code` is null unless the state
+  is `passed` or `failed`.
+- Unknown top-level manifest fields are refused. Names may not start with `-`. A null
+  optional param counts as absent.
+- `rust-build` always passes `--target`; without `bin` it uploads binaries named after the packages.
+- `tests.json`: `{protocol, task_id, suites (count), passed, failed, ignored, failures: ["<suite>: <test>"]}`.
+- `test_args` may not start with `--format` or `--logfile`.
+- `mp-idle-shutdown-s=0` means never power off. Optional `mp-runner-sha256` pins the fetched runner.
+- Shared directories on the worker are `/work/_cargo`, `/work/_rustup`, `/work/_sccache`, `/work/_tmp`.
+- Claimed manifests are kept; removing a task's objects is modelpnt's job (not built yet).
+
+## What never goes in the bucket
+
+Credentials, tokens, environment dumps, anything from outside the workspace allow-list.
+The worker's service account can read and write only this bucket and can do nothing else.
