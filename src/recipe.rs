@@ -262,7 +262,17 @@ pub fn parse(text: &str) -> Result<Recipe> {
 /// every output quarantined under the mark below.
 pub const OUTPUT_USES: &[&str] = &["releasable", "owner-accepted", "private-study"];
 /// What a batch recipe makes, so a pipeline can tell a mesh from a splat.
-pub const PRODUCES: &[&str] = &["object-mesh", "refiner", "splat", "scene", "hair", "hands"];
+/// `retopology` is a low-poly mesh rebuilt from a dense one: it takes
+/// another recipe's mesh, where `refiner` takes a mesh and its image.
+pub const PRODUCES: &[&str] = &[
+    "object-mesh",
+    "refiner",
+    "retopology",
+    "splat",
+    "scene",
+    "hair",
+    "hands",
+];
 /// Every file a `private-study` recipe writes carries this in its name, so
 /// one that strays into a release is recognised on sight.
 pub const PRIVATE_MARK: &str = "PRIVATE-study";
@@ -905,11 +915,13 @@ mod tests {
         // What a recipe makes is one of a known few, a mesh unless said.
         let splat = parse_batch(&(BATCH.to_string() + "produces = splat\n")).unwrap();
         assert_eq!(splat.produces, "splat");
+        let retopology = parse_batch(&(BATCH.to_string() + "produces = retopology\n")).unwrap();
+        assert_eq!(retopology.summary()["produces"], "retopology");
         let error = parse_batch(&(BATCH.to_string() + "produces = sculpture\n"))
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("object-mesh, refiner, splat, scene, hair, hands"),
+            error.contains("object-mesh, refiner, retopology, splat, scene, hair, hands"),
             "{error}"
         );
     }
@@ -1100,7 +1112,8 @@ mod tests {
     }
 
     /// The recipes whose gated files are all pinned declare them; the rest
-    /// still leave their gated snapshots to the person.
+    /// still leave their gated snapshots to the person. The retopology
+    /// recipes declare public weights the same way, and have their own test.
     #[test]
     fn only_recipes_with_every_pin_verified_declare_files_to_fetch() {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
@@ -1111,6 +1124,10 @@ mod tests {
                 continue;
             };
             if recipe.fetch.is_empty() {
+                continue;
+            }
+            declaring.push(recipe.name.clone());
+            if recipe.produces == "retopology" {
                 continue;
             }
             // The three DINOv3 files, from the repository and commit the
@@ -1135,10 +1152,12 @@ mod tests {
                 assert_eq!(file.sha256.is_some(), file.path == "model.safetensors");
                 assert_eq!(file.blob.is_some(), file.path != "model.safetensors");
             }
-            declaring.push(recipe.name);
         }
         declaring.sort();
-        assert_eq!(declaring, ["pixal3d", "trellis2-512"]);
+        assert_eq!(
+            declaring,
+            ["bpt", "meshanything", "meshanything-v2", "pixal3d", "trellis2-512"]
+        );
     }
 
     #[test]
@@ -1240,6 +1259,41 @@ mod tests {
         assert_eq!(hunyuan.params["eligible_territory"], "unconfirmed");
     }
 
+    /// The mesh-retopology recipes take another recipe's GLB. Their code
+    /// commits and weights were read upstream, so each names the files
+    /// modelpnt stages for it; the one without released weights names none.
+    #[test]
+    fn the_retopology_recipes_take_a_mesh_and_pin_their_code_and_weights() {
+        let shared = ["run.py", "stages.py", "batch.py", "pinned_env.py", "retopo.py"];
+        for (name, weights, word) in [
+            ("meshanything", 1, "S-Lab License 1.0"),
+            ("meshanything-v2", 2, "S-Lab License 1.0"),
+            ("bpt", 1, "Tencent Hunyuan 3D 2.0 Community License"),
+            ("edgerunner", 0, "NVIDIA Source Code License"),
+        ] {
+            let path = format!("{}/recipes/{name}/recipe.ini", env!("CARGO_MANIFEST_DIR"));
+            let (recipe, scripts) = load_batch(&path).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(recipe.produces, "retopology", "{name}");
+            assert_eq!(recipe.inputs[0], "mesh.glb", "{name}");
+            assert_eq!(recipe.output_use, "owner-accepted", "{name}");
+            assert!(recipe.restriction.contains(word), "{name}: {word}");
+            assert!(recipe.gated.is_empty(), "{name}");
+            assert!(full_commit(&recipe.pins["code"]), "{name}: code");
+            assert!(
+                recipe.licence_url.contains(&recipe.pins["code"]),
+                "{name}: the licence was read at the pinned commit"
+            );
+            // The weights come from the recipe's own repository at its revision.
+            let own: Vec<&Fetch> = recipe.fetch.iter().filter(|f| f.repo == recipe.checkpoint).collect();
+            assert_eq!(own.len(), weights, "{name}");
+            assert!(own.iter().all(|f| f.revision == recipe.revision), "{name}");
+            assert_eq!(own.iter().any(|f| f.sha256.is_some()), weights > 0, "{name}");
+            let names: Vec<&str> = scripts.iter().map(|(n, _)| n.as_str()).collect();
+            let expected = if weights > 0 { &shared[..] } else { &shared[..3] };
+            assert_eq!(names, expected, "{name}");
+        }
+    }
+
     /// Every batch recipe in the repository, by folder name. A recipe that
     /// stops parsing fails here, not on a rented GPU.
     #[test]
@@ -1304,8 +1358,10 @@ mod tests {
             seen,
             [
                 "blip-3d",
+                "bpt",
                 "direct3d-v3",
                 "dust-research",
+                "edgerunner",
                 "flito",
                 "grog3d",
                 "h3-image-to-splat",
@@ -1315,6 +1371,8 @@ mod tests {
                 "hunyuan3d-21",
                 "idol",
                 "lingbot-map",
+                "meshanything",
+                "meshanything-v2",
                 "mirohand",
                 "pixal3d",
                 "stable-fast-3d",
