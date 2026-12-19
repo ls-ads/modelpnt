@@ -82,4 +82,4 @@ Reading this table:
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | [headless-app](headless-app/README.md) | none (your program) | playtest | `app.tar.gz`, `run.json` | `report.json`, `app.log`, collected files | MIT (the recipe) | releasable | 8 (guard) | the program | runs it | RunPod RTX 3070 |
 
-On RunPod so far the NVIDIA Vulkan driver has not started inside the container (three hosts, two clouds), so a Vulkan program draws on the CPU through Mesa's lavapipe, and `report.json` says so (`on_nvidia_gpu: false`).
+On RunPod the driver's own Vulkan manifest (GLX) does not start without an X server; the recipe offers an EGL manifest instead, and with it a game build drew on an RTX 3070 at 84.5 fps. If no NVIDIA device can be reached the program draws on the CPU through Mesa's lavapipe, and `report.json` says so (`on_nvidia_gpu: false`).

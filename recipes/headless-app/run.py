@@ -15,8 +15,11 @@ Stages:
               needs without a display; the NVIDIA Vulkan driver's manifest
               written if the container has the driver but not the manifest;
               `vulkaninfo --summary`, and whether it lists the NVIDIA card.
-              Only if it does not is Mesa's software Vulkan (lavapipe)
-              installed, so the program can still run, and that is recorded
+              If not, the driver's EGL entry point is offered instead (the
+              GLX one RunPod's toolkit names needs an X server), then a
+              newer loader. Only if all fail is Mesa's software Vulkan
+              (lavapipe) installed, so the program can still run, and that
+              is recorded
     run       the command in the unpacked folder, to its end or its
               timeout, its output in app.log, the card's use and memory
               sampled the whole time
@@ -60,6 +63,13 @@ VULKAN_COMPANIONS = ("libnvidia-glcore.so", "libnvidia-glvkspirv.so", "libnvidia
 PACKAGES = ("libvulkan1", "vulkan-tools", "libxkbcommon0", "libwayland-client0", "libasound2t64", "libudev1")
 OLD_PACKAGES = tuple("libasound2" if p == "libasound2t64" else p for p in PACKAGES)
 SOFTWARE_VULKAN = ("mesa-vulkan-drivers",)
+# A newer Vulkan loader than the image's, from Ubuntu's own archive: the
+# newest libvulkan1 build the pool lists, unpacked beside the run.
+LOADER_POOL = "http://archive.ubuntu.com/ubuntu/pool/main/v/vulkan-loader/"
+NEW_LOADER = Path("/opt/modelpnt-vulkan-loader")
+# Where the repairs below write their manifests.
+EGL_ICD = Path("/usr/share/vulkan/icd.d/nvidia_egl_icd.json")
+EGL_VENDOR = Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json")
 # Kept beside the machine's own files: the graphics stage is finished on
 # this machine only.
 GRAPHICS_DONE = Path.home() / ".modelpnt-graphics"
@@ -225,6 +235,79 @@ def why_no_nvidia(libs, run=subprocess.run, lib_folders=LIB_FOLDERS):
             "device_nodes": nodes, "loader_tail": (loader or "")[-3000:]}
 
 
+def probe(env=None, run=subprocess.run):
+    """What Vulkan lists with this environment, and the loader's errors
+    when it lists no NVIDIA card."""
+    _, text = command_output(["vulkaninfo", "--summary"], run=run,
+                             env=dict(os.environ, VK_LOADER_DEBUG="error,warn,driver", **(env or {})))
+    devices = vulkan_devices(text or "")
+    errors = [line.strip() for line in (text or "").splitlines() if "ERROR" in line]
+    return devices, list(dict.fromkeys(errors))[-6:], text or ""
+
+
+def nvidia_in(devices):
+    return any("NVIDIA" in d.upper() for d in devices)
+
+
+def egl_icd(lib_folders=LIB_FOLDERS, api_version="1.3.0", icd=EGL_ICD, vendor=EGL_VENDOR):
+    """NVIDIA's display-less Vulkan entry point: the ICD manifest naming
+    libEGL_nvidia rather than libGLX_nvidia, which wants an X server, and
+    GLVND's EGL vendor file for it. Only the NVIDIA manifest is offered,
+    so the loader cannot fall back to anything else."""
+    if not find_libs(("libEGL_nvidia.so.0",), lib_folders):
+        return None
+    stages.write_json(icd, {"file_format_version": "1.0.0",
+                            "ICD": {"library_path": "libEGL_nvidia.so.0", "api_version": api_version}})
+    if not vendor.is_file():
+        stages.write_json(vendor, {"file_format_version": "1.0.0", "ICD": {"library_path": "libEGL_nvidia.so.0"}})
+    return {"VK_DRIVER_FILES": str(icd), "VK_ICD_FILENAMES": str(icd)}
+
+
+def newest_loader_deb(listing):
+    """The newest libvulkan1 amd64 package an archive pool's page names."""
+    found = sorted(set(re.findall(r'href="(libvulkan1_([0-9][^"_]*)_amd64\.deb)"', listing)),
+                   key=lambda item: [int(n) for n in re.findall(r"[0-9]+", item[1])])
+    return found[-1][0] if found else None
+
+
+def newer_loader(run=subprocess.run, fetch=None, folder=NEW_LOADER):
+    """The newest Vulkan loader Ubuntu builds, unpacked into its own
+    folder and put first on the library path. Returns (env, facts)."""
+    import urllib.request
+    fetch = fetch or (lambda url: urllib.request.urlopen(url, timeout=60).read())
+    name = newest_loader_deb(fetch(LOADER_POOL).decode("utf-8", "replace"))
+    if not name:
+        return None, {"error": "no libvulkan1 package listed"}
+    deb = Path("/tmp") / name
+    deb.write_bytes(fetch(LOADER_POOL + name))
+    code, text = command_output(["dpkg-deb", "-x", str(deb), str(folder)], run=run)
+    facts = {"package": name, "sha256": stages.sha256(deb)}
+    if code != 0:
+        return None, dict(facts, error=(text or "")[-300:])
+    return {"LD_LIBRARY_PATH": f"{folder}/usr/lib/x86_64-linux-gnu"}, facts
+
+
+def repairs(icd_api, lib_folders, run):
+    """Each way of reaching the NVIDIA driver tried in turn when the
+    image's own set-up lists no NVIDIA card, as (name, function returning
+    an environment, or None when it cannot apply), and what the newer
+    loader's download recorded."""
+    loader = {}
+
+    def egl():
+        return egl_icd(lib_folders, icd_api, icd=EGL_ICD, vendor=EGL_VENDOR)
+
+    def new_loader():
+        loader["env"], loader["facts"] = newer_loader(run=run, folder=NEW_LOADER)
+        return loader["env"]
+
+    def both():
+        found = egl()
+        return {**loader["env"], **found} if loader.get("env") and found else None
+
+    return [("egl-icd", egl), ("newer-loader", new_loader), ("newer-loader+egl-icd", both)], loader
+
+
 def vulkan_devices(summary):
     """The deviceName lines of `vulkaninfo --summary`."""
     return [line.split("=", 1)[1].strip() for line in summary.splitlines()
@@ -244,10 +327,29 @@ def stage_graphics(run_dir, run=subprocess.run, icd_folders=ICD_FOLDERS, lib_fol
     facts.update(icd_found=str(icd) if icd else None, nvidia_graphics_libs=libs)
     if not icd and any("libGLX_nvidia" in lib for lib in libs):
         facts["icd_written"] = str(write_icd(icd_folders[0]))
-    _, summary = command_output(["vulkaninfo", "--summary"], run=run)
-    devices = vulkan_devices(summary)
-    facts.update(devices=devices, nvidia_listed=any("NVIDIA" in d.upper() for d in devices), fallback=None)
+    devices, errors, summary = probe(run=run)
+    facts.update(devices=devices, nvidia_listed=nvidia_in(devices), fallback=None, vulkan_env={}, attempts=[])
     text = "# vulkaninfo --summary\n" + summary
+    if not facts["nvidia_listed"] and libs:
+        facts["attempts"].append({"name": "as the image is", "devices": devices, "loader_errors": errors})
+        api = (stages.read_json(icd) or {}).get("ICD", {}).get("api_version", "1.3.0") if icd else "1.3.0"
+        tried, loader = repairs(api, lib_folders, run)
+        for name, repair in tried:
+            try:
+                env = repair()
+            except Exception as error:  # a repair that cannot run is a finding, not the run's end
+                env, errors = None, [f"{type(error).__name__}: {error}"[:300]]
+            if env is None:
+                facts["attempts"].append({"name": name, "applied": False})
+                continue
+            devices, errors, output = probe(env, run=run)
+            text += f"\n# {name}: {json.dumps(env)}\n" + output
+            facts["attempts"].append({"name": name, "env": env, "devices": devices, "loader_errors": errors})
+            if nvidia_in(devices):
+                facts.update(devices=devices, nvidia_listed=True, vulkan_env=env, repaired_by=name)
+                break
+        if "facts" in loader:
+            facts["newer_loader"] = loader["facts"]
     if not facts["nvidia_listed"]:
         # The program can still be seen to run, drawn by the CPU, and the
         # report says so: a software adapter is never taken for the card.
@@ -378,13 +480,17 @@ def stage_run(run_dir, inputs, job, sample=nvidia_sample, start=subprocess.Popen
     if "/" in program and not (app / program).is_file():
         raise FileNotFoundError(f"the command's program {program} is not in app.tar.gz")
     interval = float(run_dir.recipe["params"].get("sample_s", "1"))
+    # What the graphics stage found reaches the NVIDIA driver; the caller's
+    # own variables win over it.
+    found = (stages.read_json(run_dir.out / "graphics.json") or {}).get("vulkan_env") or {}
+    environment = program_environment({**found, **settings["env"]})
     with Sampler(interval, sample=sample) as sampler:
-        facts = play(settings["command"], app, program_environment(settings["env"]), run_dir.out / "app.log",
+        facts = play(settings["command"], app, environment, run_dir.out / "app.log",
                      allowed_s(settings, job), start=start)
     with (run_dir.out / "gpu-samples.csv").open("w", encoding="utf-8") as table:
         table.write("t_s,gpu_util_pct,gpu_memory_mib\n")
         table.writelines(f"{t},{u},{m}\n" for t, u, m in sampler.rows)
-    facts.update(peaks(sampler.rows), files_unpacked=files, timeout_s=settings["timeout_s"])
+    facts.update(peaks(sampler.rows), files_unpacked=files, timeout_s=settings["timeout_s"], vulkan_env=found)
     return facts
 
 
@@ -436,7 +542,10 @@ def stage_collect(run_dir, inputs, played):
         "wall_s": played.get("wall_s"), "command": settings["command"],
         **{k: played.get(k) for k in ("peak_gpu_util_pct", "peak_gpu_memory_mib", "mean_gpu_util_pct", "samples")},
         **read_log(log),
-        "vulkan": {k: graphics.get(k) for k in ("devices", "nvidia_listed", "fallback", "icd_found", "icd_written")},
+        "vulkan": {k: graphics.get(k) for k in ("devices", "nvidia_listed", "repaired_by", "vulkan_env", "fallback",
+                                                 "icd_found", "icd_written")},
+        "loader_errors": [{"tried": a["name"], "errors": a.get("loader_errors")} for a in graphics.get("attempts", [])
+                          if a.get("loader_errors")],
         "collected": copied,
     }
     adapter = report["adapter"]
