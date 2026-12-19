@@ -38,5 +38,6 @@ def job(recipe_dir, colab_id="c-test"):
             "output_use": batch["output_use"], "restriction": batch.get("restriction", ""),
             "produces": batch.get("produces", "object-mesh"), "gated": words(batch["gated"]),
             "pins": pins, "params": params, "fetch": fetch(parser), "unverified": unverified,
+            "shared_from": batch.get("shared_from"),
         },
     }

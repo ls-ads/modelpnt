@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import stat
 import subprocess
@@ -24,6 +25,19 @@ BEVY_LOG = (
     "frame times (high 1280x720, 1800 frames): mean 4.00 ms, median 3.9, p95 5.1, p99 6.0, worst 9.0\n"
 )
 SETTINGS = {"command": ["./my-game", "--frames", "60"], "timeout_s": 600, "collect": ["shots/*.png"]}
+MATRIX = {"runs": [
+    {"name": "low", "command": ["./my-game", "--quality", "low"], "timeout_s": 300, "collect": ["shots/low-*.png"],
+     "env": {"QUALITY": "low"}},
+    {"name": "crash", "command": ["./my-game", "--crash"], "timeout_s": 300, "collect": ["shots/crash-*.png"]},
+    {"name": "absent", "command": ["bin/not-there"], "timeout_s": 300},
+    {"name": "high", "command": ["./my-game", "--quality", "high"], "timeout_s": 300, "collect": ["shots/high-*.png"]},
+]}
+REPAIRED = {
+    "nvidia_listed": True, "repaired_by": "egl-icd", "devices": ["NVIDIA RTX 2000 Ada Generation"], "fallback": None,
+    "vulkan_env": {"VK_DRIVER_FILES": "/icd/nvidia_egl_icd.json"},
+    "attempts": [{"name": "as the image is", "devices": [], "loader_errors": ["ERROR: Found no drivers!"]},
+                 {"name": "egl-icd", "devices": ["NVIDIA RTX 2000 Ada Generation"], "loader_errors": []}],
+}
 
 
 def archive(path, files, extra=None):
@@ -81,8 +95,10 @@ class HeadlessAppTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
+    machine = "this machine"
+
     def run_dir(self):
-        return stages.Run(self.job, self.out, machine=lambda: "this machine", work=self.work)
+        return stages.Run(self.job, self.out, machine=lambda: self.machine, work=self.work)
 
     def stage_inputs(self, settings=SETTINGS, files=None):
         archive(self.inputs / "app.tar.gz", files or {"my-game": b"\x7fELF", "packs/base/a.json": b"{}"})
@@ -99,6 +115,8 @@ class HeadlessAppTest(unittest.TestCase):
         self.assertIn("result.json", recipe["outputs"])
         # The program is the caller's: nothing claims it pinned or timed.
         self.assertEqual(recipe["unverified"], ["code", "runtime"])
+        # run.json is the one input that may name a shared data archive.
+        self.assertEqual(recipe["shared_from"], "run.json")
 
     def test_run_json_is_checked_before_anything_runs(self):
         path = self.root / "run.json"
@@ -282,6 +300,296 @@ class HeadlessAppTest(unittest.TestCase):
 
     def pinned_job(self):
         return dict(self.job, stop_at_unix=10**12)
+
+    def test_runs_are_checked_like_a_single_command_and_named_once(self):
+        path = self.root / "run.json"
+        one = {"name": "a", "command": ["./game"], "timeout_s": 60}
+        for bad in ({"runs": []}, {"runs": "a"}, {"runs": [["./game"]]},
+                    {"runs": [dict(one, name="")]}, {"runs": [dict(one, name="../a")]},
+                    {"runs": [dict(one, name="a/b")]}, {"runs": [dict(one, name=".a")]},
+                    {"runs": [one, dict(one)]}, {"runs": [one, dict(one, name="A")]},
+                    {"runs": [dict(one, command="./game")]}, {"runs": [dict(one, timeout_s=5)]},
+                    {"runs": [dict(one, collect=["../x"])]}, {"runs": [dict(one, env={"MODELPNT_JOB": "x"})]},
+                    {"runs": [dict(one, shell=True)]},
+                    # The two forms are not mixed: what would the top-level command be?
+                    {"runs": [one], "command": ["./game"], "timeout_s": 60}, {"runs": [one], "env": {}},
+                    {"runs": [dict(one, name=f"r{n}") for n in range(recipe_run.MAX_RUNS + 1)]}):
+            path.write_text(json.dumps(bad))
+            with self.assertRaises(ValueError, msg=bad):
+                recipe_run.read_settings(path)
+        path.write_text(json.dumps(MATRIX))
+        settings = recipe_run.read_settings(path)
+        self.assertTrue(settings["matrix"])
+        self.assertEqual([r["name"] for r in settings["runs"]], ["low", "crash", "absent", "high"])
+        self.assertEqual((settings["runs"][0]["env"], settings["runs"][2]["collect"]), ({"QUALITY": "low"}, []))
+        # The single form reads as before, and as one unnamed run.
+        path.write_text(json.dumps(SETTINGS))
+        single = recipe_run.read_settings(path)
+        self.assertEqual((single["matrix"], single["command"], len(single["runs"]), single["data"]),
+                         (False, SETTINGS["command"], 1, None))
+
+    def test_the_shared_data_archive_is_named_by_prefix_and_sha256_and_nothing_else(self):
+        path = self.root / "run.json"
+        good = {"prefix": "playtest/data-3f2a", "sha256": "a" * 64}
+        for bad in ({"data.tar.gz": dict(good, prefix="../x")}, {"data.tar.gz": dict(good, prefix="/x")},
+                    {"data.tar.gz": dict(good, prefix="a//b")}, {"data.tar.gz": dict(good, prefix=".x")},
+                    {"data.tar.gz": dict(good, prefix="gs://bucket/x")}, {"data.tar.gz": dict(good, sha256="abc")},
+                    {"data.tar.gz": dict(good, sha256="A" * 64)}, {"data.tar.gz": {"prefix": "x"}},
+                    {"data.tar.gz": dict(good, bucket="other")}, {"other.tar.gz": good},
+                    {"data.tar.gz": good, "more.tar.gz": good}, {}, "playtest/data", [good]):
+            for form in (SETTINGS, MATRIX):
+                path.write_text(json.dumps(dict(form, shared=bad)))
+                with self.assertRaises(ValueError, msg=bad):
+                    recipe_run.read_settings(path)
+        for form in (SETTINGS, MATRIX):
+            path.write_text(json.dumps(dict(form, shared={"data.tar.gz": good})))
+            self.assertEqual(recipe_run.read_settings(path)["data"], good)
+
+    def stage_data(self, settings=SETTINGS, digest=None):
+        """A data archive as the launcher leaves it, and a run.json naming it."""
+        archive(self.inputs / "data.tar.gz", {"packs/base/a.json": b"{\"from\": \"data\"}", "packs/big.bin": b"0" * 64,
+                                              "notes.txt": b"data's"})
+        digest = digest or stages.sha256(self.inputs / "data.tar.gz")
+        shared = {"data.tar.gz": {"prefix": "playtest/data-1", "sha256": digest}}
+        self.stage_inputs(dict(settings, shared=shared), files={"my-game": b"\x7fELF", "notes.txt": b"app's"})
+        return digest
+
+    def test_the_data_archive_is_unpacked_first_and_the_app_over_it(self):
+        digest = self.stage_data()
+        started = []
+
+        def start(command, **options):
+            started.append(Path(options["cwd"]))
+            return FakeProcess(["ok\n"])
+
+        with mock.patch.object(sys, "stdout", io.StringIO()):
+            played = recipe_run.stage_run(self.run_dir(), self.inputs, self.pinned_job(), sample=lambda: None,
+                                          start=start)
+        app = self.work / "app"
+        self.assertEqual(started, [app])
+        self.assertEqual((played["data_files_unpacked"], played["files_unpacked"]), (3, 2))
+        self.assertEqual((app / "packs" / "big.bin").read_bytes(), b"0" * 64)
+        # Where both hold a file, the app's own wins.
+        self.assertEqual((app / "notes.txt").read_bytes(), b"app's")
+        self.assertTrue((app / "my-game").is_file())
+        # result.json says which data the run had.
+        steps = {"gpu": lambda: {}, "graphics": lambda: recipe_run.GRAPHICS_DONE.write_text("{}") and {},
+                 "run": lambda: played,
+                 "collect": lambda _played: (self.out / "report.json").write_text("{}") and {"result": "passed"}}
+        for name in ("app.log", "gpu-samples.csv"):
+            (self.out / name).write_text("")
+        result = recipe_run.orchestrate(self.run_dir(), self.inputs, self.job, steps=steps)
+        self.assertEqual(result["revisions"]["data.tar.gz"], digest)
+
+    def test_a_data_archive_that_is_missing_wrong_or_unsafe_stops_the_run(self):
+        self.stage_data(digest="0" * 64)
+        with self.assertRaisesRegex(ValueError, "wrong SHA-256 for data.tar.gz"):
+            recipe_run.stage_run(self.run_dir(), self.inputs, self.pinned_job(), sample=lambda: None, start=None)
+        self.assertFalse((self.work / "app").exists())
+        self.stage_data()
+        (self.inputs / "data.tar.gz").unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "none was fetched"):
+            recipe_run.stage_run(self.run_dir(), self.inputs, self.pinned_job(), sample=lambda: None, start=None)
+        # The data archive is held to the same rules as the app.
+        archive(self.inputs / "data.tar.gz", {"../outside": b"x"})
+        digest = stages.sha256(self.inputs / "data.tar.gz")
+        self.stage_inputs(dict(SETTINGS, shared={"data.tar.gz": {"prefix": "p", "sha256": digest}}))
+        with self.assertRaisesRegex(ValueError, "data.tar.gz holds something other"):
+            recipe_run.stage_run(self.run_dir(), self.inputs, self.pinned_job(), sample=lambda: None, start=None)
+        self.assertFalse((self.root / "outside").exists())
+
+    def matrix_start(self, started):
+        """A game that writes a shot named for its quality, or crashes."""
+        def start(command, **options):
+            started.append((command, options))
+            if "--crash" in command:
+                return FakeProcess(["panicked at src/main.rs\n"], code=101)
+            if command[0] != "./my-game":
+                raise FileNotFoundError(command[0])
+            shots = Path(options["cwd"]) / "shots"
+            shots.mkdir(exist_ok=True)
+            (shots / f"{command[-1]}-end.png").write_bytes(command[-1].encode())
+            return FakeProcess([BEVY_LOG, f"quality {command[-1]}\n"])
+        return start
+
+    def run_matrix(self, settings=MATRIX, job=None, samples=None, started=None, graphics=REPAIRED):
+        self.stage_inputs(settings)
+        if graphics is not None:
+            stages.write_json(self.out / "graphics.json", graphics)
+        run_dir = self.run_dir()
+        started = [] if started is None else started
+        feed = iter(samples or [])
+        steps = {"gpu": lambda: {"cards": ["card"]},
+                 "graphics": lambda: recipe_run.GRAPHICS_DONE.write_text("{}") and {},
+                 "one": lambda spec: recipe_run.stage_one(run_dir, spec, job or self.pinned_job(),
+                                                          sample=lambda: next(feed, None),
+                                                          start=self.matrix_start(started))}
+        with mock.patch.object(sys, "stdout", io.StringIO()) as said:
+            result = recipe_run.orchestrate(run_dir, self.inputs, job or self.pinned_job(), steps=steps)
+        return result, started, said.getvalue()
+
+    def test_a_matrix_runs_every_command_in_one_folder_and_one_failure_stops_nothing(self):
+        result, started, said = self.run_matrix()
+        # One unpack, then the four in order, all in the same folder.
+        self.assertEqual([c for c, _ in started], [r["command"] for r in MATRIX["runs"] if r["name"] != "absent"])
+        self.assertEqual({Path(o["cwd"]) for _, o in started}, {self.work / "app"})
+        self.assertEqual(list(result["stages"]), ["gpu", "graphics", "unpack", "run-low", "run-crash", "run-absent",
+                                                  "run-high", "collect"])
+        # Each run gets the caller's variables and what the graphics stage found.
+        self.assertEqual(started[0][1]["env"]["QUALITY"], "low")
+        self.assertNotIn("QUALITY", started[1][1]["env"])
+        self.assertEqual(started[2][1]["env"]["VK_DRIVER_FILES"], "/icd/nvidia_egl_icd.json")
+        report = json.loads((self.out / "report.json").read_text())
+        self.assertEqual(report, result["report"])
+        self.assertEqual((report["result"], report["passed"], report["failed"], report["not_started"]),
+                         ("failed", 2, 2, 0))
+        low, crash, absent, high = report["runs"]
+        self.assertEqual([r["name"] for r in report["runs"]], ["low", "crash", "absent", "high"])
+        self.assertEqual((low["exit_code"], low["result"], low["on_nvidia_gpu"], low["fps"]), (0, "passed", True, 250.0))
+        self.assertIn("peak_gpu_util_pct", low)
+        self.assertEqual((crash["exit_code"], crash["result"], crash["collected"]), (101, "failed", {}))
+        # A run that could not start is a failed entry with its reason.
+        self.assertEqual((absent["exit_code"], absent["result"]), (None, "failed"))
+        self.assertIn("bin/not-there is not in app.tar.gz", absent["error"])
+        self.assertEqual((high["exit_code"], high["result"]), (0, "passed"))
+        # Its own log, samples, report and files, each under the run's name.
+        self.assertIn("quality low", (self.out / "runs" / "low" / "app.log").read_text())
+        self.assertNotIn("quality low", (self.out / "runs" / "high" / "app.log").read_text())
+        self.assertIn("panicked", (self.out / "runs" / "crash" / "app.log").read_text())
+        self.assertEqual((self.out / "runs" / "low" / "gpu-samples.csv").read_text().splitlines()[0],
+                         "t_s,gpu_util_pct,gpu_memory_mib")
+        self.assertEqual((self.out / "runs" / "absent" / "app.log").read_text(), "")
+        self.assertEqual(json.loads((self.out / "runs" / "high" / "report.json").read_text()), high)
+        self.assertEqual((low["collected"], high["collected"]), ({"shots/low-end.png": 3}, {"shots/high-end.png": 4}))
+        self.assertEqual((self.out / "files" / "low" / "shots" / "low-end.png").read_bytes(), b"low")
+        self.assertEqual((self.out / "files" / "high" / "shots" / "high-end.png").read_bytes(), b"high")
+        self.assertFalse((self.out / "files" / "crash").exists())
+        self.assertEqual((low["log"], low["samples"], low["files"]),
+                         ("runs/low/app.log", "runs/low/gpu-samples.csv", "files/low/"))
+        # The single form's files are not written.
+        self.assertFalse((self.out / "app.log").exists())
+        self.assertIn("== run crash: failed, exit code 101", said)
+        self.assertEqual(report["vulkan"]["repaired_by"], "egl-icd")
+        # Every run's files are among result.json's outputs' stage markers.
+        marker = json.loads((self.out / "stages" / "run-low.json").read_text())
+        self.assertEqual(sorted(marker["files"]), ["runs/low/app.log", "runs/low/gpu-samples.csv",
+                                                   "runs/low/report.json"])
+
+    def test_a_matrix_where_every_run_passes_passes_and_a_rerun_here_skips_them(self):
+        both = {"runs": [MATRIX["runs"][0], MATRIX["runs"][3]]}
+        result, started, _ = self.run_matrix(both)
+        self.assertEqual((result["report"]["result"], result["report"]["failed"], len(started)), ("passed", 0, 2))
+        self.assertTrue(result["report"]["on_nvidia_gpu"])
+        again, started, _ = self.run_matrix(both)
+        self.assertEqual(started, [])
+        self.assertEqual(again["report"], result["report"])
+
+    def new_pod(self):
+        """Another machine, with nothing of the last one's disk."""
+        self.machine += "+1"
+        shutil.rmtree(self.work)
+        self.work.mkdir()
+        recipe_run.GRAPHICS_DONE.unlink(missing_ok=True)
+
+    def test_a_rerun_on_another_machine_reports_its_own_runs_not_the_earlier_ones(self):
+        # A rerun under the same prefix finds the earlier report in its
+        # output folder, restored from the bucket, with the same inputs.
+        both = {"runs": [MATRIX["runs"][0], MATRIX["runs"][3]]}
+        first, _, _ = self.run_matrix(both)
+        self.assertEqual(first["report"]["result"], "passed")
+        self.new_pod()
+        crashing = mock.patch.object(self, "matrix_start", lambda started: lambda command, **options: (
+            started.append((command, options)) or FakeProcess(["boom\n"], code=9)))
+        with crashing:
+            again, started, _ = self.run_matrix(both)
+        self.assertEqual(len(started), 2)
+        self.assertEqual((again["report"]["result"], again["report"]["failed"]), ("failed", 2))
+        self.assertEqual(json.loads((self.out / "report.json").read_text())["runs"][0]["exit_code"], 9)
+        self.assertFalse(again["stages"]["collect"]["skipped"])
+        # The single form too: its report is of the run that just happened.
+        self.stage_inputs()
+        logs = iter([BEVY_LOG, "crashed\n"])
+        codes = iter([0, 7])
+
+        def start(command, **options):
+            return FakeProcess([next(logs)], code=next(codes))
+
+        for expected in (0, 7):
+            self.new_pod()
+            run_dir = self.run_dir()
+            steps = {"gpu": lambda: {}, "graphics": lambda: recipe_run.GRAPHICS_DONE.write_text("{}") and {},
+                     "run": lambda: recipe_run.stage_run(run_dir, self.inputs, self.pinned_job(),
+                                                         sample=lambda: None, start=start)}
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                result = recipe_run.orchestrate(run_dir, self.inputs, self.pinned_job(), steps=steps)
+            self.assertEqual(result["report"]["exit_code"], expected)
+
+    def test_a_matrix_stays_inside_the_batchs_hard_stop_and_says_what_it_did_not_start(self):
+        # 120 s are kept for the upload: 400 s before the stop leaves 280.
+        now = [1000.0]
+        runs = [{"name": n, "command": ["./my-game", n], "timeout_s": 300} for n in ("a", "b", "c")]
+        self.stage_inputs({"runs": runs})
+        recipe_run.unpack(self.inputs / "app.tar.gz", self.work / "app")
+        run_dir, job, allowed = self.run_dir(), dict(self.job, stop_at_unix=1400), []
+
+        def start(command, **options):
+            return FakeProcess(["ok\n"])
+
+        def play(command, cwd, environment, log_path, timeout_s, start=None, echo=None):
+            allowed.append(timeout_s)
+            Path(log_path).write_text("ok\n")
+            now[0] += 265  # each run takes this long
+            return {"exit_code": 0, "timed_out": False, "wall_s": 265.0}
+
+        with mock.patch.object(recipe_run, "play", play), mock.patch.object(sys, "stdout", io.StringIO()):
+            entries = [recipe_run.stage_one(run_dir, dict(spec, collect=[], env={}), job, sample=lambda: None,
+                                            start=start, clock=lambda: now[0]) for spec in runs]
+        # The first has its 280 s; the second is cut to the 15 s left; the
+        # third is not started with less than 10 s to go.
+        self.assertEqual(allowed, [280, 15])
+        self.assertEqual([e["allowed_s"] for e in entries[:2]], [280, 15])
+        self.assertEqual((entries[2]["not_started"], entries[2]["result"], entries[2]["exit_code"]),
+                         (True, "failed", None))
+        self.assertIn("hard stop", entries[2]["error"])
+        self.assertTrue((self.out / "runs" / "c" / "report.json").is_file())
+        report = recipe_run.stage_matrix_report(run_dir, entries)
+        self.assertEqual((report["result"], report["passed"], report["failed"], report["not_started"]),
+                         ("failed", 2, 1, 1))
+        self.assertEqual(report["wall_s"], 530.0)
+
+    def collect_with(self, log, graphics):
+        self.stage_inputs()
+        stages.write_json(self.out / "graphics.json", graphics)
+        (self.out / "app.log").write_text(log)
+        (self.work / "app").mkdir(exist_ok=True)
+        played = {"exit_code": 2, "timed_out": False, "wall_s": 0.02}
+        return recipe_run.stage_collect(self.run_dir(), self.inputs, played)
+
+    def test_a_program_that_drew_nothing_is_not_said_to_have_missed_the_card(self):
+        # It refused a flag and exited at once: no adapter in its log,
+        # though the graphics stage had reached the card.
+        report = self.collect_with("unknown flag --frobnicate\n", REPAIRED)
+        self.assertIsNone(report["adapter"])
+        self.assertIsNone(report["on_nvidia_gpu"])
+        self.assertIn("logged no adapter", report["on_nvidia_gpu_basis"])
+        self.assertIn("lists the NVIDIA card", report["on_nvidia_gpu_basis"])
+        # The report agrees with graphics.json: the repair worked, and the
+        # first attempt's errors are not repeated as this run's condition.
+        self.assertEqual((report["vulkan"]["nvidia_listed"], report["vulkan"]["repaired_by"]), (True, "egl-icd"))
+        self.assertEqual(report["loader_errors"], [])
+        self.assertEqual((report["exit_code"], report["result"]), (2, "failed"))
+        # A program that did draw is answered from its own log.
+        self.assertTrue(self.collect_with(BEVY_LOG, REPAIRED)["on_nvidia_gpu"])
+        # Where the card was not reached, the errors are the explanation.
+        lost = dict(REPAIRED, nvidia_listed=False, repaired_by=None, fallback={"vulkan": "lavapipe"},
+                    attempts=REPAIRED["attempts"][:1])
+        software = BEVY_LOG.replace("NVIDIA GeForce RTX 3070", "llvmpipe (LLVM 17.0.6, 256 bits)")
+        report = self.collect_with(software, lost)
+        self.assertIs(report["on_nvidia_gpu"], False)
+        self.assertEqual(report["loader_errors"], [{"tried": "as the image is", "errors": ["ERROR: Found no drivers!"]}])
+        report = self.collect_with("nothing\n", lost)
+        self.assertIsNone(report["on_nvidia_gpu"])
+        self.assertIn("does not list the NVIDIA card", report["on_nvidia_gpu_basis"])
 
     def test_the_timeout_leaves_time_to_upload(self):
         settings = dict(SETTINGS, timeout_s=1800)

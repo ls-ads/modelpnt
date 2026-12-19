@@ -8,6 +8,20 @@ how to start it:
      "timeout_s": 900, "collect": ["shots/*.png", "stats.json"],
      "env": {"RUST_LOG": "info"}}
 
+or several runs of it, one after another in the same unpacked folder:
+
+    {"runs": [{"name": "low", "command": ["./my-game", "--quality", "low"],
+               "timeout_s": 300, "collect": ["shots/low-*.png"]},
+              {"name": "high", "command": ["./my-game", "--quality", "high"],
+               "timeout_s": 300, "collect": ["shots/high-*.png"]}]}
+
+Either form may add `shared`, naming a data archive that is kept under
+another prefix of the same bucket and so is uploaded once, not with every
+build. The launcher fetches it and holds it to its SHA-256; it is unpacked
+first and app.tar.gz over it:
+
+    "shared": {"data.tar.gz": {"prefix": "playtest/data-3f2a9c1e", "sha256": "3f2a9c1e..."}}
+
 Stages:
 
     gpu       the card, from nvidia-smi
@@ -27,8 +41,14 @@ Stages:
               exit code, wall time, the adapter the program said it used,
               peak GPU use and memory, frames and fps if the log has them
 
+With `runs` the last two are `unpack`, one `run-NAME` stage for each run
+(its log, samples and own report under runs/NAME/, its files under
+files/NAME/) and `collect`, which writes report.json with every run's
+entry and the overall result. A run that fails does not stop the next.
+
 Standard library only: this runs on the image's own Python.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -75,6 +95,17 @@ EGL_VENDOR = Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json")
 GRAPHICS_DONE = Path.home() / ".modelpnt-graphics"
 # Time left after the program for collecting and uploading.
 UPLOAD_MARGIN_S = 120
+# The shortest run worth starting, which is also run.json's least timeout.
+MIN_RUN_S = 10
+MAX_RUNS = 64
+# A run's name is a folder of the outputs: runs/NAME and files/NAME.
+RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# The one archive run.json's `shared` may name, and how it names it: a
+# prefix of the same bucket, of plain parts, and the archive's SHA-256.
+DATA_ARCHIVE = "data.tar.gz"
+PREFIX_PART = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+RUN_KEYS = {"command", "timeout_s", "collect", "env"}
 MAX_COLLECTED_BYTES = 2 * 10**9
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 ADAPTER = re.compile(r'AdapterInfo \{ name: "([^"]*)".*?device_type: (\w+).*?backend: (\w+)')
@@ -89,38 +120,89 @@ def inside(name):
         part and part not in (".", "..") for part in parts)
 
 
-def read_settings(path):
-    """run.json, refused unless every part is what it should be: the
-    command goes to the system as it is, with no shell."""
-    value = stages.read_json(path)
-    if not isinstance(value, dict):
-        raise ValueError("run.json is a JSON object")
+def read_run(value, where):
+    """One run's command, timeout, patterns and variables, refused unless
+    every part is what it should be: the command goes to the system as it
+    is, with no shell."""
     command = value.get("command")
     if not isinstance(command, list) or not command or not all(isinstance(w, str) and w for w in command):
-        raise ValueError("run.json `command` is a list of words, the program first")
+        raise ValueError(f"{where} `command` is a list of words, the program first")
     timeout = value.get("timeout_s")
-    if not isinstance(timeout, int) or isinstance(timeout, bool) or not 10 <= timeout <= 43_200:
-        raise ValueError("run.json `timeout_s` is a whole number of seconds, 10 to 43200")
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or not MIN_RUN_S <= timeout <= 43_200:
+        raise ValueError(f"{where} `timeout_s` is a whole number of seconds, {MIN_RUN_S} to 43200")
     collect = value.get("collect", [])
     if not isinstance(collect, list) or not all(isinstance(g, str) and inside(g) for g in collect):
-        raise ValueError("run.json `collect` lists patterns relative to the app folder, without `..`")
+        raise ValueError(f"{where} `collect` lists patterns relative to the app folder, without `..`")
     env = value.get("env", {})
     if not isinstance(env, dict) or not all(
             isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) and isinstance(v, str)
             and not k.startswith("MODELPNT_") for k, v in env.items()):
-        raise ValueError("run.json `env` maps variable names to strings")
-    unknown = sorted(set(value) - {"command", "timeout_s", "collect", "env"})
-    if unknown:
-        raise ValueError(f"run.json has unknown keys: {', '.join(unknown)}")
+        raise ValueError(f"{where} `env` maps variable names to strings")
     return {"command": command, "timeout_s": timeout, "collect": collect, "env": env}
 
 
-def unpack(archive, folder):
-    """The app, refusing links and any name that would leave the folder.
-    File modes are kept, so the program stays executable."""
-    folder = Path(folder)
-    shutil.rmtree(folder, ignore_errors=True)
-    folder.mkdir(parents=True)
+def unknown_keys(value, known, where):
+    unknown = sorted(set(value) - known)
+    if unknown:
+        raise ValueError(f"{where} has unknown keys: {', '.join(unknown)}")
+
+
+def read_shared(value):
+    """run.json's `shared`: the data archive kept under another prefix of
+    the bucket, as {"data.tar.gz": {"prefix": ..., "sha256": ...}}. The
+    launcher fetches it; this says what it must be. None without one."""
+    if value is None:
+        return None
+    entry = value.get(DATA_ARCHIVE) if isinstance(value, dict) and set(value) == {DATA_ARCHIVE} else None
+    if not isinstance(entry, dict) or set(entry) != {"prefix", "sha256"}:
+        raise ValueError(f"run.json `shared` names only {DATA_ARCHIVE}, by `prefix` and `sha256`")
+    prefix, digest = entry["prefix"], entry["sha256"]
+    if not isinstance(prefix, str) or len(prefix) > 200 or not all(
+            PREFIX_PART.fullmatch(part) for part in prefix.split("/")):
+        raise ValueError("run.json `shared` prefix is a path of plain names in the same bucket")
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        raise ValueError("run.json `shared` sha256 is the archive's SHA-256, 64 lower-case hex digits")
+    return {"prefix": prefix, "sha256": digest}
+
+
+def read_settings(path):
+    """run.json, refused unless every part is what it should be. Either
+    one command, or `runs`: several, each with a name. The answer has
+    `runs` either way; `matrix` says which form it was."""
+    value = stages.read_json(path)
+    if not isinstance(value, dict):
+        raise ValueError("run.json is a JSON object")
+    data = read_shared(value.get("shared"))
+    if "runs" not in value:
+        only = read_run(value, "run.json")
+        unknown_keys(value, RUN_KEYS | {"shared"}, "run.json")
+        return dict(only, runs=[dict(only, name="")], matrix=False, data=data)
+    unknown_keys(value, {"runs", "shared"}, "run.json with `runs`")
+    listed = value["runs"]
+    if not isinstance(listed, list) or not 1 <= len(listed) <= MAX_RUNS or not all(
+            isinstance(item, dict) for item in listed):
+        raise ValueError(f"run.json `runs` is a list of 1 to {MAX_RUNS} runs")
+    runs = []
+    for index, item in enumerate(listed):
+        name = item.get("name")
+        if not isinstance(name, str) or not RUN_NAME.fullmatch(name):
+            raise ValueError(f"run.json runs[{index}] `name` is a plain name of letters, digits, `.`, `_` and `-`")
+        if any(name.lower() == other["name"].lower() for other in runs):
+            raise ValueError(f"run.json names the run {name} twice")
+        runs.append(dict(read_run(item, f"run.json run {name}"), name=name))
+        unknown_keys(item, RUN_KEYS | {"name"}, f"run.json run {name}")
+    return {"runs": runs, "matrix": True, "data": data}
+
+
+def unpack(archive, folder, keep=False):
+    """An archive into the folder, refusing links and any name that would
+    leave it. File modes are kept, so the program stays executable. The
+    folder is emptied first unless `keep`, which unpacks over what is
+    there: the app over its data."""
+    folder, label = Path(folder), Path(archive).name
+    if not keep:
+        shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True, exist_ok=True)
     count = 0
     with tarfile.open(archive) as source:
         members = source.getmembers()
@@ -129,10 +211,10 @@ def unpack(archive, folder):
             if member.isdir() and name in ("", "."):
                 continue
             if not (member.isfile() or member.isdir()) or not inside(name):
-                raise ValueError(f"app.tar.gz holds something other than plain files and folders: {member.name}")
+                raise ValueError(f"{label} holds something other than plain files and folders: {member.name}")
             count += member.isfile()
         if not count:
-            raise ValueError("app.tar.gz holds no file")
+            raise ValueError(f"{label} holds no file")
         if hasattr(tarfile, "data_filter"):
             source.extractall(folder, members=members, filter="data")
         else:
@@ -472,25 +554,60 @@ def stop(process, grace_s=10):
             continue
 
 
-def stage_run(run_dir, inputs, job, sample=nvidia_sample, start=subprocess.Popen):
-    settings = read_settings(inputs / "run.json")
-    app = run_dir.work / "app"
-    files = unpack(inputs / "app.tar.gz", app)
-    program = settings["command"][0]
+def time_left(job, clock=time.time):
+    """Seconds a program may still run before the batch's hard stop, less
+    the time kept for uploading. None when the job names no stop."""
+    stop_at = job.get("stop_at_unix")
+    return int(stop_at - clock() - UPLOAD_MARGIN_S) if isinstance(stop_at, (int, float)) else None
+
+
+def unpack_inputs(run_dir, inputs, settings):
+    """The work folder's app: the shared data archive first, when run.json
+    names one, then app.tar.gz over it. The data archive is the launcher's
+    to fetch and check; what arrived is checked again here, whoever staged
+    it. Returns (folder, facts)."""
+    app, facts, data = run_dir.work / "app", {}, settings["data"]
+    if data:
+        archive = inputs / DATA_ARCHIVE
+        if not archive.is_file():
+            raise FileNotFoundError(f"run.json names a shared {DATA_ARCHIVE} but none was fetched")
+        if stages.sha256(archive) != data["sha256"]:
+            raise ValueError(f"wrong SHA-256 for {DATA_ARCHIVE}")
+        facts["data_files_unpacked"] = unpack(archive, app)
+    facts["files_unpacked"] = unpack(inputs / "app.tar.gz", app, keep=bool(data))
+    return app, facts
+
+
+def write_samples(path, rows):
+    with Path(path).open("w", encoding="utf-8") as table:
+        table.write("t_s,gpu_util_pct,gpu_memory_mib\n")
+        table.writelines(f"{t},{u},{m}\n" for t, u, m in rows)
+
+
+def play_run(run_dir, app, spec, timeout_s, log_path, samples_path, sample=nvidia_sample, start=subprocess.Popen):
+    """One command in the app folder, with the card sampled meanwhile."""
+    program = spec["command"][0]
     if "/" in program and not (app / program).is_file():
         raise FileNotFoundError(f"the command's program {program} is not in app.tar.gz")
     interval = float(run_dir.recipe["params"].get("sample_s", "1"))
     # What the graphics stage found reaches the NVIDIA driver; the caller's
     # own variables win over it.
     found = (stages.read_json(run_dir.out / "graphics.json") or {}).get("vulkan_env") or {}
-    environment = program_environment({**found, **settings["env"]})
+    environment = program_environment({**found, **spec["env"]})
     with Sampler(interval, sample=sample) as sampler:
-        facts = play(settings["command"], app, environment, run_dir.out / "app.log",
-                     allowed_s(settings, job), start=start)
-    with (run_dir.out / "gpu-samples.csv").open("w", encoding="utf-8") as table:
-        table.write("t_s,gpu_util_pct,gpu_memory_mib\n")
-        table.writelines(f"{t},{u},{m}\n" for t, u, m in sampler.rows)
-    facts.update(peaks(sampler.rows), files_unpacked=files, timeout_s=settings["timeout_s"], vulkan_env=found)
+        facts = play(spec["command"], app, environment, log_path, timeout_s, start=start)
+    write_samples(samples_path, sampler.rows)
+    facts.update(peaks(sampler.rows), timeout_s=spec["timeout_s"], vulkan_env=found)
+    return facts
+
+
+def stage_run(run_dir, inputs, job, sample=nvidia_sample, start=subprocess.Popen):
+    """The single form's run: unpack, then the one command."""
+    settings = read_settings(inputs / "run.json")
+    app, unpacked = unpack_inputs(run_dir, inputs, settings)
+    facts = play_run(run_dir, app, settings, allowed_s(settings, job), run_dir.out / "app.log",
+                     run_dir.out / "gpu-samples.csv", sample=sample, start=start)
+    facts.update(unpacked)
     return facts
 
 
@@ -532,24 +649,121 @@ def read_log(text):
     return found
 
 
+def drew_on(adapter, graphics):
+    """(on_nvidia_gpu, why). The answer is about what the program drew
+    with, so it comes from the adapter the program logged and from nothing
+    else: true for the NVIDIA card, false for any other adapter. A program
+    that logged no adapter (it ended before drawing, or does not log one)
+    gets None, not false: that Vulkan lists the card says the card could
+    be reached, not that this program used it."""
+    if adapter:
+        return bool(not adapter["software"] and "NVIDIA" in adapter["name"].upper()), "the adapter the program logged"
+    listed = "lists the NVIDIA card" if graphics.get("nvidia_listed") else "does not list the NVIDIA card"
+    return None, f"unknown: the program logged no adapter; Vulkan {listed} (see `vulkan`)"
+
+
+def run_report(spec, played, log, copied, graphics):
+    """What one run did, from its exit, its samples and its log."""
+    report = {
+        "exit_code": played.get("exit_code"), "timed_out": played.get("timed_out"),
+        "wall_s": played.get("wall_s"), "command": spec["command"],
+        **{k: played.get(k) for k in ("peak_gpu_util_pct", "peak_gpu_memory_mib", "mean_gpu_util_pct", "samples")},
+        **read_log(log),
+        "collected": copied,
+    }
+    report["on_nvidia_gpu"], report["on_nvidia_gpu_basis"] = drew_on(report["adapter"], graphics)
+    return report
+
+
+def vulkan_report(graphics):
+    """What the graphics stage ended with. The loader's errors are repeated
+    only when the card was not reached: after a repair that worked they
+    are history, kept in graphics.json, and not this run's condition."""
+    reached = bool(graphics.get("nvidia_listed"))
+    return {
+        "vulkan": {k: graphics.get(k) for k in ("devices", "nvidia_listed", "repaired_by", "vulkan_env", "fallback",
+                                                 "icd_found", "icd_written")},
+        "loader_errors": [] if reached else [
+            {"tried": a["name"], "errors": a.get("loader_errors")} for a in graphics.get("attempts", [])
+            if a.get("loader_errors")],
+    }
+
+
+def passed(entry):
+    return entry.get("exit_code") == 0 and not entry.get("timed_out")
+
+
 def stage_collect(run_dir, inputs, played):
     settings = read_settings(inputs / "run.json")
     copied = collect(run_dir.work / "app", settings["collect"], run_dir.out / "files")
     log = (run_dir.out / "app.log").read_text(encoding="utf-8", errors="replace")
     graphics = stages.read_json(run_dir.out / "graphics.json") or {}
+    report = {**run_report(settings, played, log, copied, graphics), **vulkan_report(graphics)}
+    report["result"] = "passed" if passed(report) else "failed"
+    stages.write_json(run_dir.out / "report.json", report)
+    return report
+
+
+def not_run(spec, why, **facts):
+    """The entry of a run that did not happen, or did not finish as a run:
+    it counts as failed, and says why."""
+    return {"name": spec["name"], "command": spec["command"], "exit_code": None, "timed_out": False,
+            "wall_s": None, "collected": {}, "adapter": None, "on_nvidia_gpu": None, **facts, "error": why}
+
+
+def stage_one(run_dir, spec, job, sample=nvidia_sample, start=subprocess.Popen, clock=time.time):
+    """One run of a matrix: its log, samples and report under runs/NAME,
+    its files under files/NAME. Whatever goes wrong is this run's entry
+    and never the next run's problem. A run is not started with less than
+    MIN_RUN_S left before the batch's hard stop, and is cut at that stop
+    less the time kept for uploading."""
+    name, app = spec["name"], run_dir.work / "app"
+    folder = run_dir.out / "runs" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    log_path, samples_path = folder / "app.log", folder / "gpu-samples.csv"
+    left = time_left(job, clock)
+    print(f"== run {name}: {json.dumps(spec['command'])}", flush=True)
+    if left is not None and left < MIN_RUN_S:
+        entry = not_run(spec, "not started: no time left before the batch's hard stop", not_started=True)
+    else:
+        allowed = spec["timeout_s"] if left is None else min(spec["timeout_s"], left)
+        try:
+            played = play_run(run_dir, app, spec, allowed, log_path, samples_path, sample=sample, start=start)
+            copied = collect(app, spec["collect"], run_dir.out / "files" / name)
+            graphics = stages.read_json(run_dir.out / "graphics.json") or {}
+            log = log_path.read_text(encoding="utf-8", errors="replace")
+            entry = {"name": name, **run_report(spec, played, log, copied, graphics),
+                     "timeout_s": spec["timeout_s"], "allowed_s": allowed}
+        except Exception as error:  # this run's finding; the others still run
+            entry = not_run(spec, f"{type(error).__name__}: {error}"[:300])
+    for path in (log_path, samples_path):
+        if not path.is_file():
+            path.write_text("" if path == log_path else "t_s,gpu_util_pct,gpu_memory_mib\n", encoding="utf-8")
+    entry.update(result="passed" if passed(entry) else "failed", log=f"runs/{name}/app.log",
+                 samples=f"runs/{name}/gpu-samples.csv", files=f"files/{name}/")
+    stages.write_json(folder / "report.json", entry)
+    print(f"== run {name}: {entry['result']}, exit code {entry['exit_code']}, {entry['wall_s']} s", flush=True)
+    return entry
+
+
+def stage_matrix_report(run_dir, entries):
+    """report.json of a matrix: every run's entry and the overall result,
+    which is `passed` only when every run exited 0 inside its time."""
+    graphics = stages.read_json(run_dir.out / "graphics.json") or {}
+    good = sum(passed(entry) for entry in entries)
+    drew = [entry["on_nvidia_gpu"] for entry in entries if entry.get("on_nvidia_gpu") is not None]
     report = {
-        "exit_code": played.get("exit_code"), "timed_out": played.get("timed_out"),
-        "wall_s": played.get("wall_s"), "command": settings["command"],
-        **{k: played.get(k) for k in ("peak_gpu_util_pct", "peak_gpu_memory_mib", "mean_gpu_util_pct", "samples")},
-        **read_log(log),
-        "vulkan": {k: graphics.get(k) for k in ("devices", "nvidia_listed", "repaired_by", "vulkan_env", "fallback",
-                                                 "icd_found", "icd_written")},
-        "loader_errors": [{"tried": a["name"], "errors": a.get("loader_errors")} for a in graphics.get("attempts", [])
-                          if a.get("loader_errors")],
-        "collected": copied,
+        "result": "passed" if good == len(entries) else "failed",
+        "passed": good, "failed": len(entries) - good,
+        "not_started": sum(bool(entry.get("not_started")) for entry in entries),
+        "timed_out": any(entry.get("timed_out") for entry in entries),
+        "wall_s": round(sum(entry.get("wall_s") or 0 for entry in entries), 2),
+        # Every run that logged an adapter drew on the card; None when no
+        # run logged one.
+        "on_nvidia_gpu": all(drew) if drew else None,
+        "runs": entries,
+        **vulkan_report(graphics),
     }
-    adapter = report["adapter"]
-    report["on_nvidia_gpu"] = bool(adapter and not adapter["software"] and "NVIDIA" in adapter["name"].upper())
     stages.write_json(run_dir.out / "report.json", report)
     return report
 
@@ -561,22 +775,49 @@ def run_key(inputs):
     return stages.sha256(inputs / "app.tar.gz") + stages.sha256(inputs / "run.json")
 
 
+def with_facts(key, facts):
+    """A key for the stage that writes report.json from what the runs
+    did. An earlier run under this prefix leaves its report in the output
+    folder; it stands only for the very runs it was written from."""
+    return key + hashlib.sha256(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def orchestrate(run_dir, inputs, job, steps=None):
-    """The stages in order. `steps` stands in for the four bodies in tests."""
-    steps = steps or {
+    """The stages in order. `steps` stands in for their bodies in tests."""
+    steps = {
         "gpu": lambda: stage_gpu(run_dir),
         "graphics": lambda: stage_graphics(run_dir),
         "run": lambda: stage_run(run_dir, inputs, job),
         "collect": lambda played: stage_collect(run_dir, inputs, played),
+        "unpack": lambda settings: unpack_inputs(run_dir, inputs, settings)[1],
+        "one": lambda spec: stage_one(run_dir, spec, job),
+        "matrix": lambda entries: stage_matrix_report(run_dir, entries),
+        **(steps or {}),
     }
-    read_settings(inputs / "run.json")
+    settings = read_settings(inputs / "run.json")
+    # run.json is part of the key, and names the data archive's SHA-256.
     key = run_key(inputs)
+    app = run_dir.work / "app"
     gpu = run_dir.stage("gpu", steps["gpu"])
     graphics = run_dir.stage("graphics", steps["graphics"], local=[GRAPHICS_DONE])
-    played = run_dir.stage("run", steps["run"], outputs=["app.log", "gpu-samples.csv"],
-                           local=[run_dir.work / "app"], key=key)
-    report = run_dir.stage("collect", lambda: steps["collect"](played), outputs=["report.json"], key=key)
+    if settings["matrix"]:
+        run_dir.stage("unpack", lambda: steps["unpack"](settings), local=[app], key=key)
+        # Each run is a stage of its own, so its evidence is uploaded when
+        # it ends and a hard stop costs only the run in flight.
+        entries = [
+            run_dir.stage(f"run-{spec['name']}", lambda spec=spec: steps["one"](spec), local=[app], key=key,
+                          outputs=[f"runs/{spec['name']}/{file}" for file in ("app.log", "gpu-samples.csv",
+                                                                               "report.json")])
+            for spec in settings["runs"]]
+        report = run_dir.stage("collect", lambda: steps["matrix"](entries), outputs=["report.json"],
+                               key=with_facts(key, entries))
+    else:
+        played = run_dir.stage("run", steps["run"], outputs=["app.log", "gpu-samples.csv"], local=[app], key=key)
+        report = run_dir.stage("collect", lambda: steps["collect"](played), outputs=["report.json"],
+                               key=with_facts(key, played))
     revisions = {"app.tar.gz": stages.sha256(inputs / "app.tar.gz"), "run.json": stages.sha256(inputs / "run.json")}
+    if settings["data"]:
+        revisions[DATA_ARCHIVE] = settings["data"]["sha256"]
     return run_dir.result(revisions, {"gpu": gpu, "graphics": graphics, "report": report})
 
 
@@ -585,11 +826,15 @@ def main(argv=None):
     run_dir = stages.Run(job, out)
     result = orchestrate(run_dir, inputs, job)
     report = result["report"]
-    print(json.dumps({"result": "result.json", "exit_code": report["exit_code"], "adapter": report["adapter"],
-                      "on_nvidia_gpu": report["on_nvidia_gpu"]}))
-    # The run succeeded if the program did: a crash or a timeout is a
-    # finding, and its evidence is uploaded either way.
-    return 0 if report["exit_code"] == 0 and not report["timed_out"] else 1
+    said = {"result": "result.json", "outcome": report.get("result"), "on_nvidia_gpu": report.get("on_nvidia_gpu")}
+    if "runs" in report:
+        said["runs"] = {entry["name"]: entry["result"] for entry in report["runs"]}
+    else:
+        said.update(exit_code=report.get("exit_code"), adapter=report.get("adapter"))
+    print(json.dumps(said))
+    # The run succeeded if the program did, every time it was run: a crash
+    # or a timeout is a finding, and its evidence is uploaded either way.
+    return 0 if report.get("result") == "passed" else 1
 
 
 if __name__ == "__main__":

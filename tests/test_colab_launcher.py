@@ -214,6 +214,106 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(launcher.watch(self.run_dir, ""), 1)
         self.assertIn("bucket", self.status()["reason"])
 
+    SHARED_WORKLOAD = ("import os, pathlib\n"
+                       "inputs = pathlib.Path(os.environ['MODELPNT_INPUT_DIR'])\n"
+                       "data = (inputs / 'data.tar.gz').read_bytes()\n"
+                       "(pathlib.Path(os.environ['MODELPNT_OUT_DIR']) / 'seen.txt').write_bytes(data)\n")
+
+    def shared_job(self, shared, prefix="play/build-2", **recipe):
+        """A run whose run.json names `shared`, and the bucket it reads."""
+        described = {"command": ["./app"], **({} if shared is None else {"shared": shared})}
+        bucket = Bucket({f"{prefix}/inputs/run.json": json.dumps(described).encode(),
+                         "play/data-1/inputs/data.tar.gz": b"the data", "play/build-1/out/report.json": b"secret"})
+        self.job(self.SHARED_WORKLOAD, bucket="b", prefix=prefix, inputs=["run.json"],
+                 recipe={"shared_from": "run.json", **recipe})
+        return bucket
+
+    def watch_with(self, bucket):
+        with mock.patch.object(launcher.urllib.request, "urlopen", bucket):
+            code = launcher.watch(self.run_dir, TOKEN)
+        return code, self.status()
+
+    def test_a_shared_input_is_read_from_another_prefix_and_held_to_its_sha256(self):
+        digest = launcher.hashlib.sha256(b"the data").hexdigest()
+        bucket = self.shared_job({"data.tar.gz": {"prefix": "play/data-1", "sha256": digest}})
+        code, status = self.watch_with(bucket)
+        self.assertEqual((code, status["state"]), (0, "finished"))
+        self.assertEqual(bucket.objects["play/build-2/out/seen.txt"], b"the data")
+        self.assertEqual(status["storage"]["shared"],
+                         [{"name": "data.tar.gz", "prefix": "play/data-1", "sha256": digest, "bytes": 8}])
+        # Read in place: the run's own prefix gets no copy, and nothing is
+        # written under the prefix the data is kept in.
+        self.assertNotIn("play/build-2/inputs/data.tar.gz", bucket.objects)
+        self.assertEqual([n for n in bucket.objects if n.startswith("play/data-1/")],
+                         ["play/data-1/inputs/data.tar.gz"])
+        # A second run under another prefix reads the same object.
+        bucket.objects["play/build-3/inputs/run.json"] = bucket.objects["play/build-2/inputs/run.json"]
+        self.job(self.SHARED_WORKLOAD, bucket="b", prefix="play/build-3", inputs=["run.json"],
+                 recipe={"shared_from": "run.json"})
+        self.assertEqual(self.watch_with(bucket)[0], 0)
+        self.assertEqual(bucket.objects["play/build-3/out/seen.txt"], b"the data")
+
+    def test_a_shared_input_with_other_bytes_or_none_ends_the_run_before_it_starts(self):
+        wrong = "0" * 64
+        bucket = self.shared_job({"data.tar.gz": {"prefix": "play/data-1", "sha256": wrong}})
+        code, status = self.watch_with(bucket)
+        self.assertEqual((code, status["state"], status["reason"]),
+                         (1, "failed", "wrong SHA-256 for shared input data.tar.gz"))
+        # The wrong bytes are not left for a later stage to find.
+        self.assertFalse((self.run_dir / "inputs" / "data.tar.gz").exists())
+        self.assertNotIn("play/build-2/out/seen.txt", bucket.objects)
+        bucket = self.shared_job({"data.tar.gz": {"prefix": "play/nowhere", "sha256": wrong}})
+        code, status = self.watch_with(bucket)
+        self.assertEqual((code, status["state"]), (1, "failed"))
+        self.assertIn("no shared input data.tar.gz", status["reason"])
+
+    def test_a_shared_input_can_name_only_a_staged_input_of_the_same_bucket(self):
+        digest = launcher.hashlib.sha256(b"secret").hexdigest()
+        ok = {"prefix": "play/data-1", "sha256": digest}
+        for shared in ({"data.tar.gz": dict(ok, prefix="play/build-1/out/..")},
+                       {"data.tar.gz": dict(ok, prefix="../other-bucket")},
+                       {"data.tar.gz": dict(ok, prefix="/play")},
+                       {"data.tar.gz": dict(ok, prefix="play//data-1")},
+                       {"data.tar.gz": dict(ok, prefix=".hidden")},
+                       {"data.tar.gz": dict(ok, prefix="play/data-1?alt=media")},
+                       {"../out/report.json": dict(ok, prefix="play/build-1")},
+                       {"run.json": ok},
+                       {"data.tar.gz": dict(ok, sha256="")},
+                       {"data.tar.gz": dict(ok, sha256=digest.upper())},
+                       {"data.tar.gz": {"prefix": "play/data-1"}},
+                       {"data.tar.gz": dict(ok, bucket="another")},
+                       {"data.tar.gz": "play/data-1"},
+                       ["data.tar.gz"],
+                       {f"d{n}": ok for n in range(9)}):
+            bucket = self.shared_job(shared)
+            code, status = self.watch_with(bucket)
+            self.assertEqual((code, status["state"]), (1, "failed"), shared)
+            self.assertIn("shared", status["reason"], shared)
+            # Only the declared input was asked for.
+            asked = [r.full_url for r in bucket.requests if "alt=media" in r.full_url]
+            self.assertEqual(len(asked), 1, shared)
+        # Another run's output is never reachable: the object is always
+        # PREFIX/inputs/NAME.
+        bucket = self.shared_job({"report.json": {"prefix": "play/build-1/out", "sha256": digest}})
+        code, status = self.watch_with(bucket)
+        self.assertEqual(code, 1)
+        self.assertIn("no shared input", status["reason"])
+        self.assertTrue(any("play%2Fbuild-1%2Fout%2Finputs%2Freport.json" in r.full_url for r in bucket.requests))
+        self.assertFalse(any(r.full_url.endswith("out%2Freport.json?alt=media") for r in bucket.requests))
+
+    def test_a_recipe_that_names_no_shared_from_reads_its_own_prefix_only(self):
+        digest = launcher.hashlib.sha256(b"the data").hexdigest()
+        bucket = self.shared_job({"data.tar.gz": {"prefix": "play/data-1", "sha256": digest}}, shared_from=None)
+        code, status = self.watch_with(bucket)
+        # The workload finds no data: nothing was fetched for it.
+        self.assertEqual((code, status["state"]), (1, "failed"))
+        self.assertFalse((self.run_dir / "inputs" / "data.tar.gz").exists())
+        self.assertNotIn("shared", status["storage"])
+        # And a run.json without `shared` is an ordinary run.
+        code, status = self.watch_with(self.shared_job(None))
+        self.assertEqual((code, status["state"], status["storage"]["state"]), (1, "failed", "ok"))
+        self.assertNotIn("shared", status["storage"])
+
     def test_an_expired_token_leaves_outputs_for_a_later_upload(self):
         self.job("import os, pathlib\n"
                  "(pathlib.Path(os.environ['MODELPNT_OUT_DIR']) / 'candidate.glb').write_bytes(b'glb')\n")
