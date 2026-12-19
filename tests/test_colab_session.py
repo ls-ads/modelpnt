@@ -230,6 +230,26 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(started[5:], ["c-s4", "c-s5", "c-s6"])
         self.assertEqual(len(self.ran), 8)
 
+    def test_a_run_waiting_only_for_its_own_recipe_holds_no_other_run_back(self):
+        mine, other = {"vram_gb": 4, "work_dir": "/w/unirig"}, {"vram_gb": 4, "work_dir": "/w/bpt"}
+        queue = [("1", mine), ("2", other)]
+        self.assertEqual(session.admit(queue, [mine], 4, card(80), {"1": session.MAX_SKIPS + 5}), 1)
+        # Once its own recipe's run has ended, it is the next to start.
+        self.assertEqual(session.admit(queue, [other], 4, card(80), {"1": session.MAX_SKIPS}), 0)
+        # In a session: a long run, a second of its recipe, then independent
+        # runs of other recipes, which all start beside the long one.
+        self.start(idle_s=60, slots=4, max_life_s=7200)
+        self.add("c-long", vram_gb=4, work_dir="/w/unirig")
+        self.add("c-again", vram_gb=4, work_dir="/w/unirig")
+        for number in range(1, 6):
+            self.add(f"c-o{number}", vram_gb=4, work_dir=f"/w/other-{number}")
+        pool = self.overlap([400, 20] + [20] * 5, 4, card(80))
+        started = pool.started()
+        self.assertEqual(started[:6], ["c-long", "c-o1", "c-o2", "c-o3", "c-o4", "c-o5"], pool.timeline)
+        self.assertEqual(started[6], "c-again")
+        self.assertFalse(any({"c-long", "c-again"} <= set(names) for names in pool.timeline), pool.timeline)
+        self.assertEqual(len(self.ran), 7)
+
     def test_queueing_is_answered_at_once_while_a_run_is_busy_and_twice_queues_once(self):
         self.start(idle_s=60, slots=1)
         self.add("c-1")

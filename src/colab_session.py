@@ -27,7 +27,10 @@ Which run starts next (see `fits` and `admit`):
   recipe, never overlap;
 - runs start in the order they were queued, except that a later run may go
   ahead of one that does not fit yet. A run passed over `MAX_SKIPS` times
-  is passed over no more: nothing behind it starts until it has.
+  for want of memory or of the whole card is passed over no more: nothing
+  behind it starts until it has. One that waits only for another run of
+  its own recipe holds nobody back, since nothing that starts meanwhile
+  makes it start any later.
 
 A run may name one other run on this runtime that it `needs`: a step of a
 pipeline, whose input is the product of the step before (see `blocked`).
@@ -161,7 +164,7 @@ def fits(item, running, slots, card):
     need = need_mib(item)
     if need is None or any(need_mib(other) is None for other in running):
         return False
-    if item.get("work_dir") and any(other.get("work_dir") == item["work_dir"] for other in running):
+    if same_folder(item, running):
         return False
     if not card:
         # Memory that cannot be read cannot be shared out.
@@ -171,14 +174,21 @@ def fits(item, running, slots, card):
     return need + MARGIN_MIB <= min(card["memory_total_mib"] - declared, free_now)
 
 
+def same_folder(item, running):
+    """Whether a run of the same recipe, building in the same folder, is running."""
+    return bool(item.get("work_dir")) and any(other.get("work_dir") == item["work_dir"] for other in running)
+
+
 def admit(queued, running, slots, card, skipped):
     """The index of the queued run to start now, or None. First come,
     first served; a later run may pass one that does not fit yet, until
-    that one has been passed `MAX_SKIPS` times."""
+    that one has been passed `MAX_SKIPS` times. A run held back only by a
+    running run of its own recipe starts when that one ends, whatever
+    else has started, so it is passed without limit."""
     for index, (name, item) in enumerate(queued):
         if fits(item, running, slots, card):
             return index
-        if skipped.get(name, 0) >= MAX_SKIPS:
+        if skipped.get(name, 0) >= MAX_SKIPS and not same_folder(item, running):
             return None
     return None
 
