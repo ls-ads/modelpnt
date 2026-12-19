@@ -1621,6 +1621,7 @@ mod tests {
         assert_eq!(
             seen,
             [
+                "anytop",
                 "blip-3d",
                 "bpt",
                 "direct3d-v3",
