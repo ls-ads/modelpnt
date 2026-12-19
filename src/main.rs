@@ -758,6 +758,8 @@ enum ColabCommand {
         vram_gb: Option<i64>,
         #[arg(long)]
         exclusive: bool,
+        #[arg(long = "input", num_args = 1..)]
+        inputs: Vec<String>,
         #[arg(long)]
         cache_prefix: Option<String>,
         #[arg(long)]
@@ -821,6 +823,7 @@ impl ColabCommand {
                 renew,
                 vram_gb,
                 exclusive,
+                inputs,
                 cache_prefix,
                 yes,
             } => {
@@ -842,7 +845,7 @@ impl ColabCommand {
                         json!({"project":project, "code":code, "recipe":recipe, "accelerator":accelerator,
                         "highmem":highmem, "detach":detach, "max_run_s":max_run_s, "bucket":bucket,
                         "prefix":prefix, "session_id":session_id, "renew":renew, "vram_gb":vram_gb, "exclusive":exclusive,
-                        "cache_prefix":cache_prefix,
+                        "inputs":inputs, "cache_prefix":cache_prefix,
                         "confirm":yes}),
                     ),
                 )

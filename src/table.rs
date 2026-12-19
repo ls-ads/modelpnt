@@ -749,6 +749,12 @@ pub const OPS: &[Op] = &[
                 "With session_id: run alone on the card, whatever the session's slots.",
             ),
             p(
+                "inputs",
+                Kind::TextList,
+                "For code with a bucket: file names under PREFIX/inputs/ to fetch before it starts. The code \
+                 finds them in the folder named by MODELPNT_INPUT_DIR. send_input puts a file there.",
+            ),
+            p(
                 "cache_prefix",
                 TEXT,
                 "A folder of the bucket for a batch recipe's built environment: restored from there instead of \

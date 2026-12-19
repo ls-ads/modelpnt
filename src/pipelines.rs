@@ -980,6 +980,7 @@ fn show(ops: &Ops, outside: &Outside, args: &Value) -> Result<Value> {
     let target = record.text("target").to_string();
     let mut steps = record.steps();
     let mut token_refreshed = Value::Null;
+    let mut swept = None;
     for step in &mut steps {
         let Some(run_id) = step["run_id"].as_str().map(str::to_string) else {
             continue;
@@ -993,7 +994,11 @@ fn show(ops: &Ops, outside: &Outside, args: &Value) -> Result<Value> {
         let seen = match target.as_str() {
             "colab" => {
                 let client = outside.colab()?;
-                if token_refreshed.is_null() {
+                if swept.is_none() {
+                    // As every Colab operation does first: a runtime past
+                    // its time is released, whatever was asked.
+                    let mut live = client.runtimes()?;
+                    swept = Some(colab_sessions::sweep(ops, client, &mut live)?);
                     token_refreshed = json!(refresh_token(ops, client, &run_id));
                 }
                 colab_jobs::show(ops, client, &json!({"colab_id": run_id, "log_bytes": 0}))?
@@ -1047,7 +1052,7 @@ fn show(ops: &Ops, outside: &Outside, args: &Value) -> Result<Value> {
         }),
         _ => json!("still running: call show_pipeline again later; nothing else is needed"),
     };
-    Ok(json!({
+    let mut result = json!({
         "pipeline_id": record.text("pipeline_id"), "pipeline": detail["pipeline"], "target": target,
         "state": state, "steps": steps, "session_id": detail["session_id"],
         "output_use": detail["output_use"], "restrictions": detail["restrictions"],
@@ -1055,7 +1060,11 @@ fn show(ops: &Ops, outside: &Outside, args: &Value) -> Result<Value> {
         "record": format!("gs://{}/{}/{}", record.text("bucket"), record.text("prefix"), storage::PIPELINE_RECORD),
         "record_written": written, "token_refreshed": token_refreshed,
         "next": next,
-    }))
+    });
+    if let Some(swept) = swept {
+        swept.note(&mut result);
+    }
+    Ok(result)
 }
 
 /// End the steps that have not ended. Finished steps keep their outputs.

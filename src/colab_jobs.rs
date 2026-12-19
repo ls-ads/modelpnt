@@ -70,6 +70,9 @@ pub(crate) struct Job {
     pub(crate) bucket: Option<String>,
     pub(crate) prefix: Option<String>,
     pub(crate) recipe: Option<BatchRecipe>,
+    /// For a code job with a bucket: the files under the prefix's inputs/
+    /// to fetch before it starts. A recipe declares its own.
+    pub(crate) inputs: Vec<String>,
     /// The session whose runtime this run is queued on, instead of its own.
     pub(crate) session_id: Option<String>,
     /// Start a new session like the named one if that one has ended.
@@ -189,6 +192,26 @@ pub(crate) fn job(args: &Value) -> Result<Job> {
             recipe.name
         );
     }
+    let inputs: Vec<String> = args["inputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_string))
+        .collect();
+    if !inputs.is_empty() {
+        ensure!(
+            recipe.is_none() && bucket.is_some(),
+            "inputs names files for a code job to read from its bucket: give code, detach, bucket and prefix. A \
+             recipe declares its own"
+        );
+        ensure!(
+            inputs.len() <= 64
+                && inputs
+                    .iter()
+                    .all(|name| plain_path(name) && name.split('/').count() <= 3),
+            "inputs are plain file names under the prefix's inputs/"
+        );
+    }
     let session_id = text("session_id");
     if let Some(id) = session_id {
         ensure!(
@@ -248,6 +271,7 @@ pub(crate) fn job(args: &Value) -> Result<Job> {
         bucket: bucket.map(str::to_string),
         prefix: prefix.map(str::to_string),
         recipe,
+        inputs,
         needs: None,
         input_from: None,
     })
@@ -580,7 +604,7 @@ fn job_file(job: &Job, colab_id: &str, stop_at: f64) -> Value {
         "colab_id": colab_id, "entry": job.scripts[0].0, "stop_at_unix": stop_at,
         "max_run_s": job.max_run_s, "out_name": job.output_folder(),
         "bucket": job.bucket, "prefix": job.prefix,
-        "inputs": [], "output_use": "",
+        "inputs": job.inputs, "output_use": "",
     });
     if let Some(recipe) = &job.recipe {
         file["inputs"] = json!(recipe.inputs);
@@ -1294,6 +1318,49 @@ pub(crate) mod tests {
     fn detached(ops: &Ops, fake: &Fake) -> Value {
         let args = json!({"code":"print('work')","detach":true,"max_run_s":600,"confirm":true});
         run(ops, fake, args).unwrap()
+    }
+
+    /// A code job names the files it reads; the launcher fetches them
+    /// into the folder the code is told of.
+    #[test]
+    fn a_code_job_names_the_inputs_it_reads_from_its_bucket() {
+        let base = json!({"code":"print(1)","detach":true,"max_run_s":600,"bucket":"art-bucket",
+            "prefix":"scratch/one","inputs":["mesh.glb","refs/front.png"]});
+        let work = job(&base).unwrap();
+        let file = job_file(&work, "c-0123456789ab", 0.0);
+        assert_eq!(file["inputs"], json!(["mesh.glb", "refs/front.png"]));
+        // Nothing asked for, nothing fetched.
+        let mut none = base.clone();
+        none.as_object_mut().unwrap().remove("inputs");
+        assert_eq!(
+            job_file(&job(&none).unwrap(), "c-0123456789ab", 0.0)["inputs"],
+            json!([])
+        );
+        for (change, why) in [
+            (json!({"inputs": ["../secrets"]}), "plain file names"),
+            (json!({"inputs": ["a/b/c/d.png"]}), "plain file names"),
+            (
+                json!({"bucket": null, "prefix": null}),
+                "give code, detach, bucket and prefix",
+            ),
+        ] {
+            let mut args = base.clone();
+            for (key, value) in change.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            let error = job(&args).err().unwrap().to_string();
+            assert!(error.contains(why), "{error}");
+        }
+        // A recipe's inputs are its own declaration.
+        let recipe = json!({"recipe":TRELLIS,"detach":true,"max_run_s":600,"bucket":"art-bucket",
+            "prefix":"scratch/one","inputs":["mesh.glb"]});
+        assert!(
+            job(&recipe)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("A recipe declares its own")
+        );
     }
 
     pub(crate) fn outcomes(ops: &Ops) -> Vec<String> {
