@@ -264,6 +264,8 @@ pub const OUTPUT_USES: &[&str] = &["releasable", "owner-accepted", "private-stud
 /// What a batch recipe makes, so a pipeline can tell a mesh from a splat.
 /// `retopology` is a low-poly mesh rebuilt from a dense one: it takes
 /// another recipe's mesh, where `refiner` takes a mesh and its image.
+/// `playtest` runs the caller's own program and reports on the run: it has
+/// no model, so its `checkpoint` and `revision` are `none`.
 pub const PRODUCES: &[&str] = &[
     "object-mesh",
     "refiner",
@@ -274,20 +276,25 @@ pub const PRODUCES: &[&str] = &[
     "hands",
     "rig",
     "motion",
+    "playtest",
 ];
 /// What one of a batch recipe's input files is to it, so a pipeline can hand
 /// it an earlier step's product without reading the script. `frames` is an
 /// archive of ordered stills; the weights a recipe is staged are no role.
-pub const TAKES: &[&str] = &["image", "mesh", "prompt", "video", "frames"];
+/// `app` is an archive of a program and the files it reads; `config` is a
+/// small file that says how to run it.
+pub const TAKES: &[&str] = &["image", "mesh", "prompt", "video", "frames", "app", "config"];
 /// The kinds of primary output file. A `mesh` product can fill a `mesh`
 /// input of a later step, and so can a `rig`, which is a mesh with a skeleton.
-pub const PRODUCT_KINDS: &[&str] = &["mesh", "rig", "motion", "splat", "scene", "hair", "hands"];
+/// A `report` is measurements of a run, which no later step takes.
+pub const PRODUCT_KINDS: &[&str] = &["mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report"];
 
 /// The product kind that goes with each of `PRODUCES`: the three mesh-making
 /// sorts of recipe all hand on a mesh, and the rest are named alike.
 pub fn product_kind(produces: &str) -> &str {
     match produces {
         "object-mesh" | "refiner" | "retopology" => "mesh",
+        "playtest" => "report",
         other => other,
     }
 }
@@ -313,6 +320,8 @@ impl Port {
 pub const PRIVATE_MARK: &str = "PRIVATE-study";
 /// The value a recipe gives for something nobody has measured or checked.
 pub const UNVERIFIED: &str = "UNVERIFIED";
+/// The `checkpoint` and `revision` of a recipe that runs no model.
+pub const NO_MODEL: &str = "none";
 
 /// A recipe that runs a script to completion instead of serving. (REC-001)
 #[derive(Clone, Debug)]
@@ -370,6 +379,10 @@ pub struct BatchRecipe {
     /// `[batch] runpod_disk_gb`: the container disk a RunPod Pod needs for
     /// this recipe. None when the recipe does not say.
     pub runpod_disk_gb: Option<u32>,
+    /// `[batch] graphics = true`: the container is given the NVIDIA driver's
+    /// graphics libraries (Vulkan, OpenGL) as well as its compute ones, for
+    /// a program that draws. False when the recipe does not say.
+    pub graphics: bool,
 }
 
 /// One file a batch recipe lets modelpnt download for the person: where it
@@ -545,10 +558,15 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
     };
     let checkpoint = field(head, "checkpoint", "recipe")?;
     let revision = field(head, "revision", "recipe")?;
-    if !repository(&checkpoint) {
+    // A playtest runs the caller's program: there is no model to pin, and
+    // saying `none` is a decision, where a missing line would be a gap.
+    if body.get("produces").is_some_and(|p| p == "playtest") {
+        if checkpoint != NO_MODEL || revision != NO_MODEL {
+            bail!("[recipe] a playtest has no model: `checkpoint` and `revision` are `{NO_MODEL}`");
+        }
+    } else if !repository(&checkpoint) {
         bail!("[recipe] `checkpoint` is a Hugging Face repository, `owner/name`");
-    }
-    if !full_commit(&revision) {
+    } else if !full_commit(&revision) {
         bail!("[recipe] `revision` is one full commit, 40 lower-case hex digits");
     }
     let entry = field(body, "entry", "batch")?;
@@ -667,6 +685,7 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         params: all.get("params").cloned().unwrap_or_default(),
         runpod_gpus: body.get("runpod_gpus").map(|value| words(value)).unwrap_or_default(),
         runpod_disk_gb,
+        graphics: body.get("graphics").is_some_and(|v| v == "true"),
     })
 }
 
@@ -756,7 +775,7 @@ impl BatchRecipe {
             "name": self.name, "kind": "batch", "title": self.title, "model_id": self.model_id,
             "checkpoint": self.checkpoint, "revision": self.revision,
             "entry": self.entry, "inputs": self.inputs, "outputs": self.outputs,
-            "min_vram_gb": self.min_vram_gb, "exclusive": self.exclusive, "accelerators": self.accelerators,
+            "min_vram_gb": self.min_vram_gb, "exclusive": self.exclusive, "graphics": self.graphics, "accelerators": self.accelerators,
             "licence": self.licence, "licence_url": self.licence_url,
             "output_use": self.output_use, "restriction": self.restriction,
             "produces": self.produces, "output_folder": self.output_folder(),
@@ -1107,6 +1126,12 @@ mod tests {
         let hinted = parse_batch(&(BATCH.to_string() + hints)).unwrap();
         assert_eq!(hinted.runpod_gpus, ["NVIDIA RTX A5000", "NVIDIA L4"]);
         assert_eq!(hinted.runpod_disk_gb, Some(120));
+        assert!(!hinted.graphics);
+        assert!(
+            parse_batch(&(BATCH.to_string() + "graphics = true\n"))
+                .unwrap()
+                .graphics
+        );
         assert!(parse_batch(&(BATCH.to_string() + "runpod_disk_gb = 5\n")).is_err());
     }
 
@@ -1542,8 +1567,16 @@ mod tests {
             // load_batch also reads the entry and support scripts it names.
             let (recipe, scripts) = load_batch(file.to_str().unwrap()).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert_eq!(recipe.name, name, "a batch recipe is named after its folder");
-            assert!(full_commit(&recipe.revision), "{name}: revision");
-            assert!(repository(&recipe.checkpoint), "{name}: checkpoint");
+            if recipe.produces == "playtest" {
+                assert_eq!(
+                    (recipe.checkpoint.as_str(), recipe.revision.as_str()),
+                    (NO_MODEL, NO_MODEL),
+                    "{name}"
+                );
+            } else {
+                assert!(full_commit(&recipe.revision), "{name}: revision");
+                assert!(repository(&recipe.checkpoint), "{name}: checkpoint");
+            }
             assert!(
                 !recipe.licence.is_empty() && !recipe.licence.contains(UNVERIFIED),
                 "{name}: licence"
@@ -1591,6 +1624,7 @@ mod tests {
                 "gvhmr",
                 "h3-image-to-splat",
                 "hairdeck",
+                "headless-app",
                 "hi3d-refine",
                 "hunyuan3d-2",
                 "hunyuan3d-21",
@@ -1612,6 +1646,43 @@ mod tests {
                 "vggt",
                 "wham",
             ]
+        );
+    }
+
+    /// A playtest runs the caller's program, so it pins no model and says
+    /// so; any other recipe that leaves its model out is refused.
+    #[test]
+    fn a_playtest_takes_an_app_and_states_it_has_no_model() {
+        let playtest = BATCH
+            .replace("checkpoint = owner/model", "checkpoint = none")
+            .replace("revision = 0123456789abcdef0123456789abcdef01234567", "revision = none")
+            .replace("inputs = source.png", "inputs = app.tar.gz, run.json")
+            .replace("outputs = candidate.glb", "outputs = report.json")
+            .replace(
+                "gated =",
+                "produces = playtest\ntakes = app app.tar.gz, config run.json\nproduct = report report.json\ngated =",
+            );
+        let recipe = parse_batch(&playtest).unwrap();
+        assert_eq!((recipe.checkpoint.as_str(), recipe.revision.as_str()), ("none", "none"));
+        assert_eq!(recipe.takes[0].kind, "app");
+        assert_eq!(recipe.product.unwrap().kind, "report");
+        // A model half-named, or a model recipe without one, is still refused.
+        let half = playtest.replace("revision = none", "revision = 0123456789abcdef0123456789abcdef01234567");
+        assert!(parse_batch(&half).unwrap_err().to_string().contains("has no model"));
+        let unpinned = BATCH.replace("checkpoint = owner/model", "checkpoint = none");
+        assert!(
+            parse_batch(&unpinned)
+                .unwrap_err()
+                .to_string()
+                .contains("Hugging Face repository")
+        );
+        // A report is no mesh: an object-mesh recipe cannot claim one.
+        let wrong = BATCH.replace("gated =", "product = report result.json\ngated =");
+        assert!(
+            parse_batch(&wrong)
+                .unwrap_err()
+                .to_string()
+                .contains("produces object-mesh")
         );
     }
 

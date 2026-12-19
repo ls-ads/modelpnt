@@ -954,6 +954,7 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
         command: pod_command(&batch_id, stop_at),
         public_key,
         data_centers: data_centers.clone(),
+        graphics: job.recipe.graphics,
     };
     let pod = match runpod.create_batch_pod(&spec) {
         Ok(pod) => pod,

@@ -112,6 +112,30 @@ Then read it with the `colab_id` the call returned. `stdout` is the end of the l
 
 Never put a key, token or password in `code`.
 
+## Playtest a build on a GPU
+
+The `headless-app` recipe runs any Linux program on a RunPod GPU for a bounded time and returns its log, the files it wrote and what the card did ([recipe](../recipes/headless-app/README.md)). For a game: build a Linux release, then pack the binary with every folder it reads at run time, as they sit beside it.
+
+```sh
+# app.tar.gz: the binary at the top, executable, and its data folders
+mkdir -p stage && cp my-game stage/ && chmod +x stage/my-game && cp -r assets packs stage/
+tar -czf app.tar.gz -C stage .
+cat > run.json <<'EOF'
+{"command": ["./my-game", "--headless", "--frames", "1800", "--stats", "stats.json",
+             "--shot", "shots/end.png"],
+ "timeout_s": 900, "collect": ["stats.json", "shots/*.png"]}
+EOF
+gcloud storage cp app.tar.gz run.json gs://BUCKET/playtest/build-42/inputs/
+modelpnt batch plan --recipe recipes/headless-app/recipe.ini --bucket BUCKET --prefix playtest/build-42 --max-run-s 1800 --json
+modelpnt batch run  --recipe recipes/headless-app/recipe.ini --bucket BUCKET --prefix playtest/build-42 --max-run-s 1800 --yes --json
+modelpnt batch show --batch-id B --log-bytes 4000 --json
+gcloud storage cat gs://BUCKET/playtest/build-42/out/report.json
+```
+
+With the MCP tools alone the same is `send_input` for each of the two files, then `plan_batch`, `run_batch` and `show_batch` with the same recipe path and prefix. A build made by a task is fetched with `modelpnt artifact pull TASK_ID --dir DIR`. Use a new prefix for each build: a rerun on the same prefix with the same inputs skips the finished stages. `MODELPNT_STORAGE_TOKEN` must be set for `run` and `show`.
+
+Read `report.json` first: `exit_code`, `timed_out`, `adapter` (what the program logged it drew with), `on_nvidia_gpu`, `peak_gpu_util_pct`, `peak_gpu_memory_mib`, `frames` and `fps`. `on_nvidia_gpu: false` with an `llvmpipe` adapter means the frames were drawn by the CPU: `graphics.json` says why the card was not usable (`fallback`, `diagnosis`). So far that is what every RunPod host has given (see the recipe's README): treat the run as a check that the build starts, plays and writes its files, not as a GPU frame-time measurement. The program's whole output is `out/app.log`; `out/run.log` is the run's own log with the program's output in it.
+
 ## The session is gone
 
 Sessions end by design: at the idle window, at the lifetime, or when Colab takes the machine back. `show_session` or `show_pipeline` then says so, and `run_pipeline` refuses with "no Colab session is up".
