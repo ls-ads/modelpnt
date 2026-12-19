@@ -7,7 +7,7 @@ the lead.
 
 ## Words
 
-- **workspace**: a registered source tree (for example `zombie-zoo`). Not called "project",
+- **workspace**: a registered source tree (for example `my-game`). Not called "project",
   which already means a Google Cloud project in modelpnt.
 - **task**: one durable, asynchronous unit of work with a `task_id`. Not called "job",
   which already means a Cloud Run GPU job in modelpnt.
@@ -36,7 +36,7 @@ workers/<worker>/heartbeat.json     rewritten every 30 s while the runner is ali
 {
   "protocol": 1,
   "task_id": "t-20261218T201500Z-3f9c2a1b",
-  "workspace": "zombie-zoo",
+  "workspace": "my-game",
   "recipe": "rust-build",
   "source_sha256": "<64 hex>",
   "params": { "packages": ["game"], "bin": "game", "profile": "measure",
@@ -89,7 +89,7 @@ workers/<worker>/heartbeat.json     rewritten every 30 s while the runner is ali
 ## `status.json`
 
 ```json
-{ "protocol": 1, "task_id": "...", "state": "running", "worker": "zz-build-1",
+{ "protocol": 1, "task_id": "...", "state": "running", "worker": "build-1",
   "step": "cargo build", "started_at": "...", "updated_at": "...", "log_bytes": 18234 }
 ```
 
@@ -100,7 +100,7 @@ workers/<worker>/heartbeat.json     rewritten every 30 s while the runner is ali
 
 ```json
 { "protocol": 1, "task_id": "...", "state": "passed", "exit_code": 0,
-  "worker": "zz-build-1", "machine_type": "c2d-highcpu-16",
+  "worker": "build-1", "machine_type": "c2d-highcpu-16",
   "source_sha256": "...", "recipe": "rust-build", "params": { },
   "started_at": "...", "finished_at": "...", "duration_s": 142.3,
   "toolchain": { "rustc": "1.100.1", "cargo": "1.100.1" },
@@ -115,7 +115,7 @@ and producing task for every artifact listed.
 ## `heartbeat.json`
 
 ```json
-{ "protocol": 1, "worker": "zz-build-1", "updated_at": "...", "state": "idle",
+{ "protocol": 1, "worker": "build-1", "updated_at": "...", "state": "idle",
   "task_id": null, "idle_since": "...", "runner_version": "1", "recipes": ["rust-build","rust-test","rust-clippy"],
   "machine_type": "c2d-highcpu-16", "vcpus": 16, "disk_free_gb": 71 }
 ```

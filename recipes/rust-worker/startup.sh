@@ -167,7 +167,7 @@ EOF
 systemctl daemon-reload
 # Not enabled: only this script starts the runner, after it has fetched the current one.
 # An enabled unit would start the old runner at boot, let it claim a task, and this
-# script would then kill it mid-task (seen on zz-build-1: tasks marked interrupted).
+# script would then kill it mid-task (seen on build-1: tasks marked interrupted).
 systemctl disable mp-runner.service >/dev/null 2>&1 || true
 systemctl restart mp-runner.service
 say "done"

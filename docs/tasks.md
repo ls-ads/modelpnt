@@ -9,13 +9,13 @@ Modelpnt does not create the VM or the bucket. Make them once, install the runne
 Configure the Google token command as for other Google Cloud work. See [Google setup](google-cloud.md). The worker's project, zone and bucket come from its own record, so the default `GOOGLE_PROJECT` is not used.
 
 ```sh
-modelpnt worker add zz-build-1 --project my-project --zone us-central1-a --instance zz-build-1 \
+modelpnt worker add build-1 --project my-project --zone us-central1-a --instance build-1 \
   --bucket my-task-bucket --machine-type c2d-highcpu-16 --hourly-cents 60
 
-modelpnt workspace add zombie-zoo --root /full/path/to/zombie-zoo --worker zz-build-1 \
+modelpnt workspace add my-game --root /full/path/to/my-game --worker build-1 \
   --pattern "Cargo.toml" "Cargo.lock" "crates/**" "assets/**" "!target/**"
 
-modelpnt workspace plan zombie-zoo
+modelpnt workspace plan my-game
 ```
 
 `--hourly-cents` is your own figure for the VM while it runs. Plans estimate from it. Modelpnt does not read prices from Google.
@@ -29,8 +29,8 @@ The snapshot is a gzip tar with sorted paths, no owners, no times and one file m
 The recipe is the global `--recipe` flag: `rust-build`, `rust-test` or `rust-clippy`.
 
 ```sh
-modelpnt task plan zombie-zoo --recipe rust-build --packages game --bin game --profile release
-modelpnt task run  zombie-zoo --recipe rust-build --packages game --bin game --profile release --yes
+modelpnt task plan my-game --recipe rust-build --packages game --bin game --profile release
+modelpnt task run  my-game --recipe rust-build --packages game --bin game --profile release --yes
 modelpnt task wait t-20261218T201500Z-3f9c2a1b
 modelpnt task show t-20261218T201500Z-3f9c2a1b --log-tail-bytes 4000
 modelpnt artifact list t-20261218T201500Z-3f9c2a1b

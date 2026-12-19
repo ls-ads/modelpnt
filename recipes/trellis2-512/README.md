@@ -35,6 +35,6 @@ Install-only run: set `stop_after = install` in `[params]` and run as usual, on 
 
 Unverified: that the native extensions compile in this environment, the CPython patch release and the unpinned pip packages, peak memory, install and run time. Untested choice: `background = ZhengPeng7/BiRefNet` (MIT). There is no attention option: TRELLIS.2's sparse attention accepts only flash-attn or xformers, so the recipe always uses flash-attn.
 
-Pins come from Zombie Zoo's `tools/colab_art/trellis.py`, this repository's earlier worker and upstream's `setup.sh` at the pinned commit.
+Pins come from an earlier private worker script, this repository's earlier worker and upstream's `setup.sh` at the pinned commit.
 
 Tests: `python -B -m unittest discover -s recipes/trellis2-512`

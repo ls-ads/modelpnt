@@ -905,12 +905,12 @@ pub(crate) mod tests {
 
     impl World {
         fn add(&self, budget: &Budget) -> Result<Value> {
-            let survey = survey(&self.ops.settings, &self.recipe, "art-bucket", "zoo/stump-01")?;
+            let survey = survey(&self.ops.settings, &self.recipe, "art-bucket", "art/stump-01")?;
             stage_in(&self.ops, &survey, budget, PIECE)
         }
 
         fn args(&self) -> Value {
-            json!({"recipe": self.path, "bucket": "art-bucket", "prefix": "zoo/stump-01"})
+            json!({"recipe": self.path, "bucket": "art-bucket", "prefix": "art/stump-01"})
         }
 
         pub(crate) fn events(&self) -> Vec<Value> {
@@ -960,7 +960,7 @@ pub(crate) mod tests {
         w.store
             .lock()
             .unwrap()
-            .stage("zoo/stump-01/inputs/w/model.bin", b"by hand", &[]);
+            .stage("art/stump-01/inputs/w/model.bin", b"by hand", &[]);
         let plan = call(&w.ops, "plan_input", &w.args(), For::Agent).unwrap();
         assert_eq!(plan["key_configured"], false);
         assert_eq!(plan["files"][1]["state"], "unverified");
@@ -985,11 +985,11 @@ pub(crate) mod tests {
         assert!(result.get("next").is_none());
         {
             let store = w.store.lock().unwrap();
-            let (bytes, metadata) = &store.objects["zoo/stump-01/inputs/w/model.bin"];
+            let (bytes, metadata) = &store.objects["art/stump-01/inputs/w/model.bin"];
             assert!(*bytes == w.model);
             assert_eq!(metadata[SHA256_KEY], sha256(&w.model));
             assert!(!metadata.contains_key(BLOB_KEY));
-            let (bytes, metadata) = &store.objects["zoo/stump-01/inputs/w/config.json"];
+            let (bytes, metadata) = &store.objects["art/stump-01/inputs/w/config.json"];
             assert!(*bytes == w.config);
             assert_eq!(metadata[BLOB_KEY], git_blob(&w.config));
             assert_eq!(metadata[SHA256_KEY], sha256(&w.config));
@@ -1049,8 +1049,8 @@ pub(crate) mod tests {
         assert!(error.contains("nothing was staged"), "{error}");
         let store = w.store.lock().unwrap();
         // The config, staged first, is there; the weights never were.
-        assert!(store.objects.contains_key("zoo/stump-01/inputs/w/config.json"));
-        assert!(!store.objects.contains_key("zoo/stump-01/inputs/w/model.bin"));
+        assert!(store.objects.contains_key("art/stump-01/inputs/w/config.json"));
+        assert!(!store.objects.contains_key("art/stump-01/inputs/w/model.bin"));
         assert_eq!(store.count("POST"), 1, "no upload was opened for the bad file");
         assert!(w.leftovers().is_empty(), "the bad download is removed");
         assert_eq!(w.events().len(), 1);
@@ -1068,7 +1068,7 @@ pub(crate) mod tests {
         let store = w.store.lock().unwrap();
         assert!(store.objects.is_empty(), "nothing unverified is left in inputs/");
         assert_eq!(
-            store.count("DELETE /storage/v1/b/art-bucket/o/zoo%2Fstump-01%2Finputs%2Fw%2Fconfig.json"),
+            store.count("DELETE /storage/v1/b/art-bucket/o/art%2Fstump-01%2Finputs%2Fw%2Fconfig.json"),
             1
         );
         assert!(w.events().is_empty());
@@ -1081,14 +1081,14 @@ pub(crate) mod tests {
             let mut store = w.store.lock().unwrap();
             let other = "f".repeat(64);
             store.stage(
-                "zoo/stump-01/inputs/w/model.bin",
+                "art/stump-01/inputs/w/model.bin",
                 b"old",
                 &[(SHA256_KEY, other.as_str())],
             );
             let config = sha256(&w.config);
             let blob = git_blob(&w.config);
             store.stage(
-                "zoo/stump-01/inputs/w/config.json",
+                "art/stump-01/inputs/w/config.json",
                 &w.config,
                 &[(SHA256_KEY, config.as_str()), (BLOB_KEY, blob.as_str())],
             );
@@ -1096,7 +1096,7 @@ pub(crate) mod tests {
         let result = w.add(&Budget::time(PERSON_TIME)).unwrap();
         assert_eq!(result["files"][0]["state"], "already_verified");
         assert_eq!(result["files"][1]["state"], "staged");
-        assert!(w.store.lock().unwrap().objects["zoo/stump-01/inputs/w/model.bin"].0 == w.model);
+        assert!(w.store.lock().unwrap().objects["art/stump-01/inputs/w/model.bin"].0 == w.model);
         // Only the weights were asked of Hugging Face.
         assert!(w.hf_seen.lock().unwrap().iter().all(|r| r.path.ends_with("/model.bin")));
     }
@@ -1123,7 +1123,7 @@ pub(crate) mod tests {
             "{states:?}"
         );
         assert_eq!(result["files"][1]["state"], "staged");
-        assert!(w.store.lock().unwrap().objects["zoo/stump-01/inputs/w/model.bin"].0 == w.model);
+        assert!(w.store.lock().unwrap().objects["art/stump-01/inputs/w/model.bin"].0 == w.model);
         // The download resumed by range, without the key, from where it stopped.
         let cdn = w.cdn_seen.lock().unwrap();
         assert!(cdn.len() > 1);
@@ -1163,7 +1163,7 @@ pub(crate) mod tests {
         }
         let store = w.store.lock().unwrap();
         assert!(store.count("POST") >= 3, "a new session replaced the lost one");
-        assert!(store.objects["zoo/stump-01/inputs/w/model.bin"].0 == w.model);
+        assert!(store.objects["art/stump-01/inputs/w/model.bin"].0 == w.model);
     }
 
     #[test]
@@ -1184,12 +1184,12 @@ pub(crate) mod tests {
             let mut store = w.store.lock().unwrap();
             let (model, config, blob) = (sha256(&w.model), sha256(&w.config), git_blob(&w.config));
             store.stage(
-                "zoo/stump-01/inputs/w/model.bin",
+                "art/stump-01/inputs/w/model.bin",
                 &w.model,
                 &[(SHA256_KEY, model.as_str())],
             );
             store.stage(
-                "zoo/stump-01/inputs/w/config.json",
+                "art/stump-01/inputs/w/config.json",
                 &w.config,
                 &[(SHA256_KEY, config.as_str()), (BLOB_KEY, blob.as_str())],
             );

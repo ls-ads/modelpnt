@@ -826,7 +826,7 @@ mod tests {
         assert!(!allowed_under_compute_budget("add_input", &json!({"confirm": true})));
 
         let world = crate::inputs::tests::world_with("mcp-add", None, true, &[]);
-        let args = json!({"recipe": world.path, "bucket": "art-bucket", "prefix": "zoo/stump-01"});
+        let args = json!({"recipe": world.path, "bucket": "art-bucket", "prefix": "art/stump-01"});
         let confirmed = {
             let mut args = args.clone();
             args["confirm"] = json!(true);

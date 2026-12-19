@@ -910,17 +910,17 @@ mod tests {
         let (url, seen) = stand_in(vec![
             (
                 "GET",
-                "/zones/us-east1-b/instances/zz-build-1",
-                json!({"name": "zz-build-1", "status": "TERMINATED"}),
+                "/zones/us-east1-b/instances/build-1",
+                json!({"name": "build-1", "status": "TERMINATED"}),
             ),
             (
                 "POST",
-                "/instances/zz-build-1/start",
+                "/instances/build-1/start",
                 json!({"name": "op1", "status": "RUNNING"}),
             ),
             (
                 "POST",
-                "/instances/zz-build-1/stop",
+                "/instances/build-1/stop",
                 json!({"name": "op2", "status": "RUNNING"}),
             ),
         ]);
@@ -930,7 +930,7 @@ mod tests {
             ("MODELPNT_GOOGLE_API", &url),
             ("SSH_KEY_PATH", "/nonexistent/key"),
         ]);
-        let vm = NamedVm::new(&settings, "worker-project", "us-east1-b", "zz-build-1").unwrap();
+        let vm = NamedVm::new(&settings, "worker-project", "us-east1-b", "build-1").unwrap();
         assert_eq!(vm.status().unwrap(), "TERMINATED");
         vm.request(Action::Start).unwrap();
         vm.request(Action::Stop).unwrap();
@@ -941,9 +941,9 @@ mod tests {
         assert_eq!(
             asked,
             vec![
-                "GET /projects/worker-project/zones/us-east1-b/instances/zz-build-1",
-                "POST /projects/worker-project/zones/us-east1-b/instances/zz-build-1/start",
-                "POST /projects/worker-project/zones/us-east1-b/instances/zz-build-1/stop",
+                "GET /projects/worker-project/zones/us-east1-b/instances/build-1",
+                "POST /projects/worker-project/zones/us-east1-b/instances/build-1/start",
+                "POST /projects/worker-project/zones/us-east1-b/instances/build-1/stop",
             ]
         );
         for (project, zone, name) in [

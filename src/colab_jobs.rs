@@ -1410,7 +1410,7 @@ pub(crate) mod tests {
     #[test]
     fn the_run_folder_holds_the_launcher_the_job_and_the_scripts_but_no_secret() {
         let work = job(&json!({"code":"print('work')","detach":true,"max_run_s":900,
-            "bucket":"art-bucket","prefix":"zoo/stump-01"}))
+            "bucket":"art-bucket","prefix":"art/stump-01"}))
         .unwrap();
         let file = job_file(&work, "c-0123456789ab", 1_800_000_000.0);
         assert_eq!(file["entry"], "workload.py");
@@ -1443,7 +1443,7 @@ pub(crate) mod tests {
         let ops = ops(&[("COLAB_STORAGE_TOKEN", TOKEN)]);
         let fake = Fake::new();
         let args = json!({"code":"print('work')","detach":true,"max_run_s":600,"bucket":"art-bucket",
-            "prefix":"zoo/stump-01","confirm":true});
+            "prefix":"art/stump-01","confirm":true});
         let started = run(&ops, &fake, args.clone()).unwrap();
         let with_token: Vec<String> = fake
             .cells
@@ -1620,10 +1620,10 @@ pub(crate) mod tests {
             ("MODELPNT_GOOGLE_STORAGE_API", &gcs),
         ]);
         let fake = Fake::new();
-        let place = json!({"bucket":"art-bucket","prefix":"zoo/stump-01","output_folder":"out"});
+        let place = json!({"bucket":"art-bucket","prefix":"art/stump-01","output_folder":"out"});
         // Finished, uploaded, and its launcher gave the runtime back.
         store.lock().unwrap().stage(
-            "zoo/stump-01/out/status.json",
+            "art/stump-01/out/status.json",
             json!({"state":"finished"}).to_string().as_bytes(),
             &[],
         );
@@ -1637,7 +1637,7 @@ pub(crate) mod tests {
         assert_eq!(runs(&ops).unwrap()[0]["state"], "finished");
         // Nothing in the bucket says how it ended: it was cut short.
         let mut other = place.clone();
-        other["prefix"] = json!("zoo/other");
+        other["prefix"] = json!("art/other");
         overdue_run(&ops, &fake, "c-0000000000cd", other);
         fake.live.borrow_mut().clear();
         let shown = show(&ops, &fake, &json!({"colab_id":"c-0000000000cd"})).unwrap();
@@ -1661,7 +1661,7 @@ pub(crate) mod tests {
         assert!(plain.plan()["release"].as_str().unwrap().contains("UNVERIFIED"));
         // A recipe builds in a folder that is the same on every runtime.
         let base = json!({"recipe":TRELLIS,"detach":true,"max_run_s":7200,"bucket":"art-bucket",
-            "prefix":"zoo/stump-01","cache_prefix":"env-cache"});
+            "prefix":"art/stump-01","cache_prefix":"env-cache"});
         let recipe = job(&base).unwrap();
         let file = job_file(&recipe, "c-0123456789ab", 0.0);
         assert_eq!(file["work_dir"], "/content/modelpnt/work/trellis2-512");
@@ -1744,14 +1744,14 @@ pub(crate) mod tests {
         assert!(with(json!({"bucket":"art-bucket"})).contains("together"));
         assert!(with(json!({"bucket":"gs://art","prefix":"p"})).contains("bucket"));
         assert!(with(json!({"bucket":"art-bucket","prefix":"../p"})).contains("prefix"));
-        assert_eq!(with(json!({"bucket":"art-bucket","prefix":"zoo/stump-01"})), "");
+        assert_eq!(with(json!({"bucket":"art-bucket","prefix":"art/stump-01"})), "");
         assert!(refused(json!({})).contains("required"));
     }
 
     #[test]
     fn a_batch_recipe_runs_detached_on_its_own_accelerators_carrying_its_restriction() {
         let base = json!({"recipe":TRELLIS,"detach":true,"max_run_s":7200,
-            "bucket":"art-bucket","prefix":"zoo/stump-01"});
+            "bucket":"art-bucket","prefix":"art/stump-01"});
         let with = |extra: Value| {
             let mut args = base.clone();
             args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -1798,7 +1798,7 @@ pub(crate) mod tests {
     /// A recipe run's arguments for the stand-in world of `inputs::tests`.
     fn recipe_args(world: &inputs::tests::World) -> Value {
         json!({"recipe":world.path,"detach":true,"max_run_s":7200,"bucket":"art-bucket",
-            "prefix":"zoo/stump-01","confirm":true})
+            "prefix":"art/stump-01","confirm":true})
     }
 
     #[test]
@@ -1821,7 +1821,7 @@ pub(crate) mod tests {
         assert_eq!(world.store.lock().unwrap().count("POST"), 0);
         // Files the bucket already holds verified need no key at all.
         for file in &world.recipe.fetch {
-            inputs::tests::mark_verified(&world.store, "zoo/stump-01", file, b"staged earlier");
+            inputs::tests::mark_verified(&world.store, "art/stump-01", file, b"staged earlier");
         }
         let started = run(&world.ops, &fake, recipe_args(&world)).unwrap();
         assert_eq!(started["state"], "running");
@@ -1850,8 +1850,8 @@ pub(crate) mod tests {
         assert_eq!(fake.live.borrow().len(), 1);
         {
             let store = world.store.lock().unwrap();
-            assert!(store.objects["zoo/stump-01/inputs/w/model.bin"].0 == world.model);
-            assert!(store.objects["zoo/stump-01/inputs/w/config.json"].0 == world.config);
+            assert!(store.objects["art/stump-01/inputs/w/model.bin"].0 == world.model);
+            assert!(store.objects["art/stump-01/inputs/w/config.json"].0 == world.config);
         }
         // Staged first, then started: both are on the ledger, in that order.
         let mut kinds: Vec<String> = world
@@ -1920,7 +1920,7 @@ pub(crate) mod tests {
         // earlier staging left them.
         let (gcs, store) = crate::standin::bucket();
         for file in &recipe::load_batch(TRELLIS).unwrap().0.fetch {
-            inputs::tests::mark_verified(&store, "zoo/stump-01", file, b"staged earlier");
+            inputs::tests::mark_verified(&store, "art/stump-01", file, b"staged earlier");
         }
         let ops = ops(&[
             ("COLAB_STORAGE_TOKEN", TOKEN),
@@ -1929,7 +1929,7 @@ pub(crate) mod tests {
         ]);
         let fake = Fake::new();
         let args = json!({"recipe":TRELLIS,"detach":true,"max_run_s":7200,"bucket":"art-bucket",
-            "prefix":"zoo/stump-01","confirm":true});
+            "prefix":"art/stump-01","confirm":true});
         let started = run(&ops, &fake, args).unwrap();
         assert_eq!(started["output_folder"], "out");
         assert_eq!(fake.live.borrow()[0]["runtimeSpec"]["accelerator"], "A100");
@@ -1937,7 +1937,7 @@ pub(crate) mod tests {
         assert_eq!(listed["recipe"], "trellis2-512");
         assert_eq!(listed["output_use"], "owner-accepted");
         assert_eq!(listed["output_folder"], "out");
-        assert_eq!(listed["prefix"], "zoo/stump-01");
+        assert_eq!(listed["prefix"], "art/stump-01");
     }
 
     #[test]

@@ -47,15 +47,15 @@ sccache is installed only once `SCCACHE_SHA256` in `startup.sh` holds the checks
 The lead does this once, after uploading `runner.py` to `gs://BUCKET/mp/runner/runner.py`.
 
 ~~~sh
-gcloud compute instances create zz-build-1 \
+gcloud compute instances create build-1 \
   --project=PROJECT --zone=ZONE \
   --machine-type=c2d-highcpu-16 \
   --image-family=debian-12 --image-project=debian-cloud \
   --boot-disk-size=30GB --boot-disk-type=pd-balanced \
-  --create-disk=name=zz-build-1-work,device-name=mp-work,size=150GB,type=pd-balanced,auto-delete=no \
+  --create-disk=name=build-1-work,device-name=mp-work,size=150GB,type=pd-balanced,auto-delete=no \
   --service-account=WORKER_SA@PROJECT.iam.gserviceaccount.com \
   --scopes=https://www.googleapis.com/auth/devstorage.read_write \
-  --metadata=mp-bucket=BUCKET,mp-prefix=mp,mp-worker=zz-build-1,mp-idle-shutdown-s=900 \
+  --metadata=mp-bucket=BUCKET,mp-prefix=mp,mp-worker=build-1,mp-idle-shutdown-s=900 \
   --metadata-from-file=startup-script=startup.sh \
   --labels=owner=OWNER,purpose=rust-worker,managed-by=modelpnt
 ~~~

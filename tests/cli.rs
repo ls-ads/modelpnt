@@ -2805,12 +2805,9 @@ fn worker_stand_in() -> (String, Objects, Arc<Mutex<Vec<String>>>) {
                     Some(bytes) if query == "alt=media" => (200, bytes.clone()),
                     Some(bytes) => (200, json!({"size": bytes.len().to_string()}).to_string().into_bytes()),
                 }
-            } else if path == "/projects/worker-project/zones/us-central1-a/instances/zz-build-1" {
-                (
-                    200,
-                    json!({"name": "zz-build-1", "status": vm}).to_string().into_bytes(),
-                )
-            } else if path.ends_with("/instances/zz-build-1/start") && method == "POST" {
+            } else if path == "/projects/worker-project/zones/us-central1-a/instances/build-1" {
+                (200, json!({"name": "build-1", "status": vm}).to_string().into_bytes())
+            } else if path.ends_with("/instances/build-1/start") && method == "POST" {
                 vm = "RUNNING";
                 (
                     200,
@@ -2860,13 +2857,13 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
     let worker = json(&[
         "worker",
         "add",
-        "zz-build-1",
+        "build-1",
         "--project",
         "worker-project",
         "--zone",
         "us-central1-a",
         "--instance",
-        "zz-build-1",
+        "build-1",
         "--bucket",
         "my-bucket",
         "--machine-type",
@@ -2883,7 +2880,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
         "--root",
         root,
         "--worker",
-        "zz-build-1",
+        "build-1",
         "--pattern",
         "**",
         "!target/**",
@@ -2934,7 +2931,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
     );
     let sha = queued["source_sha256"].as_str().unwrap();
     let manifest: Value =
-        serde_json::from_slice(&objects.lock().unwrap()[&format!("mp/queue/zz-build-1/{id}.json")]).unwrap();
+        serde_json::from_slice(&objects.lock().unwrap()[&format!("mp/queue/build-1/{id}.json")]).unwrap();
     assert_eq!(
         manifest,
         json!({"protocol": 1, "task_id": id, "workspace": "zoo", "recipe": "rust-test", "source_sha256": sha,
@@ -2954,7 +2951,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
         let queue = asked.iter().position(|r| r.contains("name=mp%2Fqueue%2F")).unwrap();
         let start = asked
             .iter()
-            .position(|r| r.ends_with("/instances/zz-build-1/start"))
+            .position(|r| r.ends_with("/instances/build-1/start"))
             .unwrap();
         assert!(queue < start, "{asked:?}");
     }
@@ -3003,7 +3000,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
     assert_eq!(std::fs::read(out.join("tests.json")).unwrap(), tests);
     let (ok, _, err) = run.modelpnt(&["task", "cancel", &id, "--yes"]);
     assert!(!ok && err.contains("already ended"), "{err}");
-    let status = json(&["worker", "show", "zz-build-1"]);
+    let status = json(&["worker", "show", "build-1"]);
     assert_eq!(
         (&status["instance_status"], &status["queued"]),
         (&json!("RUNNING"), &json!(1))
@@ -3033,7 +3030,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
         tool_call(
             5,
             "add_workspace",
-            json!({"name": "other", "root": root, "patterns": ["**"], "worker": "zz-build-1"}),
+            json!({"name": "other", "root": root, "patterns": ["**"], "worker": "build-1"}),
         ),
         tool_call(6, "cancel_task", json!({"task_id": id})),
         tool_call(

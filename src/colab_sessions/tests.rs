@@ -450,7 +450,7 @@ fn stopping_a_session_releases_its_runtime_and_closes_its_runs() {
 fn a_token_reaches_the_supervisor_in_a_call_body_and_no_record_ever() {
     let (gcs, store) = crate::standin::bucket();
     for file in &crate::recipe::load_batch(TRELLIS).unwrap().0.fetch {
-        inputs::tests::mark_verified(&store, "zoo/stump-01", file, b"staged earlier");
+        inputs::tests::mark_verified(&store, "art/stump-01", file, b"staged earlier");
         inputs::tests::mark_verified(&store, "zoo/stump-02", file, b"staged earlier");
     }
     let ops = ops(&[
@@ -467,7 +467,7 @@ fn a_token_reaches_the_supervisor_in_a_call_body_and_no_record_ever() {
             "cache_prefix":"env-cache","session_id":session_id,"confirm":true})
     };
     fake.cells.borrow_mut().clear();
-    let first = run(&ops, &fake, recipe("zoo/stump-01", &id)).unwrap();
+    let first = run(&ops, &fake, recipe("art/stump-01", &id)).unwrap();
     let second = run(&ops, &fake, recipe("zoo/stump-02", &id)).unwrap();
     // One token per run queued, each in a cell of its own and nowhere else.
     let with_token: Vec<String> = fake
@@ -496,7 +496,7 @@ fn a_token_reaches_the_supervisor_in_a_call_body_and_no_record_ever() {
     assert_eq!(one["work_dir"], two["work_dir"]);
     assert_eq!(
         (&one["prefix"], &two["prefix"]),
-        (&json!("zoo/stump-01"), &json!("zoo/stump-02"))
+        (&json!("art/stump-01"), &json!("zoo/stump-02"))
     );
     assert_eq!((&one["cache_prefix"], &one["session_id"]), (&json!("env-cache"), &id));
     assert!(one.get("release_at_unix").is_none());
@@ -541,7 +541,7 @@ fn a_token_reaches_the_supervisor_in_a_call_body_and_no_record_ever() {
     let fake = Fake::new();
     let session = op(&bare, &fake, "start_session", highmem).unwrap();
     fake.sources.borrow_mut().clear();
-    let refused = run(&bare, &fake, recipe("zoo/stump-01", &session["session_id"]))
+    let refused = run(&bare, &fake, recipe("art/stump-01", &session["session_id"]))
         .unwrap_err()
         .to_string();
     assert!(refused.contains("COLAB_STORAGE_TOKEN"), "{refused}");
@@ -556,7 +556,7 @@ fn a_recipe_that_needs_more_memory_than_the_session_has_is_refused() {
     let fake = Fake::new();
     let session = started(&ops, &fake);
     let args = json!({"recipe":TRELLIS,"detach":true,"max_run_s":1800,"bucket":"art-bucket",
-        "prefix":"zoo/stump-01","session_id":session["session_id"],"confirm":true});
+        "prefix":"art/stump-01","session_id":session["session_id"],"confirm":true});
     // Refused on the arguments alone, before the bucket is read.
     let work = crate::colab_jobs::job(&args).unwrap();
     let live = fake.live.borrow().clone();
@@ -824,7 +824,7 @@ fn a_renewed_session_is_not_started_until_the_runs_inputs_are_staged() {
     // That session is over; the next call is to stage, renew and queue in one.
     fake.live.borrow_mut().clear();
     let args = json!({"recipe":world.path,"detach":true,"max_run_s":1800,"bucket":"art-bucket",
-        "prefix":"zoo/stump-01","session_id":session["session_id"],"renew":true,"confirm":true});
+        "prefix":"art/stump-01","session_id":session["session_id"],"renew":true,"confirm":true});
     let work = crate::colab_jobs::job(&args).unwrap();
     // Out of time while staging: no runtime was allocated to sit idle meanwhile.
     let waiting = call_with(&world.ops, &fake, "run_colab", &args, Some(work), Duration::ZERO).unwrap();

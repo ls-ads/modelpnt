@@ -44,7 +44,7 @@ fn ops() -> Ops {
 }
 
 fn worker_args() -> Value {
-    json!({"name": "zz-build-1", "project": "my-project", "zone": "us-central1-a", "instance": "zz-build-1",
+    json!({"name": "build-1", "project": "my-project", "zone": "us-central1-a", "instance": "build-1",
            "bucket": "my-bucket", "machine_type": "c2d-highcpu-16", "hourly_cents": 60})
 }
 
@@ -59,7 +59,7 @@ fn registered(tree: &Tree) -> Ops {
     call(
         &ops,
         "add_workspace",
-        &json!({"name": "zombie-zoo", "root": tree.0.to_str().unwrap(), "worker": "zz-build-1",
+        &json!({"name": "my-game", "root": tree.0.to_str().unwrap(), "worker": "build-1",
                 "patterns": ["**", "!target/**"]}),
     )
     .unwrap();
@@ -67,7 +67,7 @@ fn registered(tree: &Tree) -> Ops {
 }
 
 fn build_args() -> Value {
-    json!({"workspace": "zombie-zoo", "recipe": "rust-build", "packages": ["game"], "bin": "game",
+    json!({"workspace": "my-game", "recipe": "rust-build", "packages": ["game"], "bin": "game",
            "profile": "measure", "target": "x86_64-unknown-linux-gnu", "jobs": 0, "confirm": true})
 }
 
@@ -95,8 +95,8 @@ fn kinds(ops: &Ops) -> Vec<String> {
 fn the_manifest_is_exactly_the_protocols() {
     let row = TaskRow {
         task_id: new_task_id(1_797_624_900.0, "claim"),
-        workspace: "zombie-zoo".into(),
-        worker: "zz-build-1".into(),
+        workspace: "my-game".into(),
+        worker: "build-1".into(),
         recipe: "rust-build".into(),
         params: task_params("rust-build", &build_args()).unwrap(),
         source_sha256: "a".repeat(64),
@@ -150,7 +150,7 @@ fn the_manifest_is_exactly_the_protocols() {
         assert!(!task_id_shape(bad), "{bad}");
     }
     assert!(task_id_shape("t-20261218T201500Z-3f9c2a1b"));
-    assert!(label("zombie-zoo") && label("0a") && !label("-a") && !label("A") && !label(&"a".repeat(41)));
+    assert!(label("my-game") && label("0a") && !label("-a") && !label("A") && !label(&"a".repeat(41)));
 }
 
 #[test]
@@ -247,7 +247,7 @@ fn a_run_uploads_once_queues_once_and_starts_a_stopped_worker() {
     let (source, status, queue) = (
         format!("source/{sha}.tar.gz"),
         format!("tasks/{id}/status.json"),
-        format!("queue/zz-build-1/{id}.json"),
+        format!("queue/build-1/{id}.json"),
     );
     assert_eq!(store.names(), vec![queue.clone(), source.clone(), status.clone()]);
     assert_eq!(
@@ -262,7 +262,7 @@ fn a_run_uploads_once_queues_once_and_starts_a_stopped_worker() {
     );
     assert_eq!(
         store.json(&status),
-        json!({"protocol": 1, "task_id": id, "state": "queued", "worker": "zz-build-1",
+        json!({"protocol": 1, "task_id": id, "state": "queued", "worker": "build-1",
                "updated_at": queued["submitted_at"], "log_bytes": 0})
     );
     // Only allow-listed files travelled: no build output, no .env.
@@ -339,7 +339,7 @@ fn a_queue_write_that_fails_leaves_the_task_unsent_and_the_work_free_to_ask_agai
     let shown = refresh(&ops, &id, &remote).unwrap();
     assert_eq!((&shown["state"], &shown["done"]), (&json!("unsent"), &json!(true)));
     // If the write landed after all, the task is the worker's.
-    store.set(&format!("claimed/zz-build-1/{id}.json"), &json!({}));
+    store.set(&format!("claimed/build-1/{id}.json"), &json!({}));
     assert_eq!(refresh(&ops, &id, &remote).unwrap()["state"], "queued");
     // And the claim was free meanwhile: asking again queues a new task.
     ops.ledger.update_task(&id, "unsent", None, None, None).unwrap();
@@ -375,7 +375,7 @@ fn a_task_is_read_from_the_worker_recorded_and_its_log_scrubbed() {
 
     store.set(
         &format!("tasks/{id}/status.json"),
-        &json!({"protocol": 1, "task_id": id, "state": "running", "worker": "zz-build-1",
+        &json!({"protocol": 1, "task_id": id, "state": "running", "worker": "build-1",
                 "step": "cargo build\u{7}", "started_at": "2026-12-18T20:16:00Z",
                 "updated_at": "2026-12-18T20:16:30Z", "log_bytes": 18234}),
     );
@@ -404,7 +404,7 @@ fn a_task_is_read_from_the_worker_recorded_and_its_log_scrubbed() {
 
     store.set(
         &format!("tasks/{id}/result.json"),
-        &json!({"protocol": 1, "task_id": id, "state": "passed", "exit_code": 0, "worker": "zz-build-1",
+        &json!({"protocol": 1, "task_id": id, "state": "passed", "exit_code": 0, "worker": "build-1",
                 "machine_type": "c2d-highcpu-16", "source_sha256": sha, "recipe": "rust-build", "params": {},
                 "started_at": "2026-12-18T20:16:00Z", "finished_at": "2026-12-18T20:18:22Z", "duration_s": 142.3,
                 "toolchain": {"rustc": "1.100.1", "cargo": "1.100.1"},
@@ -615,7 +615,7 @@ fn workspaces_and_workers_are_checked_when_registered() {
     let root = tree.0.to_str().unwrap();
     // A workspace: a name, a real directory, patterns inside it, a known worker.
     let space = |key: &str, value: Value| {
-        let mut args = json!({"name": "other", "root": root, "worker": "zz-build-1", "patterns": ["src/**"]});
+        let mut args = json!({"name": "other", "root": root, "worker": "build-1", "patterns": ["src/**"]});
         args[key] = value;
         call(&ops, "add_workspace", &args)
     };
@@ -623,7 +623,7 @@ fn workspaces_and_workers_are_checked_when_registered() {
         ("name", json!("Has Space")),
         ("name", json!("-lead")),
         ("name", json!("a".repeat(41))),
-        ("name", json!("zombie-zoo")),
+        ("name", json!("my-game")),
         ("root", json!("relative/path")),
         ("root", json!(tree.0.join("missing").to_str().unwrap())),
         ("root", json!(tree.0.join("Cargo.toml").to_str().unwrap())),
@@ -636,21 +636,18 @@ fn workspaces_and_workers_are_checked_when_registered() {
         assert!(space(key, bad.clone()).is_err(), "{key} {bad}");
     }
     assert_eq!(ops.ledger.workspaces().unwrap().len(), 1);
-    let shown = call(&ops, "show_workspace", &json!({"name": "zombie-zoo"})).unwrap();
+    let shown = call(&ops, "show_workspace", &json!({"name": "my-game"})).unwrap();
     assert_eq!(shown["patterns"], json!(["**", "!target/**"]));
     assert!(!shown["root"].as_str().unwrap().starts_with(r"\\?\"));
 
-    let plan = call(&ops, "plan_workspace", &json!({"name": "zombie-zoo"})).unwrap();
+    let plan = call(&ops, "plan_workspace", &json!({"name": "my-game"})).unwrap();
     assert_eq!(
         (&plan["files"], &plan["bytes"], &plan["dry_run"]),
         (&json!(2), &json!(25), &json!(true))
     );
     assert_eq!(plan["source_sha256"].as_str().unwrap().len(), 64);
     assert!(!plan.to_string().contains("main.rs"), "a plan names no file");
-    assert_eq!(
-        call(&ops, "plan_workspace", &json!({"name": "zombie-zoo"})).unwrap(),
-        plan
-    );
+    assert_eq!(call(&ops, "plan_workspace", &json!({"name": "my-game"})).unwrap(), plan);
 
     // A worker: every part a name that is safe in a URL.
     let worker = |key: &str, value: Value| {
@@ -661,7 +658,7 @@ fn workspaces_and_workers_are_checked_when_registered() {
     };
     for (key, bad) in [
         ("name", json!("Bad_Name")),
-        ("name", json!("zz-build-1")),
+        ("name", json!("build-1")),
         ("project", json!("short")),
         ("project", json!("my-project/other")),
         ("zone", json!("us-central1-a/../x")),
@@ -683,18 +680,13 @@ fn workspaces_and_workers_are_checked_when_registered() {
     let listed = call(&ops, "list_workers", &json!({})).unwrap();
     assert_eq!(listed["items"].as_array().unwrap().len(), 2);
     // A worker a workspace names stays until the workspace goes.
-    let gone = json!({"name": "zz-build-1", "confirm": true});
+    let gone = json!({"name": "build-1", "confirm": true});
     let error = call(&ops, "remove_worker", &gone).unwrap_err();
-    assert!(error.to_string().contains("zombie-zoo"));
-    call(
-        &ops,
-        "remove_workspace",
-        &json!({"name": "zombie-zoo", "confirm": true}),
-    )
-    .unwrap();
+    assert!(error.to_string().contains("my-game"));
+    call(&ops, "remove_workspace", &json!({"name": "my-game", "confirm": true})).unwrap();
     call(&ops, "remove_worker", &gone).unwrap();
     assert!(call(&ops, "remove_worker", &gone).is_err());
-    assert!(call(&ops, "show_workspace", &json!({"name": "zombie-zoo"})).is_err());
+    assert!(call(&ops, "show_workspace", &json!({"name": "my-game"})).is_err());
 }
 
 #[test]
@@ -708,10 +700,7 @@ fn a_plan_estimates_and_reads_but_never_writes() {
     args["timeout_s"] = json!(3600);
     let events = ops.ledger.last_event_id().unwrap();
     let plan = plan_task(&ops, &args, |_, sha| plan_remote(&remote, sha)).unwrap();
-    assert_eq!(
-        (&plan["dry_run"], &plan["worker"]),
-        (&json!(true), &json!("zz-build-1"))
-    );
+    assert_eq!((&plan["dry_run"], &plan["worker"]), (&json!(true), &json!("build-1")));
     assert_eq!(
         (&plan["estimated_max_cents"], &plan["idle_tail_cents"]),
         (&json!(60), &json!(15))
@@ -757,7 +746,7 @@ fn a_plan_estimates_and_reads_but_never_writes() {
     let listed = call(
         &ops,
         "list_tasks",
-        &json!({"workspace": "zombie-zoo", "state": "queued", "limit": 1}),
+        &json!({"workspace": "my-game", "state": "queued", "limit": 1}),
     )
     .unwrap();
     assert_eq!(listed["items"][0]["task_id"], id);
@@ -770,7 +759,7 @@ fn a_plan_estimates_and_reads_but_never_writes() {
 fn a_worker_is_shown_with_what_could_be_read_and_switched_by_request() {
     let tree = Tree::new("worker");
     let ops = registered(&tree);
-    let worker = ops.ledger.worker("zz-build-1").unwrap().unwrap();
+    let worker = ops.ledger.worker("build-1").unwrap().unwrap();
     let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
     let remote = Remote { store: &store, vm: &vm };
     let bare = show_worker(&worker, &remote);
@@ -780,13 +769,13 @@ fn a_worker_is_shown_with_what_could_be_read_and_switched_by_request() {
     );
     assert!(bare["heartbeat"].is_null());
     store.set(
-        "workers/zz-build-1/heartbeat.json",
-        &json!({"protocol": 1, "worker": "zz-build-1", "updated_at": "2026-12-18T20:15:00Z", "state": "idle",
+        "workers/build-1/heartbeat.json",
+        &json!({"protocol": 1, "worker": "build-1", "updated_at": "2026-12-18T20:15:00Z", "state": "idle",
                 "task_id": null, "idle_since": "2026-12-18T20:10:00Z", "runner_version": "1",
                 "recipes": ["rust-build", "rust-test", "rust-clippy"], "machine_type": "c2d-highcpu-16",
                 "vcpus": 16, "disk_free_gb": 71, "token": "should never be relayed"}),
     );
-    store.set("queue/zz-build-1/t-20261218T201500Z-3f9c2a1b.json", &json!({}));
+    store.set("queue/build-1/t-20261218T201500Z-3f9c2a1b.json", &json!({}));
     let shown = show_worker(&worker, &remote);
     assert_eq!(
         (&shown["heartbeat"]["state"], &shown["heartbeat"]["vcpus"]),
@@ -797,7 +786,7 @@ fn a_worker_is_shown_with_what_could_be_read_and_switched_by_request() {
     assert!(!shown.to_string().contains("should never be relayed"));
     // A heartbeat for another worker is a problem, not a result.
     store.set(
-        "workers/zz-build-1/heartbeat.json",
+        "workers/build-1/heartbeat.json",
         &json!({"protocol": 1, "worker": "other", "state": "idle"}),
     );
     let wrong = show_worker(&worker, &remote);

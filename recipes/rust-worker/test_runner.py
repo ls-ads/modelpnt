@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import runner
 
-WORKER = "zz-build-1"
+WORKER = "build-1"
 TASK = "t-20261218T201500Z-3f9c2a1b"
 LINUX = "x86_64-unknown-linux-gnu"
 
@@ -151,7 +151,7 @@ class RunnerCase(unittest.TestCase):
         archive = snapshot() if archive is None else archive
         digest = hashlib.sha256(archive).hexdigest()
         self.storage.objects[f"mp/source/{digest}.tar.gz"] = archive
-        manifest = {"protocol": 1, "task_id": task_id, "workspace": "zombie-zoo",
+        manifest = {"protocol": 1, "task_id": task_id, "workspace": "my-game",
                     "recipe": "rust-build", "source_sha256": digest,
                     "params": {"packages": ["game"], "bin": "game", "profile": "measure",
                                "target": LINUX, "features": [], "jobs": 0},
@@ -180,9 +180,9 @@ class RunnerCase(unittest.TestCase):
         argv, cwd, env = self.launcher.started[0]
         self.assertEqual(argv, ["cargo", "build", "--locked", "--package=game", "--bin=game",
                                 f"--target={LINUX}", "--profile=measure"])
-        self.assertEqual(cwd, self.work / "zombie-zoo" / "src")
+        self.assertEqual(cwd, self.work / "my-game" / "src")
         self.assertTrue((cwd / "src" / "main.rs").is_file())
-        self.assertEqual(env["CARGO_TARGET_DIR"], str(self.work / "zombie-zoo" / "target"))
+        self.assertEqual(env["CARGO_TARGET_DIR"], str(self.work / "my-game" / "target"))
         self.assertEqual(env["CARGO_HOME"], str(self.work / "_cargo"))
         self.assertNotIn("RUSTC_WRAPPER", env)
         result = self.read("result.json")
@@ -329,7 +329,7 @@ class RunnerCase(unittest.TestCase):
         manifest = self.queue()
         self.storage.objects[f"mp/source/{manifest['source_sha256']}.tar.gz"] += b"tampered"
         self.refused("does not match source_sha256")
-        self.assertFalse((self.work / "zombie-zoo" / "src").exists())
+        self.assertFalse((self.work / "my-game" / "src").exists())
 
     def test_missing_source(self):
         manifest = self.queue()
@@ -367,7 +367,7 @@ class RunnerCase(unittest.TestCase):
         second = "t-20261218T202000Z-00000002"
         self.queue(second, archive=snapshot({"new.rs": b"2"}))
         self.runner.tick()
-        self.assertEqual([p.name for p in (self.work / "zombie-zoo" / "src").iterdir()], ["new.rs"])
+        self.assertEqual([p.name for p in (self.work / "my-game" / "src").iterdir()], ["new.rs"])
 
     def test_claim_race_lost(self):
         self.queue()

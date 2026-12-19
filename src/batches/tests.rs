@@ -264,7 +264,7 @@ fn world() -> World {
 }
 
 fn args(extra: Value) -> Value {
-    let mut args = json!({"recipe": PLAIN, "bucket": "art-bucket", "prefix": "zoo/stump-01", "max_run_s": 3600});
+    let mut args = json!({"recipe": PLAIN, "bucket": "art-bucket", "prefix": "art/stump-01", "max_run_s": 3600});
     args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     args
 }
@@ -759,7 +759,7 @@ fn a_pod_that_ended_itself_is_closed_with_what_its_launcher_stored() {
     store
         .lock()
         .unwrap()
-        .stage("zoo/stump-01/out/status.json", status.to_string().as_bytes(), &[]);
+        .stage("art/stump-01/out/status.json", status.to_string().as_bytes(), &[]);
     world.account.lock().unwrap().pods.clear();
     world.fake.calls.borrow_mut().clear();
     let shown = world.show(&json!(batch_id), json!({})).unwrap();
@@ -769,7 +769,7 @@ fn a_pod_that_ended_itself_is_closed_with_what_its_launcher_stored() {
     );
     assert_eq!(
         (&shown["pod"], &shown["results"]),
-        (&json!("gone"), &json!("gs://art-bucket/zoo/stump-01/out/"))
+        (&json!("gone"), &json!("gs://art-bucket/art/stump-01/out/"))
     );
     assert!(shown.get("pid").is_none());
     assert!(
@@ -984,7 +984,7 @@ fn a_recipes_pinned_inputs_are_staged_before_any_pod_is_paid_for() {
     let runpod = Runpod::new(&staging.ops.settings).unwrap();
     let fake = Fake::new();
     let asked =
-        |path: &str| json!({"recipe": path, "bucket": "art-bucket", "prefix": "zoo/stump-01", "max_run_s": 3600});
+        |path: &str| json!({"recipe": path, "bucket": "art-bucket", "prefix": "art/stump-01", "max_run_s": 3600});
     let work = job(&asked(&staging.path)).unwrap();
     // Out of time: it says so, and no Pod exists.
     let waiting = run(&staging.ops, &runpod, &fake, &work, Duration::ZERO).unwrap();
