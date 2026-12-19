@@ -1873,6 +1873,7 @@ mod tests {
                 "minimax-h3-i2v",
                 "mirohand",
                 "momask",
+                "moss-soundeffect-v2",
                 "obs-splat",
                 "pixal3d",
                 "puppeteer",
