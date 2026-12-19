@@ -321,7 +321,7 @@ const SESSION_PARAMS: [Param; 6] = [
 const PIPELINE_ID: Param = must("pipeline_id", TEXT, "The pipeline_id run_pipeline returned.");
 pub const PIPELINE_TARGETS: &[&str] = crate::pipelines::TARGETS;
 /// What a pipeline run is: the same for its plan and for the run.
-const PIPELINE_PARAMS: [Param; 9] = [
+const PIPELINE_PARAMS: [Param; 10] = [
     p(
         "pipeline",
         TEXT,
@@ -379,6 +379,13 @@ const PIPELINE_PARAMS: [Param; 9] = [
         Default::Bool(false),
         "On RunPod, take each step's Pod from Secure Cloud only, as run_batch does with secure: for when \
          Community Cloud has no Pod to give. The price is higher. Ignored on Colab.",
+    ),
+    p(
+        "gpu",
+        TEXT,
+        "On RunPod, the GPU type every step's Pod uses, by id or name, as run_batch does with gpu: instead of \
+         the cheapest with each step's memory. A step whose recipe cannot use it (too little memory, or a GPU \
+         the recipe rules out) is refused before any Pod is created. Ignored on Colab.",
     ),
 ];
 const BATCH_ID: Param = must("batch_id", TEXT, "The batch_id run_batch returned.");
@@ -1065,6 +1072,7 @@ pub const OPS: &[Op] = &[
             PIPELINE_PARAMS[6],
             PIPELINE_PARAMS[7],
             PIPELINE_PARAMS[8],
+            PIPELINE_PARAMS[9],
             COLAB_PROJECT,
             p(
                 "session_id",

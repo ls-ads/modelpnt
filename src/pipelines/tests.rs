@@ -652,8 +652,10 @@ fn on_runpod_each_call_starts_one_step_and_showing_never_creates_a_pod() {
     let (_, sent) = world.batch_calls.borrow().last().cloned().unwrap();
     assert_eq!(sent["prefix"], "art/stump-01/2-meshanything-v2");
     assert_eq!(sent["confirm"], true);
-    // Community Cloud unless the caller asked for Secure.
+    // Community Cloud unless the caller asked for Secure, and the
+    // cheapest GPU that fits unless the caller named one.
     assert_eq!(sent["secure"], false);
+    assert!(sent["gpu"].is_null());
     assert_eq!(made(), 2);
     // Step 2 fails: the chain has failed and step 3 is never started.
     *world.batch_state.borrow_mut() = "failed";
@@ -715,6 +717,13 @@ fn a_many_items_chain_on_runpod_wants_the_archive_and_copies_the_archive_on() {
     let mut args = creatures();
     args["target"] = json!("runpod");
     args["secure"] = json!(true);
+    args["gpu"] = json!("NVIDIA RTX A5000");
+    // The plan says back what every step's Pod was asked to be.
+    let planned = world.call("plan_pipeline", args.clone()).unwrap();
+    assert_eq!(
+        (&planned["plan"]["runs"]["secure"], &planned["plan"]["runs"]["gpu"]),
+        (&json!(true), &json!("NVIDIA RTX A5000"))
+    );
     let refused = world.call("run_pipeline", args.clone()).unwrap_err().to_string();
     assert!(
         refused.contains("items.tar") && refused.contains("nothing was started"),
@@ -728,6 +737,8 @@ fn a_many_items_chain_on_runpod_wants_the_archive_and_copies_the_archive_on() {
     assert!(sent["recipe"].as_str().unwrap().ends_with("trellis2-512/recipe.ini"));
     // Asked for Secure Cloud, each step's Pod is, and so is the next call's.
     assert_eq!(sent["secure"], true);
+    // Likewise the GPU the caller named, as run_batch takes it.
+    assert_eq!(sent["gpu"], "NVIDIA RTX A5000");
     *world.batch_state.borrow_mut() = "finished";
     let shown = world
         .call("show_pipeline", json!({"pipeline_id": first["pipeline_id"]}))
@@ -735,6 +746,7 @@ fn a_many_items_chain_on_runpod_wants_the_archive_and_copies_the_archive_on() {
     // The call that starts the next step is still a many-items one.
     assert_eq!(shown["next"]["start_it"]["args"]["many"], true);
     assert_eq!(shown["next"]["start_it"]["args"]["secure"], true);
+    assert_eq!(shown["next"]["start_it"]["args"]["gpu"], "NVIDIA RTX A5000");
     world.put("art/stump-01/1-trellis2-512/out/meshes.tar", b"meshes from step 1");
     *world.batch_state.borrow_mut() = "running";
     let second = world.call("run_pipeline", args).unwrap();

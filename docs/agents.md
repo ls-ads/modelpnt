@@ -118,7 +118,7 @@ tar -cf items.tar -C pictures .          # 25 pictures: pictures/fox.png, pictur
 
 When `show_pipeline` says `state: "waiting"`, make the call in `next.start_it`: the same `run_pipeline` again, which copies `meshes.tar` into the rig step's inputs and starts its Pod. At a terminal the same is `modelpnt pipeline plan|run --pipeline creature --asset herd-01 --many --target runpod --max-run-s 7200`, with `--yes` on `run`, and `modelpnt input send` for the archive.
 
-If `run_pipeline` answers that RunPod created no Pod, Community Cloud had none of that GPU to give at that moment, whatever the plan's stock figure said. Call again, or add `"secure": true` (`--secure`) to both calls: each step's Pod then comes from Secure Cloud, at its price.
+If `run_pipeline` answers that RunPod created no Pod, Community Cloud had none of that GPU to give at that moment, whatever the plan's stock figure said. Call again, or add `"secure": true` (`--secure`) to both calls: each step's Pod then comes from Secure Cloud, at its price. `"gpu": "NVIDIA RTX A5000"` (`--gpu`) on both calls makes every step's Pod that GPU type instead of the cheapest that fits, as `run_batch` takes it; a step whose recipe cannot use it is refused before a Pod is made. `plan_pipeline`, `run_pipeline` and the `pipeline` commands all take both. If a tool list shows neither, the MCP server was started from an older build: restart it.
 
 **On a Colab session**, both steps are queued at once and the second starts by itself:
 

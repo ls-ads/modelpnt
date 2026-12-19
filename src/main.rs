@@ -1124,6 +1124,10 @@ struct PipelineSpec {
     /// On RunPod, Secure Cloud only for each step's Pod.
     #[arg(long)]
     secure: bool,
+    /// On RunPod, the GPU type every step's Pod uses, instead of the
+    /// cheapest with each step's memory.
+    #[arg(long)]
+    gpu: Option<String>,
 }
 
 impl PipelineSpec {
@@ -1131,7 +1135,7 @@ impl PipelineSpec {
         modelpnt::table::compact(
             json!({"pipeline": self.pipeline, "steps": self.steps, "asset": self.asset,
             "bucket": self.bucket, "prefix": self.prefix, "target": self.target, "max_run_s": self.max_run_s,
-            "many": self.many.then_some(true), "secure": self.secure.then_some(true)}),
+            "many": self.many.then_some(true), "secure": self.secure.then_some(true), "gpu": self.gpu}),
         )
     }
 }
@@ -2382,6 +2386,38 @@ mod tests {
                 .try_get_matches_from(["modelpnt", "batch", "run", "--bucket", "b", "--prefix", "p"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pipeline_cli_takes_secure_and_gpu_on_the_plan_and_the_run_as_the_table_does() {
+        modelpnt::folders::sandbox_this_process();
+        let pipeline = |words: &[&str]| {
+            let matches = cli()
+                .try_get_matches_from(["modelpnt", "pipeline"].into_iter().chain(words.iter().copied()))
+                .unwrap();
+            let Some(Command::Pipeline(pipeline)) = Args::from_arg_matches(&matches).unwrap().command else {
+                panic!()
+            };
+            pipeline.arguments()
+        };
+        let chain = ["--pipeline", "creature", "--asset", "herd-01", "--target", "runpod"];
+        let pod = ["--secure", "--gpu", "NVIDIA RTX A5000"];
+        for (word, tool) in [("plan", "plan_pipeline"), ("run", "run_pipeline")] {
+            // Left out, neither is sent, so the table's defaults stand.
+            let (_, plain) = pipeline(&[&[word][..], &chain].concat());
+            assert!(plain.get("secure").is_none() && plain.get("gpu").is_none(), "{plain}");
+            let (named, args) = pipeline(&[&[word][..], &chain, &pod].concat());
+            assert_eq!(named, tool);
+            assert_eq!(
+                (&args["secure"], &args["gpu"]),
+                (&json!(true), &json!("NVIDIA RTX A5000"))
+            );
+            // And the agent's face takes the same two, under the same names.
+            let op = modelpnt::table::find(tool).unwrap();
+            for key in args.as_object().unwrap().keys() {
+                assert!(op.params.iter().any(|param| param.name == key), "{tool} has no {key}");
+            }
+        }
     }
 
     #[test]
