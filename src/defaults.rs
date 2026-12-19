@@ -426,7 +426,7 @@ mod tests {
         use crate::machine::{parse, settings_values};
         let entries = parse(
             "[colab]\nproject = quota-placeholder\nsession-max-life-seconds = 14400\nsession-slots = 2\n\n\
-             [batch]\nbucket = bucket-placeholder\nprefix-root = art/zoo\n",
+             [batch]\nbucket = bucket-placeholder\nprefix-root = art/props\n",
         )
         .unwrap();
         let (values, problems) = settings_values(&entries);
@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(values[PROJECT], "quota-placeholder");
         assert_eq!(values[MAX_LIFE_S], "14400");
         assert_eq!(values[BUCKET], "bucket-placeholder");
-        assert_eq!(values[PREFIX_ROOT], "art/zoo");
+        assert_eq!(values[PREFIX_ROOT], "art/props");
         for bad in [
             "[batch]\nbucket = gs://x\n",
             "[batch]\nprefix-root = ../x\n",

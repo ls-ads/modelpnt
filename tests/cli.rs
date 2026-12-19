@@ -2842,7 +2842,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
     run.set("GOOGLE_ACCESS_TOKEN", "token");
     run.set("MODELPNT_GOOGLE_API", &cloud);
     run.set("MODELPNT_GOOGLE_STORAGE_API", &cloud);
-    let tree = run.home.join("zoo");
+    let tree = run.home.join("app");
     std::fs::create_dir_all(tree.join("game/src")).unwrap();
     std::fs::create_dir_all(tree.join("target/debug")).unwrap();
     std::fs::write(tree.join("Cargo.toml"), "[workspace]\n").unwrap();
@@ -2876,7 +2876,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
     json(&[
         "workspace",
         "add",
-        "zoo",
+        "app",
         "--root",
         root,
         "--worker",
@@ -2885,7 +2885,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
         "**",
         "!target/**",
     ]);
-    let plan = json(&["workspace", "plan", "zoo"]);
+    let plan = json(&["workspace", "plan", "app"]);
     assert_eq!((&plan["files"], &plan["dry_run"]), (&json!(2), &json!(true)));
     assert!(
         seen.lock().unwrap().is_empty(),
@@ -2893,7 +2893,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
     );
 
     let task = [
-        "zoo",
+        "app",
         "--recipe",
         "rust-test",
         "--packages",
@@ -2934,7 +2934,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
         serde_json::from_slice(&objects.lock().unwrap()[&format!("mp/queue/build-1/{id}.json")]).unwrap();
     assert_eq!(
         manifest,
-        json!({"protocol": 1, "task_id": id, "workspace": "zoo", "recipe": "rust-test", "source_sha256": sha,
+        json!({"protocol": 1, "task_id": id, "workspace": "app", "recipe": "rust-test", "source_sha256": sha,
                "params": {"packages": ["game"], "test_args": ["--nocapture"]}, "timeout_s": 1800,
                "submitted_at": manifest["submitted_at"], "owner": "cli:script"})
     );
@@ -2987,7 +2987,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
     );
     let shown = json(&["task", "show", &id, "--log-tail-bytes", "16"]);
     assert_eq!(shown["log_tail"], "test result: ok\n");
-    let listed = json(&["task", "list", "--workspace", "zoo", "--state", "passed"]);
+    let listed = json(&["task", "list", "--workspace", "app", "--state", "passed"]);
     assert_eq!(listed["items"][0]["task_id"], id.as_str());
     let artifacts = json(&["artifact", "list", &id]);
     assert_eq!(
@@ -3024,7 +3024,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
         tool_call(
             3,
             "run_task",
-            json!({"workspace": "zoo", "recipe": "rust-clippy", "packages": ["game"], "confirm": true}),
+            json!({"workspace": "app", "recipe": "rust-clippy", "packages": ["game"], "confirm": true}),
         ),
         tool_call(4, "pull_artifact", json!({"task_id": id, "dir": out.to_str().unwrap()})),
         tool_call(
@@ -3036,7 +3036,7 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
         tool_call(
             7,
             "plan_task",
-            json!({"workspace": "zoo", "recipe": "rust-clippy", "packages": ["game"]}),
+            json!({"workspace": "app", "recipe": "rust-clippy", "packages": ["game"]}),
         ),
     ]);
     let (failed, text) = tool_text(&replies, 1);

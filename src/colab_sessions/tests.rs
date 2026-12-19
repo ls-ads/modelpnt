@@ -451,7 +451,7 @@ fn a_token_reaches_the_supervisor_in_a_call_body_and_no_record_ever() {
     let (gcs, store) = crate::standin::bucket();
     for file in &crate::recipe::load_batch(TRELLIS).unwrap().0.fetch {
         inputs::tests::mark_verified(&store, "art/stump-01", file, b"staged earlier");
-        inputs::tests::mark_verified(&store, "zoo/stump-02", file, b"staged earlier");
+        inputs::tests::mark_verified(&store, "art/stump-02", file, b"staged earlier");
     }
     let ops = ops(&[
         ("COLAB_STORAGE_TOKEN", TOKEN),
@@ -468,7 +468,7 @@ fn a_token_reaches_the_supervisor_in_a_call_body_and_no_record_ever() {
     };
     fake.cells.borrow_mut().clear();
     let first = run(&ops, &fake, recipe("art/stump-01", &id)).unwrap();
-    let second = run(&ops, &fake, recipe("zoo/stump-02", &id)).unwrap();
+    let second = run(&ops, &fake, recipe("art/stump-02", &id)).unwrap();
     // One token per run queued, each in a cell of its own and nowhere else.
     let with_token: Vec<String> = fake
         .cells
@@ -496,7 +496,7 @@ fn a_token_reaches_the_supervisor_in_a_call_body_and_no_record_ever() {
     assert_eq!(one["work_dir"], two["work_dir"]);
     assert_eq!(
         (&one["prefix"], &two["prefix"]),
-        (&json!("art/stump-01"), &json!("zoo/stump-02"))
+        (&json!("art/stump-01"), &json!("art/stump-02"))
     );
     assert_eq!((&one["cache_prefix"], &one["session_id"]), (&json!("env-cache"), &id));
     assert!(one.get("release_at_unix").is_none());
@@ -696,7 +696,7 @@ fn a_run_tells_the_session_what_memory_it_needs_and_whether_it_must_run_alone() 
     let recipe = |name: &str| {
         let path = format!("{}/recipes/{name}/recipe.ini", env!("CARGO_MANIFEST_DIR"));
         told(
-            json!({"recipe":path,"detach":true,"max_run_s":1800,"bucket":"art-bucket","prefix":"zoo/x",
+            json!({"recipe":path,"detach":true,"max_run_s":1800,"bucket":"art-bucket","prefix":"art/x",
             "session_id":"s-0123456789ab"}),
         )
     };
@@ -718,7 +718,7 @@ fn a_run_tells_the_session_what_memory_it_needs_and_whether_it_must_run_alone() 
     assert!(refused(with(json!({"exclusive":true}))).contains("session_id"));
     assert!(refused(code(json!({"vram_gb":81}))).contains("1 to 80"));
     let path = format!("{}/recipes/unirig/recipe.ini", env!("CARGO_MANIFEST_DIR"));
-    let own = json!({"recipe":path,"detach":true,"max_run_s":1800,"bucket":"art-bucket","prefix":"zoo/x",
+    let own = json!({"recipe":path,"detach":true,"max_run_s":1800,"bucket":"art-bucket","prefix":"art/x",
         "session_id":"s-0123456789ab","vram_gb":4});
     assert!(refused(own).contains("a recipe declares its own"));
 }

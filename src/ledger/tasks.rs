@@ -295,7 +295,7 @@ mod tests {
     fn row(task_id: &str, claim: &str) -> TaskRow {
         TaskRow {
             task_id: task_id.into(),
-            workspace: "zoo".into(),
+            workspace: "app".into(),
             worker: "w1".into(),
             recipe: "rust-build".into(),
             params: json!({"packages": ["game"]}),
@@ -321,7 +321,7 @@ mod tests {
         assert_eq!(l.claim_task(&row("t-5", "c")).unwrap(), "t-5");
         let done = l.task("t-1").unwrap().unwrap();
         assert_eq!((&done["state"], &done["exit_code"]), (&json!("passed"), &json!(0)));
-        assert_eq!(l.tasks(Some("zoo"), Some("queued"), 10).unwrap().len(), 2);
+        assert_eq!(l.tasks(Some("app"), Some("queued"), 10).unwrap().len(), 2);
         assert_eq!(l.tasks(None, None, 10).unwrap().len(), 3);
         assert!(l.tasks(Some("other"), None, 10).unwrap().is_empty());
     }
@@ -364,15 +364,15 @@ mod tests {
         assert!(l.add_worker(&worker).is_err());
         assert_eq!(l.worker("w1").unwrap(), Some(worker));
         let space = Workspace {
-            name: "zoo".into(),
-            root: "/src/zoo".into(),
+            name: "app".into(),
+            root: "/src/app".into(),
             patterns: vec!["src/**".into(), "!target/**".into()],
             worker: "w1".into(),
         };
         l.add_workspace(&space).unwrap();
         assert!(l.add_workspace(&space).is_err());
         assert_eq!(l.workspaces().unwrap(), vec![space]);
-        assert!(l.forget_workspace("zoo").unwrap() && !l.forget_workspace("zoo").unwrap());
+        assert!(l.forget_workspace("app").unwrap() && !l.forget_workspace("app").unwrap());
         assert!(l.forget_worker("w1").unwrap() && l.workers().unwrap().is_empty());
     }
 }

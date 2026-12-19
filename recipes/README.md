@@ -1,6 +1,6 @@
 # Recipes
 
-Endpoint recipes (`gemma4-26b-a4b`, `qwen4-35b-a3b`), the Cloud Build and Cloud Run adapters (`zoo-cpu`, `grip-l4`) and `rust-worker` have their own READMEs. This page lists the batch recipes: `kind = batch`, run to completion on a Colab GPU with `modelpnt --recipe PATH colab run --detach`. See [image-to-3D batch recipes](../docs/cloud-art.md) for how a run works and [the GPU queue](../docs/gpu-queue.md) for who stops the runtime.
+Endpoint recipes (`gemma4-26b-a4b`, `qwen4-35b-a3b`), the Cloud Build and Cloud Run adapters (`grip-l4`) and `rust-worker` have their own READMEs. This page lists the batch recipes: `kind = batch`, run to completion on a Colab GPU with `modelpnt --recipe PATH colab run --detach`. See [image-to-3D batch recipes](../docs/cloud-art.md) for how a run works and [the GPU queue](../docs/gpu-queue.md) for who stops the runtime.
 
 The `Verified` column is where a recipe has finished a live run, and is copied from [`verified.ini`](verified.ini), the record `plan_pipeline`, `list_recipes` and `status` read; `cargo test` fails when the two disagree. `no` means no finished run. The newer rows were written from model cards alone: each `recipe.ini` marks what nobody has checked as `UNVERIFIED`, and a run refuses to start while a pin it needs is one of those. No upstream code commit is pinned except for `trellis2-512`, `hunyuan3d-2`, `hunyuan3d-21`, `pixal3d` and the four retopology rows, whose commits, weights and licence files were read upstream.
 
