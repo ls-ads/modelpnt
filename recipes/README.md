@@ -2,11 +2,11 @@
 
 Endpoint recipes (`gemma4-26b-a4b`, `qwen4-35b-a3b`), the Cloud Build and Cloud Run adapters (`zoo-cpu`, `grip-l4`) and `rust-worker` have their own READMEs. This page lists the batch recipes: `kind = batch`, run to completion on a Colab GPU with `modelpnt --recipe PATH colab run --detach`. See [image-to-3D batch recipes](../docs/cloud-art.md) for how a run works and [the GPU queue](../docs/gpu-queue.md) for who stops the runtime.
 
-**None of these has run.** `verified` says `no` for every row. The newer rows were written from model cards alone: each `recipe.ini` marks what nobody has checked as `UNVERIFIED`, and a run refuses to start while a pin it needs is one of those. No upstream code commit is pinned except for `trellis2-512`, `hunyuan3d-21` and the four retopology rows, whose commits, weights and licence files were read upstream.
+The `Verified` column is where a recipe has finished a live run, and is copied from [`verified.ini`](verified.ini), the record `plan_pipeline`, `list_recipes` and `status` read; `cargo test` fails when the two disagree. `no` means no finished run. The newer rows were written from model cards alone: each `recipe.ini` marks what nobody has checked as `UNVERIFIED`, and a run refuses to start while a pin it needs is one of those. No upstream code commit is pinned except for `trellis2-512`, `hunyuan3d-21` and the four retopology rows, whose commits, weights and licence files were read upstream.
 
 | Recipe | Model | Produces | Licence | `output_use` | Min VRAM (GB) | Smallest documented GPU | Gates | `run.py` | Verified |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| [trellis2-512](trellis2-512/README.md) | `microsoft/TRELLIS.2-4B` | object-mesh | MIT; NVIDIA non-commercial deps | owner-accepted | 24 | A100 (tested upstream) | `facebook/dinov3-vitl16-pretrain-lvd1689m`, `briaai/RMBG-2.0` | inference | no |
+| [trellis2-512](trellis2-512/README.md) | `microsoft/TRELLIS.2-4B` | object-mesh | MIT; NVIDIA non-commercial deps | owner-accepted | 24 | A100 (tested upstream) | `facebook/dinov3-vitl16-pretrain-lvd1689m`, `briaai/RMBG-2.0` | inference | Colab A100 |
 | [hunyuan3d-21](hunyuan3d-21/README.md) | `tencent/Hunyuan3D-2.1` | object-mesh | Tencent Hunyuan 3D 2.1 Community | owner-accepted | 10 | none named (10 GB, shape) | none | inference | no |
 | [pixal3d](pixal3d/README.md) | `TencentARC/Pixal3D` | object-mesh | MIT; NVIDIA non-commercial deps | owner-accepted | 24 (guard) | none named | `facebook/dinov3-vitl16-pretrain-lvd1689m`, `briaai/RMBG-2.0` | inference | no |
 | [direct3d-v3](direct3d-v3/README.md) | `wushuang98/Direct3D-V3` | object-mesh | MIT | releasable | 24 (guard) | none named | `facebook/dinov3-vith16plus-pretrain-lvd1689m` | inference | no |
@@ -14,9 +14,9 @@ Endpoint recipes (`gemma4-26b-a4b`, `qwen4-35b-a3b`), the Cloud Build and Cloud 
 | [stable-point-aware-3d](stable-point-aware-3d/README.md) | `stabilityai/stable-point-aware-3d` | object-mesh | Stability AI Community | owner-accepted | 11 | T4 | `stabilityai/stable-point-aware-3d` | inference | no |
 | [hunyuan3d-2](hunyuan3d-2/README.md) | `tencent/Hunyuan3D-2` | object-mesh | Tencent Hunyuan 3D 2.0 Community | owner-accepted | 6 | none named (6 GB, shape) | none | inference | no |
 | [hi3d-refine](hi3d-refine/README.md) | `hi3d-official/Hi3Dv1.0` | refiner | Hi3D Open License 1.0 | owner-accepted | 24 (guard) | none named (not a T4) | none | inference | no |
-| [meshanything](meshanything/README.md) | `Yiwen-ntu/MeshAnything` | retopology | S-Lab 1.0 (non-commercial); GPL-3.0 encoder code | owner-accepted | 7 | A6000 (tested upstream) | none | inference | no |
-| [meshanything-v2](meshanything-v2/README.md) | `Yiwen-ntu/MeshAnythingV2` | retopology | S-Lab 1.0 code (non-commercial); card says MIT | owner-accepted | 8 | A6000 (tested upstream) | none | inference | no |
-| [bpt](bpt/README.md) | `whaohan/bpt` | retopology | Tencent Hunyuan 3D 2.0 Community code; card says MIT | owner-accepted | 12 | none named (12 GB) | none | inference | no |
+| [meshanything](meshanything/README.md) | `Yiwen-ntu/MeshAnything` | retopology | S-Lab 1.0 (non-commercial); GPL-3.0 encoder code | owner-accepted | 7 | A6000 (tested upstream) | none | inference | Colab A100, RunPod RTX 3070 |
+| [meshanything-v2](meshanything-v2/README.md) | `Yiwen-ntu/MeshAnythingV2` | retopology | S-Lab 1.0 code (non-commercial); card says MIT | owner-accepted | 8 | A6000 (tested upstream) | none | inference | Colab A100, RunPod RTX 3070 |
+| [bpt](bpt/README.md) | `whaohan/bpt` | retopology | Tencent Hunyuan 3D 2.0 Community code; card says MIT | owner-accepted | 12 | none named (12 GB) | none | inference | no (failed on Colab A100) |
 | [edgerunner](edgerunner/README.md) | none released (`NVlabs/EdgeRunner` code) | retopology | NVIDIA Source Code (non-commercial) | owner-accepted | 16 | none named (16 GB) | none | refuses | no |
 | [blip-3d](blip-3d/README.md) | `weikaih/BLIP-3D` | object-mesh | CC BY-NC 4.0 | owner-accepted | 24 (guard) | none (authors ran on H200) | DINOv3 (variant unconfirmed) | inference | no |
 | [flito](flito/README.md) | `apple/FLiTo` | object-mesh | Apple ML Research Model License | owner-accepted | 24 (guard) | none named (not a T4) | `briaai/RMBG-2.0` | refuses | no |
@@ -51,15 +51,15 @@ for d in recipes/*/; do ls "$d"test_*.py >/dev/null 2>&1 && python -B -m unittes
 
 ## Rigging and motion recipes
 
-Eight more batch recipes cover the character pipeline after a mesh exists: a rig, a motion from text, a motion from video. **None has run.** Unlike the rows above, each has its upstream code commit pinned, read from GitHub on 2026-12-18, and each builds its own Python environment with `batch_common/py_env.py` instead of installing into the image. See [rigging and motion recipes](../docs/cloud-art.md#rigging-and-motion-recipes) for inputs, the prompt file and the body models.
+Eight more batch recipes cover the character pipeline after a mesh exists: a rig, a motion from text, a motion from video. `unirig`, `skintokens` and `momask` have finished live runs ([`verified.ini`](verified.ini)); the other five have not run. Unlike the rows above, each has its upstream code commit pinned, read from GitHub on 2026-12-18, and each builds its own Python environment with `batch_common/py_env.py` instead of installing into the image. See [rigging and motion recipes](../docs/cloud-art.md#rigging-and-motion-recipes) for inputs, the prompt file and the body models.
 
 | Recipe | Model | Produces | Input | Output | Licence | `output_use` | Min VRAM (GB) | You must supply | `run.py` | Verified |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| [unirig](unirig/README.md) | `VAST-AI/UniRig` | rig | `mesh.glb` | `rigged.glb` | MIT | releasable | 8 | nothing | inference | no |
-| [skintokens](skintokens/README.md) | `VAST-AI/SkinTokens` | rig | `mesh.glb` | `rigged.glb` | MIT | releasable | 14 | nothing | inference | no |
+| [unirig](unirig/README.md) | `VAST-AI/UniRig` | rig | `mesh.glb` | `rigged.glb` | MIT | releasable | 8 | nothing | inference | Colab A100, RunPod RTX 3070 |
+| [skintokens](skintokens/README.md) | `VAST-AI/SkinTokens` | rig | `mesh.glb` | `rigged.glb` | MIT | releasable | 14 | nothing | inference | Colab A100, RunPod RTX A4000 |
 | [puppeteer](puppeteer/README.md) | `Seed3D/Puppeteer` | rig | `mesh.glb` | `rigged.fbx` | Apache-2.0; PartField and Michelangelo deps | owner-accepted | 24 (guard) | nothing | refuses | no |
 | [hy-motion-1](hy-motion-1/README.md) | `tencent/HY-Motion-1.0` | motion | `prompt.txt` | `motion.fbx` | Tencent HY-Motion 1.0 Community | owner-accepted | 26 | territory confirmation | inference | no |
-| [momask](momask/README.md) | MoMask (Google Drive) | motion | `prompt.txt` | `motion.bvh`, `motion-joints.npy` | MIT code; HumanML3D-trained weights | owner-accepted | 8 (guard) | nothing | inference | no |
+| [momask](momask/README.md) | MoMask (Google Drive) | motion | `prompt.txt` | `motion.bvh`, `motion-joints.npy` | MIT code; HumanML3D-trained weights | owner-accepted | 8 (guard) | nothing | inference | Colab A100, RunPod RTX 3070 |
 | [mdm](mdm/README.md) | MDM (Google Drive) | motion | `prompt.txt`, SMPL | `motion-joints.npy` | MIT code; SMPL | owner-accepted | 8 (guard) | SMPL | refuses | no |
 | [gvhmr](gvhmr/README.md) | GVHMR (Google Drive) | motion | `video.mp4`, SMPL-X, SMPL | `motion.pt` | GVHMR PRL 1.0; SMPL, SMPL-X | owner-accepted | 24 (guard) | SMPL-X and SMPL | inference | no |
 | [wham](wham/README.md) | WHAM (Google Drive) | motion | `video.mp4`, SMPL | `motion.pkl` | MIT code; SMPL | owner-accepted | 24 (guard) | SMPL | refuses | no |

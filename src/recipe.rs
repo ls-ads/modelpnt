@@ -112,7 +112,7 @@ pub fn load(name_or_path: &str) -> Result<Recipe> {
 
 type Sections = BTreeMap<String, BTreeMap<String, String>>;
 
-fn sections(text: &str) -> Result<Sections> {
+pub(crate) fn sections(text: &str) -> Result<Sections> {
     let mut sections = Sections::new();
     let mut current = String::new();
     for (number, line) in text.lines().enumerate() {
