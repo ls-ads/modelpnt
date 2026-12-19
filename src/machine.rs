@@ -552,6 +552,10 @@ pub fn key_commands(entries: &[Entry]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Keys whose users read them only through `key_commands`, each time they
+/// need one, because they expire within the hour.
+const FETCHED_FRESH: &[&str] = &["GOOGLE_ACCESS_TOKEN", "COLAB_ACCESS_TOKEN"];
+
 pub fn settings_values(entries: &[Entry]) -> (BTreeMap<String, String>, Vec<String>) {
     let mut values = BTreeMap::new();
     let mut problems = Vec::new();
@@ -564,6 +568,14 @@ pub fn settings_values(entries: &[Entry]) -> (BTreeMap<String, String>, Vec<Stri
         let Some(variable) = variable(&entry.name, "key") else {
             continue;
         };
+        // A short-lived token is fetched fresh, through its key command, by
+        // the code that uses it, never from this value. Running the command
+        // here only made every start wait for it: `gcloud` takes 10 to 25
+        // seconds on Windows, long enough for an MCP client to give up on
+        // the server before it reads its first message.
+        if FETCHED_FRESH.contains(&variable) && entry.values.contains_key("key-command") {
+            continue;
+        }
         match resolve_key(entry) {
             Ok(Some(key)) => {
                 values.insert(variable.to_string(), key);
@@ -724,6 +736,18 @@ mod tests {
         assert_eq!(commands["GOOGLE_ACCESS_TOKEN"], "echo compute-test");
         assert_eq!(commands["COLAB_ACCESS_TOKEN"], "echo colab-test");
         assert_ne!(commands["GOOGLE_ACCESS_TOKEN"], commands["COLAB_ACCESS_TOKEN"]);
+    }
+
+    /// Loading settings never runs a token command that its users run
+    /// themselves: a command that would fail is not even tried.
+    #[test]
+    fn short_lived_tokens_are_not_fetched_when_settings_load() {
+        let entries = parse("[google]\nkey-command = exit 7\n[colab]\nkey-command = exit 7\n").unwrap();
+        let (values, problems) = settings_values(&entries);
+        assert!(!values.contains_key("GOOGLE_ACCESS_TOKEN"));
+        assert!(!values.contains_key("COLAB_ACCESS_TOKEN"));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(key_commands(&entries)["GOOGLE_ACCESS_TOKEN"], "exit 7");
     }
 
     #[test]
