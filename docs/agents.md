@@ -147,9 +147,75 @@ modelpnt batch show --batch-id B --log-bytes 4000 --json
 gcloud storage cat gs://BUCKET/playtest/build-42/out/report.json
 ```
 
-With the MCP tools alone the same is `send_input` for each of the two files, then `plan_batch`, `run_batch` and `show_batch` with the same recipe path and prefix. A build made by a task is fetched with `modelpnt artifact pull TASK_ID --dir DIR`. Use a new prefix for each build: a rerun on the same prefix with the same inputs skips the finished stages. `MODELPNT_STORAGE_TOKEN` must be set for `run` and `show`.
+With the MCP tools alone the same is `send_input` for each of the two files, then `plan_batch`, `run_batch` and `show_batch` with the same recipe path and prefix. A build made by a task is fetched with `modelpnt artifact pull TASK_ID --dir DIR`. Use a new prefix for each build: a rerun on the same prefix runs the program again on a new Pod and replaces that prefix's report. `MODELPNT_STORAGE_TOKEN` must be set for `run` and `show`.
 
-Read `report.json` first: `exit_code`, `timed_out`, `adapter` (what the program logged it drew with), `on_nvidia_gpu`, `peak_gpu_util_pct`, `peak_gpu_memory_mib`, `frames` and `fps`. `on_nvidia_gpu: true` with an NVIDIA adapter means the frames were drawn on the card. `vulkan.repaired_by: egl-icd` says the graphics stage had to point Vulkan at the driver's EGL entry point, which RunPod's containers have needed. `on_nvidia_gpu: false` with an `llvmpipe` adapter means the frames were drawn by the CPU: `loader_errors` and `graphics.json` (`attempts`, `fallback`, `diagnosis`) say why the card was not usable, and the frame times say nothing about the GPU. The program's whole output is `out/app.log`; `out/run.log` is the run's own log with the program's output in it.
+Read `report.json` first: `result` (`passed` or `failed`), `exit_code`, `timed_out`, `adapter` (what the program logged it drew with), `on_nvidia_gpu`, `peak_gpu_util_pct`, `peak_gpu_memory_mib`, `frames` and `fps`. `on_nvidia_gpu` is about what the program drew with, and comes only from the adapter it logged:
+
+- `true`, with an NVIDIA adapter: the frames were drawn on the card.
+- `false`, with an `llvmpipe` adapter: the frames were drawn by the CPU. `loader_errors` and `graphics.json` (`attempts`, `fallback`, `diagnosis`) say why the card was not usable, and the frame times say nothing about the GPU.
+- `null`: the program logged no adapter, because it ended before drawing (a refused flag, a crash at start) or does not log one. Nothing is known about what it drew with; read `exit_code` and the log. It does not mean the card was missed.
+
+`vulkan.nvidia_listed` says whether the card could be reached at all, and `vulkan.repaired_by: egl-icd` that the graphics stage had to point Vulkan at the driver's EGL entry point, which RunPod's containers have needed. The program's whole output is `out/app.log`; `out/run.log` is the run's own log with the program's output in it.
+
+### Several captures on one Pod
+
+Each batch run is a new Pod: about a minute before the program starts, measured on hosts that already held the image, and longer on one that has to pull it. For several short captures of one build, give `run.json` a list of `runs` and they execute one after another on the same Pod, in the same unpacked folder:
+
+```json
+{"runs": [
+  {"name": "forest", "command": ["./my-game", "--headless", "--scene", "forest", "--shot", "shots/forest.png"],
+   "timeout_s": 180, "collect": ["shots/forest.png"]},
+  {"name": "cave", "command": ["./my-game", "--headless", "--scene", "cave", "--shot", "shots/cave.png"],
+   "timeout_s": 180, "collect": ["shots/cave.png"], "env": {"RUST_LOG": "info"}},
+  {"name": "frames", "command": ["./my-game", "--headless", "--frames", "1800", "--stats", "frames.json"],
+   "timeout_s": 300, "collect": ["frames.json"]}
+]}
+```
+
+Each run has a `name` (letters, digits, `.`, `_`, `-`), its own `command`, `timeout_s`, and optionally `collect` and `env`. One that fails does not stop the others. Read `report.json`: `result` is `passed` only when every run exited 0 in its time; `runs[]` has one entry for each, with its own `result`, `exit_code`, `timed_out`, `wall_s`, GPU peaks, `adapter`, `on_nvidia_gpu` and `collected`. Each run's log is `out/runs/NAME/app.log`, its GPU samples `out/runs/NAME/gpu-samples.csv`, and its collected files `out/files/NAME/`. `show_batch` says `failed` when any run failed; the other runs' files are there all the same.
+
+Set `max_run_s` to the sum of the timeouts plus about three minutes. The runs share it: a run is cut at the batch's hard stop less two minutes for the upload, and one with under ten seconds left is not started and says so (`not_started: true`). The folder is not reset between runs, so give each run its own output file names.
+
+### Data that rarely changes: upload it once
+
+Keep the large, rarely changing files out of `app.tar.gz`. Pack them as `data.tar.gz`, laid out as the program finds them beside the binary, and stage it once under a prefix of its own. Then every `run.json` names it, in either form:
+
+```json
+{"runs": [ ... ],
+ "shared": {"data.tar.gz": {"prefix": "playtest/data-3f2a9c1e04b7", "sha256": "the archive's SHA-256, 64 hex digits"}}}
+```
+
+The Pod reads `playtest/data-3f2a9c1e04b7/inputs/data.tar.gz` from the same bucket, checks the SHA-256, unpacks it first and `app.tar.gz` over it. Nothing is copied into the run's prefix. A wrong hash or a missing archive ends the run `failed` before the program starts, with the reason in `show_batch`.
+
+The three cases, with `R=recipes/headless-app/recipe.ini`:
+
+```sh
+# 1. New data: stage the archive once, under a prefix named for its hash.
+sha256sum data.tar.gz                    # goes into run.json, and its first digits into the prefix
+gcloud storage cp data.tar.gz gs://BUCKET/playtest/data-3f2a9c1e04b7/inputs/data.tar.gz
+#    (64 MiB or less: modelpnt input send --prefix playtest/data-3f2a9c1e04b7 --name data.tar.gz --path data.tar.gz --yes)
+modelpnt input send --prefix playtest/build-42 --name app.tar.gz --path app.tar.gz --yes
+modelpnt input send --prefix playtest/build-42 --name run.json --path run.json --yes
+modelpnt batch plan --recipe $R --prefix playtest/build-42 --max-run-s 1200 --json
+modelpnt batch run  --recipe $R --prefix playtest/build-42 --max-run-s 1200 --yes --json
+modelpnt batch show --batch-id B --log-bytes 4000 --json
+
+# 2. A new binary, the same data: only the small files, under a new prefix. run.json is unchanged.
+modelpnt input send --prefix playtest/build-43 --name app.tar.gz --path app.tar.gz --yes
+modelpnt input send --prefix playtest/build-43 --name run.json --path run.json --yes
+modelpnt batch run  --recipe $R --prefix playtest/build-43 --max-run-s 1200 --yes --json
+
+# 3. Nothing new: the same call again. Nothing is uploaded; the runs execute again on a new Pod
+#    and the report under that prefix is replaced.
+modelpnt batch run  --recipe $R --prefix playtest/build-43 --max-run-s 1200 --yes --json
+```
+
+Over MCP the same is `send_input` for `app.tar.gz` and `run.json`, then `plan_batch`, `run_batch`, `show_batch`. `batch plan` does not read `run.json`, so a wrong `shared` entry is found by the run, not the plan.
+
+Two reports from live use, not guarantees:
+
+- `input send` and `send_input` refuse a file over 64 MiB. A larger one is copied straight to `gs://BUCKET/PREFIX/inputs/NAME` with `gcloud storage cp`.
+- Community Cloud Pods have sometimes stalled before SSH answered, where a Secure Cloud Pod started at once. A Pod that has not answered 20 minutes after the request is terminated. To use Secure Cloud only, add `--secure` to `batch plan` and `batch run`, or `"secure": true` to `plan_batch` and `run_batch`; the plan shows its higher price.
 
 ## The session is gone
 
