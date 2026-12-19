@@ -312,7 +312,8 @@ class SessionTest(unittest.TestCase):
         self.assertEqual([(slot["slot"], slot["state"], slot.get("run_id"), slot.get("vram_gb"))
                           for slot in report["slots"]],
                          [(1, "starting", "c-1", 8), (2, "starting", "c-2", 5), (3, "free", None, None)])
-        self.assertEqual(report["waiting"], [{"run_id": "c-3", "vram_gb": 30, "exclusive": False, "passed_over": 0}])
+        self.assertEqual(report["waiting"], [{"run_id": "c-3", "vram_gb": 30, "exclusive": False, "passed_over": 0,
+                                              "needs": None}])
         self.assertEqual((report["vram_declared_gb"], report["vram_margin_gb"]), (13, 2))
         self.assertEqual((report["gpu"]["memory_total_mib"], report["gpu"]["memory_used_mib"]), (40960, 9216))
         self.assertEqual(report["current"], "c-1")
@@ -337,6 +338,80 @@ class SessionTest(unittest.TestCase):
         self.assertEqual([s["status"]["current"] for s in self.seen], self.ran)
         self.assertEqual(self.status()["done"], self.ran)
         self.assertEqual(self.clock.now - started, 300 + 600)
+
+    def test_a_step_starts_by_itself_once_the_step_it_needs_has_finished(self):
+        self.start(slots=2)
+        # Queued together, as run_pipeline queues a chain; another run that
+        # needs nothing is behind them.
+        self.add("c-mesh", vram_gb=8)
+        self.add("c-retopo", vram_gb=8, needs="c-mesh")
+        self.add("c-rig", vram_gb=8, needs="c-retopo")
+        self.add("c-other", vram_gb=8)
+        waiting = session.report(self.dir, self.clock)["waiting"]
+        self.assertEqual([w["needs"] for w in waiting], [None, "c-mesh", "c-retopo", None])
+        pool = self.overlap([100, 100, 100, 100], slots=2, gpu=card(40))
+        # The unrelated run did not wait for the chain: it shared the card
+        # with the first step from the start.
+        self.assertEqual(pool.timeline[0], ["c-mesh", "c-other"])
+        self.assertEqual(pool.started(), ["c-mesh", "c-other", "c-retopo", "c-rig"])
+        # A step never ran beside the one it needs, though a slot and the
+        # memory were free for it.
+        for names in pool.timeline:
+            self.assertFalse({"c-mesh", "c-retopo"} <= set(names), names)
+            self.assertFalse({"c-retopo", "c-rig"} <= set(names), names)
+        self.assertEqual(sorted(self.status()["done"]), ["c-mesh", "c-other", "c-retopo", "c-rig"])
+        # Waiting for a step is not being passed over: nothing was held back.
+        self.assertEqual(self.status()["skipped"], {})
+
+    def test_a_failed_step_ends_every_step_after_it_with_the_reason_and_nothing_else(self):
+        self.start()
+        self.add("c-mesh")
+        self.add("c-retopo", needs="c-mesh")
+        self.add("c-rig", needs="c-retopo")
+        self.add("c-other")
+
+        def stand_in(run, token, tick=None, limit=None):
+            name = Path(run).name
+            self.ran.append(name)
+            self.clock.sleep(10)
+            state = {"state": "failed", "reason": "stage generate exited 1"} if name == "c-mesh" else {
+                "state": "finished"}
+            launcher.write_json(Path(run) / "status.json", state)
+
+        self.assertEqual(self.supervise(watch=stand_in), "idle")
+        # The steps after the failure never ran; the unrelated run did.
+        self.assertEqual(self.ran, ["c-mesh", "c-other"])
+        retopo, rig = self.run_state("c-retopo"), self.run_state("c-rig")
+        self.assertEqual((retopo["state"], rig["state"]), ("interrupted", "interrupted"))
+        self.assertIn("run c-mesh, ended failed (stage generate exited 1)", retopo["reason"])
+        self.assertIn("run c-retopo, ended interrupted", rig["reason"])
+        self.assertEqual(sorted(self.status()["done"]), ["c-mesh", "c-other", "c-retopo", "c-rig"])
+        self.assertEqual(session.report(self.dir, self.clock)["queued"], [])
+
+    def test_a_step_whose_needed_run_is_not_on_the_runtime_or_is_misnamed_is_ended(self):
+        self.start()
+        self.add("c-lost", needs="c-never-queued")
+        self.add("c-odd", needs="../c-x")
+        self.assertEqual(self.supervise(), "idle")
+        self.assertEqual(self.ran, [])
+        self.assertIn("is not on this runtime", self.run_state("c-lost")["reason"])
+        self.assertIn("not named as a run", self.run_state("c-odd")["reason"])
+
+    def test_a_cancelled_run_is_unqueued_and_one_that_ended_is_left_alone(self):
+        self.start()
+        self.add("c-a")
+        self.add("c-b", needs="c-a")
+        self.assertEqual(session.cancel(self.dir, self.root / "c-b"), {"cancelled": True, "state": "queued"})
+        self.assertEqual(session.cancel(self.dir, self.root / "c-none"), {"cancelled": False, "state": "missing"})
+        self.assertEqual(self.supervise(), "idle")
+        self.assertEqual(self.ran, ["c-a"])
+        self.assertEqual(self.run_state("c-b")["reason"], "cancelled before it started")
+        self.assertEqual(session.cancel(self.dir, self.root / "c-a"), {"cancelled": False, "state": "finished"})
+        self.assertFalse((self.root / "c-a" / "cancel").exists())
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            session.main(["modelpnt_session.py", str(self.dir), "--cancel", str(self.root / "c-b")])
+        self.assertEqual(json.loads(out.getvalue())["cancelled"], False)
 
     def test_an_empty_queue_for_the_idle_window_ends_the_session_and_gives_the_runtime_back(self):
         self.start(idle_s=120)

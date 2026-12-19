@@ -41,6 +41,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -246,13 +247,45 @@ def check_territory(job, location):
         )
 
 
+def link_input(store, job, run):
+    """A pipeline step's input is the product of the step before it
+    (`input_from` in job.json): copied from that run's folder when it ran
+    on this machine, and fetched from that step's folder of the bucket
+    otherwise. It is then kept under this step's own inputs in the bucket,
+    so the step can be run again by itself. Returns the input's name, or
+    None for a run that is no such step."""
+    source = job.get("input_from")
+    if not source:
+        return None
+    name, file, folder = source.get("as", ""), source.get("file", ""), source.get("out_name", "")
+    before = str(source.get("run") or "")
+    if not (inside(name) and inside(file) and inside(folder) and "/" not in before):
+        raise ValueError("unexpected input name")
+    target = run / "inputs" / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    local = run.parent / before / folder / file
+    if before and local.is_file():
+        shutil.copyfile(local, target)
+    else:
+        try:
+            Store(store.bucket, source["prefix"], store.token).fetch(f"{folder}/{file}", target)
+        except StoreError as error:
+            if error.code == 404:
+                raise ValueError(f"the step before left no {file} to work on") from None
+            raise
+    store.send(target, f"inputs/{name}")
+    return name
+
+
 def pull(store, job, run):
     """Fetch the declared inputs, and whatever an earlier run of this
     prefix already uploaded, so finished stages can be proven and skipped."""
+    linked = link_input(store, job, run)
     for name in job.get("inputs", []):
         if not inside(name):
             raise ValueError("unexpected input name")
-        store.fetch(f"inputs/{name}", run / "inputs" / name)
+        if name != linked:
+            store.fetch(f"inputs/{name}", run / "inputs" / name)
     restored = 0
     for name, _size in store.names(job["out_name"]):
         if inside(name):
@@ -437,6 +470,10 @@ def watch(run, token, tick=None, limit=None):
             if cache:
                 cache.poll()
             code = workload.poll()
+            if code is None and (run / "cancel").exists():
+                # Asked for by stop_pipeline, through the session's --cancel.
+                stop(workload)
+                return end("interrupted", stage=current_stage(out), reason="cancelled")
             if code is None and time.time() >= deadline:
                 stop(workload)
                 return end("deadline", stage=current_stage(out), reason="stopped at the run's hard stop time")

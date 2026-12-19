@@ -5,6 +5,7 @@ that fit on the card together can share it.
     modelpnt_session.py DIR                    supervise the queue (detached)
     modelpnt_session.py DIR --enqueue RUN_DIR  add a run to the queue
     modelpnt_session.py DIR --token            hand over a fresh storage token
+    modelpnt_session.py DIR --cancel RUN_DIR   end a run: unqueue it, or stop it
     modelpnt_session.py DIR --status           print one JSON line
 
 The session folder holds session.json (who started it, for what, until
@@ -27,6 +28,13 @@ Which run starts next (see `fits` and `admit`):
 - runs start in the order they were queued, except that a later run may go
   ahead of one that does not fit yet. A run passed over `MAX_SKIPS` times
   is passed over no more: nothing behind it starts until it has.
+
+A run may name one other run on this runtime that it `needs`: a step of a
+pipeline, whose input is the product of the step before (see `blocked`).
+It waits in the queue, passed by others and holding nobody back, until
+that run has finished, and is ended unstarted, with the reason, if that
+run ended any other way. So a chain goes on by itself, one step after the
+other, with no call from outside.
 
 Queueing a run never waits for the supervisor: `--enqueue` writes a file
 and returns. It can be repeated for the same run and queues it once.
@@ -178,7 +186,54 @@ def admit(queued, running, slots, card, skipped):
 def entry_of(run):
     """What a queue entry says of a run, read once from its job.json."""
     job = launcher.read_json(Path(run) / "job.json", {}) or {}
-    return {"vram_gb": job.get("vram_gb"), "exclusive": bool(job.get("exclusive")), "work_dir": job.get("work_dir")}
+    entry = {"vram_gb": job.get("vram_gb"), "exclusive": bool(job.get("exclusive")), "work_dir": job.get("work_dir")}
+    if job.get("needs"):
+        entry["needs"] = str(job["needs"])
+    return entry
+
+
+# How a run can have ended without finishing.
+ENDED_BADLY = ("failed", "deadline", "interrupted")
+
+
+def blocked(item):
+    """Whether a queued run must still wait for the run it needs: None when
+    it may start, "" while that run is queued or running, and the reason
+    when that run ended without finishing, so this one never can start."""
+    needs = item.get("needs")
+    if not needs:
+        return None
+    if not launcher.inside(needs) or "/" in needs:
+        return "the run it needs is not named as a run"
+    run = Path(item.get("run", ""))
+    if (run / "cancel").exists():
+        return None
+    status = launcher.read_json(run.parent / needs / "status.json", {}) or {}
+    state = status.get("state")
+    if state == "finished":
+        return None
+    if state in ENDED_BADLY:
+        why = status.get("reason") or "no reason was recorded"
+        return f"the step before it, run {needs}, ended {state} ({why}), so this step has no input"
+    if state is None:
+        return f"the step before it, run {needs}, is not on this runtime"
+    return ""
+
+
+def cancel(folder, run):
+    """Ask for a run to end. One still waiting is ended by the supervisor on
+    its next turn, and one running by its launcher, which stops the workload
+    and uploads what there is. Asking twice, or for a run that has ended,
+    changes nothing."""
+    run = Path(run)
+    status = launcher.read_json(run / "status.json", {}) or {}
+    state = status.get("state")
+    if state is None:
+        return {"cancelled": False, "state": "missing"}
+    if state in ("finished",) + ENDED_BADLY:
+        return {"cancelled": False, "state": state}
+    (run / "cancel").write_text("", encoding="utf-8")
+    return {"cancelled": True, "state": state}
 
 
 def position(folder, name):
@@ -256,7 +311,8 @@ def report(folder, clock=time.time, gpu=launcher.gpu):
         "state": state, "session_id": info.get("session_id", ""), "current": status.get("current", ""),
         "queued": [item.get("run_id", "") for _, item in queued],
         "waiting": [{"run_id": item.get("run_id", ""), "vram_gb": item.get("vram_gb"),
-                     "exclusive": need_mib(item) is None, "passed_over": skipped.get(name, 0)}
+                     "exclusive": need_mib(item) is None, "passed_over": skipped.get(name, 0),
+                     "needs": item.get("needs")}
                     for name, item in queued],
         "slots": slots, "gpu": gpu(),
         "vram_declared_gb": sum(item.get("vram_gb") or 0 for item in running if need_mib(item) is not None),
@@ -399,7 +455,21 @@ def supervise(folder, token="", clock=time.time, sleep=time.sleep, watch=launche
                 for entry in waiting(folder):
                     item = launcher.read_json(entry, {}) or {}
                     job = launcher.read_json(Path(item.get("run", "")) / "job.json")
-                    if isinstance(job, dict):
+                    why = blocked(item) if isinstance(job, dict) else None
+                    if isinstance(job, dict) and (Path(item["run"]) / "cancel").exists():
+                        why = "cancelled before it started"
+                    if why:
+                        # It can never start: ended here, with the reason,
+                        # and its place in the queue is given up.
+                        fail(item["run"], why, clock)
+                        entry.replace(folder / "done" / entry.name)
+                        save(done=status["done"] + [item.get("run_id", "")],
+                             taken=max(status["taken"], int(entry.stem)))
+                    elif why == "":
+                        # Waiting for the run it needs: not offered a slot,
+                        # so it is not passed over and holds nobody back.
+                        continue
+                    elif isinstance(job, dict):
                         queued.append((entry, item, job))
                     else:
                         # Nothing to run: its number is taken for good all the same.
@@ -455,6 +525,9 @@ def main(argv):
     mode = argv[2] if len(argv) > 2 else ""
     if mode == "--status":
         print(json.dumps(report(folder)))
+        return 0
+    if mode == "--cancel":
+        print(json.dumps(cancel(folder, argv[3])))
         return 0
     token = sys.stdin.readline().strip()
     if mode == "--enqueue":
