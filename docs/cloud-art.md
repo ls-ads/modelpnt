@@ -4,13 +4,20 @@ Two batch recipes turn one image into one GLB on a personal Colab GPU: [TRELLIS.
 
 Sixteen more recipes were written from model cards alone and are listed, with their licences, gates and what each produces, in [the recipe table](../recipes/README.md). None has run. None of those sixteen has its upstream code commit pinned, and each refuses to start, before installing or writing anything, while a pin it needs still begins with `UNVERIFIED`. Five of them describe a model whose upstream has no one-shot command, and refuse as not implemented. Gated weights are never fetched by the runtime. Where a recipe pins the exact files (`trellis2-512` and `pixal3d` do), modelpnt downloads them on your own machine with your Hugging Face key and puts them in the bucket; for the rest you stage your own approved copy as an input. Either way the run goes offline before inference, so nothing unpinned can arrive.
 
-Four further recipes take a mesh instead of an image and rebuild it with far fewer faces: [chaining a retopology recipe](#chaining-a-retopology-recipe-after-an-image-to-3d-one). None has run either.
+Four further recipes take a mesh instead of an image and rebuild it with far fewer faces: [chaining a retopology recipe](#chaining-a-retopology-recipe-after-an-image-to-3d-one). `meshanything` and `meshanything-v2` have each finished a run on a Colab A100 and on a RunPod RTX 3070; `bpt` has not finished one and `edgerunner` refuses.
 
 The candidate is a starting point. It has no rig, animation or sockets. Finalize it in Blender for scale, origin, topology and triangle budget, then validate it in the game.
 
 ## What a batch recipe is
 
 A recipe with `kind = batch` runs a script to completion instead of serving an endpoint. It has no `port`, `context`, `[tokenizer]`, `[runtime.NAME]` or `[compute]`. Its `[batch]` section states the entry script, the inputs it reads, the outputs it writes, `min_vram_gb`, the accelerators to try in order, `licence`, `licence_url`, `output_use`, `gated` (the Hugging Face repositories the person must have been granted) and optionally `produces` (`object-mesh` unless given; also `refiner`, `retopology`, `splat`, `scene`, `hair`, `hands`, `rig`, `motion`).
+
+Two more `[batch]` lines say how a recipe joins a chain, so one step can be wired to the next without reading its script:
+
+- `takes` lists the files a caller supplies for each run, each as `role file`, separated by commas: `takes = image source.png, mesh coarse.glb`. The roles are `image`, `mesh`, `prompt`, `video` and `frames` (an archive of ordered stills). Each file is one of `inputs`. Staged weights are inputs too but have no role and are not listed.
+- `product` names the one output a later step would consume, as `kind file`: `product = mesh candidate.glb`. The kinds are `mesh`, `rig`, `motion`, `splat`, `scene`, `hair` and `hands`. The file is one of `outputs`, and the kind must agree with `produces`: `object-mesh`, `refiner` and `retopology` all hand on a `mesh`, and every other kind is named as `produces` names it.
+
+A `mesh` product fills a later step's `mesh` input, under the name that step's `takes` gives: `trellis2-512` (`image source.png` to `mesh candidate.glb`), then `meshanything` (`mesh mesh.glb` to `mesh retopo.glb`), then `unirig` (`mesh mesh.glb` to `rig rigged.glb`). The file in the bucket is `PREFIX/out/` and the product's name, or `PREFIX/PRIVATE-study/` for a private-study recipe. Both lines are optional to the parser and every shipped batch recipe states them; `plan` prints them under `recipe` as `takes` and `product`. modelpnt does not copy a product to the next run's inputs itself.
 
 | `output_use` | Meaning | Outputs |
 | --- | --- | --- |
@@ -208,12 +215,12 @@ Limits, stated plainly:
 
 ## Chaining a retopology recipe after an image-to-3D one
 
-An image-to-3D recipe's GLB is dense: TRELLIS.2 decimates to `decimation_target` faces, 50,000 as shipped. A recipe that `produces = retopology` takes such a mesh as `mesh.glb` and writes `retopo.glb`, a low-poly mesh in the style an artist would draw. It comes after the first recipe and does not replace it. **No retopology recipe has run**, and no TRELLIS.2 mesh has been tried as its input.
+An image-to-3D recipe's GLB is dense: TRELLIS.2 decimates to `decimation_target` faces, 50,000 as shipped. A recipe that `produces = retopology` takes such a mesh as `mesh.glb` and writes `retopo.glb`, a low-poly mesh in the style an artist would draw. It comes after the first recipe and does not replace it. `meshanything` and `meshanything-v2` have each finished a run on a Colab A100 and on a RunPod RTX 3070: 447 faces from the first, in 81 to 94 seconds of generation at a peak of 4.6 GB, and 1687 and 1725 faces from the second, over upstream's 1600, which is why that figure is reported and not enforced. `bpt`'s first run stopped in upstream's mesh loader; its trimesh is now pinned and no run has finished since.
 
 | Recipe | Most faces | Upstream's memory figure | Use |
 | --- | --- | --- | --- |
 | [meshanything](../recipes/meshanything/README.md) | 800 | about 7 GB | non-commercial (S-Lab License 1.0) |
-| [meshanything-v2](../recipes/meshanything-v2/README.md) | 1600 | about 8 GB | non-commercial (S-Lab License 1.0 on the code; the weights' card says MIT) |
+| [meshanything-v2](../recipes/meshanything-v2/README.md) | 1600 by upstream's figure; live runs gave up to 1725 | about 8 GB | non-commercial (S-Lab License 1.0 on the code; the weights' card says MIT) |
 | [bpt](../recipes/bpt/README.md) | about 8000, not a hard limit | about 12 GB | Tencent Hunyuan 3D 2.0 Community License on the code: not in the EU, UK or South Korea; the weights' card says MIT |
 | [edgerunner](../recipes/edgerunner/README.md) | 4000 | about 16 GB | refuses: NVIDIA has published no checkpoint |
 
