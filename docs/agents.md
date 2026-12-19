@@ -118,7 +118,9 @@ tar -cf items.tar -C pictures .          # 25 pictures: pictures/fox.png, pictur
 
 When `show_pipeline` says `state: "waiting"`, make the call in `next.start_it`: the same `run_pipeline` again, which copies `meshes.tar` into the rig step's inputs and starts its Pod. At a terminal the same is `modelpnt pipeline plan|run --pipeline creature --asset herd-01 --many --target runpod --max-run-s 7200`, with `--yes` on `run`, and `modelpnt input send` for the archive.
 
-If `run_pipeline` answers that RunPod created no Pod, Community Cloud had none of that GPU to give at that moment, whatever the plan's stock figure said. Call again, or add `"secure": true` (`--secure`) to both calls: each step's Pod then comes from Secure Cloud, at its price.
+If `run_pipeline` answers that RunPod created no Pod, Community Cloud had none of that GPU to give at that moment, whatever the plan's stock figure said. Call again, or add `"secure": true` (`--secure`) to both calls: each step's Pod then comes from Secure Cloud, at its price. `"gpu": "NVIDIA RTX A5000"` (`--gpu`) on both calls makes every step's Pod that GPU type instead of the cheapest that fits, as `run_batch` takes it; a step whose recipe cannot use it is refused before a Pod is made. `plan_pipeline`, `run_pipeline` and the `pipeline` commands all take both. If a tool list shows neither, the MCP server was started from an older build: restart it.
+
+Both recipes in `creature`, like most here, pin a torch build that has no kernels for the newest cards (RTX 50, RTX PRO Blackwell, B200), and say so with `max_cuda_capability` in their `recipe.ini`. Such a step is never placed on a newer card, nor on a card modelpnt cannot place in a generation; a `gpu` naming one is refused before a Pod is made. `plan_batch` for the step's recipe shows `max_cuda_capability`, and its `gpus_ruled_out_by_build` lists the cards it passed over for that, each with its capability or `not known`. If that leaves nothing in stock, try again later or with `secure` changed.
 
 **On a Colab session**, both steps are queued at once and the second starts by itself:
 
@@ -211,7 +213,7 @@ modelpnt batch show --batch-id B --log-bytes 4000 --json
 gcloud storage cat gs://BUCKET/playtest/build-42/out/report.json
 ```
 
-With the MCP tools alone the same is `send_input` for each of the two files, then `plan_batch`, `run_batch` and `show_batch` with the same recipe path and prefix. A build made by a task is fetched with `modelpnt artifact pull TASK_ID --dir DIR`. Use a new prefix for each build: a rerun on the same prefix runs the program again on a new Pod and replaces that prefix's report. `MODELPNT_STORAGE_TOKEN` must be set for `run` and `show`.
+With the MCP tools alone the same is `send_input` for each of the two files, then `plan_batch`, `run_batch` and `show_batch` with the same recipe path and prefix. When `run_batch` answers `booting`, the run has not started: call `show_batch` about once a minute until it says `running`, or the Pod ends itself unused at `start_by`. A build made by a task is fetched with `modelpnt artifact pull TASK_ID --dir DIR`. Use a new prefix for each build: a rerun on the same prefix runs the program again on a new Pod and replaces that prefix's report. `MODELPNT_STORAGE_TOKEN` must be set for `run` and `show`.
 
 Read `report.json` first: `result` (`passed` or `failed`), `exit_code`, `timed_out`, `adapter` (what the program logged it drew with), `on_nvidia_gpu`, `peak_gpu_util_pct`, `peak_gpu_memory_mib`, `frames` and `fps`. `on_nvidia_gpu` is about what the program drew with, and comes only from the adapter it logged:
 

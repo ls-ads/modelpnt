@@ -483,6 +483,9 @@ fn plan(ops: &Ops, args: &Value) -> Result<Value> {
             "how": "each step is a Pod of its own. run_pipeline starts the first; when show_pipeline says the next \
                     is due, run_pipeline again with the same arguments starts it, because creating a Pod spends",
             "calls": steps.len(),
+            // What the caller asked of every step's Pod, said back. The GPU
+            // is checked against each step's recipe when its Pod is made.
+            "secure": args["secure"] == true, "gpu": args["gpu"],
         }),
     };
     Ok(json!({
@@ -738,6 +741,7 @@ fn begin(ops: &Ops, args: &Value, name: &str, place: &Place, steps: &[Step]) -> 
         "target": target, "max_run_s": step_time(args), "confirm": true,
         "many": if args["many"] == true { json!(true) } else { Value::Null },
         "secure": if args["secure"] == true { json!(true) } else { Value::Null },
+        "gpu": args["gpu"],
     });
     Ok(json!({
         "pipeline_id": place.id(), "pipeline": name, "target": target,
@@ -886,7 +890,8 @@ fn run_on_runpod(
         let started = (outside.batch)(
             "run_batch",
             &json!({"recipe": step.path, "bucket": place.bucket, "prefix": place.step(step),
-                "max_run_s": step_time(args), "secure": args["secure"] == true, "confirm": true}),
+                "max_run_s": step_time(args), "secure": args["secure"] == true, "gpu": args["gpu"],
+                "confirm": true}),
         )?;
         if started["staged"] == false {
             return Ok(
@@ -897,7 +902,15 @@ fn run_on_runpod(
         }
         detail["steps"][index]["run_id"] = started["batch_id"].clone();
         detail["steps"][index]["state"] = started["state"].clone();
-        return Ok(json!({"at_step": step.n, "started": true, "max_cost_usd": started["max_cost_usd"]}));
+        let mut answer = json!({"at_step": step.n, "started": true, "max_cost_usd": started["max_cost_usd"]});
+        // The Pod exists but did not answer inside this call, so its run
+        // was not started: only a later read can start it, and the Pod
+        // gives up by itself if none comes. The caller words what to do.
+        if started["state"] == "booting" {
+            answer["step_state"] = json!("booting");
+            answer["start_by"] = started["start_by"].clone();
+        }
+        return Ok(answer);
     }
     Ok(json!({"started": false}))
 }
@@ -946,6 +959,11 @@ fn run(ops: &Ops, outside: &Outside, args: &Value, time: Duration) -> Result<Val
         ("colab", _) => {
             "nothing more to call for the chain to complete. show_pipeline reads it, and hands the session a \
              fresh storage token, which a chain longer than about an hour needs"
+        }
+        _ if answer["step_state"] == "booting" => {
+            "NOT STARTED YET: this step's Pod exists and bills, and no work runs on it until you call \
+             show_pipeline. Call it about once a minute until the step is running; the call that finds the Pod \
+             answering starts the run. If nothing calls, the Pod ends itself unused at start_by"
         }
         _ => {
             "show_pipeline reads the step that is running. When it says the next step is due, call run_pipeline \

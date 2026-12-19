@@ -9,7 +9,9 @@
 //!
 //! 1. The Pod's own command (its PID 1) waits for the launcher's release
 //!    file or the delete-by time, then exits; the Pod was created to be
-//!    terminated when that command exits. No credential is involved.
+//!    terminated when that command exits. No credential is involved. The
+//!    same command gives up when no run was started on the Pod by its
+//!    start-by time, so a Pod nobody came back to does not idle to the limit.
 //! 2. RunPod stops the Pod at the same time by its own clock (`stopAt`).
 //! 3. Every later `batch` command terminates a Pod that is past its time.
 //!
@@ -18,6 +20,12 @@
 //! in the bucket. A storage token reaches the Pod on the standard input of
 //! one SSH command: never in the Pod's environment, its command, the
 //! provider's API, the ledger, a result or an error.
+//!
+//! That is why a Pod cannot start its own run: the token has to be handed
+//! over by a call from this machine once the Pod answers. `run_batch` does
+//! it when the Pod boots within the call's time; otherwise the run is
+//! `booting` and the next `show_batch` does it. Ending needs no call: the
+//! Pod ends itself, and a read only brings the ledger up to date.
 
 use std::time::{Duration, Instant};
 
@@ -27,7 +35,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     colab_jobs::{self, LAUNCHER, REPORTED, STORAGE_TOKEN},
-    inputs, interrupt,
+    cuda_capability, inputs, interrupt,
     ledger::{WorkingPod, now, rfc3339},
     ops::Ops,
     provider::{
@@ -55,9 +63,16 @@ pub const MAX_RUN_S: i64 = 43_200;
 const RUN_ROOT: &str = "/root/modelpnt";
 /// The container disk when the recipe gives no `runpod_disk_gb`.
 const DEFAULT_DISK_GB: u32 = 80;
-/// How long a Pod may take to answer over SSH before it is given up: an
-/// image of this size is pulled in a few minutes. Short in tests.
-const BOOT_LIMIT_S: f64 = if cfg!(test) { 2.0 } else { 1200.0 };
+/// How long after the request a Pod may wait for its run to be started:
+/// an image of this size is pulled in a few minutes. The Pod's own command
+/// holds this, so it is the most a Pod nobody came back to can idle.
+const START_LIMIT_S: i64 = 1200;
+/// How long a Pod may take to answer over SSH before this machine gives it
+/// up: the same time. Short in tests.
+const BOOT_LIMIT_S: f64 = if cfg!(test) { 2.0 } else { START_LIMIT_S as f64 };
+/// Why a run that was never started has no Pod any more.
+const NEVER_STARTED: &str = "the Pod ended before the run was started on it: nothing called show_batch in time to \
+     start the run, so the Pod ended itself at its start-by time, or RunPod took it back";
 /// Said in a plan, so the wait is no surprise.
 const BOOT_NOTE: &str = "a host that does not hold the image pulls several GB before the container starts, \
      which can take many minutes on Community Cloud; boot counts against max_run_s, and a Pod that has not \
@@ -283,9 +298,13 @@ struct Choice {
 /// allows if it names any. Community cloud is preferred: Secure is taken
 /// only when asked for, or when Community has nothing that fits. An offer
 /// with no stock is never chosen. A GPU the caller names replaces the
-/// search but not the memory check.
+/// search but not the memory check, nor the check that the recipe's pinned
+/// build runs on that generation of card (`max_cuda_capability`): a card
+/// newer than the build, or one whose generation is not known, is never
+/// chosen and is refused when named.
 fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
     let need = job.recipe.min_vram_gb;
+    let limit = job.recipe.max_cuda_capability;
     let allowed = &job.recipe.runpod_gpus;
     let named = |g: &GpuType, word: &str| g.id.eq_ignore_ascii_case(word) || g.name.eq_ignore_ascii_case(word);
     let mut fit: Vec<&GpuType> = offers
@@ -309,8 +328,20 @@ fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
             fit[0].vram_gb,
             job.recipe.name
         );
+        if let Some(limit) = limit.filter(|limit| !runs_on(*limit, fit[0])) {
+            bail!(
+                "{asked} is {}, and recipe {}'s pinned build runs on cards up to CUDA compute capability {}: \
+                 a run of it is never placed there",
+                match cuda_capability::of(&fit[0].id) {
+                    Some(card) => format!("a CUDA compute capability {} card", cuda_capability::text(card)),
+                    None => "a card whose generation modelpnt does not know".to_string(),
+                },
+                job.recipe.name,
+                cuda_capability::text(limit)
+            );
+        }
     }
-    fit.retain(|g| g.vram_gb >= need);
+    fit.retain(|g| g.vram_gb >= need && limit.is_none_or(|limit| runs_on(limit, g)));
     let rank = |g: &GpuType| u8::from(g.cloud != "COMMUNITY");
     fit.sort_by(|a, b| {
         rank(a)
@@ -328,10 +359,13 @@ fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
                 ""
             },
             if job.secure { " on Secure Cloud" } else { "" },
-            if allowed.is_empty() {
-                String::new()
-            } else {
-                format!(" among the recipe's runpod_gpus ({})", allowed.join(", "))
+            match (allowed.is_empty(), limit) {
+                (false, _) => format!(" among the recipe's runpod_gpus ({})", allowed.join(", ")),
+                (true, Some(limit)) => format!(
+                    " that the recipe's pinned build runs on (CUDA compute capability up to {})",
+                    cuda_capability::text(limit)
+                ),
+                (true, None) => String::new(),
             }
         )
     })?;
@@ -340,6 +374,30 @@ fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
         runner_up: fit.get(1).copied().cloned(),
         candidates: fit.len(),
     })
+}
+
+/// Whether a build whose list of GPU architectures ends at `limit` runs on
+/// this offer's card.
+fn runs_on(limit: cuda_capability::Capability, gpu: &GpuType) -> bool {
+    cuda_capability::admits(limit, &gpu.id)
+}
+
+/// For a plan: the cards with the memory and the stock that were passed
+/// over because the recipe's pinned build does not run on them, by id, each
+/// with its CUDA compute capability or `not known`: the two reasons a card
+/// is passed over (too new, or a generation nobody has entered) read apart.
+fn ruled_out_by_build(job: &Job, offers: &[GpuType]) -> std::collections::BTreeMap<String, String> {
+    let Some(limit) = job.recipe.max_cuda_capability else {
+        return Default::default();
+    };
+    offers
+        .iter()
+        .filter(|g| g.stock != "NONE" && g.vram_gb >= job.recipe.min_vram_gb && !runs_on(limit, g))
+        .map(|g| {
+            let card = cuda_capability::of(&g.id).map_or_else(|| "not known".to_string(), cuda_capability::text);
+            (g.id.clone(), card)
+        })
+        .collect()
 }
 
 /// The offers a constrained run may use: Secure Cloud only, each cut down
@@ -532,15 +590,21 @@ fn pod_name(recipe: &str, batch_id: &str, stop_at: f64) -> String {
 /// The Pod's command, its PID 1. It starts the image's own services (SSH
 /// among them), then waits for the launcher's release file or the delete-by
 /// time, whichever comes first, and exits: RunPod terminates the Pod then.
-/// It holds the time and a path, and no secret.
-fn pod_command(batch_id: &str, stop_at: f64) -> Vec<String> {
+/// It also exits at the start-by time if the run's folder is not there yet:
+/// the folder is the first thing a start makes, so its absence means no
+/// call came back to start the run, and the Pod would only idle.
+/// It holds the times and two paths, and no secret.
+fn pod_command(batch_id: &str, start_by: f64, stop_at: f64) -> Vec<String> {
     vec![
         "/bin/bash".into(),
         "-c".into(),
         format!(
             "if [ -x /start.sh ]; then /start.sh & fi; \
-             until [ -e '{release}' ] || [ \"$(date +%s)\" -ge {stop} ]; do sleep 5; done; exit 0",
+             until [ -e '{release}' ] || [ \"$(date +%s)\" -ge {stop} ] || \
+             {{ [ \"$(date +%s)\" -ge {start} ] && [ ! -d '{dir}' ]; }}; do sleep 5; done; exit 0",
             release = release_file(batch_id),
+            dir = run_dir(batch_id),
+            start = start_by as i64,
             stop = stop_at as i64
         ),
     ]
@@ -673,11 +737,24 @@ fn pods_of(runpod: &Runpod, run: &Run) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Whether RunPod refused a request about a Pod as a conflict (HTTP 409).
+/// It does that while the Pod is between running and gone: a batch Pod
+/// ends itself, so a read often arrives just then. Nothing has failed, and
+/// the same request succeeds moments later.
+fn ending(error: &anyhow::Error) -> bool {
+    provider::status_of(error) == Some(409)
+}
+
 /// Terminate every Pod of a run and record that none is left.
 fn remove_pods(ops: &Ops, runpod: &Runpod, run: &mut Run) -> Result<Vec<String>> {
     let ids = pods_of(runpod, run)?;
     for id in &ids {
         if let Err(error) = provider::terminate(runpod, id) {
+            // Already on its way out: not a teardown that failed, so
+            // `status` is not told the Pod is stuck. The caller decides.
+            if ending(&error) {
+                return Err(error);
+            }
             ops.ledger.teardown_failed(id, "terminate failed")?;
             return Err(error.context(format!(
                 "Pod {id} of batch {} could not be terminated and may still bill: \
@@ -739,7 +816,11 @@ fn close(ops: &Ops, run: &mut Run, fallback: &str) -> Result<Value> {
 fn sweep(ops: &Ops, runpod: &Runpod) -> Result<Vec<Value>> {
     let mut ended = Vec::new();
     for mut run in ledger_runs(ops)?.into_iter().filter(Run::overdue) {
-        let ids = remove_pods(ops, runpod, &mut run)?;
+        let ids = match remove_pods(ops, runpod, &mut run) {
+            // Ending by itself right now: the next command sees it gone.
+            Err(error) if ending(&error) => continue,
+            removed => removed?,
+        };
         close(ops, &mut run, "deadline")?;
         ended.push(json!({"batch_id": run.text("batch_id"), "pods_terminated": ids, "state": run.state()}));
     }
@@ -773,7 +854,8 @@ pub(crate) fn recorded(ops: &Ops) -> Result<Vec<Value>> {
 
 /// What a confirmed run would create and cost. Spends and changes nothing.
 fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job) -> Result<Value> {
-    let choice = choose(job, &offers(runpod, job)?)?;
+    let offered = offers(runpod, job)?;
+    let choice = choose(job, &offered)?;
     let gpu = &choice.chosen;
     // What the same run would use with no restriction, for the difference.
     let free = match job.constrained() {
@@ -792,6 +874,9 @@ fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job) -> Result<
         "candidates": choice.candidates,
         "placement": placement(job, gpu, free.as_ref().map(|free| &free.chosen)),
         "min_vram_gb": job.recipe.min_vram_gb,
+        // Where the recipe's pinned build stops, and what that ruled out.
+        "max_cuda_capability": job.recipe.max_cuda_capability.map(cuda_capability::text),
+        "gpus_ruled_out_by_build": ruled_out_by_build(job, &offered),
         "max_run_s": job.max_run_s,
         "work_s": job.max_run_s - upload_grace_s(job.max_run_s),
         "max_cost_usd": cents_up(most),
@@ -933,6 +1018,8 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
     // run's allowance and never extend it.
     let stop_at = (now() + job.max_run_s as f64).floor();
     let stop_text = rfc3339(stop_at);
+    // A Pod whose run nobody starts gives up here, well before the limit.
+    let start_by = stop_at.min((now() + START_LIMIT_S as f64).floor());
     let name = pod_name(&job.recipe.name, &batch_id, stop_at);
     let most = max_cost_usd(gpu.usd_per_hour, job.max_run_s);
     let mut run = Run {
@@ -943,6 +1030,7 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
             "sha256": job.digest(), "output_use": job.recipe.output_use,
             "bucket": job.bucket, "prefix": job.prefix, "output_folder": job.recipe.output_folder(),
             "max_run_s": job.max_run_s, "stop_at_unix": stop_at, "stop_at": stop_text,
+            "start_by_unix": start_by, "start_by": rfc3339(start_by),
             "work_stop_at_unix": stop_at - upload_grace_s(job.max_run_s) as f64,
             "gpu": gpu.id, "cloud": gpu.cloud, "usd_per_hour": gpu.usd_per_hour,
             "max_cost_usd": cents_up(most), "image": IMAGE, "disk_gb": job.disk_gb(),
@@ -972,7 +1060,7 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
         cloud: gpu.cloud.clone(),
         disk_gb: job.disk_gb(),
         stop_at: stop_text.clone(),
-        command: pod_command(&batch_id, stop_at),
+        command: pod_command(&batch_id, start_by, stop_at),
         public_key,
         data_centers: data_centers.clone(),
         graphics: job.recipe.graphics,
@@ -1059,16 +1147,18 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
             "batch_id": batch_id, "pod_id": pod.id, "pod_name": name, "state": "running",
             "gpu": offer(&gpu), "max_cost_usd": cents_up(most), "stop_at": stop_text,
             "max_run_s": job.max_run_s, "output_folder": job.recipe.output_folder(), "inputs": staged,
-            "next": "show_batch reads progress; the Pod is terminated when the run ends, and at stop_at at the latest",
+            "next": "nothing more is needed for the run to finish: the Pod ends itself once the run has ended and \
+                     its outputs are stored, and at stop_at at the latest. show_batch reads progress; the ledger \
+                     says running until a show_batch sees the end",
         })),
         // An agent's call is short and a Pod takes minutes to pull its
         // image: the next show_batch starts the run on it.
         Ok(Some(waiting)) if time.as_secs_f64() < BOOT_LIMIT_S => Ok(json!({
             "batch_id": batch_id, "pod_id": pod.id, "pod_name": name, "state": "booting", "boot": waiting,
             "gpu": offer(&gpu), "max_cost_usd": cents_up(most), "stop_at": stop_text,
+            "start_by": rfc3339(start_by),
             "max_run_s": job.max_run_s, "inputs": staged,
-            "next": "the Pod is still starting: call show_batch, which starts the run once the Pod answers; \
-                     the Pod is terminated at stop_at at the latest",
+            "next": booting_next(&run),
         })),
         // Not started and not going to be: the Pod is removed, like any
         // run that failed to start.
@@ -1093,6 +1183,19 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
             }
         }
     }
+}
+
+/// What a caller must do about a run that is `booting`, and what happens
+/// if it does nothing. Said in full because the run does not start itself.
+fn booting_next(run: &Run) -> String {
+    format!(
+        "NOT STARTED YET: the Pod exists and bills, and no work runs on it until you call show_batch with this \
+         batch_id. Call it about once a minute until state is running; the call that finds the Pod answering \
+         starts the run (the storage token can only be handed over from this machine). If nothing calls \
+         show_batch, the Pod ends itself at {} with no work done, having billed until then; the run is then \
+         recorded as failed by the next show_batch",
+        run.text("start_by")
+    )
 }
 
 /// The recipe a booting run was started from, unchanged since.
@@ -1138,8 +1241,14 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
         Err(error) => return Err(error.context(format!("cannot read Pod {pod_id} of batch {batch_id}"))),
     };
     let Some(pod) = pod else {
+        // A run that was never started left nothing in the bucket to say
+        // how it ended, so the reason is said here.
+        let never_started = run.outcome == "booting";
         remove_pods(ops, runpod, &mut run)?;
-        let stored = close(ops, &mut run, "interrupted")?;
+        let stored = close(ops, &mut run, if never_started { "failed" } else { "interrupted" })?;
+        if never_started && stored.is_null() {
+            run.note(ops, None, json!({"reason": NEVER_STARTED}))?;
+        }
         let mut result = run.summary();
         for key in ["stage", "exit_code", "reason"] {
             if !stored[key].is_null() {
@@ -1170,7 +1279,7 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
                 result["pod_status"] = json!(pod.status);
                 result["boot"] = json!(waiting);
                 result["boot_s"] = json!((now() - run.time).round());
-                result["next"] = json!("the Pod is still starting: call show_batch again");
+                result["next"] = json!(booting_next(&run));
             }
             return Ok(result);
         }
@@ -1182,10 +1291,29 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
         colab_jobs::launcher_line(&printed)?;
     }
     let words = [args["log_bytes"].as_i64().unwrap_or(2000).to_string(), output];
-    let seen = outside
-        .python(&pod, "", &colab_jobs::ask(&dir, "--status", &words, false))
-        .and_then(|printed| colab_jobs::launcher_line(&printed))
-        .with_context(|| format!("cannot read batch {batch_id} on Pod {pod_id}"))?;
+    let read = || {
+        outside
+            .python(&pod, "", &colab_jobs::ask(&dir, "--status", &words, false))
+            .and_then(|printed| colab_jobs::launcher_line(&printed))
+            .with_context(|| format!("cannot read batch {batch_id} on Pod {pod_id}"))
+    };
+    let mut seen = read()?;
+    let unstored = |seen: &Value| {
+        outcome_of(seen["state"].as_str().unwrap_or_default()).is_some() && seen["storage"]["state"] != "ok"
+    };
+    // Ended with outputs still on the Pod: the usual cause is a run that
+    // outlived its token, and until they are stored the Pod waits, billing,
+    // for its delete-by time. So this read sends a fresh token unasked,
+    // once. If that cannot be done, the result says what is left to do.
+    if unstored(&seen)
+        && args["upload"] != true
+        && let Ok(token) = fresh(true)
+        && outside
+            .python(&pod, &token, &colab_jobs::ask(&dir, "--upload", &[], true))
+            .is_ok()
+    {
+        seen = read()?;
+    }
     let state = seen["state"].as_str().unwrap_or_default().to_string();
     let stored = seen["storage"]["state"] == "ok";
     if let Some(outcome) = outcome_of(&state)
@@ -1209,11 +1337,39 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
     }
     if ended && !stored {
         result["next"] = json!(format!(
-            "the outputs are not all in the bucket: show_batch with upload sends a fresh token; \
-             the Pod and its disk are removed at {} whether or not they are",
+            "the outputs are not all in the bucket, and sending a fresh token did not store them: check the \
+             storage token and call show_batch with upload; the Pod bills until then, and it and its disk are \
+             removed at {} whether or not the outputs are stored",
             run.text("stop_at")
         ));
     }
+    Ok(result)
+}
+
+/// What a read or a stop answers when RunPod said the run's Pod is in the
+/// middle of ending: the run as the ledger has it, and what to do. An error
+/// that is anything else is passed on.
+fn or_ending(ops: &Ops, args: &Value, answer: Result<Value>) -> Result<Value> {
+    let error = match answer {
+        Err(error) if ending(&error) => error,
+        other => return other,
+    };
+    let Ok(run) = find_run(ops, args["batch_id"].as_str().unwrap_or_default()) else {
+        return Err(error);
+    };
+    let mut result = run.summary();
+    // A run whose end was already read keeps that state; one still open
+    // is on its way to an end the next read will name.
+    if run.open() {
+        result["state"] = json!("ending");
+    }
+    result["pod"] = json!("ending");
+    result["next"] = json!(format!(
+        "the Pod is ending: RunPod answered a conflict (HTTP 409), which it does while a Pod shuts down. Nothing \
+         failed. Call show_batch again in a few seconds to record how the run ended; the Pod is gone by {} at the \
+         latest",
+        run.text("stop_at")
+    ));
     Ok(result)
 }
 
@@ -1247,8 +1403,8 @@ pub fn call(ops: &Ops, tool: &str, args: &Value, time: Duration) -> Result<Value
     let mut result = match (tool, &work) {
         ("plan_batch", Some(job)) => plan(ops, &runpod, &outside, job),
         ("run_batch", Some(job)) => run(ops, &runpod, &outside, job, time),
-        ("show_batch", _) => show(ops, &runpod, &outside, args),
-        ("stop_batch", _) => stop(ops, &runpod, args),
+        ("show_batch", _) => or_ending(ops, args, show(ops, &runpod, &outside, args)),
+        ("stop_batch", _) => or_ending(ops, args, stop(ops, &runpod, args)),
         _ => Err(anyhow!("unknown batch operation")),
     }?;
     if !swept.is_empty() {

@@ -40,6 +40,9 @@
 //!   queue of detached runs, and releases any runtime past its time.
 //! - `batches` — batch recipes on a RunPod Pod that ends itself: the GPU is
 //!   the cheapest with the recipe's memory, and `max_run_s` is a hard limit.
+//! - `cuda_capability` — which CUDA compute capability a rented GPU has, by
+//!   its name, so a recipe whose pinned build ends at one generation is
+//!   never placed on a newer card or on one that is not known.
 //! - `territory` — the countries some licences exclude, and the country a
 //!   RunPod data center is in; a run under such a licence is placed outside
 //!   them
@@ -76,6 +79,7 @@ pub mod colab;
 pub mod colab_jobs;
 pub mod colab_sessions;
 pub mod config;
+pub mod cuda_capability;
 pub mod defaults;
 pub mod dispatch;
 pub mod endpoint;

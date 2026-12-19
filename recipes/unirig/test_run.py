@@ -126,6 +126,7 @@ class UniRigTest(anim_cases.Runs, unittest.TestCase):
                          ("many", "partial", 2, 1))
         self.assertIn("skin.fbx", result["items"][0]["error"])
         fox = result["items"][1]
+        self.assertNotIn("gpu", fox)
         self.assertEqual((fox["peak_vram_bytes"], fox["timings"]["skin_s"]), (7, 2.0))
         self.assertEqual(result["peak_vram_bytes"], 7)
         for name in ("fox", "owl"):
@@ -136,6 +137,8 @@ class UniRigTest(anim_cases.Runs, unittest.TestCase):
                              (name, "finished", "MIT", "releasable"))
             self.assertEqual(saved["revisions"]["code"], job["recipe"]["pins"]["code"])
             self.assertEqual(saved["validation"], {"rig": {"joints": 3}})
+            # The card as the single form gives it: an object, not a name.
+            self.assertEqual(saved["gpu"], {"name": "Test GPU"})
         # The run's own files: the result and the archive the next step takes.
         names = sorted(p.name for p in self.out.iterdir() if p.is_file() and p.name != "progress.json")
         self.assertEqual(names, ["result.json", "rigs.tar"])

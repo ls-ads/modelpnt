@@ -321,7 +321,7 @@ const SESSION_PARAMS: [Param; 6] = [
 const PIPELINE_ID: Param = must("pipeline_id", TEXT, "The pipeline_id run_pipeline returned.");
 pub const PIPELINE_TARGETS: &[&str] = crate::pipelines::TARGETS;
 /// What a pipeline run is: the same for its plan and for the run.
-const PIPELINE_PARAMS: [Param; 9] = [
+const PIPELINE_PARAMS: [Param; 10] = [
     p(
         "pipeline",
         TEXT,
@@ -379,6 +379,13 @@ const PIPELINE_PARAMS: [Param; 9] = [
         Default::Bool(false),
         "On RunPod, take each step's Pod from Secure Cloud only, as run_batch does with secure: for when \
          Community Cloud has no Pod to give. The price is higher. Ignored on Colab.",
+    ),
+    p(
+        "gpu",
+        TEXT,
+        "On RunPod, the GPU type every step's Pod uses, by id or name, as run_batch does with gpu: instead of \
+         the cheapest with each step's memory. A step whose recipe cannot use it (too little memory, or a GPU \
+         the recipe rules out) is refused before any Pod is created. Ignored on Colab.",
     ),
 ];
 const BATCH_ID: Param = must("batch_id", TEXT, "The batch_id run_batch returned.");
@@ -981,7 +988,9 @@ pub const OPS: &[Op] = &[
                   recipe's pinned inputs first (staged false: no Pod was created; call again), refuses a run that \
                   can cost more than the account balance or the MCP compute budget, then creates the Pod and starts \
                   the run. The Pod is terminated when the run ends and its outputs are in the bucket, and at \
-                  max_run_s at the latest. Next: show_batch, which also starts a run whose Pod was still booting.",
+                  max_run_s at the latest. Next: when state is booting the run has NOT started: call show_batch until \
+                  it is running, or the Pod ends itself unused 20 minutes after the request. A running run needs \
+                  no further call to finish and end its Pod.",
         params: &RUN_BATCH_PARAMS,
         powers: &[Power::Deploy, Power::Content],
         hints: acts(false, false, true),
@@ -989,7 +998,8 @@ pub const OPS: &[Op] = &[
     Op {
         name: "show_batch",
         summary: "Call after run_batch to read that run in one short call: state, stage, GPU, time left and the end \
-                  of its log. Starts a run whose Pod was still booting, terminates a Pod whose run has ended, and \
+                  of its log. Starts a run whose Pod was still booting (only this call can), sends a fresh storage \
+                  token to a run that ended with outputs not yet stored, terminates a Pod whose run has ended, and \
                   reads how a run ended from its bucket once the Pod is gone. Next: when state is finished, the \
                   outputs are under the run's prefix in the bucket.",
         params: &[
@@ -1062,6 +1072,7 @@ pub const OPS: &[Op] = &[
             PIPELINE_PARAMS[6],
             PIPELINE_PARAMS[7],
             PIPELINE_PARAMS[8],
+            PIPELINE_PARAMS[9],
             COLAB_PROJECT,
             p(
                 "session_id",

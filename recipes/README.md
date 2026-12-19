@@ -32,6 +32,7 @@ The `Verified` column is where a recipe has finished a live run, and is copied f
 Reading the table:
 
 - `output_use`: `releasable` has no licence restriction found; `owner-accepted` has one the owner has taken on, written as one sentence in `recipe.ini` and copied into every `result.json`. Accepting a restriction does not remove it.
+- A recipe whose pinned torch build has no kernels for the newest cards says where the build stops with `[batch] max_cuda_capability` (9.0 at most for a wheel from the `cu126` index or an older one; a test holds every recipe to it), and a RunPod run of it is never placed on a newer card: see [the card's generation](../docs/cloud-art.md#on-runpod).
 - Min VRAM is `min_vram_gb`, which the GPU stage enforces. `(guard)` means the model card gives no figure: 24 keeps the run off a T4 until a peak is measured, and is not a measurement. `grog3d` asks for 48 GB, more than any Colab accelerator modelpnt knows.
 - Smallest documented GPU is what upstream names, not what was tried here.
 - Gates are Hugging Face repositories the person must be granted. No token reaches the runtime. `trellis2-512` and `pixal3d` pin their gated DINOv3 files in a `[fetch]` section, and modelpnt downloads those on the person's machine with the person's key and stages them in the bucket. Every other recipe's gated snapshot is not pinned yet (`UNVERIFIED`), so the person stages their own approved copy as inputs, and the recipe's README says how.

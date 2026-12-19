@@ -7,7 +7,7 @@ UniRig (`VAST-AI/UniRig`, SIGGRAPH 2025) rigs a static mesh: `mesh.glb` in, `rig
 | Entry | `run.py`, with `stages.py`, `batch.py`, `py_env.py`, `anim.py` and `many.py` from `../batch_common` |
 | Inputs | `mesh.glb`, your own static mesh, or `meshes.tar` of many (below) |
 | Outputs | `rigged.glb`, `validation.json`, `result.json` |
-| GPU | `min_vram_gb = 8` (upstream's figure); tries L4, A100 |
+| GPU | `min_vram_gb = 8` (upstream's figure); tries L4, A100. On RunPod, cards up to CUDA compute capability 9.0 only (`max_cuda_capability`): torch 2.6.0 for CUDA 12.4 has no kernels for an RTX 50 or RTX PRO Blackwell card, and modelpnt places no run on one |
 | Code | `github.com/VAST-AI-Research/UniRig` at `6793c6640ff01c8fb389f3993434124bb43d2933` |
 | Weights | `VAST-AI/UniRig` at `36842e2b5947e9e60f89275b83208c8e74071c63`: `skeleton/articulation-xl_quantization_256/model.ckpt` (1.4 GB) and `skin/articulation-xl/model.ckpt` (4.4 GB), each held to its SHA-256 |
 | Environment | Python 3.11, torch 2.6.0 (cu124), the prebuilt flash-attn 2.7.3 wheel, `spconv-cu124`, `torch_scatter`, `torch_cluster`, `bpy==4.2` |

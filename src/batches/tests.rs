@@ -39,6 +39,9 @@ struct Account {
     land: Option<Value>,
     /// A data center RunPod's by-country listing leaves out.
     unlisted: Option<&'static str>,
+    /// Answer this request about a Pod ("GET" or "POST") with 409 Conflict,
+    /// as RunPod does while the Pod is shutting down.
+    conflict: Option<&'static str>,
 }
 
 fn catalog() -> Value {
@@ -113,6 +116,9 @@ fn serve(account: Arc<Mutex<Account>>) -> (String, Seen) {
         let pod_id = path
             .strip_prefix("/pods/")
             .map(|rest| rest.split('/').next().unwrap().to_string());
+        if pod_id.is_some() && account.conflict == Some(method) {
+            return (409, json!({"title": "Conflict", "detail": "pod is terminating"}));
+        }
         match (method, path) {
             ("GET", path) if path.starts_with("/catalog/gpus?") => (200, catalog_for(path, account.unlisted)),
             ("GET", "/pods") => (200, json!({"pods": account.pods})),
@@ -390,6 +396,68 @@ fn the_cheapest_gpu_with_the_memory_is_chosen_preferring_community_cloud() {
 }
 
 #[test]
+fn a_recipe_is_never_placed_on_a_card_newer_than_its_pinned_build_or_on_one_not_known() {
+    let world = world();
+    // TRELLIS.2 pins torch 2.6.0 from the cu124 index: 24 GB, cards up to 9.0.
+    let trellis = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/trellis2-512/recipe.ini");
+    let limited = job(&args(json!({"recipe": trellis}))).unwrap();
+    assert_eq!(limited.recipe.max_cuda_capability, Some(90));
+    // Secure Cloud's cheapest 24 GB card is a Blackwell one, and there is a
+    // cheaper card still that nobody has entered in the table.
+    let card = |id: &str, usd: f64| GpuType {
+        id: id.into(),
+        name: id.trim_start_matches("NVIDIA ").into(),
+        vram_gb: 24,
+        cloud: "SECURE".into(),
+        usd_per_hour: usd,
+        stock: "HIGH".into(),
+        data_centers: Vec::new(),
+    };
+    let blackwell = "NVIDIA RTX PRO 4000 Blackwell";
+    let offers = [
+        card("NVIDIA Mystery 9000", 0.10),
+        card(blackwell, 0.20),
+        card("NVIDIA GeForce RTX 5090", 0.30),
+        card("NVIDIA RTX A5000", 0.36),
+    ];
+    let choice = choose(&limited, &offers).unwrap();
+    assert_eq!((choice.chosen.id.as_str(), choice.candidates), ("NVIDIA RTX A5000", 1));
+    // The plan's list says why each was passed over: too new, or not known.
+    assert_eq!(
+        json!(ruled_out_by_build(&limited, &offers)),
+        json!({"NVIDIA GeForce RTX 5090": "12.0", "NVIDIA Mystery 9000": "not known", blackwell: "12.0"})
+    );
+    // Naming the card does not get round it, by id or by name.
+    for asked in [blackwell, "RTX PRO 4000 Blackwell"] {
+        let named = job(&args(json!({"recipe": trellis, "gpu": asked}))).unwrap();
+        let refused = choose(&named, &offers).err().unwrap().to_string();
+        assert!(
+            refused.contains("a CUDA compute capability 12.0 card")
+                && refused.contains("up to CUDA compute capability 9.0"),
+            "{refused}"
+        );
+    }
+    let named = job(&args(json!({"recipe": trellis, "gpu": "NVIDIA Mystery 9000"}))).unwrap();
+    let refused = choose(&named, &offers).err().unwrap().to_string();
+    assert!(refused.contains("generation modelpnt does not know"), "{refused}");
+    // With nothing older in stock the run is refused, and says why.
+    let refused = choose(&limited, &offers[..3]).err().unwrap().to_string();
+    assert!(
+        refused.contains("pinned build runs on (CUDA compute capability up to 9.0)"),
+        "{refused}"
+    );
+    // A recipe that states no limit takes the cheapest, as before.
+    let free = job(&args(json!({}))).unwrap();
+    assert_eq!(choose(&free, &offers).unwrap().chosen.id, "NVIDIA Mystery 9000");
+    assert!(ruled_out_by_build(&free, &offers).is_empty());
+    // The plan says where the build stops and what that ruled out.
+    let planned = plan(&world.ops, &world.runpod, &world.fake, &limited).unwrap();
+    assert_eq!(planned["max_cuda_capability"], "9.0");
+    assert_eq!(planned["gpus_ruled_out_by_build"], json!({}));
+    assert_eq!(planned["gpu"]["gpu"], RTX4090);
+}
+
+#[test]
 fn the_most_a_run_can_cost_is_its_price_for_every_second_it_may_exist() {
     assert_eq!(cents_up(max_cost_usd(0.31, 3600)), 0.31);
     assert_eq!(cents_up(max_cost_usd(0.31, 7200)), 0.62);
@@ -553,7 +621,7 @@ fn the_storage_token_reaches_the_pod_on_standard_input_and_nothing_else() {
         started.to_string(),
         shown.to_string(),
         format!("{:?}", runs(&world.ops).unwrap()),
-        pod_command("b-0123456789ab", 0.0).join(" "),
+        pod_command("b-0123456789ab", 0.0, 0.0).join(" "),
         STUB.to_string(),
     ] {
         assert!(!text.contains("SENTINEL"), "{text}");
@@ -672,6 +740,20 @@ fn the_pod_is_named_for_its_owner_run_and_delete_by_time_and_ends_itself() {
         "{command}"
     );
     assert!(command.ends_with("exit 0"));
+    // Nor does it idle to the limit when nobody comes back to start the
+    // run: with no run folder at the start-by time, it exits as well.
+    let start_by = detail["start_by_unix"].as_f64().unwrap();
+    assert!((before + 1199.0..=now() + 1200.0).contains(&start_by), "{start_by}");
+    assert!(
+        command.contains(&format!(
+            "{{ [ \"$(date +%s)\" -ge {} ] && [ ! -d '/root/modelpnt/{batch_id}' ]; }}",
+            start_by as i64
+        )),
+        "{command}"
+    );
+    // A run shorter than the start limit has only its own limit.
+    let short = pod_command("b-x", 500.0_f64.min(1200.0), 500.0);
+    assert!(short[2].contains("-ge 500 ] && [ ! -d"), "{short:?}");
     // One GPU, container disk only, the pinned image, nothing else.
     assert_eq!(pod["gpu"], json!({"id": RTX4090, "count": 1}));
     assert_eq!(
@@ -723,10 +805,13 @@ fn show_reads_a_run_and_terminates_the_pod_once_it_ended_with_its_outputs_stored
     // Ended, but an upload failed: the Pod stays for a fresh token.
     *world.fake.status.borrow_mut() =
         json!({"state": "finished", "exit_code": 0, "storage": {"state": "failed", "code": 401}});
+    // The read sends a fresh token unasked, once; here that did not help.
     let shown = world.show(batch_id, json!({})).unwrap();
     assert_eq!(shown["state"], "finished");
     assert!(shown["next"].as_str().unwrap().contains("upload"));
     assert_eq!(world.pods().len(), 1);
+    let uploads = world.fake.programs("'--upload'");
+    assert_eq!((uploads.len(), uploads[0].0.as_str()), (1, TOKEN));
     // Stored: the Pod is terminated here too, not left to end itself.
     world.fake.status.borrow_mut()["storage"] = json!({"state": "ok", "uploaded": 4});
     let shown = world.show(batch_id, json!({"upload": true})).unwrap();
@@ -793,6 +878,71 @@ fn a_pod_that_ended_itself_is_closed_with_what_its_launcher_stored() {
 }
 
 #[test]
+fn a_pod_caught_in_the_middle_of_ending_is_reported_as_ending_not_as_an_error() {
+    let world = world();
+    let started = world.run(json!({})).unwrap();
+    let batch_id = &started["batch_id"];
+    let show = |world: &World| {
+        let args = json!({"batch_id": batch_id});
+        or_ending(&world.ops, &args, world.show(batch_id, json!({})))
+    };
+    // The run finished and released its Pod; RunPod is shutting it down
+    // and refuses the terminate this read sends as well.
+    *world.fake.status.borrow_mut() = json!({"state": "finished", "exit_code": 0, "storage": {"state": "ok"}});
+    world.account.lock().unwrap().conflict = Some("POST");
+    let shown = show(&world).unwrap();
+    assert_eq!((&shown["state"], &shown["pod"]), (&json!("finished"), &json!("ending")));
+    let next = shown["next"].as_str().unwrap();
+    assert!(
+        next.contains("Nothing failed") && next.contains("show_batch again"),
+        "{next}"
+    );
+    // Nothing is marked as a teardown that failed, and the Pod stays in
+    // `status` until it is seen gone.
+    let working = world.ops.ledger.working_pods().unwrap();
+    assert!(working.len() == 1 && working[0].teardown_error.is_none());
+    // The next read finds it gone and closes the record.
+    world.account.lock().unwrap().conflict = None;
+    world.account.lock().unwrap().pods.clear();
+    let shown = show(&world).unwrap();
+    assert_eq!((&shown["state"], &shown["pod"]), (&json!("finished"), &json!("gone")));
+    assert!(world.ops.ledger.working_pods().unwrap().is_empty());
+
+    // The same when it is the read of the Pod that RunPod refuses, before
+    // anything was learned of the run's end: the run is `ending`.
+    let started = world.run(json!({})).unwrap();
+    let batch_id = &started["batch_id"];
+    let show = |world: &World| {
+        let args = json!({"batch_id": batch_id});
+        or_ending(&world.ops, &args, world.show(batch_id, json!({})))
+    };
+    world.account.lock().unwrap().conflict = Some("GET");
+    let shown = show(&world).unwrap();
+    assert_eq!((&shown["state"], &shown["pod"]), (&json!("ending"), &json!("ending")));
+    // A stop meanwhile is not an error either, and claims nothing.
+    world.account.lock().unwrap().conflict = Some("POST");
+    let args = json!({"batch_id": batch_id});
+    let stopped = or_ending(&world.ops, &args, stop(&world.ops, &world.runpod, &args)).unwrap();
+    assert_eq!(
+        (&stopped["state"], &stopped["pod"]),
+        (&json!("ending"), &json!("ending"))
+    );
+    // Past its time and still refusing: the sweep leaves it for the next
+    // command instead of failing this one.
+    world.expire(batch_id);
+    assert!(sweep(&world.ops, &world.runpod).unwrap().is_empty());
+    world.account.lock().unwrap().conflict = None;
+    assert_eq!(sweep(&world.ops, &world.runpod).unwrap().len(), 1);
+    // Any other refusal is still an error.
+    let other = anyhow!(provider::ProviderError {
+        status: 500,
+        code: "oops".into(),
+        capacity: false
+    });
+    assert!(or_ending(&world.ops, &args, Err(other)).is_err());
+}
+
+#[test]
 fn a_run_past_its_delete_by_time_is_terminated_by_the_next_command() {
     let world = world();
     let started = world.run(json!({})).unwrap();
@@ -838,7 +988,14 @@ fn a_pod_still_booting_is_left_to_boot_and_started_by_a_later_show() {
     world.fake.ssh_up.set(false);
     let started = world.run(json!({})).unwrap();
     assert_eq!(started["state"], "booting");
-    assert!(started["next"].as_str().unwrap().contains("show_batch"));
+    // What to do, and what happens otherwise, in so many words.
+    let next = started["next"].as_str().unwrap();
+    let start_by = started["start_by"].as_str().unwrap();
+    assert!(
+        next.starts_with("NOT STARTED YET") && next.contains("call show_batch"),
+        "{next}"
+    );
+    assert!(next.contains(&format!("the Pod ends itself at {start_by}")), "{next}");
     assert_eq!(world.pods().len(), 1);
     let batch_id = &started["batch_id"];
     let shown = world.show(batch_id, json!({})).unwrap();
@@ -875,6 +1032,21 @@ fn a_pod_still_booting_is_left_to_boot_and_started_by_a_later_show() {
     let shown = silent.show(&started["batch_id"], json!({})).unwrap();
     assert_eq!((&shown["state"], &shown["pod"]), (&json!("failed"), &json!("gone")));
     assert!(silent.pods().is_empty());
+    // Nobody came back in time and the Pod ended itself: the next read
+    // says so, and the run is a failure, not an interruption of work.
+    let left = self::world();
+    left.fake.ssh_up.set(false);
+    let started = left.run(json!({})).unwrap();
+    left.account.lock().unwrap().pods.clear();
+    let shown = left.show(&started["batch_id"], json!({})).unwrap();
+    assert_eq!((&shown["state"], &shown["pod"]), (&json!("failed"), &json!("gone")));
+    assert!(
+        shown["reason"]
+            .as_str()
+            .unwrap()
+            .contains("ended before the run was started")
+    );
+    assert!(left.fake.calls.borrow().is_empty());
 }
 
 #[test]
