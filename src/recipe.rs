@@ -1869,6 +1869,7 @@ mod tests {
                 "minimax-h3-i2v",
                 "mirohand",
                 "momask",
+                "obs-splat",
                 "pixal3d",
                 "puppeteer",
                 "puppeteer-anim",
