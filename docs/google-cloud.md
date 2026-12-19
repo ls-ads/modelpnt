@@ -79,3 +79,7 @@ modelpnt colab stop --project PROJECT_ID --runtime runtimes/modelpnt-REPLACE_WIT
 ```
 
 For the experimental TRELLIS.2 worker, see [cloud art](cloud-art.md).
+
+## CPU exec hosts
+
+modelpnt can create a Compute Engine CPU VM for heavy commands sent by an agent on your machine: builds, headless captures, Blender runs. The VM deletes itself at a date you choose, carries owner and purpose labels, and holds no credential of yours. See [exec hosts](exec-hosts.md). It uses the same `--key-command` token as the rest of this page, and the VM's own service account, which needs read and write access to the task bucket only.

@@ -13,7 +13,8 @@ The runner follows the worker task protocol, version 1. A manifest names a recip
 | `mp-worker` | worker name, as in `queue/<worker>/` | the instance name |
 | `mp-idle-shutdown-s` | seconds without a task before power-off; `0` never powers off | `900` |
 | `mp-rust-toolchain` | toolchain installed by `startup.sh` | `1.100.1` |
-| `mp-runner-sha256` | optional pin: the fetched `runner.py` must have this SHA-256 | unset |
+| `mp-runner-sha256` | optional pin: the fetched `runner.py` must have this SHA-256 | unset; set by modelpnt on an exec host it creates |
+| `mp-profile` | `exec-host` installs the exec-host toolset and lets the runner accept `run-command` | unset |
 
 For a local trial the runner reads `MP_BUCKET`, `MP_PREFIX`, `MP_WORKER` and `MP_IDLE_SHUTDOWN_S` before the metadata server, and `MP_WORK_DIR` in place of `/work`.
 
@@ -49,6 +50,10 @@ sccache is installed only once `SCCACHE_SHA256` in `startup.sh` holds the checks
 Edge collapse was chosen over the modifier's other modes because it is the one that keeps what matters here: it interpolates UVs and vertex-group weights along each collapsed edge, where un-subdivide and planar dissolve only suit meshes built a particular way. Welding first is what makes it safe. On one textured, rigged test mesh of 49,167 triangles, collapsing the file as imported to 5,000 left the surface in shreds, because its 33,000 seam edges were open; with the weld the same target gave a closed surface, with the texture in place and every vertex still weighted.
 
 `decimate_glb.py` is fetched and pinned as the render script is, by `DECIMATE_SCRIPT_SHA256`. A bucket that holds the new `runner.py` but not this script fails `decimate-glb` tasks only.
+
+## Exec hosts
+
+A VM created by `modelpnt worker add --profile exec-host --create` runs this same runner and startup script. With `mp-profile=exec-host`, `startup.sh` also installs the packages in its `EXEC_HOST_PACKAGES` block: build prerequisites, clang and lld, the Vulkan loader with Mesa's lavapipe, xvfb, git and rsync. The runner then accepts `run-command`: a command line run without a shell in a tree synced file by file, with named output folders sent back. No agent CLI and no credential of the person's is ever installed. See [exec hosts](../../docs/exec-hosts.md).
 
 ## Updating the runner
 

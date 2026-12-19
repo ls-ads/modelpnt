@@ -316,6 +316,18 @@ It differs in one way that matters. Each step is a Pod of its own, and a Pod cos
 
 `show_pipeline` never creates a Pod. For one recipe alone, `plan_batch` shows the price and the most the run can cost, and `run_batch` runs it. Check `plan.problems` first: a recipe that has finished on Colab may not have on RunPod.
 
+## Where you run, and where the heavy work runs
+
+You, the agent, run on the person's machine, and so do your credentials: your model login, your API keys and the person's tokens. modelpnt never installs or runs an agent CLI on a worker, Pod, Colab session or VM. It never copies, syncs, tunnels or relays a key, login or token to one. What goes to a remote host is heavy work: a build, a render, a capture, a model run. You send the command and get its outputs and log back. Commits are made here, never on the host.
+
+For builds, captures and Blender runs on a CPU, use an [exec host](exec-hosts.md):
+
+1. `plan_task` with `recipe: "run-command"`, `command` as a list of words and `outputs` as folders. It says what would be sent and whether the host is busy.
+2. `run_task` with `confirm: true`. Only the files changed since the last run are sent. A busy host is refused, naming the task holding it; pass `replace_task_id` to stop that task and run yours.
+3. `wait_task` until it is done, then `pull_artifact` with a `dir` to bring back the log and the output folders.
+
+The host runs one command at a time, without a shell. Put pipes and several steps in a script in the tree. Never put a secret in a command: it is stored in the bucket and the ledger.
+
 ## What am I allowed to ship
 
 Every recipe declares what its outputs may be used for, and a chain is as restricted as its most restricted step. `plan_pipeline` and `show_pipeline` give the chain's `output_use` and every step's `restriction`:
