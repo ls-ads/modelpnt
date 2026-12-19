@@ -454,7 +454,7 @@ const WORKSPACE_NAME: Param = must("name", TEXT, "Workspace name: lowercase lett
 const WORKER_NAME: Param = must("name", TEXT, "Worker name: lowercase letters, digits and hyphens.");
 const TASK_ID: Param = must("task_id", TEXT, "The task, as run_task returned it.");
 /// What a task runs, the same for its plan and its run.
-const TASK_SPEC: [Param; 16] = [
+const TASK_SPEC: [Param; 18] = [
     must(
         "workspace",
         TEXT,
@@ -464,8 +464,9 @@ const TASK_SPEC: [Param; 16] = [
         "recipe",
         Kind::Choice(crate::tasks::RECIPES),
         "What the worker runs: a fixed sequence of cargo steps; render-glb, which renders every .glb \
-         in the snapshot to PNG images on the worker's CPUs; or decimate-glb, which lowers every .glb's \
-         triangle count there, keeping its texture, skeleton and skin weights.",
+         in the snapshot to PNG images on the worker's CPUs; decimate-glb, which lowers every .glb's \
+         triangle count there, keeping its texture, skeleton and skin weights; or run-command, a command \
+         line on an exec host, in the synced working tree.",
     ),
     p(
         "packages",
@@ -528,12 +529,23 @@ const TASK_SPEC: [Param; 16] = [
         Kind::Int { min: 1, max: 99 },
         "decimate-glb only: the share of each file's own triangles to keep. Give this or faces.",
     ),
+    p(
+        "command",
+        Kind::TextList,
+        "run-command only: the program and its arguments, run without a shell in the synced tree on an exec \
+         host. Never put a secret in it.",
+    ),
+    p(
+        "outputs",
+        Kind::TextList,
+        "run-command only: folders under the workspace root to bring back, with forward slashes.",
+    ),
 ];
 const TASK_TIMEOUT: Param = or(
     "timeout_s",
     Kind::Int { min: 1, max: 86400 },
     Default::Int(1800),
-    "Seconds the cargo step, or all of a GLB recipe's Blender runs, may run before the worker stops it.",
+    "Seconds the cargo step, all of a GLB recipe's Blender runs, or a command may run before the worker stops it.",
 );
 
 /// Reads the ledger or the recipes only.
@@ -1219,8 +1231,9 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "add_worker",
-        summary: "Record an existing Compute Engine VM as a task worker, with the bucket it reads. \
-                  The VM is not created or changed.",
+        summary: "Record an existing Compute Engine VM as a task worker, with the bucket it reads, or create an \
+                  exec host for heavy commands (profile exec-host, create, confirm). Without create the VM is not \
+                  created or changed; with create and no confirm, the plan.",
         params: &[
             WORKER_NAME,
             must("project", TEXT, "Google Cloud project the VM is in."),
@@ -1232,11 +1245,16 @@ pub const OPS: &[Op] = &[
                 "Cloud Storage bucket tasks travel through, without gs://.",
             ),
             or("prefix", TEXT, Default::Text("mp"), "Folder in the bucket."),
-            must("machine_type", TEXT, "The VM's machine type, for the record."),
-            must(
+            p(
+                "machine_type",
+                TEXT,
+                "The VM's machine type. Required unless creating an exec host, whose default is n2d-standard-16.",
+            ),
+            p(
                 "hourly_cents",
                 Kind::Int { min: 0, max: 1_000_000 },
-                "What the VM costs an hour while running, in US cents; plans estimate from it.",
+                "What the VM costs an hour while running, in US cents; plans estimate from it. Required unless \
+                 creating an exec host on the default machine type (68).",
             ),
             or(
                 "idle_shutdown_s",
@@ -1244,9 +1262,53 @@ pub const OPS: &[Op] = &[
                 Default::Int(900),
                 "Seconds the worker waits with an empty queue before it powers off; 0 is never.",
             ),
+            p(
+                "profile",
+                Kind::Choice(&["task", crate::exec_host::PROFILE]),
+                "exec-host: a host for heavy commands from an agent on this machine, which records owner, purpose, \
+                 lifetime and cleanup.",
+            ),
+            p(
+                "create",
+                Kind::Bool,
+                "Exec hosts only: create the VM. Spends: needs confirm.",
+            ),
+            p(
+                "owner",
+                TEXT,
+                "Exec hosts: who the host is for, as a label: lowercase letters, digits, - and _.",
+            ),
+            p("purpose", TEXT, "Exec hosts: what the host is for, as a label."),
+            or(
+                "lifetime_days",
+                Kind::Int {
+                    min: 1,
+                    max: crate::exec_host::MOST_LIFETIME_DAYS,
+                },
+                Default::Int(crate::exec_host::DEFAULT_LIFETIME_DAYS),
+                "Exec hosts: days until the host must be gone; one modelpnt creates is deleted then by Compute \
+                 Engine, with its disks.",
+            ),
+            or(
+                "disk_gb",
+                Kind::Int { min: 50, max: 4000 },
+                Default::Int(crate::exec_host::DEFAULT_DISK_GB),
+                "Exec hosts created here: the data disk at /work, in GB.",
+            ),
+            p(
+                "service_account",
+                TEXT,
+                "Exec hosts created here: the email of the account the VM runs as, one that can read and write \
+                 only the bucket.",
+            ),
+            p(
+                "confirm",
+                Kind::Bool,
+                "With create: must be true, as this spends money.",
+            ),
         ],
         powers: &[Power::Deploy],
-        hints: acts(false, true, false),
+        hints: acts(false, false, true),
     },
     Op {
         name: "show_worker",
@@ -1264,8 +1326,17 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "remove_worker",
-        summary: "Forget a worker. The VM and the bucket are untouched, and the VM keeps billing if it is running.",
-        params: &[WORKER_NAME, CONFIRM],
+        summary: "Forget a worker. The VM and the bucket are untouched, and the VM keeps billing if it is running, \
+                  unless delete_vm deletes an exec host modelpnt created, with its disks.",
+        params: &[
+            WORKER_NAME,
+            p(
+                "delete_vm",
+                Kind::Bool,
+                "Also delete the VM and its disks: only an exec host modelpnt created, with no task open.",
+            ),
+            CONFIRM,
+        ],
         powers: &[Power::Deploy],
         hints: acts(true, true, false),
     },
@@ -1304,6 +1375,8 @@ pub const OPS: &[Op] = &[
             TASK_SPEC[13],
             TASK_SPEC[14],
             TASK_SPEC[15],
+            TASK_SPEC[16],
+            TASK_SPEC[17],
             TASK_TIMEOUT,
         ],
         powers: &[],
@@ -1331,7 +1404,15 @@ pub const OPS: &[Op] = &[
             TASK_SPEC[13],
             TASK_SPEC[14],
             TASK_SPEC[15],
+            TASK_SPEC[16],
+            TASK_SPEC[17],
             TASK_TIMEOUT,
+            p(
+                "replace_task_id",
+                TEXT,
+                "Exec hosts only: the task now holding the host, to stop it and run this instead. Without it a \
+                 busy host refuses the run.",
+            ),
             CONFIRM,
         ],
         powers: &[Power::Deploy, Power::Content],
@@ -1895,7 +1976,8 @@ impl Op {
     }
 
     pub fn dry_run(&self, args: &Value) -> bool {
-        self.name == "run_colab" && args["confirm"] != true
+        // A plan answered in place of the spend it describes.
+        (self.name == "run_colab" || (self.name == "add_worker" && args["create"] == true)) && args["confirm"] != true
     }
 
     /// The MCP `tools/list` entry.

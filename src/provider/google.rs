@@ -18,7 +18,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use ureq::Agent;
 
@@ -394,8 +394,9 @@ fn vm_name(name: &str) -> String {
     }
 }
 
-/// One VM the person made and a task worker's ledger row names. It is
-/// only ever read, started and stopped: never created, changed or deleted.
+/// One VM a task worker's ledger row names. A VM the person made is only
+/// ever read, started and stopped. An exec host modelpnt provisioned is
+/// also created and, when the person asks, deleted here. (docs/exec-hosts.md)
 pub struct NamedVm {
     google: Google,
     at: String,
@@ -435,6 +436,36 @@ impl NamedVm {
             return Err(failed(&operation["error"]).into());
         }
         Ok(())
+    }
+    /// Create this VM from an instance payload and wait for Compute Engine
+    /// to accept it. The payload's name must be this VM's. Once the insert
+    /// is sent, a failure may still have left a VM: the error says to look.
+    pub fn create(&self, payload: &Value) -> Result<()> {
+        ensure!(payload["name"] == self.name.as_str(), "the payload names another VM");
+        let zone = self
+            .at
+            .rsplit_once("/instances/")
+            .map(|(zone, _)| zone)
+            .unwrap_or_default();
+        let sent = self.google.call("POST", &format!("{zone}/instances"), Some(payload));
+        match sent {
+            Err(error) if super::made_nothing(&error) => Err(error),
+            Err(error) => Err(error.context(super::MayExist(self.name.clone()))),
+            Ok(operation) => match self.google.finish(operation) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(refused)) => Err(anyhow::Error::from(refused).context(super::MayExist(self.name.clone()))),
+                Err(error) => Err(error.context(super::MayExist(self.name.clone()))),
+            },
+        }
+    }
+
+    /// Delete this VM, and with it every disk marked to go with it.
+    pub fn delete(&self) -> Result<()> {
+        let operation = self.google.call("DELETE", &self.at, None)?;
+        match self.google.finish(operation)? {
+            Ok(()) => Ok(()),
+            Err(refused) => Err(refused.into()),
+        }
     }
 }
 

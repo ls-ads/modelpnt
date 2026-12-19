@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    dispatch,
+    dispatch, exec_host,
     ledger::{self, TaskRow, Worker, Workspace},
     ops::Ops,
     provider::{Action, google::NamedVm},
@@ -27,7 +27,14 @@ use crate::{
     storage::{self, Bucket, Store},
 };
 
-pub const RECIPES: &[&str] = &["rust-build", "rust-test", "rust-clippy", "render-glb", "decimate-glb"];
+pub const RECIPES: &[&str] = &[
+    "rust-build",
+    "rust-test",
+    "rust-clippy",
+    "render-glb",
+    "decimate-glb",
+    exec_host::RECIPE,
+];
 /// render-glb's whole-number params, each with its lowest and highest
 /// value. The runner applies the defaults: 4 views, 1024 pixels, 32 samples.
 pub const RENDER_RANGES: &[(&str, u64, u64)] = &[("views", 1, 8), ("size", 256, 2048), ("samples", 1, 256)];
@@ -61,6 +68,10 @@ pub trait Machine {
     /// Compute Engine's status word, such as RUNNING or TERMINATED.
     fn status(&self) -> Result<String>;
     fn request(&self, action: Action) -> Result<()>;
+    /// Create the VM from an instance payload: an exec host only.
+    fn create(&self, payload: &Value) -> Result<()>;
+    /// Delete the VM and the disks that go with it: an exec host only.
+    fn delete(&self) -> Result<()>;
 }
 
 impl Machine for NamedVm {
@@ -69,6 +80,12 @@ impl Machine for NamedVm {
     }
     fn request(&self, action: Action) -> Result<()> {
         NamedVm::request(self, action)
+    }
+    fn create(&self, payload: &Value) -> Result<()> {
+        NamedVm::create(self, payload)
+    }
+    fn delete(&self) -> Result<()> {
+        NamedVm::delete(self)
     }
 }
 
@@ -187,6 +204,35 @@ fn count(value: &Value) -> Value {
 /// and takes a missing optional one as its default.
 fn task_params(recipe: &str, args: &Value) -> Result<Value> {
     ensure!(RECIPES.contains(&recipe), "`recipe` is one of: {}", RECIPES.join(", "));
+    let given = |key: &str| !args[key].is_null() && args[key].as_array().is_none_or(|a| !a.is_empty());
+    // Only run-command carries a command line, and it takes nothing else.
+    if recipe == exec_host::RECIPE {
+        for key in [
+            "packages",
+            "bin",
+            "profile",
+            "target",
+            "features",
+            "jobs",
+            "test_args",
+            "views",
+            "size",
+            "samples",
+            "faces",
+            "percent",
+        ] {
+            ensure!(!given(key), "`{recipe}` takes no `{key}`");
+        }
+        ensure!(args["wireframe"] != true, "`{recipe}` takes no `wireframe`");
+        return exec_host::params(args);
+    }
+    for key in ["command", "outputs"] {
+        ensure!(
+            !given(key),
+            "`{recipe}` takes no `{key}`: only {} does",
+            exec_host::RECIPE
+        );
+    }
     let takes: &[&str] = match recipe {
         "rust-build" => &["packages", "bin", "profile", "target", "features", "jobs"],
         "rust-test" => &["packages", "profile", "features", "jobs", "test_args"],
@@ -361,7 +407,11 @@ fn plan_workspace(ops: &Ops, args: &Value) -> Result<Value> {
     )
 }
 
-fn add_worker(ops: &Ops, args: &Value) -> Result<Value> {
+/// Runs a step against the bucket and VM a worker record names: the real
+/// ones, or stand-ins in tests.
+type WithRemote<'a> = &'a dyn Fn(&Worker, &mut dyn FnMut(&Remote) -> Result<()>) -> Result<()>;
+
+fn add_worker(ops: &Ops, args: &Value, with_remote: WithRemote) -> Result<Value> {
     let plain = |s: &str, most: usize| {
         (1..=most).contains(&s.len())
             && s.as_bytes()[0].is_ascii_lowercase()
@@ -369,16 +419,37 @@ fn add_worker(ops: &Ops, args: &Value) -> Result<Value> {
             && s.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     };
-    let worker = Worker {
+    let exec = args["profile"].as_str() == Some(exec_host::PROFILE);
+    let create = args["create"] == true;
+    ensure!(
+        !create || exec,
+        "modelpnt creates only exec hosts: add `profile: {}` to create one, or leave `create` out to record \
+         a VM you made",
+        exec_host::PROFILE
+    );
+    // An exec host modelpnt makes has a stated default machine and price;
+    // anything else is the person's to say.
+    let machine_type = match args["machine_type"].as_str() {
+        Some(m) => m.to_string(),
+        None if create => exec_host::DEFAULT_MACHINE_TYPE.to_string(),
+        None => bail!("`machine_type` is missing"),
+    };
+    let hourly_cents = match args["hourly_cents"].as_i64() {
+        Some(c) => c,
+        None if create && machine_type == exec_host::DEFAULT_MACHINE_TYPE => exec_host::DEFAULT_HOURLY_CENTS,
+        None => bail!("`hourly_cents` is missing: what the VM costs an hour while running, in US cents"),
+    };
+    let mut worker = Worker {
         name: text(args, "name")?.to_string(),
         project: text(args, "project")?.to_string(),
         zone: text(args, "zone")?.to_string(),
         instance: text(args, "instance")?.to_string(),
         bucket: text(args, "bucket")?.to_string(),
         prefix: args["prefix"].as_str().unwrap_or("mp").to_string(),
-        machine_type: text(args, "machine_type")?.to_string(),
-        hourly_cents: args["hourly_cents"].as_i64().context("`hourly_cents` is missing")?,
+        machine_type,
+        hourly_cents,
         idle_shutdown_s: args["idle_shutdown_s"].as_i64().unwrap_or(900),
+        profile: Value::Null,
     };
     ensure!(
         label(&worker.name),
@@ -396,10 +467,131 @@ fn add_worker(ops: &Ops, args: &Value) -> Result<Value> {
         storage::bucket_name(&worker.bucket) && storage::prefix_name(&worker.prefix),
         "`bucket` is a bucket name without gs://, and `prefix` a folder in it"
     );
+    if exec {
+        // An exec host that never powers off would bill until its delete date.
+        ensure!(
+            worker.idle_shutdown_s > 0,
+            "an exec host powers itself off when idle: `idle_shutdown_s` is above 0"
+        );
+        worker.profile = exec_host::profile(args, create, ledger::now())?;
+    }
+    ensure!(
+        ops.ledger.worker(&worker.name)?.is_none(),
+        "there is already a worker `{}`; remove it first to change it",
+        worker.name
+    );
+    if create {
+        let account = args["service_account"].as_str().unwrap_or_default();
+        let payload = exec_host::payload(&worker, account, &worker.profile)?;
+        let hours = worker.profile["lifetime_days"].as_i64().unwrap_or_default() * 24;
+        let disk_gb = worker.profile["disk_gb"].as_i64().unwrap_or_default();
+        let plan = json!({
+            "worker": worker.name, "instance": worker.instance, "zone": worker.zone,
+            "machine_type": worker.machine_type, "disk_gb": disk_gb, "image": "debian-12",
+            "labels": payload["labels"], "delete_at": worker.profile["delete_at"],
+            "cleanup": worker.profile["cleanup"], "idle_shutdown_s": worker.idle_shutdown_s,
+            "hourly_cents": worker.hourly_cents,
+            // The most it can cost: running every hour until Compute Engine
+            // deletes it. Idle power-off makes the real figure far smaller.
+            "most_cents_if_never_idle": worker.hourly_cents * hours,
+            // pd-balanced at about 10 US cents per GB-month, boot disk included.
+            "disk_cents_per_month": (disk_gb + 30) * 10,
+            "metadata_keys": payload["metadata"]["items"].as_array().into_iter().flatten()
+                .map(|i| i["key"].clone()).collect::<Vec<_>>(),
+        });
+        if args["confirm"] != true {
+            return Ok(json!({"dry_run": true, "would_create": plan,
+                             "next": "the same call with confirm: true (--yes) creates the VM and records it"}));
+        }
+        let mut created = Ok(());
+        with_remote(&worker, &mut |remote| {
+            // The runner goes first: the VM fetches it at its first boot.
+            exec_host::upload_runner(remote.store)?;
+            ops.ledger.record(
+                &ops.actor,
+                None,
+                "create_worker",
+                "requested",
+                json!({"worker": worker.name, "instance": worker.instance, "machine_type": worker.machine_type,
+                       "delete_at": worker.profile["delete_at"]}),
+            )?;
+            created = remote.vm.create(&payload);
+            Ok(())
+        })?;
+        if let Err(error) = created {
+            // The insert may have made a VM all the same: record the worker
+            // so it can be seen and removed, and say so.
+            if !crate::provider::made_nothing(&error) {
+                ops.ledger.add_worker(&worker)?;
+            }
+            return Err(error.context(format!(
+                "creating {} did not finish; `worker show {}` says whether it exists",
+                worker.instance, worker.name
+            )));
+        }
+        ops.ledger.add_worker(&worker)?;
+        ops.ledger.record(
+            &ops.actor,
+            None,
+            "add_worker",
+            "ok",
+            json!({"worker": worker.name, "created": true}),
+        )?;
+        let mut shown = worker.summary();
+        shown["created"] = json!(plan);
+        shown["next"] = json!("worker show: the first boot installs the toolset, which takes several minutes");
+        return Ok(shown);
+    }
     ops.ledger.add_worker(&worker)?;
     ops.ledger
         .record(&ops.actor, None, "add_worker", "ok", json!({"worker": worker.name}))?;
     Ok(worker.summary())
+}
+
+/// Forget a worker, and for an exec host modelpnt made, delete its VM and
+/// disks when asked. A host still running a task is not deleted.
+fn remove_worker(ops: &Ops, args: &Value, with_remote: WithRemote) -> Result<Value> {
+    let name = text(args, "name")?;
+    let used: Vec<String> = ops
+        .ledger
+        .workspaces()?
+        .into_iter()
+        .filter(|w| w.worker == name)
+        .map(|w| w.name)
+        .collect();
+    ensure!(
+        used.is_empty(),
+        "worker `{name}` is the worker of workspace {}; remove that first",
+        used.join(", ")
+    );
+    let worker = worker_named(ops, name)?;
+    let mut removed = json!({"worker": name, "removed": true});
+    if args["delete_vm"] == true {
+        ensure!(
+            worker.exec_host() && worker.profile["created"] == true,
+            "modelpnt deletes only an exec host it created; this VM is the person's to delete"
+        );
+        if let Some(holder) = ops.ledger.busy_with(name)? {
+            bail!("worker `{name}` still has task {holder}; cancel it or wait for it first");
+        }
+        ops.ledger.record(
+            &ops.actor,
+            None,
+            "delete_worker_vm",
+            "requested",
+            json!({"worker": name, "instance": worker.instance}),
+        )?;
+        with_remote(&worker, &mut |remote| remote.vm.delete())?;
+        removed["vm_deleted"] = json!(true);
+        removed["note"] = json!("the VM and its disks are deleted; the bucket is untouched");
+    } else {
+        // The VM and the bucket are the person's: only the record goes.
+        removed["note"] = json!("the VM and the bucket are untouched");
+    }
+    ensure!(ops.ledger.forget_worker(name)?, "there is no worker `{name}`");
+    ops.ledger
+        .record(&ops.actor, None, "remove_worker", "ok", json!({"worker": name}))?;
+    Ok(removed)
 }
 
 /// What the runner last said about itself, checked field by field.
@@ -434,6 +626,10 @@ fn heartbeat(store: &dyn Store, worker: &str) -> Result<Value> {
 
 fn show_worker(worker: &Worker, remote: &Remote) -> Value {
     let mut shown = worker.summary();
+    if worker.exec_host() {
+        // Past its date, a host modelpnt made should be gone: say so loudly.
+        shown["delete_overdue"] = json!(exec_host::overdue(&worker.profile, ledger::now()));
+    }
     let mut problems = Vec::new();
     let mut note = |what: &str, error: anyhow::Error| problems.push(format!("{what}: {}", said(&error)));
     match remote.vm.status() {
@@ -509,6 +705,12 @@ fn prepare(ops: &Ops, args: &Value) -> Result<Prepared> {
     ensure!((1..=86400).contains(&timeout_s), "`timeout_s` must be from 1 to 86400");
     let workspace = workspace_named(ops, text(args, "workspace")?)?;
     let worker = worker_named(ops, args["worker"].as_str().unwrap_or(&workspace.worker))?;
+    // A command line runs only where the person provisioned for it.
+    ensure!(
+        recipe != exec_host::RECIPE || worker.exec_host(),
+        "`{recipe}` runs only on an exec host, and worker `{}` is not one",
+        worker.name
+    );
     Ok(Prepared {
         workspace,
         worker,
@@ -520,19 +722,39 @@ fn prepare(ops: &Ops, args: &Value) -> Result<Prepared> {
 
 fn plan_task(ops: &Ops, args: &Value, open: impl FnOnce(&Worker, &str) -> Result<Value>) -> Result<Value> {
     let p = prepare(ops, args)?;
-    let shot = snapshot::build(Path::new(&p.workspace.root), &p.workspace.patterns)?;
-    let claim = claim_of(&p.workspace.name, &p.recipe, &p.params, &shot.sha256);
     let mut plan = json!({
         "dry_run": true, "workspace": p.workspace.name, "worker": p.worker.name, "recipe": p.recipe,
-        "params": p.params, "timeout_s": p.timeout_s, "source_sha256": shot.sha256, "files": shot.files,
-        "bytes": shot.bytes, "archive_bytes": shot.archive.len(),
-        "already_queued": ops.ledger.live_task(&claim)?,
+        "params": p.params, "timeout_s": p.timeout_s,
         "estimated_max_cents": cents(p.worker.hourly_cents, p.timeout_s),
         "idle_tail_cents": cents(p.worker.hourly_cents, p.worker.idle_shutdown_s),
     });
+    let source_sha256 = if p.recipe == exec_host::RECIPE {
+        // Counts and hashes only, as for a snapshot; nothing is sent.
+        let survey = exec_host::survey(
+            Path::new(&p.workspace.root),
+            &p.workspace.patterns,
+            &ops_dir(ops),
+            &p.workspace.name,
+            &place(&p.worker),
+        )?;
+        for (key, value) in survey.as_object().into_iter().flatten() {
+            plan[key] = value.clone();
+        }
+        plan["host_busy_with"] = json!(ops.ledger.busy_with(&p.worker.name)?);
+        survey["tree_sha256"].as_str().unwrap_or_default().to_string()
+    } else {
+        let shot = snapshot::build(Path::new(&p.workspace.root), &p.workspace.patterns)?;
+        plan["source_sha256"] = json!(shot.sha256);
+        plan["files"] = json!(shot.files);
+        plan["bytes"] = json!(shot.bytes);
+        plan["archive_bytes"] = json!(shot.archive.len());
+        shot.sha256
+    };
+    let claim = claim_of(&p.workspace.name, &p.recipe, &p.params, &source_sha256);
+    plan["already_queued"] = json!(ops.ledger.live_task(&claim)?);
     // What the cloud says is a courtesy in a plan: without a credential the
     // plan still stands, and says what it could not see.
-    let seen = open(&p.worker, &shot.sha256)
+    let seen = open(&p.worker, &source_sha256)
         .unwrap_or_else(|e| json!({"worker_status": "unknown", "worker_problem": said(&e)}));
     for (key, value) in seen.as_object().into_iter().flatten() {
         plan[key] = value.clone();
@@ -542,23 +764,54 @@ fn plan_task(ops: &Ops, args: &Value, open: impl FnOnce(&Worker, &str) -> Result
 
 /// The cloud half of a plan: whether the snapshot is already uploaded and
 /// whether the VM would need starting. Reads only.
-fn plan_remote(remote: &Remote, source_sha256: &str) -> Result<Value> {
+fn plan_remote(remote: &Remote, source_sha256: &str, exec: bool) -> Result<Value> {
     let status = remote.vm.status()?;
+    let name = if exec {
+        format!("sync/trees/{source_sha256}.json")
+    } else {
+        format!("source/{source_sha256}.tar.gz")
+    };
     Ok(json!({
         "worker_status": status,
         "worker_needs_start": !matches!(status.as_str(), "RUNNING" | "PROVISIONING" | "STAGING"),
-        "source_uploaded": remote.store.exists(&format!("source/{source_sha256}.tar.gz"))?,
+        "source_uploaded": remote.store.exists(&name)?,
     }))
 }
 
-fn run_task(ops: &Ops, p: &Prepared, remote: &Remote) -> Result<Value> {
-    let shot = snapshot::build(Path::new(&p.workspace.root), &p.workspace.patterns)?;
-    let claim = claim_of(&p.workspace.name, &p.recipe, &p.params, &shot.sha256);
-    // The snapshot goes first: it is named by its content, so writing it
+/// The folder beside the ledger where per-workspace sync caches live.
+fn ops_dir(ops: &Ops) -> PathBuf {
+    ops.db_path.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+/// Which bucket and prefix a worker's synced files are in.
+fn place(worker: &Worker) -> String {
+    format!("{}/{}", worker.bucket, worker.prefix)
+}
+
+fn run_task(ops: &Ops, p: &Prepared, remote: &Remote, replacing: Option<&str>) -> Result<Value> {
+    // The source goes first: it is named by its content, so writing it
     // twice, or for a task that turns out to be queued already, harms
-    // nothing, and no manifest ever names a snapshot that is not there.
-    let source = format!("source/{}.tar.gz", shot.sha256);
-    let uploaded = !remote.store.exists(&source)? && remote.store.put(&source, &shot.archive, true)?;
+    // nothing, and no manifest ever names source that is not there.
+    let (source_sha256, uploaded, files, sync) = if p.recipe == exec_host::RECIPE {
+        // Only what changed since the last sync is sent. (exec_host)
+        let synced = exec_host::push(
+            Path::new(&p.workspace.root),
+            &p.workspace.patterns,
+            &ops_dir(ops),
+            &p.workspace.name,
+            &place(&p.worker),
+            remote.store,
+        )?;
+        let sent = synced.summary["sent_files"].as_u64().unwrap_or_default() > 0;
+        let files = synced.summary["files"].as_u64().unwrap_or_default();
+        (synced.tree_sha256, sent, files, Some(synced.summary))
+    } else {
+        let shot = snapshot::build(Path::new(&p.workspace.root), &p.workspace.patterns)?;
+        let source = format!("source/{}.tar.gz", shot.sha256);
+        let uploaded = !remote.store.exists(&source)? && remote.store.put(&source, &shot.archive, true)?;
+        (shot.sha256, uploaded, shot.files as u64, None)
+    };
+    let claim = claim_of(&p.workspace.name, &p.recipe, &p.params, &source_sha256);
     let now = ledger::now();
     // The owner is the actor's word; anything unusual in it stays here.
     let owner: String = ops
@@ -573,18 +826,41 @@ fn run_task(ops: &Ops, p: &Prepared, remote: &Remote) -> Result<Value> {
         worker: p.worker.name.clone(),
         recipe: p.recipe.clone(),
         params: p.params.clone(),
-        source_sha256: shot.sha256.clone(),
+        source_sha256: source_sha256.clone(),
         claim,
         timeout_s: p.timeout_s,
         owner,
         submitted_at: now,
     };
-    let holder = ops.ledger.claim_task(&row)?;
-    if holder != row.task_id {
-        let mut earlier = ops.ledger.task(&holder)?.unwrap_or_else(|| json!({"task_id": holder}));
+    let already = |holder: &str| -> Result<Value> {
+        let mut earlier = ops.ledger.task(holder)?.unwrap_or_else(|| json!({"task_id": holder}));
         earlier["already"] = json!(true);
         earlier["next"] = json!("wait_task");
-        return Ok(earlier);
+        Ok(earlier)
+    };
+    if p.worker.exec_host() {
+        // The same work asked for again is the task already there.
+        if let Some(holder) = ops.ledger.live_task(&row.claim)? {
+            return already(&holder);
+        }
+        // One heavy job per host: a second is refused, never queued behind
+        // the first, unless the caller names the task it replaces.
+        if let Some(replaced) = replacing {
+            cancel_task(ops, replaced, remote)?;
+        }
+        if let Some(holder) = ops.ledger.claim_host(&row, replacing)? {
+            bail!(
+                "worker `{}` is busy with task {holder}: one run at a time per exec host. Wait for it \
+                 (wait_task), or pass replace_task_id: {holder} to stop it and run this instead",
+                p.worker.name
+            );
+        }
+    } else {
+        ensure!(replacing.is_none(), "`replace_task_id` is for an exec host's runs only");
+        let holder = ops.ledger.claim_task(&row)?;
+        if holder != row.task_id {
+            return already(&holder);
+        }
     }
     let id = &row.task_id;
     // Status before the manifest: once the runner can see the task, the
@@ -628,7 +904,13 @@ fn run_task(ops: &Ops, p: &Prepared, remote: &Remote) -> Result<Value> {
     )?;
     let mut result = json!({"task_id": id, "state": "queued", "workspace": row.workspace, "worker": row.worker,
         "recipe": row.recipe, "source_sha256": row.source_sha256, "source_uploaded": uploaded,
-        "files": shot.files, "estimated_max_cents": estimate, "next": "wait_task"});
+        "files": files, "estimated_max_cents": estimate, "next": "wait_task"});
+    if let Some(sync) = sync {
+        result["sync"] = sync;
+    }
+    if let Some(replaced) = replacing {
+        result["replaced"] = json!(replaced);
+    }
     // Only now, with the manifest in the queue, is the VM looked at: a
     // worker that powered off a moment ago is started again.
     let vm = ensure_running(ops, &row.worker, remote, id);
@@ -646,6 +928,12 @@ fn task_row(ops: &Ops, task_id: &str) -> Result<Value> {
     ops.ledger
         .task(task_id)?
         .with_context(|| format!("there is no task `{task_id}` in this ledger; `task list` shows them"))
+}
+
+/// Whether a worker is an exec host, whose queued tasks are checked for a
+/// manifest that never arrived: such a task would hold the host forever.
+fn exec_queued(ops: &Ops, worker: &str) -> bool {
+    ops.ledger.worker(worker).ok().flatten().is_some_and(|w| w.exec_host())
 }
 
 /// One of the task's JSON objects, refused unless it is about this task.
@@ -702,7 +990,7 @@ fn refresh(ops: &Ops, task_id: &str, remote: &Remote) -> Result<Value> {
         .and_then(|v| v["state"].as_str())
         .unwrap_or(&before)
         .to_string();
-    if before == UNSENT && state == "queued" {
+    if (before == UNSENT || exec_queued(ops, &worker)) && state == "queued" && status.is_some() {
         // The status object is our own. Only a manifest says the task
         // reached the worker.
         let reached = remote.store.exists(&format!("queue/{worker}/{task_id}.json"))?
@@ -733,6 +1021,15 @@ fn refresh(ops: &Ops, task_id: &str, remote: &Remote) -> Result<Value> {
                                  "sccache_hits": count(&result["cache"]["sccache_hits"]),
                                  "sccache_misses": count(&result["cache"]["sccache_misses"])});
         shown["refusal"] = clean(&result["refusal"], 500);
+        // A synced file the bucket lost: forget what this machine believes
+        // is stored, so the next run checks every file again.
+        if result["refusal"]
+            .as_str()
+            .is_some_and(|r| r.starts_with(exec_host::MISSING))
+        {
+            let workspace = shown["workspace"].as_str().unwrap_or_default().to_string();
+            exec_host::forget_stored(&ops_dir(ops), &workspace);
+        }
         shown["artifacts"] = json!(good);
         shown["artifacts_refused"] = if refused > 0 { json!(refused) } else { Value::Null };
         // A result for other source than was queued is not this task's.
@@ -759,6 +1056,10 @@ fn refresh(ops: &Ops, task_id: &str, remote: &Remote) -> Result<Value> {
         )?;
     }
     shown["done"] = json!(terminal(&state) || state == UNSENT);
+    if shown["recipe"] == exec_host::RECIPE && result.is_some() {
+        shown["outputs_at"] = json!(format!("tasks/{task_id}/artifacts/outputs.json"));
+        shown["next"] = json!("pull_artifact brings the log's artifacts and the named output folders here");
+    }
     if state == "queued" {
         let vm = ensure_running(ops, &worker, remote, task_id);
         for (key, value) in vm.as_object().into_iter().flatten() {
@@ -911,17 +1212,39 @@ fn pull_artifacts(ops: &Ops, args: &Value, store: &dyn Store) -> Result<Value> {
         };
         items.push(json!({"name": name, "sha256": sha256, "bytes": bytes, "outcome": outcome}));
     }
+    // A command's output folders come back by their paths under `dir`,
+    // only the files that differ from what is already there.
+    let mut outputs = Value::Null;
+    if listed.iter().any(|a| a["name"] == "outputs.json")
+        && (wanted.is_empty() || wanted.iter().any(|w| w == "outputs.json"))
+        && let Some(listing) = exec_host::outputs_listing(store, task_id)?
+    {
+        outputs = exec_host::pull_outputs(&listing, &dir, store)?;
+    }
     ops.ledger.record(
         &ops.actor,
         None,
         "pull_artifact",
         "ok",
-        json!({"task_id": task_id, "artifacts": items}),
+        json!({"task_id": task_id, "artifacts": items, "outputs": outputs}),
     )?;
-    Ok(json!({"task_id": task_id, "dir": dir.to_string_lossy(), "artifacts": items}))
+    let mut pulled = json!({"task_id": task_id, "dir": dir.to_string_lossy(), "artifacts": items});
+    if !outputs.is_null() {
+        pulled["outputs"] = outputs;
+    }
+    Ok(pulled)
 }
 
 // ---- the operations
+
+fn live_remote(ops: &Ops, worker: &Worker, step: &mut dyn FnMut(&Remote) -> Result<()>) -> Result<()> {
+    let bucket = Bucket::new(&ops.settings, &worker.bucket, &worker.prefix)?;
+    let vm = NamedVm::new(&ops.settings, &worker.project, &worker.zone, &worker.instance)?;
+    step(&Remote {
+        store: &bucket,
+        vm: &vm,
+    })
+}
 
 /// Run one of the task operations. Arguments were checked against the
 /// table; what the table cannot say is checked here.
@@ -942,28 +1265,9 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
                 .record(&ops.actor, None, tool, "ok", json!({"workspace": name}))?;
             return Ok(json!({"workspace": name, "removed": true}));
         }
-        "add_worker" => return add_worker(ops, args),
+        "add_worker" => return add_worker(ops, args, &|w, step| live_remote(ops, w, step)),
         "list_workers" => return page(ops.ledger.workers()?.iter().map(Worker::summary).collect()),
-        "remove_worker" => {
-            let name = text(args, "name")?;
-            let used: Vec<String> = ops
-                .ledger
-                .workspaces()?
-                .into_iter()
-                .filter(|w| w.worker == name)
-                .map(|w| w.name)
-                .collect();
-            ensure!(
-                used.is_empty(),
-                "worker `{name}` is the worker of workspace {}; remove that first",
-                used.join(", ")
-            );
-            ensure!(ops.ledger.forget_worker(name)?, "there is no worker `{name}`");
-            ops.ledger
-                .record(&ops.actor, None, tool, "ok", json!({"worker": name}))?;
-            // The VM and the bucket are the person's: only the record goes.
-            return Ok(json!({"worker": name, "removed": true, "note": "the VM and the bucket are untouched"}));
-        }
+        "remove_worker" => return remove_worker(ops, args, &|w, step| live_remote(ops, w, step)),
         "list_tasks" => {
             let state = args["state"].as_str();
             let rows = ops.ledger.tasks(args["workspace"].as_str(), state, 100_000)?;
@@ -977,7 +1281,7 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
                     store: &bucket,
                     vm: &vm,
                 };
-                plan_remote(&remote, source_sha256)
+                plan_remote(&remote, source_sha256, worker.exec_host())
             });
         }
         "show_worker" | "start_worker" | "stop_worker" => worker_named(ops, text(args, "name")?)?,
@@ -996,7 +1300,7 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
     match tool {
         "show_worker" => Ok(show_worker(&worker, &remote)),
         "start_worker" | "stop_worker" => switch_worker(ops, tool, &worker, &remote),
-        "run_task" => run_task(ops, &prepare(ops, args)?, &remote),
+        "run_task" => run_task(ops, &prepare(ops, args)?, &remote, args["replace_task_id"].as_str()),
         "show_task" => {
             let task_id = text(args, "task_id")?;
             let mut shown = refresh(ops, task_id, &remote)?;

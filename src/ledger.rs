@@ -129,7 +129,8 @@ CREATE TABLE IF NOT EXISTS workers (
     machine_type TEXT NOT NULL,
     hourly_cents INTEGER NOT NULL,
     idle_shutdown_s INTEGER NOT NULL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    profile TEXT
 );
 CREATE TABLE IF NOT EXISTS workspaces (
     name TEXT PRIMARY KEY,
@@ -347,6 +348,14 @@ fn upgrade(db: &Connection) -> Result<()> {
         if !columns.iter().any(|c| c == column) {
             db.execute_batch(&format!("ALTER TABLE benchmarks ADD COLUMN {column} {kind}"))?;
         }
+    }
+    // An exec host's profile: owner, purpose, lifetime and cleanup. (docs/exec-hosts.md)
+    let mut statement = db.prepare("SELECT name FROM pragma_table_info('workers')")?;
+    let columns: Vec<String> = statement
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !columns.iter().any(|c| c == "profile") {
+        db.execute_batch("ALTER TABLE workers ADD COLUMN profile TEXT")?;
     }
     Ok(())
 }

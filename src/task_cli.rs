@@ -3,7 +3,7 @@
 //! into the arguments of its operation in the table; the dispatcher does
 //! the rest, so `--json` is the MCP result. (IFACE-001)
 
-use clap::{Subcommand, builder::PossibleValuesParser};
+use clap::{Args, Subcommand, builder::PossibleValuesParser};
 use serde_json::{Value, json};
 
 use modelpnt::{table::TASK_STATES, tasks};
@@ -82,45 +82,76 @@ impl WorkspaceCommand {
     }
 }
 
+#[derive(Args)]
+pub struct AddWorker {
+    /// Worker name: lowercase letters, digits and hyphens.
+    name: String,
+    /// Google Cloud project the VM is in.
+    #[arg(long)]
+    project: String,
+    /// The VM's zone, such as us-central1-a.
+    #[arg(long)]
+    zone: String,
+    /// The VM's instance name.
+    #[arg(long)]
+    instance: String,
+    /// Cloud Storage bucket tasks travel through, without gs://.
+    #[arg(long)]
+    bucket: String,
+    /// Folder in the bucket.
+    #[arg(long, default_value = "mp")]
+    prefix: String,
+    /// The VM's machine type; an exec host created here defaults to n2d-standard-16.
+    #[arg(long)]
+    machine_type: Option<String>,
+    /// What the VM costs an hour while running, in US cents.
+    #[arg(long)]
+    hourly_cents: Option<i64>,
+    /// Seconds the worker waits with an empty queue before it powers off; 0 is never.
+    #[arg(long, default_value_t = 900)]
+    idle_shutdown_s: i64,
+    /// exec-host: a host for heavy commands from an agent on this machine.
+    #[arg(long, value_parser = PossibleValuesParser::new(["task", modelpnt::exec_host::PROFILE]))]
+    profile: Option<String>,
+    /// Exec hosts only: create the VM. Spends: needs --yes; without it, the plan.
+    #[arg(long)]
+    create: bool,
+    /// Exec hosts: who the host is for, as a label.
+    #[arg(long)]
+    owner: Option<String>,
+    /// Exec hosts: what the host is for, as a label.
+    #[arg(long)]
+    purpose: Option<String>,
+    /// Exec hosts: days until the host must be gone.
+    #[arg(long, default_value_t = modelpnt::exec_host::DEFAULT_LIFETIME_DAYS)]
+    lifetime_days: i64,
+    /// Exec hosts created here: the data disk at /work, in GB.
+    #[arg(long, default_value_t = modelpnt::exec_host::DEFAULT_DISK_GB)]
+    disk_gb: i64,
+    /// Exec hosts created here: the account the VM runs as.
+    #[arg(long)]
+    service_account: Option<String>,
+    /// Confirm the creation and its spend.
+    #[arg(long)]
+    yes: bool,
+}
+
 #[derive(Subcommand)]
 pub enum WorkerCommand {
-    /// Record an existing VM as a task worker; the VM is not created or changed.
-    Add {
-        /// Worker name: lowercase letters, digits and hyphens.
-        name: String,
-        /// Google Cloud project the VM is in.
-        #[arg(long)]
-        project: String,
-        /// The VM's zone, such as us-central1-a.
-        #[arg(long)]
-        zone: String,
-        /// The VM's instance name.
-        #[arg(long)]
-        instance: String,
-        /// Cloud Storage bucket tasks travel through, without gs://.
-        #[arg(long)]
-        bucket: String,
-        /// Folder in the bucket.
-        #[arg(long, default_value = "mp")]
-        prefix: String,
-        /// The VM's machine type, for the record.
-        #[arg(long)]
-        machine_type: String,
-        /// What the VM costs an hour while running, in US cents.
-        #[arg(long)]
-        hourly_cents: i64,
-        /// Seconds the worker waits with an empty queue before it powers off; 0 is never.
-        #[arg(long, default_value_t = 900)]
-        idle_shutdown_s: i64,
-    },
+    /// Record an existing VM as a task worker, or create an exec host (--profile exec-host --create --yes).
+    // Boxed: these flags make the variant many times larger than the others.
+    Add(Box<AddWorker>),
     /// A worker's record, VM status, last heartbeat and queue length.
     Show(Named),
     /// Recorded workers.
     List(Page),
-    /// Forget a worker; the VM and bucket are untouched. Needs --yes.
+    /// Forget a worker; the VM and bucket are untouched unless --delete-vm. Needs --yes.
     Remove {
         #[command(flatten)]
         target: Named,
+        /// Also delete the VM and its disks: only an exec host modelpnt created.
+        #[arg(long)]
+        delete_vm: bool,
         /// Confirm the removal.
         #[arg(long)]
         yes: bool,
@@ -146,25 +177,51 @@ pub enum WorkerCommand {
 impl WorkerCommand {
     pub fn arguments(self) -> (&'static str, Value) {
         match self {
-            Self::Add {
-                name,
-                project,
-                zone,
-                instance,
-                bucket,
-                prefix,
-                machine_type,
-                hourly_cents,
-                idle_shutdown_s,
-            } => (
-                "add_worker",
-                json!({"name": name, "project": project, "zone": zone, "instance": instance, "bucket": bucket,
-                       "prefix": prefix, "machine_type": machine_type, "hourly_cents": hourly_cents,
-                       "idle_shutdown_s": idle_shutdown_s}),
-            ),
+            Self::Add(add) => {
+                let AddWorker {
+                    name,
+                    project,
+                    zone,
+                    instance,
+                    bucket,
+                    prefix,
+                    machine_type,
+                    hourly_cents,
+                    idle_shutdown_s,
+                    profile,
+                    create,
+                    owner,
+                    purpose,
+                    lifetime_days,
+                    disk_gb,
+                    service_account,
+                    yes,
+                } = *add;
+                let mut args = json!({"name": name, "project": project, "zone": zone, "instance": instance,
+                       "bucket": bucket, "prefix": prefix, "machine_type": machine_type,
+                       "hourly_cents": hourly_cents, "idle_shutdown_s": idle_shutdown_s, "profile": profile,
+                       "owner": owner, "purpose": purpose, "service_account": service_account});
+                // The profile's own values only with the profile, so a plain
+                // worker's call is what it always was.
+                if args["profile"] == modelpnt::exec_host::PROFILE {
+                    args["lifetime_days"] = json!(lifetime_days);
+                    args["disk_gb"] = json!(disk_gb);
+                }
+                if create {
+                    args["create"] = json!(true);
+                    args["confirm"] = json!(yes);
+                }
+                ("add_worker", args)
+            }
             Self::Show(t) => ("show_worker", json!({"name": t.name})),
             Self::List(page) => ("list_workers", page.args()),
-            Self::Remove { target, yes } => confirmed("remove_worker", "name", target.name, yes),
+            Self::Remove { target, delete_vm, yes } => {
+                let (tool, mut args) = confirmed("remove_worker", "name", target.name, yes);
+                if delete_vm {
+                    args["delete_vm"] = json!(true);
+                }
+                (tool, args)
+            }
             Self::Start { target, yes } => confirmed("start_worker", "name", target.name, yes),
             Self::Stop { target, yes } => confirmed("stop_worker", "name", target.name, yes),
         }
@@ -222,6 +279,12 @@ pub struct TaskSpec {
     /// decimate-glb only: the share of each file's own triangles to keep, 1 to 99. Give this or --faces.
     #[arg(long)]
     percent: Option<i64>,
+    /// run-command only: folders under the workspace root to bring back.
+    #[arg(long, num_args = 1..)]
+    outputs: Vec<String>,
+    /// run-command only: the program and its arguments, after `--`; no shell.
+    #[arg(last = true)]
+    command: Vec<String>,
 }
 
 impl TaskSpec {
@@ -237,6 +300,12 @@ impl TaskSpec {
         if !self.test_args.is_empty() {
             args["test_args"] = json!(self.test_args);
         }
+        if !self.outputs.is_empty() {
+            args["outputs"] = json!(self.outputs);
+        }
+        if !self.command.is_empty() {
+            args["command"] = json!(self.command);
+        }
         args
     }
 }
@@ -249,6 +318,9 @@ pub enum TaskCommand {
     Run {
         #[command(flatten)]
         spec: TaskSpec,
+        /// Exec hosts only: the task now holding the host, to stop it and run this instead.
+        #[arg(long)]
+        replace_task_id: Option<String>,
         /// Confirm the upload and the spend.
         #[arg(long)]
         yes: bool,
@@ -294,9 +366,14 @@ impl TaskCommand {
     pub fn arguments(self, recipe: Option<String>) -> (&'static str, Value) {
         match self {
             Self::Plan(spec) => ("plan_task", spec.arguments(recipe)),
-            Self::Run { spec, yes } => {
+            Self::Run {
+                spec,
+                replace_task_id,
+                yes,
+            } => {
                 let mut args = spec.arguments(recipe);
                 args["confirm"] = json!(yes);
+                args["replace_task_id"] = json!(replace_task_id);
                 ("run_task", args)
             }
             Self::Show { target, log_tail_bytes } => (

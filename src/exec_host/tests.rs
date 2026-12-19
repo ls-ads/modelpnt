@@ -1,0 +1,297 @@
+//! The exec-host profile, the tree sync and outputs back, against a bucket
+//! held in memory. Nothing here reaches a network.
+use super::*;
+use crate::{snapshot::tests::Tree, storage::memory::Memory};
+
+const NOW: f64 = 1_797_624_900.0; // 2026-12-18T20:15:00Z
+
+fn worker() -> ledger::Worker {
+    ledger::Worker {
+        name: "heavy-1".into(),
+        project: "my-project".into(),
+        zone: "us-central1-a".into(),
+        instance: "heavy-1".into(),
+        bucket: "my-bucket".into(),
+        prefix: "mp".into(),
+        machine_type: DEFAULT_MACHINE_TYPE.into(),
+        hourly_cents: DEFAULT_HOURLY_CENTS,
+        idle_shutdown_s: 900,
+        profile: Value::Null,
+    }
+}
+
+fn host_args() -> Value {
+    json!({"owner": "someone", "purpose": "game-builds", "lifetime_days": 10})
+}
+
+const ACCOUNT: &str = "worker@my-project.iam.gserviceaccount.com";
+
+#[test]
+fn every_exec_host_records_owner_purpose_lifetime_and_cleanup() {
+    let made = profile(&host_args(), true, NOW).unwrap();
+    assert_eq!(made["kind"], PROFILE);
+    assert_eq!(
+        (made["owner"].as_str(), made["purpose"].as_str()),
+        (Some("someone"), Some("game-builds"))
+    );
+    assert_eq!(made["delete_at"], "2026-12-28T20:15:00Z");
+    assert_eq!(made["cleanup"], "deleted-at-date");
+    let adopted = profile(&host_args(), false, NOW).unwrap();
+    assert_eq!(adopted["cleanup"], "person-removes");
+    // Without an owner or a purpose, or past the longest lifetime, no host.
+    for bad in [
+        json!({"purpose": "x"}),
+        json!({"owner": "x"}),
+        json!({"owner": "Some One", "purpose": "x"}),
+        json!({"owner": "a", "purpose": "b", "lifetime_days": 91}),
+        json!({"owner": "a", "purpose": "b", "lifetime_days": 0}),
+    ] {
+        assert!(profile(&bad, true, NOW).is_err(), "{bad}");
+    }
+    assert!(overdue(&made, NOW + 11.0 * 86_400.0) && !overdue(&made, NOW));
+}
+
+#[test]
+fn a_new_host_is_deleted_at_its_date_and_holds_nothing_secret() {
+    let mut w = worker();
+    w.profile = profile(&host_args(), true, NOW).unwrap();
+    let body = payload(&w, ACCOUNT, &w.profile).unwrap();
+    assert_eq!(body["name"], "heavy-1");
+    assert_eq!(body["machineType"], "zones/us-central1-a/machineTypes/n2d-standard-16");
+    assert_eq!(body["scheduling"]["terminationTime"], "2026-12-28T20:15:00Z");
+    assert_eq!(body["scheduling"]["instanceTerminationAction"], "DELETE");
+    // Both disks go with the VM: nothing is left billing after the date.
+    let disks = body["disks"].as_array().unwrap();
+    assert!(disks.iter().all(|d| d["autoDelete"] == true));
+    assert_eq!(disks[1]["deviceName"], "mp-work");
+    assert_eq!(disks[1]["initializeParams"]["diskSizeGb"], "200");
+    assert_eq!(
+        body["serviceAccounts"],
+        json!([{"email": ACCOUNT, "scopes": [STORAGE_SCOPE]}])
+    );
+    assert_eq!(
+        body["labels"],
+        json!({"managed-by": "modelpnt", "modelpnt-profile": "exec-host", "owner": "someone",
+               "purpose": "game-builds", "delete-after": "2026-12-28", "cleanup": "deleted_at_date"})
+    );
+    let items: BTreeMap<String, String> = body["metadata"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["key"].as_str().unwrap().into(), i["value"].as_str().unwrap().into()))
+        .collect();
+    assert_eq!(
+        items.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "block-project-ssh-keys",
+            "mp-bucket",
+            "mp-idle-shutdown-s",
+            "mp-prefix",
+            "mp-profile",
+            "mp-runner-sha256",
+            "mp-worker",
+            "startup-script"
+        ]
+    );
+    // Nothing connects to it: no SSH key, and project keys are refused.
+    assert_eq!(items["block-project-ssh-keys"], "TRUE");
+    assert_eq!(items["mp-profile"], "exec-host");
+    assert_eq!(items["startup-script"], STARTUP_SCRIPT);
+    assert_eq!(
+        items["mp-runner-sha256"],
+        format!("{:x}", Sha256::digest(RUNNER_FILES[0].1))
+    );
+    // The toolset is the startup script's, and it installs no agent CLI.
+    let script = STARTUP_SCRIPT.to_ascii_lowercase();
+    for tool in [
+        "mesa-vulkan-drivers",
+        "clang",
+        "lld",
+        "libudev-dev",
+        "libasound2-dev",
+        "rsync",
+        "python3",
+    ] {
+        assert!(script.contains(tool), "{tool}");
+    }
+    for agent in ["opencode", "agy", "anthropic", "gemini", "claude"] {
+        assert!(!script.contains(agent), "the startup script mentions {agent}");
+    }
+    assert!(payload(&w, "someone@gmail.com", &w.profile).is_err());
+    let mut small = w.profile.clone();
+    small["disk_gb"] = json!(10);
+    assert!(payload(&w, ACCOUNT, &small).is_err());
+}
+
+#[test]
+fn a_command_is_a_list_of_words_and_outputs_are_folders_under_the_root() {
+    assert_eq!(
+        params(&json!({"command": ["cargo", "build", "--release"], "outputs": ["captures"]})).unwrap(),
+        json!({"command": ["cargo", "build", "--release"], "outputs": ["captures"]})
+    );
+    assert_eq!(
+        params(&json!({"command": ["blender", "-b"]})).unwrap(),
+        json!({"command": ["blender", "-b"]})
+    );
+    let long = "x".repeat(MOST_ARG_CHARS + 1);
+    for bad in [
+        json!({}),
+        json!({"command": []}),
+        json!({"command": "cargo build"}),
+        json!({"command": ["-x"]}),
+        json!({"command": ["a\nb"]}),
+        json!({"command": ["cargo", 3]}),
+        json!({"command": [long]}),
+        json!({"command": vec!["x"; MOST_ARGS + 1]}),
+        json!({"command": ["x"], "outputs": ["../up"]}),
+        json!({"command": ["x"], "outputs": ["/abs"]}),
+        json!({"command": ["x"], "outputs": ["c:/x"]}),
+        json!({"command": ["x"], "outputs": ["a\\b"]}),
+    ] {
+        assert!(params(&bad).is_err(), "{bad}");
+    }
+}
+
+fn place() -> &'static str {
+    "my-bucket/mp"
+}
+
+fn uploads(store: &Memory, top: &str) -> usize {
+    store.puts.borrow().iter().filter(|(n, _)| n.starts_with(top)).count()
+}
+
+#[test]
+fn a_small_edit_sends_only_what_changed() {
+    let tree = Tree::new("exec-sync");
+    tree.file("Cargo.toml", "[workspace]\n")
+        .file("src/main.rs", "fn main() {}\n")
+        .file("assets/big.bin", "BIG ASSET")
+        .file("assets/copy.bin", "BIG ASSET")
+        .file(".env", "SECRET=sentinel-env-value")
+        .file("target/debug/game", "built");
+    let cache = Tree::new("exec-cache");
+    let patterns = vec!["**".to_string(), "!target/**".to_string()];
+    let store = Memory::default();
+    let push = || push(&tree.0, &patterns, &cache.0, "my-game", place(), &store).unwrap();
+
+    let first = push();
+    // Three distinct contents, the duplicate stored once; .env and target never.
+    assert_eq!(first.summary["files"], 4);
+    assert_eq!(first.summary["sent_files"], 3);
+    assert_eq!(uploads(&store, "sync/files/"), 3);
+    assert!(
+        store
+            .objects
+            .borrow()
+            .contains_key(&format!("sync/trees/{}.json", first.tree_sha256))
+    );
+    let listed: Value = store.json(&format!("sync/trees/{}.json", first.tree_sha256));
+    let paths: Vec<&str> = listed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f[0].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        ["Cargo.toml", "assets/big.bin", "assets/copy.bin", "src/main.rs"]
+    );
+
+    // Nothing changed: no file is asked about or sent, and the tree is the same.
+    let again = push();
+    assert_eq!(
+        (
+            again.summary["hashes_checked"].as_u64(),
+            again.summary["sent_files"].as_u64()
+        ),
+        (Some(0), Some(0))
+    );
+    assert_eq!(again.tree_sha256, first.tree_sha256);
+    assert_eq!(uploads(&store, "sync/files/"), 3);
+
+    // One edit: one file sent.
+    tree.file("src/main.rs", "fn main() { run() }\n");
+    let edited = push();
+    assert_eq!(edited.summary["sent_files"], 1);
+    assert_ne!(edited.tree_sha256, first.tree_sha256);
+    assert_eq!(uploads(&store, "sync/files/"), 4);
+
+    // The cache names files and hashes, and holds no content.
+    let cached = fs::read_to_string(cache.0.join("sync").join("my-game.json")).unwrap();
+    assert!(!cached.contains("BIG ASSET") && !cached.contains("sentinel-env-value"));
+    for bytes in store.objects.borrow().values() {
+        assert!(!String::from_utf8_lossy(bytes).contains("sentinel-env-value"));
+    }
+
+    // Another bucket knows none of it: every file is asked about there.
+    let elsewhere = Memory::default();
+    let moved = super::push(&tree.0, &patterns, &cache.0, "my-game", "other-bucket/mp", &elsewhere).unwrap();
+    assert_eq!(moved.summary["sent_files"], 3);
+
+    // The runner found a file missing: the next sync asks about every file.
+    store
+        .objects
+        .borrow_mut()
+        .retain(|name, _| !name.starts_with("sync/files/"));
+    forget_stored(&cache.0, "my-game");
+    let healed = push();
+    assert_eq!(healed.summary["sent_files"], 3);
+}
+
+#[test]
+fn a_survey_sends_nothing() {
+    let tree = Tree::new("exec-survey");
+    tree.file("a.txt", "a").file("b.txt", "bb");
+    let cache = Tree::new("exec-survey-cache");
+    let patterns = vec!["**".to_string()];
+    let seen = survey(&tree.0, &patterns, &cache.0, "ws", place()).unwrap();
+    assert_eq!(
+        (&seen["files"], &seen["bytes"], &seen["files_maybe_sent"]),
+        (&json!(2), &json!(3), &json!(2))
+    );
+    let store = Memory::default();
+    let pushed = push(&tree.0, &patterns, &cache.0, "ws", place(), &store).unwrap();
+    assert_eq!(seen["tree_sha256"], pushed.tree_sha256.as_str());
+    let after = survey(&tree.0, &patterns, &cache.0, "ws", place()).unwrap();
+    assert_eq!(after["files_maybe_sent"], 0);
+}
+
+fn listing(files: Value) -> Value {
+    json!({"protocol": 1, "task_id": "t-20261218T201500Z-3f9c2a1b", "files": files, "truncated": false})
+}
+
+#[test]
+fn outputs_come_back_by_path_and_only_when_they_differ() {
+    let store = Memory::default();
+    let shot = b"png bytes".to_vec();
+    let digest = format!("{:x}", Sha256::digest(&shot));
+    store
+        .objects
+        .borrow_mut()
+        .insert(format!("sync/files/{digest}"), shot.clone());
+    let list = listing(json!([
+        ["captures/shot.png", digest, shot.len()],
+        ["captures/../../escape", digest, shot.len()],
+        ["captures/CON.txt", digest, shot.len()],
+        ["captures/Shot.png", digest, shot.len()],
+        ["captures/bad", "nothex", 1]
+    ]));
+    let dir = Tree::new("exec-pull");
+    let first = pull_outputs(&list, &dir.0, &store).unwrap();
+    assert_eq!(
+        (&first["pulled"], &first["present"], &first["refused"]),
+        (&json!(1), &json!(0), &json!(4))
+    );
+    assert_eq!(fs::read(dir.0.join("captures").join("shot.png")).unwrap(), shot);
+    let second = pull_outputs(&list, &dir.0, &store).unwrap();
+    assert_eq!((&second["pulled"], &second["present"]), (&json!(0), &json!(1)));
+    // Bytes that do not match their hash are not kept, and nothing is left half written.
+    store
+        .objects
+        .borrow_mut()
+        .insert(format!("sync/files/{digest}"), b"tampered!".to_vec());
+    fs::remove_file(dir.0.join("captures").join("shot.png")).unwrap();
+    assert!(pull_outputs(&list, &dir.0, &store).is_err());
+    let left: Vec<_> = fs::read_dir(dir.0.join("captures")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
