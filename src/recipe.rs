@@ -267,6 +267,8 @@ pub const OUTPUT_USES: &[&str] = &["releasable", "owner-accepted", "private-stud
 /// `playtest` runs the caller's own program and reports on the run: it has
 /// no model, so its `checkpoint` and `revision` are `none`. `video` is a
 /// clip, which a step that follows a video takes as its `video` input.
+/// `audio` is a sound file, a song or a stinger: no step takes one yet, so
+/// it is a product kind and not one of `TAKES`.
 pub const PRODUCES: &[&str] = &[
     "object-mesh",
     "refiner",
@@ -279,6 +281,7 @@ pub const PRODUCES: &[&str] = &[
     "motion",
     "playtest",
     "video",
+    "audio",
 ];
 /// What one of a batch recipe's input files is to it, so a pipeline can hand
 /// it an earlier step's product without reading the script. `frames` is an
@@ -291,7 +294,7 @@ pub const TAKES: &[&str] = &["image", "mesh", "rig", "prompt", "video", "frames"
 /// of the same word only: a `mesh` a `mesh`, a `rig` a `rig`.
 /// A `report` is measurements of a run, which no later step takes.
 pub const PRODUCT_KINDS: &[&str] = &[
-    "mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report", "video",
+    "mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report", "video", "audio",
 ];
 
 /// The product kind that goes with each of `PRODUCES`: the three mesh-making
@@ -1843,6 +1846,7 @@ mod tests {
         assert_eq!(
             seen,
             [
+                "ace-music-v1-flash",
                 "anytop",
                 "blip-3d",
                 "bpt",
@@ -1955,6 +1959,40 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// A song is no clip: `audio` is its own kind, made by a recipe that
+    /// says so, and nothing takes one as an input yet.
+    #[test]
+    fn an_audio_recipe_hands_on_a_sound_file_and_nothing_takes_one() {
+        let song = BATCH
+            .replace("inputs = source.png", "inputs = prompt.txt")
+            .replace("outputs = candidate.glb", "outputs = song.flac")
+            .replace(
+                "gated =",
+                "produces = audio\ntakes = prompt prompt.txt\nproduct = audio song.flac\ngated =",
+            );
+        let recipe = parse_batch(&song).unwrap();
+        assert_eq!(recipe.produces, "audio");
+        assert_eq!(product_kind("audio"), "audio");
+        assert_eq!(
+            recipe.summary()["product"],
+            json!({"kind": "audio", "file": "song.flac"})
+        );
+        // The two statements still have to agree, in both directions.
+        let clip = song.replace("product = audio song.flac", "product = video song.flac");
+        assert!(parse_batch(&clip).unwrap_err().to_string().contains("produces audio"));
+        let mesh = BATCH.replace("gated =", "product = audio candidate.glb\ngated =");
+        assert!(
+            parse_batch(&mesh)
+                .unwrap_err()
+                .to_string()
+                .contains("produces object-mesh")
+        );
+        // No recipe takes a sound file as an input.
+        assert!(!TAKES.contains(&"audio"));
+        let fed = song.replace("takes = prompt prompt.txt", "takes = audio prompt.txt");
+        assert!(parse_batch(&fed).unwrap_err().to_string().contains("not one of image"));
     }
 
     #[test]
