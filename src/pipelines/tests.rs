@@ -230,7 +230,12 @@ impl World {
                         .ledger
                         .record("mcp:test", None, "run_batch", "started", detail)
                         .unwrap();
-                    json!({"batch_id": batch_id, "state": "running", "max_cost_usd": 0.5})
+                    // A Pod that did not answer inside the call is `booting`.
+                    match *self.batch_state.borrow() {
+                        "booting" => json!({"batch_id": batch_id, "state": "booting", "max_cost_usd": 0.5,
+                            "start_by": "2026-12-19T10:20:00Z"}),
+                        _ => json!({"batch_id": batch_id, "state": "running", "max_cost_usd": 0.5}),
+                    }
                 }
                 "show_batch" => {
                     let state = *self.batch_state.borrow();
@@ -608,6 +613,26 @@ fn stopping_a_colab_chain_cancels_its_open_steps_last_first_and_leaves_the_sessi
     assert_eq!(world.fake.live.borrow().len(), 1);
     assert_eq!(world.events().last().unwrap().0, "stopped");
     assert!(stopped["next"].as_str().unwrap().contains("stop_session"));
+}
+
+#[test]
+fn a_step_whose_pod_is_still_booting_says_that_only_a_read_starts_it() {
+    let world = World::new().with_image();
+    let mut args = character();
+    args["target"] = json!("runpod");
+    *world.batch_state.borrow_mut() = "booting";
+    let first = world.call("run_pipeline", args).unwrap();
+    assert_eq!(
+        (&first["started"], &first["step_state"]),
+        (&json!(true), &json!("booting"))
+    );
+    let next = first["next"].as_str().unwrap();
+    assert!(
+        next.starts_with("NOT STARTED YET") && next.contains("show_pipeline"),
+        "{next}"
+    );
+    assert_eq!(first["start_by"], "2026-12-19T10:20:00Z");
+    assert_eq!(states(&first)[0], "booting");
 }
 
 #[test]
