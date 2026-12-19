@@ -168,7 +168,8 @@ class RetopoTest(unittest.TestCase):
                          [str(packages / "cublas" / "include"), str(packages / "cusparse" / "include")])
         self.assertEqual(calls[0][0][-3:], ["-v", "--no-build-isolation", "some-extension"])
         self.assertEqual(os.environ["LIBRARY_PATH"].split(os.pathsep),
-                         [str(packages / "cusparse" / "lib"), "/already/there"])
+                         [str(packages / "cusparse" / "lib"), str(packages.parents[3] / "cuda-link-names"),
+                          "/already/there"])
         pinned_env.activate()
         self.assertEqual(len(os.environ["CPATH"].split(os.pathsep)), 2)
 

@@ -187,6 +187,26 @@ def activate():
     wheels = sorted(env.glob("lib/python*/site-packages/nvidia/*"))
     _prepend("CPATH", [w / "include" for w in wheels])
     _prepend("LIBRARY_PATH", [w / "lib" for w in wheels])
+    _prepend("LIBRARY_PATH", [_link_names(env, wheels)])
+
+
+def _link_names(env, wheels):
+    """A folder of unversioned names for the CUDA wheels' libraries.
+
+    The wheels ship `libnvrtc.so.12` and no `libnvrtc.so`, so a build that
+    links with `-lnvrtc` finds nothing unless the image has its own CUDA
+    toolkit (measured: `ld: cannot find -lnvrtc` on a RunPod image)."""
+    folder = env / "cuda-link-names"
+    folder.mkdir(exist_ok=True)
+    for wheel in wheels:
+        for lib in sorted((wheel / "lib").glob("lib*.so.*")):
+            name = folder / (lib.name.split(".so.")[0] + ".so")
+            if not name.exists() and not name.is_symlink():
+                try:
+                    name.symlink_to(lib)
+                except OSError:
+                    pass
+    return folder
 
 
 def _prepend(name, folders):
