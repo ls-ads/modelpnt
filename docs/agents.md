@@ -88,6 +88,17 @@ One comparison on a four-legged creature image, on a Colab A100, decided this. I
 
 The learned retopology recipes drop the texture and, on organic shapes, tear the surface. To lower the triangle count of a rigged result, decimate it in a modelling tool instead: that keeps the texture and the skin weights. `character` keeps its retopology step for hard-surface props where a clean low-poly shell matters more than texture.
 
+## Animating a rigged result
+
+No recipe here turns a rigged creature into a game-ready animation yet. Two were tried on one four-legged rig; treat both as experiments.
+
+| Recipe | What it needs | What one live run gave |
+|---|---|---|
+| `anytop` | The rig only; no prompt, a seed is the one control | A 6 s clip in about 4 minutes on an 8 GB card. The legs paddle and never reach the ground |
+| `puppeteer-anim` | The rig and a short video of that same mesh moving, from a known camera on white | Follows the video when seen from its camera; weak in depth, no ground contact, no loop. About 44 minutes on a 48 GB card |
+
+Neither makes a walk cycle to ship, and both use non-commercial weights. For two-legged, human-shaped characters, make a clip with `momask` or `hy-motion-1` and retarget it onto the rig in a modelling tool. For other shapes, animate by hand or drive the legs procedurally in the engine.
+
 ## Make a motion clip from a prompt
 
 The same four calls with the `motion` pipeline. Its input is text, sent as text:
