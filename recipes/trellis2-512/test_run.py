@@ -14,6 +14,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "batch_common")]
 import many  # noqa: E402
+import prebuilt  # noqa: E402
 import recipe_job  # noqa: E402
 import run as recipe_run  # noqa: E402
 import stages  # noqa: E402
@@ -25,6 +26,7 @@ ENVIRONMENT = {"python": "3.10.19", "torch": "2.6.0+cu124", "cuda": "12.4", "fla
 def write_glb(path):
     body = b"{}  "
     Path(path).write_bytes(struct.pack("<4sII", b"glTF", 2, 12 + len(body)) + body)
+
 
 
 class TrellisTest(unittest.TestCase):
@@ -220,6 +222,94 @@ class TrellisTest(unittest.TestCase):
         self.assertEqual(set(saved["stages"]), {"install", "weights", "generate", "validate", "preview"})
         self.assertIn("skipped", saved["preview"])
         self.assertEqual(saved["validation"]["geometry"]["faces"], 1)
+        # Not on a prebuilt image: nothing is said of one.
+        self.assertNotIn("image", saved)
+        self.assertEqual(set(saved["stages"]["install"]), {"seconds", "skipped", "cache"})
+
+    # --- the prebuilt image ------------------------------------------------
+
+    def on_image(self, pins=None):
+        """A run told it is on the recipe's prebuilt image, in a work
+        folder holding what the image build leaves."""
+        self.job["prebuilt_image"] = "registry.example/trellis-env@sha256:" + "a" * 64
+        Path("trellis").mkdir()
+        Path("env/bin").mkdir(parents=True)
+        Path("env/bin/python").write_text("")
+        prebuilt.write_marker(self.root, "trellis2-512", "install", pins or recipe_run.revisions(self.recipe),
+                              {"environment": ENVIRONMENT})
+
+    def test_on_its_prebuilt_image_install_is_skipped_once_the_environment_is_shown_to_be_the_pinned_one(self):
+        self.on_image()
+        calls = []
+        with mock.patch.object(trellis_env, "measure", return_value=ENVIRONMENT) as measure:
+            result = self.orchestrate(calls)
+        self.assertEqual(calls, ["gpu", "weights", "generate", "validate", "preview"])
+        # The marker's word was checked against what is really installed.
+        measure.assert_called_once_with(self.recipe)
+        self.assertEqual(result["image"]["reference"], self.job["prebuilt_image"])
+        self.assertIs(result["image"]["install_skipped"], True)
+        self.assertTrue(result["stages"]["install"]["skipped"])
+        self.assertEqual(result["stages"]["install"]["image"], result["image"])
+        self.assertEqual(result["environment"], ENVIRONMENT)
+        # The image holds no weights: the stage that fetches them still ran.
+        self.assertFalse(result["stages"]["weights"]["skipped"])
+
+    def test_an_image_built_from_other_pins_is_not_used_and_the_result_says_why(self):
+        other = dict(recipe_run.revisions(self.recipe), code="0" * 40, torch="2.5.0")
+        self.on_image(other)
+        calls = []
+        with mock.patch.object(trellis_env, "measure") as measure, mock.patch("sys.stdout", io.StringIO()):
+            result = self.orchestrate(calls)
+        self.assertEqual(calls, ["gpu", "install", "weights", "generate", "validate", "preview"])
+        measure.assert_not_called()
+        self.assertIs(result["image"]["install_skipped"], False)
+        self.assertIn("other pins: code, torch", result["image"]["fallback"])
+        self.assertFalse(result["stages"]["install"]["skipped"])
+        # An environment that is not the pinned one is refused the same way.
+        self.out = self.root / "second"
+        self.out.mkdir()
+        prebuilt.write_marker(self.root, "trellis2-512", "install", recipe_run.revisions(self.recipe),
+                              {"environment": ENVIRONMENT})
+        for marker in Path(stages.LOCAL_MARKERS).glob("*.json"):
+            marker.unlink()
+        calls = []
+        with mock.patch.object(trellis_env, "measure", side_effect=RuntimeError("not the pinned one")), \
+                mock.patch("sys.stdout", io.StringIO()):
+            result = self.orchestrate(calls)
+        self.assertIn("install", calls)
+        self.assertIn("did not pass its check", result["image"]["fallback"])
+
+    def test_the_install_check_says_which_image_it_ran_on(self):
+        self.job["recipe"] = dict(self.recipe, params=dict(self.recipe["params"], stop_after="install"))
+        self.recipe = self.job["recipe"]
+        self.on_image()
+        calls = []
+        with mock.patch.object(trellis_env, "measure", return_value=ENVIRONMENT):
+            self.orchestrate(calls)
+        self.assertEqual(calls, ["gpu"])
+        saved = json.loads((self.out / "install-check.json").read_text())
+        self.assertTrue(saved["image"]["install_skipped"])
+        self.assertTrue(saved["stages"]["install"]["skipped"])
+
+    def test_the_image_is_built_by_the_install_stage_from_the_recipes_own_files(self):
+        dockerfile = (HERE / "image" / "Dockerfile").read_text(encoding="utf-8")
+        # The base is pinned by digest, and it is the only image named.
+        self.assertRegex(dockerfile, r"(?m)^FROM \S+@sha256:[0-9a-f]{64}$")
+        self.assertEqual(dockerfile.count("\nFROM "), 1)
+        # Every script a run is given is in the image's build, and the
+        # stage is the recipe's own: no pip or git line of the Dockerfile's.
+        read = prebuilt.read_recipe(HERE / "recipe.ini")
+        for name in [read["entry"], "recipe.ini"] + [Path(path).name for path in read["support"]]:
+            self.assertIn(name, dockerfile, name)
+        self.assertIn('prebuilt.py" build', dockerfile)
+        for word in ("pip install", "git clone", "git+", "HF_TOKEN", "--mount=type=secret", "hf_hub"):
+            self.assertNotIn(word, dockerfile, word)
+        # One source of truth: no pin's value is written a second time here.
+        for name, value in self.recipe["pins"].items():
+            if "UNVERIFIED" not in value and len(value) >= 5:
+                self.assertNotIn(value, dockerfile, name)
+        # The recipe states no image until one has been built and its digest read.
+        self.assertNotIn("\nrunpod_image", (HERE / "recipe.ini").read_text(encoding="utf-8"))
 
     def test_stopping_after_install_never_looks_like_a_model_run(self):
         self.assertEqual(recipe_run.stop_after(self.recipe), "none")

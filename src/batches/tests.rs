@@ -1232,3 +1232,109 @@ fn a_constrained_pod_that_lands_elsewhere_is_terminated_at_once() {
         assert!(world.fake.calls.borrow().is_empty(), "nothing was handed to it");
     }
 }
+
+/// A recipe that states a prebuilt image, as `[batch] runpod_image` would.
+fn prebuilt_job(image: &str) -> Job {
+    let mut work = job(&args(json!({}))).unwrap();
+    work.recipe.runpod_image = Some(image.to_string());
+    work
+}
+
+#[test]
+fn a_recipe_that_states_a_prebuilt_image_is_planned_and_run_on_it_and_one_that_does_not_is_unchanged() {
+    let image = format!("ghcr.io/example/env-spa3d@sha256:{}", "c".repeat(64));
+    let world = world();
+    // Without the statement: the base image, and nothing said of another.
+    let plain = job(&args(json!({}))).unwrap();
+    let planned = plan(&world.ops, &world.runpod, &world.fake, &plain).unwrap();
+    assert_eq!(
+        (&planned["image"], &planned["prebuilt_image"]),
+        (&json!(IMAGE), &json!(false))
+    );
+    assert_eq!(planned["image_note"], IMAGE_NOTE);
+    // With it: the plan names the image and says when install is skipped.
+    let work = prebuilt_job(&image);
+    let planned = plan(&world.ops, &world.runpod, &world.fake, &work).unwrap();
+    assert_eq!(
+        (&planned["image"], &planned["prebuilt_image"]),
+        (&json!(image), &json!(true))
+    );
+    let note = planned["image_note"].as_str().unwrap();
+    assert!(note.contains("marker") && note.contains("No weights"), "{note}");
+    assert_eq!(planned["recipe"]["runpod_image"], image.as_str());
+    assert!(world.created().is_empty());
+
+    let started = run(&world.ops, &world.runpod, &world.fake, &work, Duration::ZERO).unwrap();
+    assert_eq!(world.created()[0]["image"], image.as_str());
+    let found = find_run(&world.ops, started["batch_id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (&found.summary()["image"], &found.summary()["prebuilt_image"]),
+        (&json!(image), &json!(true))
+    );
+    // The workload is told which image it is on, and works in the folder
+    // the image built its environment in.
+    let file = job_file(&found.detail, &work.recipe, "run.py");
+    assert_eq!(file["prebuilt_image"], image.as_str());
+    assert_eq!(file["work_dir"], "/opt/modelpnt/prebuilt/stable-point-aware-3d");
+    // A run on the base image is told neither, as before.
+    let mut base = found.detail.clone();
+    base["prebuilt_image"] = json!(false);
+    let file = job_file(&base, &plain.recipe, "run.py");
+    assert!(file.get("prebuilt_image").is_none() && file.get("work_dir").is_none());
+}
+
+/// The image a recipe ships is built from the base image the runs it
+/// replaces start on, in the folder a run on it works in.
+#[test]
+fn the_trellis_image_is_built_on_the_base_image_in_the_folder_a_run_works_in() {
+    let dockerfile = include_str!("../../recipes/trellis2-512/image/Dockerfile");
+    let from: Vec<&str> = dockerfile.lines().filter(|line| line.starts_with("FROM ")).collect();
+    assert_eq!(from, [format!("FROM {IMAGE}")]);
+    assert!(dockerfile.contains("ARG RECIPE=trellis2-512"));
+    assert!(dockerfile.contains(&format!("{PREBUILT_ROOT}/${{RECIPE}}")));
+    // Nothing the build is given may be a secret, and no weights are fetched.
+    for word in ["HF_TOKEN", "--secret", "huggingface-cli", "hf_hub_download"] {
+        assert!(!dockerfile.contains(word), "{word}");
+    }
+}
+
+/// One workflow builds every recipe image, and only when a person starts
+/// it: a batch recipe's environment is another `dockerfile` choice of the
+/// workflow that builds the deployment images, not a second workflow.
+#[test]
+fn recipe_environment_images_are_built_by_hand_by_the_one_recipe_images_workflow() {
+    let workflows = concat!(env!("CARGO_MANIFEST_DIR"), "/.github/workflows");
+    let names: Vec<String> = std::fs::read_dir(workflows)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("image"))
+        .collect();
+    assert_eq!(names, ["recipe-images.yml"]);
+    let workflow = include_str!("../../.github/workflows/recipe-images.yml");
+    let triggers = workflow
+        .split("\non:\n")
+        .nth(1)
+        .unwrap()
+        .split("\npermissions:")
+        .next()
+        .unwrap();
+    assert!(triggers.contains("workflow_dispatch:"));
+    for word in ["push:", "pull_request", "schedule:", "workflow_run:"] {
+        assert!(!triggers.contains(word), "{word}");
+    }
+    assert!(workflow.contains("permissions:\n  contents: read\n  packages: write\n"));
+    // The image is pushed straight from the builder, never loaded, and
+    // named and labelled from the workflow's own context.
+    for word in [
+        "image/Dockerfile",
+        "push: true",
+        "${GITHUB_REPOSITORY,,}",
+        "prebuilt.py labels",
+        "org.opencontainers.image.source=",
+        "cache-to: type=registry",
+        "GITHUB_STEP_SUMMARY",
+    ] {
+        assert!(workflow.contains(word), "{word}");
+    }
+    assert!(!workflow.contains("load: true"));
+}

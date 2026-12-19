@@ -7,7 +7,9 @@ none of its own. Stages, in order:
     gpu       the card and its memory, checked against the recipe's minimum
     install   the pinned Python, torch and CUDA toolkit in the run's own
               folder, then TRELLIS.2 at its pinned commit and its native
-              extensions: see trellis_env.py
+              extensions: see trellis_env.py. On the recipe's prebuilt
+              image the environment is already there and is used when it
+              is shown to be this recipe's: see prebuilt.py
     weights   the pinned checkpoints, and the person's DINOv3 copy, checked
     generate  image -> mesh -> textured GLB
     validate  geometry read back from the GLB
@@ -36,6 +38,7 @@ import subprocess
 import sys
 
 import many
+import prebuilt
 import stages
 import trellis_env
 
@@ -326,9 +329,16 @@ INSTALLED = ("env", "python", "cuda", "trellis", "env-constraints.txt")
 
 
 def install(run, child):
-    work = Path.cwd()
-    return run.stage("install", lambda: child("install"), local=[work / "trellis", trellis_env.interpreter(work)],
-                     key=install_key(run.recipe), cache=INSTALLED)
+    """The install stage. On a prebuilt image (prebuilt.py) the environment
+    is already in the work folder: it is used when the image's marker names
+    exactly this recipe's pins and the environment's own versions are the
+    pinned ones, and built as on any image when not."""
+    work, recipe = Path.cwd(), run.recipe
+    local, key = [work / "trellis", trellis_env.interpreter(work)], install_key(recipe)
+    image = prebuilt.adopt(run, "install", key, revisions(recipe), local, lambda: trellis_env.measure(recipe))
+    info = run.stage("install", lambda: child("install"), local=local, key=key, cache=INSTALLED)
+    prebuilt.note(run, "install", image)
+    return info
 
 
 def install_check(run, child):
@@ -340,6 +350,7 @@ def install_check(run, child):
         "model_run": False, "gpu": check_gpu(child), "environment": install(run, child).get("environment", {}),
         "revisions": revisions(recipe), "unverified": recipe.get("unverified", []),
         "stages": {name: {"seconds": s["seconds"], "skipped": s["skipped"]} for name, s in run.stages.items()},
+        **prebuilt.result_fact(run, "install"),
     }
     stages.write_json(run.path("install-check.json"), report)
     return {"file": run.name("install-check.json"), "outputs": []}
@@ -367,7 +378,7 @@ def orchestrate_many(run, inputs, form, child=child):
     return many.result(run, form, entries + missing, revisions(recipe), {
         "environment": run.recorded("install").get("environment", {}),
         "gpu": gpu or {"name": made.get("gpu", ""), "note": "every item was restored, not rerun, on this runtime"},
-        "load_s": made.get("load_s"), "resolution": 512, "textured": True,
+        "load_s": made.get("load_s"), "resolution": 512, "textured": True, **prebuilt.result_fact(run, "install"),
     })
 
 
@@ -406,6 +417,7 @@ def orchestrate(run, inputs, child=child):
         "gpu": gpu or {"name": made.get("gpu", ""), "note": "generate was restored, not rerun, on this runtime"},
         "peak_vram_bytes": made.get("peak_vram_bytes"), "generate_timings": made.get("timings", {}),
         "resolution": 512, "textured": True, "validation": validation, "preview": preview,
+        **prebuilt.result_fact(run, "install"),
     })
 
 

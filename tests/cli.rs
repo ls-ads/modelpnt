@@ -3065,3 +3065,67 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
         "refused calls and plans write nothing: {after:?}"
     );
 }
+
+/// A batch recipe's own prebuilt image is named by digest or not at all:
+/// both faces refuse a tag the same way, from the recipe file, before
+/// RunPod is asked anything, and both take a digest and go on to RunPod.
+/// (The plan and run on such an image are in src/batches/tests.rs.)
+#[test]
+fn a_prebuilt_image_named_by_tag_is_refused_by_both_faces_and_one_named_by_digest_is_taken() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "prebuilt-image");
+    // A copy of a shipped batch recipe with its shared scripts, laid out
+    // as in the repository so its `support` paths hold.
+    let shipped = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("recipes");
+    let recipes = run.home.join("recipes");
+    for folder in ["stable-point-aware-3d", "batch_common"] {
+        std::fs::create_dir_all(recipes.join(folder)).unwrap();
+        for file in std::fs::read_dir(shipped.join(folder)).unwrap() {
+            let file = file.unwrap().path();
+            if file.is_file() {
+                std::fs::copy(&file, recipes.join(folder).join(file.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+    let path = recipes.join("stable-point-aware-3d").join("recipe.ini");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let state = |image: &str| {
+        let text = original.replacen("[batch]", &format!("[batch]\nrunpod_image = {image}"), 1);
+        assert_ne!(text, original);
+        std::fs::write(&path, text).unwrap();
+    };
+    let recipe = path.to_str().unwrap();
+    let cli = [
+        "batch",
+        "plan",
+        "--recipe",
+        recipe,
+        "--bucket",
+        "art",
+        "--prefix",
+        "art/x",
+        "--max-run-s",
+        "3600",
+    ];
+    let mcp = json!({"recipe": recipe, "bucket": "art", "prefix": "art/x", "max_run_s": 3600});
+
+    state("ghcr.io/example/env:latest");
+    let (ok, _, err) = run.modelpnt(&cli);
+    assert!(!ok && err.contains("pinned by digest"), "{err}");
+    let replies = run.serve(&[initialize(), tool_call(1, "plan_batch", mcp.clone())]);
+    let (failed, text) = tool_text(&replies, 1);
+    assert!(failed && text.contains("pinned by digest"), "{text}");
+    assert!(seen.lock().unwrap().is_empty(), "nothing was asked of RunPod");
+
+    // By digest the recipe is taken, and the plan goes on to RunPod's GPU
+    // list, which this stand-in does not keep: both faces get that far.
+    state(&format!("ghcr.io/example/env@sha256:{}", "a".repeat(64)));
+    let (ok, _, err) = run.modelpnt(&cli);
+    assert!(!ok && !err.contains("pinned by digest"), "{err}");
+    let asked = seen.lock().unwrap().len();
+    assert!(asked > 0, "the CLI went on to RunPod");
+    let replies = run.serve(&[initialize(), tool_call(1, "plan_batch", mcp)]);
+    let (failed, text) = tool_text(&replies, 1);
+    assert!(failed && !text.contains("pinned by digest"), "{text}");
+    assert!(seen.lock().unwrap().len() > asked, "and so did the MCP server");
+}
