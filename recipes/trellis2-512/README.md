@@ -1,11 +1,11 @@
 # trellis2-512
 
-TRELLIS.2 image to textured GLB at 512, as a `kind = batch` recipe for a Colab GPU. `owner-accepted`: non-commercial use only. **No run has finished**: two runs on an A100 failed in the install stage. The second built the environment and failed compiling nvdiffrast, with no compiler output; the cause is not confirmed. See [Image-to-3D batch recipes](../../docs/cloud-art.md) for how to run it and what survives.
+TRELLIS.2 image to textured GLB at 512, as a `kind = batch` recipe for a Colab GPU. `owner-accepted`: non-commercial use only. What has run, and where, is in [`verified.ini`](../verified.ini). See [Image-to-3D batch recipes](../../docs/cloud-art.md) for how to run it and what survives.
 
 | | |
 | --- | --- |
-| Entry | `run.py`, with `../batch_common/stages.py`, `../batch_common/pinned_env.py` and `../batch_common/trellis_env.py` |
-| Inputs | `source.png` (yours), and `dino/` with the pinned DINOv3 `config.json`, `preprocessor_config.json` and `model.safetensors` (staged by modelpnt) |
+| Entry | `run.py`, with `../batch_common/stages.py`, `../batch_common/pinned_env.py`, `../batch_common/trellis_env.py` and `../batch_common/many.py` |
+| Inputs | `source.png` (yours), or `items.tar` of many (below), and `dino/` with the pinned DINOv3 `config.json`, `preprocessor_config.json` and `model.safetensors` (staged by modelpnt) |
 | Outputs | `candidate.glb`, `validation.json`, `preview-030.png`, `preview-210.png`, `result.json` |
 | GPU | 24 GB or more. A100 first. L4 is borderline and unverified. |
 | Gated | `facebook/dinov3-vitl16-pretrain-lvd1689m` always. `briaai/RMBG-2.0` only if `background` names it. |
@@ -34,6 +34,21 @@ Environment: the install stage does not use the Colab image's Python, torch or C
 Install-only run: set `stop_after = install` in `[params]` and run as usual, on the same accelerator. The run checks the GPU, builds the environment, writes `install-check.json` (`"model_run": false`, the environment's versions, stage times) and stops. It fetches no weights, generates nothing and writes no `result.json`; the weights and generate stages refuse to start in that mode. Set it back to `none` for a real run: on the same runtime the finished install is reused.
 
 Unverified: that the native extensions compile in this environment, the CPython patch release and the unpinned pip packages, peak memory, install and run time. Untested choice: `background = ZhengPeng7/BiRefNet` (MIT). There is no attention option: TRELLIS.2's sparse attention accepts only flash-attn or xformers, so the recipe always uses flash-attn.
+
+## Many pictures in one run
+
+Stage `items.tar` in place of `source.png` and one run makes every picture in it. The archive holds `NAME.png` cutouts at its top, 1 to 64 of them (`tar -cf items.tar -C pictures .`); `NAME` is letters, digits, `.`, `_` and `-`. The DINOv3 files are staged and checked as for a single run, and the call is the same: the form follows from which input the prefix holds, and a prefix with both is refused.
+
+- The install and the weights are paid once, and the pipeline is loaded once: every picture goes through it in the same process.
+- Each picture gets `out/items/NAME/` with `candidate.glb`, `validation.json`, `preview-030.png`, `preview-210.png` and its own `result.json` (state, seconds, timings, peak memory, the licence and restriction, every revision).
+- A picture that fails (not a transparent cutout, out of memory) is recorded as `failed` with its reason and the next one runs. One that could not finish before the run's hard stop is `not started`.
+- The run's `result.json` lists every item under `items` and says `result`: `passed`, `partial` or `failed`. A `partial` run still ends `finished`.
+- `out/meshes.tar` holds the finished meshes as `NAME.glb` with `items.json`: it is what `unirig`'s many-items form takes, and what `pipeline run --many` copies to it.
+- A rerun of the prefix makes only the pictures that are not proven finished.
+
+**One live run.** Four cutouts on a RunPod RTX A5000, 2026-12-19: all four finished. Install 1098 s and weights 12 s, once; pipeline load 81 s, once; then 91, 51, 51 and 26 s for the four pictures (219 s together), the first being slower as the first always is. Peak GPU memory as torch counts it was 2.8 GB during each. A single run of one picture on the same GPU type pays the install, the weights and the load for that one picture.
+
+See [many items in one run](../../docs/cloud-art.md#many-items-in-one-run).
 
 Pins come from an earlier private worker script, this repository's earlier worker and upstream's `setup.sh` at the pinned commit.
 

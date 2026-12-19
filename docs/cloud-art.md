@@ -41,6 +41,8 @@ The input is one of `[batch] inputs`. The revision is a full 40-digit commit. Th
 
 An optional `[batch] shared_from = FILE` names one of the recipe's own JSON inputs. That file's `shared` object may then name further inputs that are staged under other prefixes of the same bucket, each with the SHA-256 its bytes must have: `"shared": {"data.tar.gz": {"prefix": "playtest/data-3f2a", "sha256": "..."}}`. The launcher reads each from `PREFIX/inputs/NAME`, in place, and ends the run before the entry script starts when one is missing or has other bytes. A name the recipe already lists under `inputs` cannot be replaced this way, and nothing outside an `inputs/` folder of the run's bucket can be named. `headless-app` uses it for a data archive that many builds share; a recipe without the line reads its own prefix only.
 
+Two optional `[batch]` lines give a recipe a many-items form, in which one run works through an archive of inputs: `many_takes = image items.tar` and `many_product = mesh meshes.tar`. Both or neither. The first names the archive staged in place of the one `takes` input of that kind; the second names the archive of products, of the kind `product` is. Each is a plain `.tar` name that is not among `inputs` or `outputs`, and a `private-study` recipe may not have the form. See [many items in one run](#many-items-in-one-run).
+
 Deploy, fanout, cache and the other endpoint operations refuse a batch recipe in one line. `colab run --recipe` refuses an endpoint recipe the same way. Batch recipes load by path only. None is compiled in until it has run for real.
 
 ## Before spending
@@ -254,6 +256,54 @@ What comes out, under `gs://BUCKET/art/stump-01-retopo/out/`:
 - `result.json`: as for any recipe, with the second recipe's own licence and restriction. It does not repeat the first run's: a mesh made by chaining is bound by both, and both `result.json` files are its record.
 
 These recipes build their own Python and torch, as TRELLIS.2 does, because upstream documents torch 2.1 and the two MeshAnything models need flash-attn, which has no wheel for the Colab image's versions. Upstream warns that a soft, blobby input cannot be drawn well in a few hundred faces; whether a 512 TRELLIS.2 mesh is sharp enough is not known.
+
+## Many items in one run
+
+A run pays for its machine, its install and its weights before the first result. `trellis2-512` and `unirig` therefore each have a second form that takes many items in one run. Nothing in the call changes: the form follows from what is staged under the run's prefix.
+
+| | Single form | Many-items form |
+| --- | --- | --- |
+| `trellis2-512` reads | `inputs/source.png` | `inputs/items.tar`, holding `NAME.png` cutouts |
+| `trellis2-512` writes | `out/candidate.glb` and its files | `out/items/NAME/` for each, `out/meshes.tar`, `out/result.json` |
+| `unirig` reads | `inputs/mesh.glb` | `inputs/meshes.tar`, holding `NAME.glb` meshes |
+| `unirig` writes | `out/rigged.glb` and its files | `out/items/NAME/` for each, `out/rigs.tar`, `out/result.json` |
+
+**The archive.** A tar of plain files at its top, each named `NAME.png` (or `NAME.glb`), 1 to 64 of them, each at most 256 MiB. `NAME` is the item: letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 64 characters. A folder, a link, another suffix, a name twice or a stray file such as `Thumbs.db` is refused before anything runs, so nothing is written outside the item's own folder. `tar -cf items.tar -C pictures .` makes one from a folder of pictures; the leading `./` that writes is accepted. A prefix that holds both the archive and the single input is refused by the launcher: which one the run meant cannot be known.
+
+**Each item** gets a folder `out/items/NAME/` with what a single run writes: the product (`candidate.glb` or `rigged.glb`), `validation.json`, and its own `result.json` with the item's state, seconds, timings, peak GPU memory and the same licence, restriction, gated repositories and revisions a single run records. `trellis2-512` adds the two preview frames. Each finished item is a stage of its own (`item-NAME`), so it is uploaded when it ends and survives a machine that is taken back.
+
+**One failing does not stop the next.** A picture that is not a transparent cutout, a mesh upstream cannot rig, an out-of-memory error: the item is `failed`, its `result.json` says why in one line, and the run goes on. The traceback is in `run.log`.
+
+**The hard stop.** Before each item the run compares the time left before its hard stop, less 90 seconds for packing, with what an item may take: a fixed 240 seconds for the first, then a quarter more than the slowest item so far. An item that might not finish is `not started`, and so is every one after it; they are never half made. Run the same prefix again and only they run.
+
+**The run's `result.json`** has `form: "many"` and `items`, one entry for each with `name`, `state` (`finished`, `failed`, `not started`, or `not supplied` for one the step before did not finish), `seconds`, `timings`, `peak_vram_bytes`, and `reused: true` for one an earlier run of the prefix had finished. Beside them: `finished`, `failed`, `not_started`, `not_supplied`, `items_s`, the highest `peak_vram_bytes`, and `result`: `passed` when every item finished, `partial` when some did, `failed` when none did. Only `failed` ends the run as failed. A `partial` run ends `finished`, so that the items that are done go on to the next step: read `result` and the counts, not only the run's state.
+
+**The product archive** (`meshes.tar`, `rigs.tar`) holds each finished item's product as `NAME.glb`, and `items.json`, the list of every item with its state. It is exactly what the next recipe's many-items form takes, and that run reports the items the list says are missing as `not supplied`.
+
+**A rerun** of the same prefix skips every item whose product is proven finished for the same file, pins and params, and makes the rest. When all are proven, nothing is made again.
+
+**What loads once.** In `trellis2-512` the pipeline is loaded once and every picture goes through it in the same process. In `unirig` the install and the weights download are paid once, but upstream's three commands are still three processes for each mesh, so the two checkpoints are read from disk again for each item. That is deliberate for now: upstream's directory mode would share one process, and one mesh it cannot handle would then end the rest.
+
+**By hand**, the chain is two runs and one copy inside the bucket:
+
+```sh
+T=recipes/trellis2-512/recipe.ini
+U=recipes/unirig/recipe.ini
+tar -cf items.tar -C pictures .
+modelpnt input send --bucket BUCKET --prefix art/herd-01/mesh --name items.tar --path items.tar --yes
+modelpnt --recipe "$T" batch run --bucket BUCKET --prefix art/herd-01/mesh --max-run-s 7200 --yes
+modelpnt batch show --batch-id b-0123456789ab
+gcloud storage cp gs://BUCKET/art/herd-01/mesh/out/meshes.tar gs://BUCKET/art/herd-01/rig/inputs/meshes.tar
+modelpnt --recipe "$U" batch run --bucket BUCKET --prefix art/herd-01/rig --max-run-s 7200 --yes
+```
+
+`input send` carries at most 64 MiB, which is enough for an archive of pictures and not for one of meshes: that is why the second archive is copied inside the bucket. With `colab run --detach` in place of `batch run` the same two runs go to a Colab runtime or a session.
+
+**As a pipeline** the copy is made for you. `pipeline plan` and `pipeline run` take `--many` (`"many": true` on `plan_pipeline` and `run_pipeline`): the chain is then checked and fed in its many-items form, `you_stage` asks for `items.tar`, and the final product is `rigs.tar`. Every step's recipe must have the form; a chain with `meshanything-v2` in it is refused. See [the agent guide](agents.md#many-assets-in-one-run) for the calls.
+
+**One live chain**, 2026-12-19 on RunPod, four drawn cutouts through `pipeline run --many`: `trellis2-512` on an RTX A5000 finished all four (install 1098 s, weights 12 s, load 81 s, then 91, 51, 51 and 26 s), and `unirig` on an RTX 2000 Ada rigged three of the four meshes (install 250 s, then 87, 81 and 91 s) and recorded the fourth as failed after 74 s in upstream's skin step. The two Pods were up for about 25 and 11 minutes. Four single chains would have paid both installs, both weights downloads, the load and two Pod starts four times over.
+
+Not done: `batch plan` and `pipeline plan` do not open the archive, so a refused member is found by the run in its first seconds, not by the plan; there are no per-item params (one seed and one set of params for all); and a single run of `unirig` still loads its checkpoints for each item.
 
 ## Outputs
 

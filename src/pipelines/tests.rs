@@ -652,6 +652,8 @@ fn on_runpod_each_call_starts_one_step_and_showing_never_creates_a_pod() {
     let (_, sent) = world.batch_calls.borrow().last().cloned().unwrap();
     assert_eq!(sent["prefix"], "art/stump-01/2-meshanything-v2");
     assert_eq!(sent["confirm"], true);
+    // Community Cloud unless the caller asked for Secure.
+    assert_eq!(sent["secure"], false);
     assert_eq!(made(), 2);
     // Step 2 fails: the chain has failed and step 3 is never started.
     *world.batch_state.borrow_mut() = "failed";
@@ -659,6 +661,108 @@ fn on_runpod_each_call_starts_one_step_and_showing_never_creates_a_pod() {
     assert_eq!(failed["state"], "failed");
     assert_eq!(failed["next"]["read_its_log"]["tool"], "show_batch");
     assert_eq!(made(), 2);
+}
+
+fn creatures() -> Value {
+    json!({"pipeline": "creature", "bucket": BUCKET, "prefix": PREFIX, "many": true, "confirm": true})
+}
+
+#[test]
+fn a_many_items_chain_is_fed_by_archives_and_only_recipes_with_that_form_join_it() {
+    let world = World::new();
+    let plan = world.call("plan_pipeline", creatures()).unwrap();
+    let plan = &plan["plan"];
+    assert_eq!(plan["many"], true);
+    // The caller sends one archive where a single run takes one picture.
+    assert_eq!(plan["you_stage"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["you_stage"][0]["file"], "items.tar");
+    assert_eq!(
+        plan["you_stage"][0]["to"],
+        "gs://bucket-placeholder/art/stump-01/1-trellis2-512/inputs/items.tar"
+    );
+    // One archive of meshes passes between the steps, and the product is
+    // an archive of rigs. The folders and the recipes are the single form's.
+    assert_eq!(
+        plan["steps"][1]["fed_by"],
+        json!({"step": 1, "file": "meshes.tar", "as": "meshes.tar"})
+    );
+    assert_eq!(
+        plan["final_product"]["path"],
+        "gs://bucket-placeholder/art/stump-01/2-unirig/out/rigs.tar"
+    );
+    assert_eq!(plan["use"]["output_use"], "owner-accepted");
+    // Without `many` the same chain is the single one, as it was.
+    let mut single = creatures();
+    single.as_object_mut().unwrap().remove("many");
+    let plan = world.call("plan_pipeline", single).unwrap();
+    assert_eq!(plan["plan"]["many"], false);
+    assert_eq!(plan["plan"]["you_stage"][0]["file"], "source.png");
+    assert_eq!(plan["plan"]["steps"][1]["fed_by"]["file"], "candidate.glb");
+    // A recipe that takes one item a run cannot be a step of it.
+    let mut mixed = creatures();
+    mixed["pipeline"] = json!("character");
+    let refused = format!("{:#}", world.call("plan_pipeline", mixed).unwrap_err());
+    assert!(
+        refused.contains("meshanything-v2") && refused.contains("no many-items form"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_many_items_chain_on_runpod_wants_the_archive_and_copies_the_archive_on() {
+    // The single picture is not what this chain reads.
+    let world = World::new().with_image();
+    let mut args = creatures();
+    args["target"] = json!("runpod");
+    args["secure"] = json!(true);
+    let refused = world.call("run_pipeline", args.clone()).unwrap_err().to_string();
+    assert!(
+        refused.contains("items.tar") && refused.contains("nothing was started"),
+        "{refused}"
+    );
+    world.put(&format!("{PREFIX}/1-trellis2-512/inputs/items.tar"), b"pictures");
+    let first = world.call("run_pipeline", args.clone()).unwrap();
+    assert_eq!((&first["at_step"], &first["started"]), (&json!(1), &json!(true)));
+    // The run is the recipe's own file: its form follows from what is staged.
+    let (_, sent) = world.batch_calls.borrow().last().cloned().unwrap();
+    assert!(sent["recipe"].as_str().unwrap().ends_with("trellis2-512/recipe.ini"));
+    // Asked for Secure Cloud, each step's Pod is, and so is the next call's.
+    assert_eq!(sent["secure"], true);
+    *world.batch_state.borrow_mut() = "finished";
+    let shown = world
+        .call("show_pipeline", json!({"pipeline_id": first["pipeline_id"]}))
+        .unwrap();
+    // The call that starts the next step is still a many-items one.
+    assert_eq!(shown["next"]["start_it"]["args"]["many"], true);
+    assert_eq!(shown["next"]["start_it"]["args"]["secure"], true);
+    world.put("art/stump-01/1-trellis2-512/out/meshes.tar", b"meshes from step 1");
+    *world.batch_state.borrow_mut() = "running";
+    let second = world.call("run_pipeline", args).unwrap();
+    assert_eq!((&second["at_step"], &second["started"]), (&json!(2), &json!(true)));
+    assert_eq!(
+        world.holds("art/stump-01/2-unirig/inputs/meshes.tar").unwrap(),
+        b"meshes from step 1"
+    );
+    assert!(world.holds("art/stump-01/2-unirig/inputs/mesh.glb").is_none());
+}
+
+#[test]
+fn a_many_items_chain_on_colab_hands_the_next_step_the_archive() {
+    let world = World::new();
+    world.put(&format!("{PREFIX}/1-trellis2-512/inputs/items.tar"), b"pictures");
+    world.session();
+    let answer = world.call("run_pipeline", creatures()).unwrap();
+    assert_eq!(states(&answer), ["queued", "queued"]);
+    let jobs = world.jobs();
+    assert_eq!(
+        jobs[1]["input_from"],
+        json!({"run": run_ids(&answer)[0], "prefix": "art/stump-01/1-trellis2-512", "out_name": "out",
+            "file": "meshes.tar", "as": "meshes.tar"})
+    );
+    // The launcher is told the form by the recipe, and picks by what it finds.
+    assert_eq!(jobs[0]["recipe"]["many"]["takes"]["file"], "items.tar");
+    assert_eq!(jobs[0]["inputs"][0], "source.png");
+    assert_eq!(jobs[1]["recipe"]["many"]["takes"]["replaces"], "mesh.glb");
 }
 
 #[test]

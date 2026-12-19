@@ -88,6 +88,50 @@ One comparison on a four-legged creature image, on a Colab A100, decided this. I
 
 The learned retopology recipes drop the texture and, on organic shapes, tear the surface. To lower the triangle count of a rigged result, decimate it in a modelling tool instead: that keeps the texture and the skin weights. `character` keeps its retopology step for hard-surface props where a clean low-poly shell matters more than texture.
 
+## Many assets in one run
+
+To make many creatures, do not run the chain once for each picture: every run pays for its machine, its install and its weights again. Run the chain once in its many-items form. You send one archive of pictures; each step works through all of them on one machine; the result is one archive of rigged GLBs and a folder for each item. [How the form works](cloud-art.md#many-items-in-one-run).
+
+The pictures are transparent PNG cutouts, as for a single run, named for the asset: `fox.png` becomes the item `fox`. A name is letters, digits, `.`, `_` and `-`. Put nothing else in the archive, and at most 64 pictures.
+
+```sh
+tar -cf items.tar -C pictures .          # 25 pictures: pictures/fox.png, pictures/owl.png, ...
+```
+
+**On RunPod**, a Pod for each step, so two confirmed calls:
+
+```json
+{"tool": "plan_pipeline", "args": {"pipeline": "creature", "asset": "herd-01", "many": true, "target": "runpod", "max_run_s": 7200}}
+{"tool": "send_input", "args": {"prefix": "art/herd-01/1-trellis2-512", "name": "items.tar", "path": "C:/work/items.tar", "confirm": true}}
+{"tool": "run_pipeline", "args": {"pipeline": "creature", "asset": "herd-01", "many": true, "target": "runpod", "max_run_s": 7200, "confirm": true}}
+{"tool": "show_pipeline", "args": {"pipeline_id": "p-0123456789ab"}}
+```
+
+When `show_pipeline` says `state: "waiting"`, make the call in `next.start_it`: the same `run_pipeline` again, which copies `meshes.tar` into the rig step's inputs and starts its Pod. At a terminal the same is `modelpnt pipeline plan|run --pipeline creature --asset herd-01 --many --target runpod --max-run-s 7200`, with `--yes` on `run`, and `modelpnt input send` for the archive.
+
+If `run_pipeline` answers that RunPod created no Pod, Community Cloud had none of that GPU to give at that moment, whatever the plan's stock figure said. Call again, or add `"secure": true` (`--secure`) to both calls: each step's Pod then comes from Secure Cloud, at its price.
+
+**On a Colab session**, both steps are queued at once and the second starts by itself:
+
+```json
+{"tool": "start_session", "args": {"confirm": true}}
+{"tool": "send_input", "args": {"prefix": "art/herd-01/1-trellis2-512", "name": "items.tar", "path": "C:/work/items.tar", "confirm": true}}
+{"tool": "run_pipeline", "args": {"pipeline": "creature", "asset": "herd-01", "many": true, "max_run_s": 7200, "confirm": true}}
+{"tool": "show_pipeline", "args": {"pipeline_id": "p-0123456789ab"}}
+```
+
+Call `show_pipeline` every half hour or so while it runs: it hands the session the fresh storage token a chain this long needs. `stop_session` when it has finished.
+
+What to read when it has finished:
+
+- `final_product.path` is `.../2-unirig/out/rigs.tar`: one `NAME.glb` for each creature that was rigged, and `items.json`.
+- `.../2-unirig/out/result.json` lists every item under `items` with its `state`, `seconds` and `peak_vram_bytes`, and says `result`: `passed`, `partial` or `failed`. **A step whose `result` is `partial` still ends `finished`**, so the pipeline's `state: "finished"` does not mean all 25 came through: read `finished`, `failed`, `not_started` and `not_supplied` in the last step's `result.json`. `not supplied` is an item the mesh step did not finish; its reason is in `.../1-trellis2-512/out/items/NAME/result.json`.
+- Each creature's own files are under `.../1-trellis2-512/out/items/NAME/` (`candidate.glb`, two previews, `validation.json`, `result.json`) and `.../2-unirig/out/items/NAME/` (`rigged.glb`, `validation.json`, `result.json`).
+
+`max_run_s` is each step's hard stop and must cover the whole batch: the install, then every item. One live run on RunPod, four pictures: the mesh step took 18 minutes to install, 81 seconds to load and then 26 to 91 seconds a picture on an RTX A5000; the rig step took 4 minutes to install and then about 85 seconds a mesh on an RTX 2000 Ada. For 25 that is about 45 minutes for each step, so `7200` leaves room; the run stops its work a tenth of that early to upload. A Pod ends itself when the run does, so a generous `max_run_s` costs nothing unless it is used. On a session, its lifetime has to cover both steps. An item that could not finish before the stop is `not started`, never half made. To finish those, or to retry the failed ones after replacing their pictures, send the new `items.tar` and make the same `run_pipeline` call once with `"fresh": true`: without it a finished step is skipped as a whole. Each step then runs again on a new machine, restores what is in the bucket, pays its install again, and makes only the items that are not already finished for the same file. On RunPod, start the second step with the call `show_pipeline` gives, which has no `fresh`. This path has unit tests for the recipes' side and has not been run live.
+
+Not there yet: the plan does not look inside the archive, so a wrong file name is found in the run's first seconds and not before; every item shares one seed and one set of params; and only `trellis2-512` and `unirig` have the form, so `creature` is the one defined chain that takes `many`.
+
 ## Animating a rigged result
 
 No recipe here turns a rigged creature into a game-ready animation yet. Two were tried on one four-legged rig; treat both as experiments.

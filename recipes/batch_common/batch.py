@@ -367,13 +367,18 @@ class Script:
     python       function(stage) -> the interpreter that stage runs on,
                  for a recipe whose install stage builds its own
                  environment; without it every stage runs on this one
+    many         function(script, run, inputs, child) for a recipe with a
+                 many-items form (many.py): it returns that run's result,
+                 or None when the run is the single form
     """
 
+    revisions = staticmethod(revisions)
+
     def __init__(self, file, doc, bodies, product, needs, mesh=True, check=None, extra=None, local="upstream",
-                 python=None):
+                 python=None, many=None):
         self.file, self.doc, self.bodies, self.product = Path(file).resolve(), doc, dict(bodies), product
         self.needs, self.mesh, self.check, self.extra, self.local = needs, mesh, check, extra, local
-        self.python = python
+        self.python, self.many = python, many
         if python and mesh:
             self.bodies.update(validate=self.validate, preview=self.preview)
         self.stages = tuple(name for name in CHILD_STAGES + READING_STAGES if name in self.bodies)
@@ -404,8 +409,27 @@ class Script:
         subprocess.check_call([python, str(self.file), "--stage", stage])
         return stages.read_json(Path(f"{stage}.info.json")) or {}
 
+    def prepare(self, run, child):
+        """Everything before generate: the card, the install, the weights.
+        Returns what the gpu stage found."""
+        recipe = run.recipe
+        gpu = child("gpu")
+        work = Path.cwd()
+        local = [work / self.local]
+        if self.python:
+            # The environment is the install's product as much as the checkout.
+            local.append(Path(self.python("generate")))
+        run.stage("install", lambda: child("install"), local=local, key=settings_key(recipe), shared=True)
+        if "weights" in self.bodies:
+            run.stage("weights", lambda: child("weights"), local=[work / "hf"], key=settings_key(recipe))
+        return gpu
+
     def orchestrate(self, run, inputs, child=None):
         child = child or self.child
+        if self.many:
+            result = self.many(self, run, inputs, child)
+            if result is not None:
+                return result
         recipe = run.recipe
         product = run.name(self.product)
         key = run_key(recipe, inputs)
@@ -413,15 +437,7 @@ class Script:
         # A fresh runtime that restored a finished product needs no GPU
         # stack to validate and preview it.
         if not run.proven("generate", key):
-            gpu = child("gpu")
-            work = Path.cwd()
-            local = [work / self.local]
-            if self.python:
-                # The environment is the install's product as much as the checkout.
-                local.append(Path(self.python("generate")))
-            run.stage("install", lambda: child("install"), local=local, key=settings_key(recipe), shared=True)
-            if "weights" in self.bodies:
-                run.stage("weights", lambda: child("weights"), local=[work / "hf"], key=settings_key(recipe))
+            gpu = self.prepare(run, child)
         made = run.stage("generate", lambda: child("generate"), outputs=[product], key=key)
         facts = {
             "gpu": gpu or {"name": made.get("gpu", ""), "note": "generate was restored, not rerun, on this runtime"},
@@ -465,7 +481,9 @@ class Script:
             return 0
         result = self.orchestrate(run, inputs)
         print(json.dumps({"result": run.name("result.json"), "outputs": sorted(result["outputs"])}))
-        return 0
+        # Only a run of many items says how it went as a whole, and it
+        # fails only when no item finished.
+        return 1 if result.get("result") == "failed" else 0
 
 
 class Stub:

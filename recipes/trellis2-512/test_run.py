@@ -1,16 +1,19 @@
 """python -B -m unittest discover -s recipes/trellis2-512"""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import struct
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "batch_common")]
+import many  # noqa: E402
 import recipe_job  # noqa: E402
 import run as recipe_run  # noqa: E402
 import stages  # noqa: E402
@@ -280,6 +283,171 @@ class TrellisTest(unittest.TestCase):
         calls = []
         self.orchestrate(calls)
         self.assertEqual(calls, ["gpu", "install", "generate", "validate", "preview"])
+
+    # --- the many-items form ---------------------------------------------
+
+    def stage_pictures(self, pictures):
+        """items.tar in place of source.png."""
+        (self.inputs / "source.png").unlink(missing_ok=True)
+        with tarfile.open(self.inputs / "items.tar", "w") as archive:
+            for name, data in pictures.items():
+                member = tarfile.TarInfo(f"{name}.png")
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+
+    def orchestrate_many(self, calls, job=None, clock=None):
+        run = stages.Run(job or self.job, self.out)
+        loads, made = [], []
+        torch = mock.MagicMock()
+        torch.cuda.max_memory_allocated.return_value = 11 * 2**30
+        torch.cuda.get_device_name.return_value = "Test A100"
+
+        def check_source(path, _alpha_only):
+            if path.read_bytes() == b"not a cutout":
+                raise ValueError("background = alpha-only needs a transparent cutout with an opaque subject")
+            return path.read_bytes()
+
+        def load_pipeline(_recipe):
+            loads.append(1)
+            return "pipeline", "o_voxel", 34.0
+
+        def make_glb(_recipe, pipeline, o_voxel, image, target):
+            self.assertEqual((pipeline, o_voxel), ("pipeline", "o_voxel"))
+            made.append(target.parent.name)
+            if clock:
+                clock.now += 150
+            if image == b"breaks":
+                raise RuntimeError("CUDA out of memory")
+            write_glb(target)
+            return {"sample_s": 50.0, "export_s": 8.0}
+
+        geometry = {"header_ok": True, "geometry": {"vertices": 3, "faces": 1}}
+
+        def child(stage):
+            calls.append(stage)
+            if stage == "generate":
+                with mock.patch.dict(sys.modules, {"torch": torch}), mock.patch("traceback.print_exc"), \
+                        mock.patch.object(recipe_run, "load_pipeline", load_pipeline), \
+                        mock.patch.object(recipe_run, "make_glb", make_glb), \
+                        mock.patch.object(recipe_run, "check_source", check_source), \
+                        mock.patch.object(stages, "validate_glb", return_value=geometry):
+                    return recipe_run.generate_many(run, self.inputs, many.form(run.recipe))
+            if stage == "preview":
+                with mock.patch.object(stages, "render_preview",
+                                       return_value={"renderer": "test", "frames": ["preview-030.png"]}):
+                    return recipe_run.preview_many(run)
+            if stage == "install":
+                Path("trellis").mkdir(exist_ok=True)
+                Path("env/bin").mkdir(parents=True, exist_ok=True)
+                Path("env/bin/python").write_text("")
+                return {"environment": ENVIRONMENT}
+            if stage == "weights":
+                Path("weights").mkdir(exist_ok=True)
+                Path("weights/pipeline.json").write_text("{}")
+            if stage == "gpu":
+                return {"name": "Test A100", "total_vram_bytes": 42 * 10**9, "environment": {"python": "3.13.1"}}
+            return {}
+
+        result = recipe_run.orchestrate(run, self.inputs, child=child)
+        return result, loads, made, torch
+
+    def test_the_recipe_states_a_many_items_form_that_takes_a_picture_archive(self):
+        self.assertEqual(self.recipe["many"],
+                         {"takes": {"kind": "image", "file": "items.tar", "replaces": "source.png"},
+                          "product": {"kind": "mesh", "file": "meshes.tar", "of": "candidate.glb"}})
+        self.assertIn("../batch_common/many.py", (HERE / "recipe.ini").read_text(encoding="utf-8"))
+        self.assertIn("source.png", self.recipe["inputs"])
+        self.assertNotIn("items.tar", self.recipe["inputs"])
+        # The gated DINOv3 files are staged and checked the same in both forms.
+        self.assertEqual(sorted(item["input"] for item in self.recipe["fetch"]), sorted(recipe_run.DINO_FILES))
+
+    def test_many_pictures_are_made_by_one_loaded_pipeline_each_into_its_own_folder(self):
+        self.stage_pictures({"owl": b"owl", "fox": b"fox", "flat": b"not a cutout", "big": b"breaks"})
+        calls = []
+        result, loads, made, torch = self.orchestrate_many(calls)
+        self.assertEqual(calls, ["gpu", "install", "weights", "generate", "preview"])
+        # The pipeline is loaded once, whatever the number of pictures; a
+        # picture refused before the model never reaches it.
+        self.assertEqual((loads, made), ([1], ["big", "fox", "owl"]))
+        self.assertEqual([(e["name"], e["state"]) for e in result["items"]],
+                         [("big", "failed"), ("flat", "failed"), ("fox", "finished"), ("owl", "finished")])
+        self.assertIn("out of memory", result["items"][0]["error"])
+        self.assertIn("transparent cutout", result["items"][1]["error"])
+        # The card is cleared after every picture, the failed one too.
+        self.assertEqual(torch.cuda.empty_cache.call_count, 3)
+        self.assertEqual(torch.cuda.reset_peak_memory_stats.call_count, 3)
+        fox = result["items"][2]
+        self.assertEqual((fox["peak_vram_bytes"], fox["timings"]), (11 * 2**30, {"sample_s": 50.0, "export_s": 8.0}))
+        self.assertEqual(fox["preview"]["frames"], ["preview-030.png"])
+        self.assertNotIn("preview", result["items"][0])
+        for name in ("fox", "owl"):
+            folder = self.out / "items" / name
+            self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                             ["candidate.glb", "result.json", "validation.json"])
+            saved = json.loads((folder / "result.json").read_text())
+            self.assertEqual((saved["item"], saved["state"], saved["output_use"]), (name, "finished", "owner-accepted"))
+            self.assertEqual(saved["restriction"], self.recipe["restriction"])
+            self.assertEqual(saved["revisions"]["code"], self.recipe["pins"]["code"])
+            self.assertEqual(saved["validation"]["geometry"]["faces"], 1)
+        saved = json.loads((self.out / "result.json").read_text())
+        self.assertEqual(saved, result)
+        self.assertEqual((saved["form"], saved["result"], saved["finished"], saved["failed"]), ("many", "partial", 2, 2))
+        self.assertEqual((saved["load_s"], saved["resolution"], saved["textured"]), (34.0, 512, True))
+        self.assertEqual(saved["environment"], ENVIRONMENT)
+        self.assertEqual(saved["gpu"]["image"], {"python": "3.13.1"})
+        self.assertEqual((saved["output_use"], saved["restriction"]), ("owner-accepted", self.recipe["restriction"]))
+        self.assertEqual(saved["gated"], self.recipe["gated"])
+        self.assertEqual(saved["peak_vram_bytes"], 11 * 2**30)
+        names = sorted(p.name for p in self.out.iterdir() if p.is_file() and p.name != "progress.json")
+        self.assertEqual(names, ["meshes.tar", "result.json"])
+        with tarfile.open(self.out / "meshes.tar") as archive:
+            self.assertEqual(archive.getnames(), ["items.json", "fox.glb", "owl.glb"])
+
+    def test_a_many_items_rerun_makes_only_what_is_not_proven_and_loads_nothing_when_all_is(self):
+        self.stage_pictures({"owl": b"owl", "fox": b"fox"})
+        self.orchestrate_many([])
+        calls = []
+        result, loads, made, _ = self.orchestrate_many(calls)
+        # A preview is never proven, so it is drawn again; nothing else runs.
+        self.assertEqual((calls, loads, made), (["preview"], [], []))
+        self.assertEqual((result["result"], [e["reused"] for e in result["items"]]), ("passed", [True, True]))
+        self.assertIn("restored", result["gpu"]["note"])
+        # One more picture: it alone is made, by a pipeline loaded once.
+        self.stage_pictures({"owl": b"owl", "fox": b"fox", "cat": b"cat"})
+        calls = []
+        result, loads, made, _ = self.orchestrate_many(calls)
+        self.assertEqual((calls, loads, made), (["gpu", "generate", "preview"], [1], ["cat"]))
+        self.assertEqual(result["finished"], 3)
+
+    def test_a_many_items_run_near_its_hard_stop_starts_nothing_it_cannot_finish(self):
+        self.stage_pictures({"a": b"a", "b": b"b", "c": b"c"})
+
+        class Clock:
+            now = 5000.0
+
+        clock = Clock()
+        # 90 s are kept back and the first item is allowed 240: 400 s to the
+        # stop is room for a, which takes 150 s. That leaves 160, and b may
+        # take a quarter more than a did: neither b nor c is started.
+        job = dict(self.job, stop_at_unix=5400.0)
+        with mock.patch.object(many.time, "time", lambda: clock.now):
+            result, loads, made, _ = self.orchestrate_many([], job=job, clock=clock)
+        self.assertEqual((loads, made), ([1], ["a"]))
+        self.assertEqual([e["state"] for e in result["items"]], ["finished", "not started", "not started"])
+        self.assertEqual((result["result"], result["not_started"]), ("partial", 2))
+        self.assertIn("may take 187 s", result["items"][1]["reason"])
+        # What finished is still handed on.
+        with tarfile.open(self.out / "meshes.tar") as archive:
+            self.assertEqual(archive.getnames(), ["items.json", "a.glb"])
+        # With less left than the first item is allowed, the model is not even loaded.
+        self.setUp()
+        self.stage_pictures({"a": b"a"})
+        job = dict(self.job, stop_at_unix=5200.0)
+        with mock.patch.object(many.time, "time", lambda: 5000.0):
+            result, loads, made, _ = self.orchestrate_many([], job=job)
+        self.assertEqual((loads, made), ([], []))
+        self.assertEqual((result["result"], result["not_started"]), ("failed", 1))
+        self.assertIn("hard stop", result["items"][0]["reason"])
 
 
 if __name__ == "__main__":

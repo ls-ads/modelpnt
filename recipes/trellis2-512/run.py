@@ -19,6 +19,12 @@ and install run on the runtime's own Python; everything after install
 runs on the environment install built, so nothing here depends on which
 Python or torch the Colab image ships this month. A stage that is proven
 finished is skipped; see stages.py for what counts as proof.
+
+With `items.tar` staged in place of `source.png` the run is the many-items
+form (many.py). The generate stage loads the pipeline once and makes every
+picture of the archive in turn, each into out/items/NAME/ with its own
+validation and result; the run ends with `meshes.tar` and a result that
+lists every item.
 """
 import argparse
 import hashlib
@@ -29,11 +35,17 @@ import re
 import subprocess
 import sys
 
+import many
 import stages
 import trellis_env
 
 CHILD_STAGES = ("gpu", "install", "weights", "generate", "validate", "preview")
 BACKGROUND_ALPHA = "alpha-only"
+# What a many-items run allows for loading the pipeline and its first
+# item before any has been timed. A live single run took 34 s to load and
+# 58 s to sample and export.
+FIRST_ITEM_S = 240
+ITEM_FILES = ("candidate.glb", "validation.json", "result.json")
 
 
 def parse_args(argv=None):
@@ -113,7 +125,7 @@ def check_source(path, alpha_only):
 
     with Image.open(path) as image:
         if image.format != "PNG":
-            raise ValueError("source.png must be a PNG")
+            raise ValueError(f"{Path(path).name} must be a PNG")
         if alpha_only and (image.mode != "RGBA" or image.getchannel("A").getextrema() != (0, 255)):
             raise ValueError("background = alpha-only needs a transparent cutout with an opaque subject")
         return image.copy()
@@ -166,26 +178,30 @@ def stage_weights(run, inputs):
     return {"background": choice}
 
 
-def stage_generate(run, inputs):
+def load_pipeline(recipe):
+    """The pipeline on the card, with the module that writes a GLB, and
+    how long loading took. Done once, however many images follow."""
     import time
-    import torch
 
-    recipe = run.recipe
-    alpha_only = background(recipe) == BACKGROUND_ALPHA
-    image = check_source(inputs / "source.png", alpha_only)
     sys.path.insert(0, str(Path("trellis").resolve()))
     from trellis2.pipelines import Trellis2ImageTo3DPipeline, rembg
     import o_voxel
 
-    if alpha_only:
+    if background(recipe) == BACKGROUND_ALPHA:
         # Non-opaque alpha uses TRELLIS's own crop and composite path.
         rembg.AlphaOnly = lambda: None
-    torch.cuda.reset_peak_memory_stats()
-    clock = time.perf_counter
-    times, mark = {}, clock()
+    started = time.perf_counter()
     pipeline = Trellis2ImageTo3DPipeline.from_pretrained("weights")
     pipeline.cuda()
-    times["load_s"], mark = round(clock() - mark, 3), clock()
+    return pipeline, o_voxel, round(time.perf_counter() - started, 3)
+
+
+def make_glb(recipe, pipeline, o_voxel, image, target):
+    """One image to one textured GLB at `target`. Returns the timings."""
+    import time
+
+    clock = time.perf_counter
+    times, mark = {}, clock()
     mesh = pipeline.run(image, seed=number(recipe, "seed", 0, 2**31 - 1), pipeline_type="512")[0]
     mesh.simplify(16777216)
     times["sample_s"], mark = round(clock() - mark, 3), clock()
@@ -196,8 +212,58 @@ def stage_generate(run, inputs):
         texture_size=number(recipe, "texture_size", 256, 8192),
         remesh=True, remesh_band=1, remesh_project=0, verbose=True,
     )
-    glb.export(str(run.path("candidate.glb")), extension_webp=False)
+    glb.export(str(target), extension_webp=False)
     times["export_s"] = round(clock() - mark, 3)
+    return times
+
+
+def generate_many(run, inputs, form):
+    """Every picture of the archive through one loaded pipeline. Each is
+    checked, made and read back in its own folder of the outputs; one that
+    fails is recorded and the next still runs."""
+    import torch
+
+    recipe = run.recipe
+    alpha_only = background(recipe) == BACKGROUND_ALPHA
+    items, _missing = form.unpack(inputs, Path.cwd() / many.ITEMS)
+    key_of = lambda source: generate_key(recipe, source)  # noqa: E731
+    budget = many.Budget(many.deadline(run.job), FIRST_ITEM_S)
+    loaded = []
+    # Nothing is loaded for a run that has no time left to use it.
+    if many.pending(run, items, key_of) and budget.allows():
+        loaded = load_pipeline(recipe)
+
+    def make(_name, source, folder):
+        image = check_source(source, alpha_only)
+        if not loaded:
+            raise RuntimeError("the pipeline was not loaded: no time was left for it when the stage began")
+        torch.cuda.reset_peak_memory_stats()
+        try:
+            times = make_glb(recipe, loaded[0], loaded[1], image, folder / "candidate.glb")
+            peak = int(torch.cuda.max_memory_allocated())
+        finally:
+            # What one item leaves on the card is not the next one's to carry.
+            torch.cuda.empty_cache()
+        report = stages.validate_glb(folder / "candidate.glb")
+        stages.write_json(folder / "validation.json", report)
+        return {"peak_vram_bytes": peak, "timings": times, "validation": report}
+
+    entries = many.each(run, items, key_of, make, budget, ITEM_FILES, revisions(recipe))
+    return {"items": entries, "load_s": loaded[2] if loaded else None, "gpu": torch.cuda.get_device_name(0)}
+
+
+def stage_generate(run, inputs):
+    import torch
+
+    recipe = run.recipe
+    form = many.form(recipe)
+    if form and form.staged(inputs):
+        return generate_many(run, inputs, form)
+    image = check_source(inputs / "source.png", background(recipe) == BACKGROUND_ALPHA)
+    torch.cuda.reset_peak_memory_stats()
+    pipeline, o_voxel, load_s = load_pipeline(recipe)
+    times = {"load_s": load_s}
+    times.update(make_glb(recipe, pipeline, o_voxel, image, run.path("candidate.glb")))
     return {"peak_vram_bytes": int(torch.cuda.max_memory_allocated()), "timings": times,
             "gpu": torch.cuda.get_device_name(0)}
 
@@ -210,7 +276,28 @@ def stage_validate(run, _inputs):
     return stages.validate_glb(run.path("candidate.glb"))
 
 
-def stage_preview(run, _inputs):
+def preview_many(run):
+    """Two frames of every finished item, beside its GLB, by item name.
+    Stops drawing when the run's hard stop is near: a preview is never
+    worth a result."""
+    budget = many.Budget(many.deadline(run.job), 30)
+    drawn = {}
+    for folder in sorted((run.out / many.ITEMS).glob("*/")):
+        glb = folder / "candidate.glb"
+        if not glb.is_file():
+            continue
+        if not budget.allows():
+            drawn[folder.name] = {"skipped": "no time left before the run's hard stop", "frames": []}
+            continue
+        drawn[folder.name] = stages.render_preview(
+            glb, [(folder / f"preview-{angle:03d}.png", angle) for angle in (30, 210)])
+    return drawn
+
+
+def stage_preview(run, inputs):
+    form = many.form(run.recipe)
+    if form and form.staged(inputs):
+        return preview_many(run)
     return stages.render_preview(run.path("candidate.glb"), frames(run))
 
 
@@ -258,10 +345,39 @@ def install_check(run, child):
     return {"file": run.name("install-check.json"), "outputs": []}
 
 
+def orchestrate_many(run, inputs, form, child=child):
+    """The many-items form: the same stages, with generate making every
+    picture of the archive in one process and the result listing each."""
+    recipe = run.recipe
+    items, missing = form.unpack(inputs, Path.cwd() / many.ITEMS)
+    key_of = lambda source: generate_key(recipe, source)  # noqa: E731
+    gpu, made = {}, {}
+    # A fresh runtime that restored every item's GLB needs no GPU stack.
+    if many.pending(run, items, key_of):
+        gpu = check_gpu(child)
+        install(run, child)
+        run.stage("weights", lambda: child("weights"), local=[Path.cwd() / "weights" / "pipeline.json"],
+                  key=settings_key(recipe))
+        made = child("generate")
+    entries = made.get("items") or many.each(run, items, key_of, None, many.Budget(None, 0), (), revisions(recipe))
+    drawn = child("preview")
+    for entry in entries:
+        if entry["name"] in drawn:
+            entry["preview"] = drawn[entry["name"]]
+    return many.result(run, form, entries + missing, revisions(recipe), {
+        "environment": run.recorded("install").get("environment", {}),
+        "gpu": gpu or {"name": made.get("gpu", ""), "note": "every item was restored, not rerun, on this runtime"},
+        "load_s": made.get("load_s"), "resolution": 512, "textured": True,
+    })
+
+
 def orchestrate(run, inputs, child=child):
     recipe = run.recipe
     if stop_after(recipe) == "install":
         return install_check(run, child)
+    form = many.form(recipe)
+    if form and form.staged(inputs):
+        return orchestrate_many(run, inputs, form, child)
     glb = run.name("candidate.glb")
     key = generate_key(recipe, inputs / "source.png")
     gpu = {}
@@ -306,7 +422,7 @@ def main(argv=None):
         return 0
     result = orchestrate(run, inputs)
     print(json.dumps({"result": result.get("file", run.name("result.json")), "outputs": sorted(result["outputs"])}))
-    return 0
+    return many.exit_code(result)
 
 
 if __name__ == "__main__":
