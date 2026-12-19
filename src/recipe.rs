@@ -1416,6 +1416,17 @@ mod tests {
             if recipe.produces == "retopology" {
                 continue;
             }
+            // A gated video model is its own files, every one from the
+            // repository and commit the recipe names as its checkpoint.
+            if recipe.produces == "video" {
+                for file in &recipe.fetch {
+                    assert_eq!(file.repo, recipe.checkpoint, "{}", recipe.name);
+                    assert_eq!(file.revision, recipe.revision, "{}", recipe.name);
+                    assert!(recipe.gated.contains(&file.repo), "{}", recipe.name);
+                    assert!(file.sha256.is_some(), "{}", recipe.name);
+                }
+                continue;
+            }
             // The three DINOv3 files, from the repository and commit the
             // recipe already pins by name.
             let inputs: Vec<&str> = recipe.fetch.iter().map(|f| f.input.as_str()).collect();
@@ -1442,7 +1453,14 @@ mod tests {
         declaring.sort();
         assert_eq!(
             declaring,
-            ["bpt", "meshanything", "meshanything-v2", "pixal3d", "trellis2-512"]
+            [
+                "bpt",
+                "ltx25-i2v",
+                "meshanything",
+                "meshanything-v2",
+                "pixal3d",
+                "trellis2-512"
+            ]
         );
     }
 
@@ -1678,6 +1696,7 @@ mod tests {
                 "idol",
                 "lingbot-map",
                 "ltx2-i2v",
+                "ltx25-i2v",
                 "mdm",
                 "meshanything",
                 "meshanything-v2",
