@@ -38,6 +38,17 @@ class SkinTokensTest(anim_cases.Runs, unittest.TestCase):
         self.assertIn('{"tokenrig_sha256": upstream / TOKENRIG, "skin_vae_sha256": upstream / SKIN_VAE}', source)
         self.assertNotIn("weights_only=False", source)
 
+    def test_what_upstream_leaves_open_ended_is_held_before_its_requirements_install(self):
+        pins = self.recipe["pins"]
+        self.assertEqual((pins["diffusers"], pins["transformers"], pins["bpy"], pins["numpy"]),
+                         ("0.37.1", "4.57.6", "4.2.0", "1.26.4"))
+        self.assertEqual(sorted(recipe_run.HELD), ["bpy", "diffusers", "numpy", "transformers"])
+        source = (HERE / "run.py").read_text(encoding="utf-8")
+        self.assertLess(source.index("py_env.constrain(recipe, HELD)"),
+                        source.index('py_env.pip("-r", "requirements.txt"'))
+        for name in recipe_run.HELD.values():
+            self.assertIn(name, recipe_run.needs(self.recipe))
+
     def test_what_upstream_imports_and_does_not_list_is_installed_and_checked_at_install(self):
         self.assertEqual(recipe_run.UNLISTED, ("scipy",))
         for name in ("demo", "bpy_server", "scipy", "open3d"):
