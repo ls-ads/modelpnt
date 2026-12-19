@@ -61,6 +61,7 @@ workers/<worker>/heartbeat.json     rewritten every 30 s while the runner is ali
 | `rust-build` | `cargo build --locked` | `packages` (list, required), `bin` (optional), `profile` (`dev`, `release` or a name matching `^[a-z][a-z0-9-]{0,31}$`), `target`, `features` (list), `jobs` (0 = runner default) |
 | `rust-test` | `cargo test --locked` | `packages` (required), `profile`, `features`, `jobs`, `test_args` (list of strings matching `^[A-Za-z0-9_:=.,-]{1,80}$`) |
 | `rust-clippy` | `cargo clippy --locked --all-targets -- -D warnings` | `packages` (required), `features`, `jobs` |
+| `render-glb` | a pinned Blender, headless on the CPU, once per `.glb` file in the snapshot | `views` (1 to 8, default 4), `size` (256 to 2048, default 1024), `samples` (1 to 256, default 32), `wireframe` (boolean, default false) |
 
 - `target` is one of `x86_64-unknown-linux-gnu` (default) or `x86_64-pc-windows-gnu`.
   `x86_64-pc-windows-msvc` is reserved and refused until the owner has accepted the
@@ -138,6 +139,17 @@ and producing task for every artifact listed.
 - `mp-idle-shutdown-s=0` means never power off. Optional `mp-runner-sha256` pins the fetched runner.
 - Shared directories on the worker are `/work/_cargo`, `/work/_rustup`, `/work/_sccache`, `/work/_tmp`.
 - Claimed manifests are kept; removing a task's objects is modelpnt's job (not built yet).
+
+## Amendments (draft 3)
+
+- `render-glb` takes no `packages`. Its artifacts are PNG images named `<file>-<kind>-<view>.png`
+  (kind `shaded`, `wire` or `bones`) and `<file>-sheet.png`, where `<file>` is the file's path
+  without `.glb`, every other character turned into `-`. Then `render.json`:
+  `{protocol, task_id, blender, params, files: [{source, name, state, exit_code, facts, images}]}`.
+- The render script is `runner/render_glb.py` beside `runner/runner.py` in the bucket. The runner
+  holds its SHA-256 and refuses to run one that differs. Blender is unpacked under `/work/_blender`.
+- `timeout_s` covers all of a render task's Blender runs together. `toolchain.blender` is the
+  Blender version; `rustc` and `cargo` are null for a render task.
 
 ## What never goes in the bucket
 

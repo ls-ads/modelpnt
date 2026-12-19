@@ -46,6 +46,17 @@ if [[ ! -e $STATE/apt-v1 ]]; then
     mingw-w64 libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libx11-dev
   touch "$STATE/apt-v1"
 fi
+# The system libraries Blender's Linux build links against, for render-glb. The runner
+# fetches Blender itself; it runs headless, but still loads these at start.
+if [[ ! -e $STATE/apt-render-v1 ]]; then
+  say "installing libraries for headless Blender"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -q
+  apt-get install -y -q --no-install-recommends \
+    xz-utils libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 libice6 \
+    libxext6 libgl1 libegl1 libglib2.0-0 libgomp1
+  touch "$STATE/apt-render-v1"
+fi
 
 # --- data disk -----------------------------------------------------------------------
 if ! mountpoint -q "$WORK"; then

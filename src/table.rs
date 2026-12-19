@@ -431,14 +431,23 @@ const WORKSPACE_NAME: Param = must("name", TEXT, "Workspace name: lowercase lett
 const WORKER_NAME: Param = must("name", TEXT, "Worker name: lowercase letters, digits and hyphens.");
 const TASK_ID: Param = must("task_id", TEXT, "The task, as run_task returned it.");
 /// What a task runs, the same for its plan and its run.
-const TASK_SPEC: [Param; 10] = [
-    must("workspace", TEXT, "The registered workspace whose source to build."),
+const TASK_SPEC: [Param; 14] = [
+    must(
+        "workspace",
+        TEXT,
+        "The registered workspace whose source to build or render.",
+    ),
     must(
         "recipe",
         Kind::Choice(crate::tasks::RECIPES),
-        "What the worker runs: a fixed sequence of cargo steps.",
+        "What the worker runs: a fixed sequence of cargo steps, or render-glb, which renders every .glb \
+         in the snapshot to PNG images on the worker's CPUs.",
     ),
-    must("packages", Kind::TextList, "Cargo packages to build, test or check."),
+    p(
+        "packages",
+        Kind::TextList,
+        "Cargo packages to build, test or check. Required by the cargo recipes.",
+    ),
     p("bin", TEXT, "rust-build only: the one binary to build and upload."),
     p(
         "profile",
@@ -462,12 +471,32 @@ const TASK_SPEC: [Param; 10] = [
         "rust-test only: arguments for the test harness, such as a filter or --nocapture.",
     ),
     p("worker", TEXT, "A worker other than the workspace's own."),
+    p(
+        "views",
+        Kind::Int { min: 1, max: 8 },
+        "render-glb only: turntable views per file, the first from the front. The worker's default is 4.",
+    ),
+    p(
+        "size",
+        Kind::Int { min: 256, max: 2048 },
+        "render-glb only: image width and height in pixels. The worker's default is 1024.",
+    ),
+    p(
+        "samples",
+        Kind::Int { min: 1, max: 256 },
+        "render-glb only: render samples per pixel. The worker's default is 32.",
+    ),
+    p(
+        "wireframe",
+        Kind::Bool,
+        "render-glb only: also render every view with the mesh's edges drawn over it.",
+    ),
 ];
 const TASK_TIMEOUT: Param = or(
     "timeout_s",
     Kind::Int { min: 1, max: 86400 },
     Default::Int(1800),
-    "Seconds the cargo step may run before the worker stops it.",
+    "Seconds the cargo step, or all of render-glb's renders, may run before the worker stops it.",
 );
 
 /// Reads the ledger or the recipes only.
@@ -1226,6 +1255,10 @@ pub const OPS: &[Op] = &[
             TASK_SPEC[7],
             TASK_SPEC[8],
             TASK_SPEC[9],
+            TASK_SPEC[10],
+            TASK_SPEC[11],
+            TASK_SPEC[12],
+            TASK_SPEC[13],
             TASK_TIMEOUT,
         ],
         powers: &[],
@@ -1247,6 +1280,10 @@ pub const OPS: &[Op] = &[
             TASK_SPEC[7],
             TASK_SPEC[8],
             TASK_SPEC[9],
+            TASK_SPEC[10],
+            TASK_SPEC[11],
+            TASK_SPEC[12],
+            TASK_SPEC[13],
             TASK_TIMEOUT,
             CONFIRM,
         ],

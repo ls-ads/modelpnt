@@ -162,7 +162,7 @@ fn every_param_is_checked_as_the_runner_checks_it() {
         task_params(recipe, &args)
     };
     let long = "a".repeat(81);
-    for recipe in RECIPES {
+    for recipe in RECIPES.iter().filter(|r| r.starts_with("rust-")) {
         assert_eq!(
             task_params(recipe, &base(recipe)).unwrap(),
             json!({"packages": ["game"]})
@@ -219,6 +219,40 @@ fn every_param_is_checked_as_the_runner_checks_it() {
     }
     for bad in ["--format=json", "--format", "--logfile=x", "a b", "$(x)", "a/b", &long] {
         assert!(with("rust-test", "test_args", json!([bad])).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn render_params_are_bounded_and_need_no_packages() {
+    let render = |args: Value| task_params("render-glb", &args);
+    // Nothing given: the runner's defaults apply, so nothing is sent.
+    assert_eq!(render(json!({})).unwrap(), json!({}));
+    assert_eq!(
+        render(json!({"views": 8, "size": 2048, "samples": 1, "wireframe": true})).unwrap(),
+        json!({"views": 8, "size": 2048, "samples": 1, "wireframe": true})
+    );
+    // A switch left off is left out, as a CLI flag not given is.
+    assert_eq!(render(json!({"wireframe": false})).unwrap(), json!({}));
+    let one = |key: &str, value: Value| {
+        let mut args = json!({});
+        args[key] = value;
+        render(args)
+    };
+    for &(key, low, high) in RENDER_RANGES {
+        assert!(one(key, json!(low)).is_ok() && one(key, json!(high)).is_ok());
+        let error = one(key, json!(high + 1)).unwrap_err().to_string();
+        assert!(error.contains(&format!("from {low} to {high}")), "{error}");
+        assert!(one(key, json!(low - 1)).is_err(), "{key}");
+        assert!(one(key, json!("4")).is_err(), "{key}");
+    }
+    assert!(render(json!({"wireframe": "yes"})).is_err());
+    // Each side takes only its own params.
+    assert!(render(json!({"packages": ["game"]})).is_err());
+    assert!(render(json!({"test_args": ["x"]})).is_err());
+    for cargo in ["rust-build", "rust-test", "rust-clippy"] {
+        assert!(task_params(cargo, &json!({"packages": ["game"], "views": 4})).is_err());
+        assert!(task_params(cargo, &json!({"packages": ["game"], "wireframe": true})).is_err());
+        assert!(task_params(cargo, &json!({})).is_err(), "cargo still needs packages");
     }
 }
 

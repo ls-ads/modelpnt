@@ -172,13 +172,13 @@ impl WorkerCommand {
 }
 
 /// What a task runs. The recipe is the global --recipe flag: rust-build,
-/// rust-test or rust-clippy.
+/// rust-test, rust-clippy or render-glb.
 #[derive(clap::Args)]
 pub struct TaskSpec {
-    /// The registered workspace whose source to build.
+    /// The registered workspace whose source to build or render.
     workspace: String,
-    /// Cargo packages to build, test or check.
-    #[arg(long, num_args = 1.., required = true)]
+    /// Cargo packages to build, test or check. Required by the cargo recipes.
+    #[arg(long, num_args = 1..)]
     packages: Vec<String>,
     /// rust-build only: the one binary to build and upload.
     #[arg(long)]
@@ -201,16 +201,29 @@ pub struct TaskSpec {
     /// A worker other than the workspace's own.
     #[arg(long)]
     worker: Option<String>,
-    /// Seconds the cargo step may run before the worker stops it.
+    /// Seconds the cargo step, or all of render-glb's renders, may run before the worker stops it.
     #[arg(long, default_value_t = 1800)]
     timeout_s: i64,
+    /// render-glb only: turntable views per file, 1 to 8; the worker's default is 4.
+    #[arg(long)]
+    views: Option<i64>,
+    /// render-glb only: image width and height in pixels, 256 to 2048; the worker's default is 1024.
+    #[arg(long)]
+    size: Option<i64>,
+    /// render-glb only: render samples per pixel, 1 to 256; the worker's default is 32.
+    #[arg(long)]
+    samples: Option<i64>,
+    /// render-glb only: also render every view with the mesh's edges drawn over it.
+    #[arg(long)]
+    wireframe: bool,
 }
 
 impl TaskSpec {
     fn arguments(self, recipe: Option<String>) -> Value {
         let mut args = json!({"workspace": self.workspace, "recipe": recipe, "packages": self.packages,
             "bin": self.bin, "profile": self.profile, "target": self.target, "jobs": self.jobs,
-            "worker": self.worker, "timeout_s": self.timeout_s});
+            "worker": self.worker, "timeout_s": self.timeout_s, "views": self.views, "size": self.size,
+            "samples": self.samples, "wireframe": self.wireframe});
         // A list flag left out is an argument left out.
         if !self.features.is_empty() {
             args["features"] = json!(self.features);
