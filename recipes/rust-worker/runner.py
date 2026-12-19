@@ -1,4 +1,7 @@
-"""Worker runner: takes task manifests from a Cloud Storage queue and runs fixed Rust recipes.
+"""Worker runner: takes task manifests from a Cloud Storage queue and runs fixed recipes.
+
+The recipes are three cargo runs and `render-glb`, which renders the snapshot's GLB files to
+PNG with a pinned, checksummed Blender on the CPU.
 
 Runs on a persistent Debian 12 VM with Python 3.11 and nothing from pip. It opens no
 port. A manifest never carries a command: every argv is built here from validated values.
@@ -53,8 +56,28 @@ RECIPES = {
     "rust-build": {"packages", "bin", "profile", "target", "features", "jobs"},
     "rust-test": {"packages", "profile", "features", "jobs", "test_args"},
     "rust-clippy": {"packages", "features", "jobs"},
+    "render-glb": {"views", "size", "samples", "wireframe"},
 }
 SUBCOMMAND = {"rust-build": "build", "rust-test": "test", "rust-clippy": "clippy"}
+# render-glb: (lowest, highest, default) of each whole-number param.
+RENDER_RANGES = {"views": (1, 8, 4), "size": (256, 2048, 1024), "samples": (1, 256, 32)}
+MAX_GLB_FILES = 64
+
+# Blender is fetched once per version and kept under /work/_blender. The SHA-256 is the one
+# Blender publishes beside the archive (blender-<version>.sha256), checked on two mirrors.
+# The official host comes first; its mirrors serve the same bytes, which the pin checks.
+BLENDER_VERSION = "4.5.18"
+BLENDER_ARCHIVE = f"blender-{BLENDER_VERSION}-linux-x64.tar.xz"
+BLENDER_SHA256 = "1109ac2261edee8d1074283ddefc6f150a7590e1d6c73ac00144ce64cc81ffad"
+BLENDER_URLS = tuple(f"{host}/release/Blender4.5/{BLENDER_ARCHIVE}" for host in (
+    "https://download.blender.org",
+    "https://ftp.nluug.nl/pub/graphics/blender",
+    "https://mirrors.ocf.berkeley.edu/blender"))
+# The script Blender runs travels beside runner.py in the bucket. It is pinned here, so a
+# runner pinned by mp-runner-sha256 pins its render script too. test_runner.py checks it.
+RENDER_SCRIPT = "render_glb.py"
+RENDER_SCRIPT_SHA256 = "c653ab69cdbaf67fe17b0f921caffcb7a4508e491aa0b5fc45acfef34e04eecb"
+IMAGE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,100}\.png")
 MANIFEST_KEYS = {"protocol", "task_id", "workspace", "recipe", "source_sha256", "params",
                  "timeout_s", "submitted_at", "owner"}
 # Cargo keeps these four profiles in a directory with a different name.
@@ -107,6 +130,8 @@ def validate_params(recipe, params):
     unknown = sorted(set(params) - RECIPES[recipe])
     if unknown:
         raise Refusal(f"unknown param {unknown[0][:64]!r} for {recipe}")
+    if recipe == "render-glb":
+        return validate_render(params)
     # A null optional param means "not given": typed submitters often write absent fields that way.
     clean = {"packages": _names(params, "packages", required=True),
              "features": _names(params, "features")}
@@ -137,6 +162,89 @@ def validate_params(recipe, params):
         raise Refusal("param test_args must be a list of plain test arguments")
     clean["test_args"] = list(args)
     return clean
+
+
+def validate_render(params):
+    """render-glb's params: three bounded whole numbers and one flag, each with a default."""
+    clean = {}
+    for key, (low, high, default) in RENDER_RANGES.items():
+        value = params.get(key)
+        if value is not None and not (_is_int(value) and low <= value <= high):
+            raise Refusal(f"param {key} must be an integer from {low} to {high}")
+        clean[key] = default if value is None else value
+    wireframe = params.get("wireframe")
+    if wireframe is not None and not isinstance(wireframe, bool):
+        raise Refusal("param wireframe must be true or false")
+    clean["wireframe"] = bool(wireframe)
+    return clean
+
+
+def render_argv(blender, script, source, out_dir, name, params):
+    """Blender's whole command line for one file. Nothing in it comes from the snapshot:
+    the file is copied in as `source` first and `name` is made by `artifact_stems`."""
+    return [str(blender), "-b", "--factory-startup", "-noaudio", "--python-exit-code", "3",
+            "--python", str(script), "--", str(source), str(out_dir), name,
+            str(params["views"]), str(params["size"]), str(params["samples"]),
+            "1" if params["wireframe"] else "0"]
+
+
+def find_glbs(src):
+    """Every regular .glb file under the source tree, as sorted relative paths."""
+    found = sorted(path.relative_to(src).as_posix() for path in src.rglob("*")
+                   if path.suffix.lower() == ".glb" and path.is_file() and not path.is_symlink())
+    if not found:
+        raise Refusal("the snapshot holds no .glb file")
+    if len(found) > MAX_GLB_FILES:
+        raise Refusal(f"the snapshot holds more than {MAX_GLB_FILES} .glb files")
+    return found
+
+
+def artifact_stems(relatives):
+    """A plain, distinct artifact stem for each file: its path without the extension, with
+    anything but letters, digits, `_` and `-` turned into `-`."""
+    stems, taken = [], set()
+    for relative in relatives:
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "-", relative[:-4]).strip("-")[:60] or "model"
+        if not re.match(r"[A-Za-z0-9_]", stem):
+            stem = "m" + stem
+        candidate, number = stem, 2
+        while candidate.lower() in taken:
+            candidate, number = f"{stem}-{number}", number + 1
+        taken.add(candidate.lower())
+        stems.append(candidate)
+    return stems
+
+
+class RenderSetupError(Exception):
+    """Blender or its script could not be made ready. The task fails; the reason goes in its log."""
+
+
+def ensure_blender(home, fetch, unpack, note):
+    """The pinned Blender's executable, fetched, checked and unpacked on first use only."""
+    folder = home / f"blender-{BLENDER_VERSION}-linux-x64"
+    binary = folder / "blender"
+    marker = home / f".blender-{BLENDER_VERSION}.ok"
+    if marker.is_file() and binary.is_file():
+        return binary
+    home.mkdir(parents=True, exist_ok=True)
+    archive = home / (BLENDER_ARCHIVE + ".part")
+    try:
+        for url in BLENDER_URLS:
+            host = urllib.parse.urlsplit(url).hostname
+            note(f"fetching Blender {BLENDER_VERSION} from {host}")
+            if fetch(url, archive) and file_sha256(archive) == BLENDER_SHA256:
+                break
+            note(f"{host} did not give the pinned archive")
+        else:
+            raise RenderSetupError(f"Blender {BLENDER_VERSION} could not be fetched with its pinned SHA-256")
+        shutil.rmtree(folder, ignore_errors=True)
+        unpack(archive, home)
+        if not binary.is_file():
+            raise RenderSetupError("the Blender archive did not hold the expected executable")
+        marker.write_text(BLENDER_SHA256 + "\n", encoding="utf-8")
+    finally:
+        archive.unlink(missing_ok=True)
+    return binary
 
 
 def parse_manifest(data, task_id):
@@ -639,7 +747,41 @@ class Runner:
         finally:
             log_path.unlink(missing_ok=True)
 
+    def supervise(self, process, task_id, step, started, log_path, deadline):
+        """Wait for one recipe process while keeping status, log and heartbeat fresh.
+
+        Returns (state, exit_code). State is None when the process ended by itself, else
+        `timed_out` or `cancelled`, after the process has been stopped.
+        """
+        cancel_key = self.key("tasks", task_id, "cancel")
+        now = self.clock.now()
+        next_cancel, next_log = now + CANCEL_S, now + LOG_S
+        while True:
+            exit_code = process.poll()
+            now = self.clock.now()
+            if exit_code is not None:
+                return None, exit_code
+            if now >= deadline:
+                process.terminate()
+                self.note(log_path, f"stopped after timeout_s={self.timeout_s}")
+                return "timed_out", None
+            if now >= next_cancel and self.soft(self.storage.exists, cancel_key):
+                process.terminate()
+                self.note(log_path, "stopped by a cancel request")
+                return "cancelled", None
+            if now >= next_cancel:
+                next_cancel = now + CANCEL_S
+            if now >= next_log:
+                next_log = now + LOG_S
+                size = self.soft(self.upload_log, task_id, log_path) or 0
+                self.soft(self.status, task_id, "running", step, started, size)
+            self.heartbeat()
+            self.clock.sleep(TICK_S)
+
     def execute(self, manifest, src, log_path, started):
+        self.timeout_s = manifest["timeout_s"]
+        if manifest["recipe"] == "render-glb":
+            return self.execute_render(manifest, src, log_path, started)
         task_id, recipe, params = manifest["task_id"], manifest["recipe"], manifest["params"]
         target_dir = self.work / manifest["workspace"] / "target"
         warm = target_dir.is_dir() and any(target_dir.iterdir())
@@ -660,30 +802,10 @@ class Runner:
         else:
             self.status(task_id, "running", step, started, 0)
             process = self.launcher.start(argv, src, env, log_path)
-            launched = self.clock.now()
-            next_cancel, next_log = launched + CANCEL_S, launched + LOG_S
-            while state is None:
-                exit_code = process.poll()
-                now = self.clock.now()
-                if exit_code is not None:
-                    state = "passed" if exit_code == 0 else "failed"
-                elif now - launched >= manifest["timeout_s"]:
-                    process.terminate()
-                    state = "timed_out"
-                    self.note(log_path, f"stopped after timeout_s={manifest['timeout_s']}")
-                elif now >= next_cancel and self.soft(self.storage.exists, cancel_key):
-                    process.terminate()
-                    state = "cancelled"
-                    self.note(log_path, "stopped by a cancel request")
-                else:
-                    if now >= next_cancel:
-                        next_cancel = now + CANCEL_S
-                    if now >= next_log:
-                        next_log = now + LOG_S
-                        size = self.soft(self.upload_log, task_id, log_path) or 0
-                        self.soft(self.status, task_id, "running", step, started, size)
-                    self.heartbeat()
-                    self.clock.sleep(TICK_S)
+            deadline = self.clock.now() + manifest["timeout_s"]
+            state, exit_code = self.supervise(process, task_id, step, started, log_path, deadline)
+            if state is None:
+                state = "passed" if exit_code == 0 else "failed"
         artifacts = []
         if state in ("passed", "failed") and recipe == "rust-test":
             text = log_path.read_text(encoding="utf-8", errors="replace")
@@ -716,6 +838,106 @@ class Runner:
         digest = file_sha256(path)
         self.storage.upload(self.key("tasks", task_id, "artifacts", name), path)
         return {"name": name, "sha256": digest, "bytes": path.stat().st_size}
+
+    # ------------------------------------------------------------ render-glb
+
+    def render_env(self):
+        """Blender's whole environment. Nothing is inherited from the runner."""
+        return {"PATH": f"/usr/local/bin{os.pathsep}/usr/bin{os.pathsep}/bin",
+                "HOME": os.environ.get("HOME", str(self.work)), "LANG": "C.UTF-8",
+                "TMPDIR": str(self.tmp)}
+
+    def render_script(self, home):
+        """The render script from beside runner.py in the bucket, checked against its pin."""
+        path = home / RENDER_SCRIPT
+        home.mkdir(parents=True, exist_ok=True)
+        if not self.storage.download(self.key("runner", RENDER_SCRIPT), path):
+            raise RenderSetupError(f"{RENDER_SCRIPT} is not in the bucket beside runner.py")
+        if file_sha256(path) != RENDER_SCRIPT_SHA256:
+            path.unlink(missing_ok=True)
+            raise RenderSetupError(f"{RENDER_SCRIPT} in the bucket does not match the runner's pin")
+        return path
+
+    def missing_libraries(self, blender, env):
+        _, output = self.launcher.capture(["ldd", str(blender)], blender.parent, env)
+        return sorted({line.split()[0] for line in output.splitlines() if "not found" in line})
+
+    def execute_render(self, manifest, src, log_path, started):
+        task_id, params = manifest["task_id"], manifest["params"]
+        files = find_glbs(src)
+        toolchain = {"rustc": None, "cargo": None, "blender": None}
+        failed = ({"state": "failed", "exit_code": None}, {"toolchain": toolchain})
+        if self.storage.exists(self.key("tasks", task_id, "cancel")):
+            self.note(log_path, "cancelled before the recipe started")
+            return {"state": "cancelled", "exit_code": None}, {"toolchain": toolchain}
+        self.status(task_id, "running", "fetch blender", started, 0)
+        home, env = self.work / "_blender", self.render_env()
+        try:
+            blender = self.host.blender(home, lambda message: self.note(log_path, message))
+            script = self.render_script(home)
+        except RenderSetupError as error:
+            self.note(log_path, str(error))
+            return failed
+        code, output = self.launcher.capture([str(blender), "--version"], blender.parent, env)
+        toolchain["blender"] = tool_version(output)
+        if code != 0:
+            missing = self.missing_libraries(blender, env)
+            self.note(log_path, "Blender does not start" + (
+                "; missing system libraries: " + ", ".join(missing) if missing else ""))
+            return failed
+        out_root = self.tmp / (task_id + ".render")
+        shutil.rmtree(out_root, ignore_errors=True)
+        deadline = self.clock.now() + manifest["timeout_s"]
+        entries, artifacts, state = [], [], None
+        try:
+            for index, (relative, stem) in enumerate(zip(files, artifact_stems(files)), 1):
+                folder = out_root / stem
+                folder.mkdir(parents=True)
+                source = folder / "source.glb"
+                shutil.copyfile(src / relative, source)
+                step = f"render {index}/{len(files)}"
+                self.status(task_id, "running", step, started, 0)
+                self.note(log_path, f"{step}: {relative}")
+                process = self.launcher.start(render_argv(blender, script, source, folder, stem, params),
+                                              folder, env, log_path)
+                state, exit_code = self.supervise(process, task_id, step, started, log_path, deadline)
+                entry = {"source": relative, "name": stem, "exit_code": exit_code,
+                         "facts": read_facts(folder / "facts.json"), "images": []}
+                for image in sorted(folder.glob("*.png")):
+                    if IMAGE_NAME.fullmatch(image.name) and image.name.startswith(stem + "-"):
+                        artifacts.append(self.upload_artifact(task_id, image.name, image))
+                        entry["images"].append(image.name)
+                entry["state"] = "passed" if exit_code == 0 and entry["images"] else "failed"
+                entries.append(entry)
+                if state:
+                    break
+        finally:
+            shutil.rmtree(out_root, ignore_errors=True)
+        exit_code = None
+        if state is None:
+            bad = [entry for entry in entries if entry["state"] != "passed"]
+            state = "failed" if bad else "passed"
+            exit_code = (bad[0]["exit_code"] or 1) if bad else 0
+        report = {"protocol": PROTOCOL, "task_id": task_id, "blender": toolchain["blender"],
+                  "params": params, "files": entries}
+        path = self.tmp / (task_id + ".render.json")
+        path.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        try:
+            artifacts.append(self.upload_artifact(task_id, "render.json", path))
+        finally:
+            path.unlink(missing_ok=True)
+        return {"state": state, "exit_code": exit_code}, {"toolchain": toolchain, "artifacts": artifacts}
+
+
+def read_facts(path):
+    """What the render script measured in one file, if it wrote anything readable."""
+    try:
+        if path.stat().st_size > 64 * 1024:
+            return None
+        facts = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return facts if isinstance(facts, dict) else None
 
 
 # ---------------------------------------------------------------- real collaborators
@@ -887,6 +1109,26 @@ class Launcher:
             return 1, ""
 
 
+def fetch_url(url, path):
+    """Download a public file. False on any failure; the caller checks the bytes by hash."""
+    request = urllib.request.Request(url, headers={"User-Agent": f"modelpnt-worker/{RUNNER_VERSION}"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response, open(path, "wb") as out:
+            shutil.copyfileobj(response, out, 1024 * 1024)
+        return True
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def unpack_xz(archive, dest):
+    """Blender's archive holds library links, so it is unpacked by tar, after its hash matched."""
+    try:
+        subprocess.run(["tar", "-xJf", str(archive), "-C", str(dest), "--no-same-owner"],
+                       check=True, stdin=subprocess.DEVNULL, timeout=1800)
+    except (OSError, subprocess.SubprocessError):
+        raise RenderSetupError("the Blender archive could not be unpacked") from None
+
+
 class Clock:
     now = staticmethod(time.time)
     sleep = staticmethod(time.sleep)
@@ -913,6 +1155,9 @@ class Host:
             if os.access(path, os.X_OK):
                 return path
         return None
+
+    def blender(self, home, note):
+        return ensure_blender(home, fetch_url, unpack_xz, note)
 
     def shutdown(self):
         # The sudoers rule installed by startup.sh allows exactly this command.

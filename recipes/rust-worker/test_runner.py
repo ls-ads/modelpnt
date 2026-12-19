@@ -83,11 +83,14 @@ class FakeLauncher:
     def __init__(self, clock):
         self.clock, self.started, self.processes = clock, [], []
         self.seconds, self.code, self.output, self.produce = 20, 0, "   Compiling game\n", []
+        self.blender_codes, self.blender_version = {}, 0
 
     def start(self, argv, cwd, env, log_path):
         self.started.append((argv, Path(cwd), env))
         with open(log_path, "ab") as log:
             log.write(self.output.encode())
+        if "--python" in argv:
+            return self.render(argv)
         for relative in self.produce:
             path = Path(env["CARGO_TARGET_DIR"]) / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -95,7 +98,24 @@ class FakeLauncher:
         self.processes.append(FakeProcess(self.clock, self.seconds, self.code))
         return self.processes[-1]
 
+    def render(self, argv):
+        """What render_glb.py makes: one image per view, and facts.json."""
+        rest = argv[argv.index("--") + 1:]
+        out, name, views = Path(rest[1]), rest[2], int(rest[3])
+        code = self.blender_codes.get(name, 0)
+        if code == 0:
+            for view in range(views):
+                (out / f"{name}-shaded-{view}.png").write_bytes(f"png {name} {view}".encode())
+            (out / "facts.json").write_text(json.dumps({"faces": 12, "joints": 0}))
+            (out / "stray.png").write_bytes(b"not named after the file")
+        self.processes.append(FakeProcess(self.clock, self.seconds, code))
+        return self.processes[-1]
+
     def capture(self, argv, cwd, env):
+        if argv[0].endswith("blender"):
+            return self.blender_version, "Blender 4.5.18\n"
+        if argv[0] == "ldd":
+            return 0, "\tlibXi.so.6 => not found\n\tlibc.so.6 => /lib/libc.so.6\n"
         if argv[1] == "--version":
             return 0, f"{argv[0]} 1.100.1 (abc123 2026-11-01)\n"
         return 0, '{"stats": {"cache_hits": {"counts": {"Rust": 7}}, "cache_misses": {"counts": {"Rust": 2}}}}'
@@ -116,6 +136,10 @@ class FakeHost:
 
     def sccache_path(self):
         return self.sccache
+
+    def blender(self, home, note):
+        note("Blender is ready")
+        return Path(home) / "blender-test" / "blender"
 
     def shutdown(self):
         self.shutdowns += 1
@@ -461,7 +485,7 @@ class RunnerCase(unittest.TestCase):
                                      "vcpus", "disk_free_gb"})
         self.assertEqual((beat["state"], beat["task_id"], beat["runner_version"], beat["vcpus"],
                           beat["disk_free_gb"]), ("idle", None, "1", 16, 71))
-        self.assertEqual(beat["recipes"], ["rust-build", "rust-clippy", "rust-test"])
+        self.assertEqual(beat["recipes"], ["render-glb", "rust-build", "rust-clippy", "rust-test"])
         # While a task runs the heartbeat names it, at least every 30 s.
         self.queue()
         self.launcher.seconds = 100
@@ -489,6 +513,153 @@ class RunnerCase(unittest.TestCase):
         for bad in ({"MP_BUCKET": "Bad Bucket"}, {"MP_WORKER": "../x"}, {"MP_PREFIX": "a/../b"}):
             with self.assertRaises(ValueError):
                 runner.load_config(bad, attributes.get)
+
+
+SCRIPT = Path(__file__).with_name("render_glb.py")
+GLBS = {"models/rock.glb": b"glTF rock", "models-rock.GLB": b"glTF rock 2", "tree (1).glb": b"glTF tree",
+        "notes.txt": b"not a model"}
+
+
+class RenderCase(RunnerCase):
+    def queue_render(self, files=None, **params):
+        self.storage.objects["mp/runner/render_glb.py"] = SCRIPT.read_bytes()
+        return self.queue(archive=snapshot(files or GLBS), recipe="render-glb", params=params)
+
+    def test_the_render_script_is_pinned(self):
+        self.assertEqual(hashlib.sha256(SCRIPT.read_bytes()).hexdigest(), runner.RENDER_SCRIPT_SHA256)
+
+    def test_params(self):
+        self.assertEqual(runner.validate_params("render-glb", {}),
+                         {"views": 4, "size": 1024, "samples": 32, "wireframe": False})
+        self.assertEqual(runner.validate_params("render-glb", {"views": 8, "size": 2048, "samples": 1,
+                                                              "wireframe": True}),
+                         {"views": 8, "size": 2048, "samples": 1, "wireframe": True})
+        bad = [({"views": 0}, "views"), ({"views": 9}, "views"), ({"size": 255}, "size"),
+               ({"size": 4096}, "size"), ({"samples": 257}, "samples"), ({"samples": True}, "samples"),
+               ({"views": "4"}, "views"), ({"wireframe": 1}, "wireframe"),
+               ({"packages": ["game"]}, "unknown param 'packages'"),
+               ({"argv": "blender --python-expr x"}, "unknown param 'argv'")]
+        for params, pattern in bad:
+            with self.assertRaisesRegex(runner.Refusal, pattern, msg=params):
+                runner.validate_params("render-glb", params)
+        with self.assertRaisesRegex(runner.Refusal, "unknown param 'views'"):
+            runner.validate_params("rust-build", {"packages": ["game"], "views": 4})
+
+    def test_stems_are_plain_and_distinct(self):
+        self.assertEqual(runner.artifact_stems(["models/rock.glb", "models/rock.GLB", "a b/c.d.glb",
+                                                "-x.glb", "...glb", "models-rock.glb"]),
+                         ["models-rock", "models-rock-2", "a-b-c-d", "x", "model", "models-rock-3"])
+
+    def test_happy_path(self):
+        manifest = self.queue_render(views=2, wireframe=True)
+        self.assertFalse(self.runner.tick())
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("passed", 0))
+        self.assertEqual(result["toolchain"], {"rustc": None, "cargo": None, "blender": "4.5.18"})
+        self.assertEqual(result["params"], manifest["params"])
+        renders = [argv for argv, _, _ in self.launcher.started]
+        self.assertEqual(len(renders), 3)
+        argv, cwd, env = self.launcher.started[0]
+        home = self.work / "_blender"
+        self.assertEqual(argv, [str(home / "blender-test" / "blender"), "-b", "--factory-startup",
+                                "-noaudio", "--python-exit-code", "3", "--python",
+                                str(home / "render_glb.py"), "--", str(cwd / "source.glb"), str(cwd),
+                                "models-rock", "2", "1024", "32", "1"])
+        self.assertEqual(set(env), {"PATH", "HOME", "LANG", "TMPDIR"})
+        # Nothing from the snapshot reaches a command line: a file is copied in as source.glb.
+        self.assertFalse(any("tree (1)" in word for argv in renders for word in argv))
+        names = [a["name"] for a in result["artifacts"]]
+        self.assertEqual(names, ["models-rock-shaded-0.png", "models-rock-shaded-1.png",
+                                 "models-rock-2-shaded-0.png", "models-rock-2-shaded-1.png",
+                                 "tree-1-shaded-0.png", "tree-1-shaded-1.png", "render.json"])
+        self.assertEqual(self.storage.objects[f"mp/tasks/{TASK}/artifacts/tree-1-shaded-1.png"],
+                         b"png tree-1 1")
+        report = json.loads(self.storage.objects[f"mp/tasks/{TASK}/artifacts/render.json"])
+        self.assertEqual((report["task_id"], report["blender"], report["params"]["wireframe"]),
+                         (TASK, "4.5.18", True))
+        self.assertEqual([(f["source"], f["name"], f["state"], f["facts"]) for f in report["files"]], [
+            ("models-rock.GLB", "models-rock", "passed", {"faces": 12, "joints": 0}),
+            ("models/rock.glb", "models-rock-2", "passed", {"faces": 12, "joints": 0}),
+            ("tree (1).glb", "tree-1", "passed", {"faces": 12, "joints": 0})])
+        self.assertIn(b"render 3/3: tree (1).glb", self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+        self.assertEqual(list(self.tmp_files()), [])
+
+    def tmp_files(self):
+        return (self.work / "_tmp").iterdir()
+
+    def test_one_file_failing_fails_the_task_but_keeps_the_others(self):
+        self.queue_render()
+        self.launcher.blender_codes = {"models-rock-2": 3}
+        self.runner.tick()
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("failed", 3))
+        self.assertEqual(len([a for a in result["artifacts"] if a["name"].endswith(".png")]), 8)
+        report = json.loads(self.storage.objects[f"mp/tasks/{TASK}/artifacts/render.json"])
+        self.assertEqual([f["state"] for f in report["files"]], ["passed", "failed", "passed"])
+
+    def test_timeout_covers_every_file(self):
+        self.queue_render()
+        self.storage.objects[f"mp/queue/{WORKER}/{TASK}.json"] = json.dumps(
+            {**json.loads(self.storage.objects[f"mp/queue/{WORKER}/{TASK}.json"]), "timeout_s": 50}).encode()
+        self.runner.tick()
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("timed_out", None))
+        self.assertEqual(len(self.launcher.started), 3)
+        self.assertTrue(self.launcher.processes[2].terminated)
+
+    def test_no_glb_is_refused(self):
+        self.queue_render(files={"notes.txt": b"x"})
+        self.refused("no .glb file")
+
+    def test_a_render_script_off_its_pin_is_not_run(self):
+        self.queue_render()
+        self.storage.objects["mp/runner/render_glb.py"] += b"\nimport os\n"
+        self.runner.tick()
+        self.assertEqual(self.read("result.json")["state"], "failed")
+        self.assertEqual(self.launcher.started, [])
+        self.assertIn(b"does not match", self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+        self.assertFalse((self.work / "_blender" / "render_glb.py").exists())
+
+    def test_a_blender_that_does_not_start_names_missing_libraries(self):
+        self.queue_render()
+        self.launcher.blender_version = 127
+        self.runner.tick()
+        self.assertEqual(self.read("result.json")["state"], "failed")
+        self.assertEqual(self.launcher.started, [])
+        self.assertIn(b"missing system libraries: libXi.so.6",
+                      self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+
+
+class EnsureBlenderCase(unittest.TestCase):
+    def test_fetched_checked_unpacked_once(self):
+        good = b"blender archive"
+        fetched, notes = [], []
+
+        def fetch(url, path):
+            fetched.append(url)
+            if len(fetched) == 1:
+                return False                        # the first host refuses
+            Path(path).write_bytes(b"tampered" if len(fetched) == 2 else good)
+            return True
+
+        def unpack(archive, dest):
+            self.assertEqual(Path(archive).read_bytes(), good)
+            folder = Path(dest) / f"blender-{runner.BLENDER_VERSION}-linux-x64"
+            folder.mkdir()
+            (folder / "blender").write_bytes(b"elf")
+
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(runner, "BLENDER_SHA256", hashlib.sha256(good).hexdigest()):
+            home = Path(folder) / "_blender"
+            binary = runner.ensure_blender(home, fetch, unpack, notes.append)
+            self.assertEqual(fetched, list(runner.BLENDER_URLS))
+            self.assertTrue(binary.is_file())
+            self.assertEqual(runner.ensure_blender(home, fetch, unpack, notes.append), binary)
+            self.assertEqual(len(fetched), 3)       # the second call fetched nothing
+            self.assertFalse(any(p.name.endswith(".part") for p in home.iterdir()))
+            with self.assertRaises(runner.RenderSetupError):
+                runner.ensure_blender(Path(folder) / "other", lambda url, path: False, unpack, notes.append)
+        self.assertTrue(runner.BLENDER_URLS[0].startswith("https://download.blender.org/"))
 
 
 class SyncTreeCase(unittest.TestCase):

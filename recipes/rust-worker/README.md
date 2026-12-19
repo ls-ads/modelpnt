@@ -1,8 +1,8 @@
 # Rust worker
 
-A persistent Compute Engine VM that builds, tests and lints Rust workspaces with warm caches. It takes task manifests from one Cloud Storage bucket and writes status, logs, results and artifacts back to it. It opens no port, and Modelpnt never needs SSH. This folder holds the VM side only: `runner.py` is the loop, `startup.sh` prepares the machine at every boot. Nothing here creates, starts or stops a VM.
+A persistent Compute Engine VM that builds, tests and lints Rust workspaces with warm caches, and renders GLB files to images. It takes task manifests from one Cloud Storage bucket and writes status, logs, results and artifacts back to it. It opens no port, and Modelpnt never needs SSH. This folder holds the VM side only: `runner.py` is the loop, `render_glb.py` is the script Blender runs for `render-glb`, `startup.sh` prepares the machine at every boot. Nothing here creates, starts or stops a VM.
 
-The runner follows the worker task protocol, version 1. A manifest names a recipe (`rust-build`, `rust-test` or `rust-clippy`) and validated params. It never carries a command line: every argv is assembled in `runner.py`, values are joined to their flag with `=`, and no shell is involved. An unknown recipe, param or value ends the task with state `refused` and a reason. So do a missing snapshot, a wrong SHA-256, and an archive holding a link, a device, an absolute path or `..`. The `x86_64-pc-windows-msvc` target is refused; `x86_64-pc-windows-gnu` is built with mingw-w64 and its binaries are uploaded with `.exe`.
+The runner follows the worker task protocol, version 1. A manifest names a recipe (`rust-build`, `rust-test`, `rust-clippy` or `render-glb`) and validated params. It never carries a command line: every argv is assembled in `runner.py`, values are joined to their flag with `=`, and no shell is involved. An unknown recipe, param or value ends the task with state `refused` and a reason. So do a missing snapshot, a wrong SHA-256, and an archive holding a link, a device, an absolute path or `..`. The `x86_64-pc-windows-msvc` target is refused; `x86_64-pc-windows-gnu` is built with mingw-w64 and its binaries are uploaded with `.exe`.
 
 ## Metadata attributes
 
@@ -28,6 +28,7 @@ The boot disk holds the system. The data disk (device name `mp-work`) is formatt
 /work/_rustup              toolchains
 /work/_sccache             sccache store, used only when the binary is installed
 /work/_tmp                 downloads and the log of the running task
+/work/_blender             the pinned Blender, unpacked once, and render_glb.py
 /opt/mp-runner/runner.py   owned by root, fetched from gs://<bucket>/<prefix>/runner/runner.py at boot
 ~~~
 
@@ -35,10 +36,28 @@ Shared folders start with `_`, which a workspace name cannot. The runner and eve
 
 sccache is installed only once `SCCACHE_SHA256` in `startup.sh` holds the checksum of the pinned release tarball. It ships empty, so sccache is skipped until someone checks a download and fills it in. The runner sets `RUSTC_WRAPPER` only when the binary exists.
 
+## Rendering
+
+`render-glb` runs one headless Blender per `.glb` file in the snapshot, with Cycles on the CPU. The runner fetches Blender `4.5.18` for Linux the first time, from download.blender.org or, when that host refuses, one of its mirrors, and keeps it only if the archive's SHA-256 is the one pinned in `runner.py`. Each file is copied in as `source.glb` before Blender sees it, so no path from the snapshot reaches a command line. `startup.sh` installs the system libraries Blender loads.
+
+`render_glb.py` is fetched by the runner from `gs://BUCKET/mp/runner/render_glb.py` and must match `RENDER_SCRIPT_SHA256` in `runner.py`; `test_runner.py` checks that the pin matches this folder's copy.
+
+## Updating the runner
+
+The VM fetches `runner.py` at every boot, so an update is an upload and a restart. Upload both Python files, update the startup script and the optional pin, then start the VM (or reset it if it is running a task you do not need):
+
+~~~sh
+gcloud storage cp runner.py render_glb.py gs://BUCKET/mp/runner/
+gcloud compute instances add-metadata build-1 --project=PROJECT --zone=ZONE \
+  --metadata=mp-runner-sha256=$(sha256sum runner.py | cut -d' ' -f1) \
+  --metadata-from-file=startup-script=startup.sh
+gcloud compute instances start build-1 --project=PROJECT --zone=ZONE
+~~~
+
 ## Security posture
 
 - The VM's service account should hold object read and write on this one bucket and nothing else. The instance scope is limited to storage read/write as a second fence.
-- No inbound access is needed: add no firewall rule and no SSH key for it. The VM needs outbound HTTPS for apt, rustup, crates.io and Cloud Storage.
+- No inbound access is needed: add no firewall rule and no SSH key for it. The VM needs outbound HTTPS for apt, rustup, crates.io, Cloud Storage and, for `render-glb`, Blender's download host or its mirrors.
 - Cargo runs build scripts and proc macros from the snapshot, so anyone who can write to the bucket can run code as `mp` on this VM, and could also replace `runner.py` there. Keep write access to the bucket as narrow as the right to submit work. `mp-runner-sha256` pins the runner if wanted.
 - The access token comes from the metadata server and is never logged or written to the bucket. Storage failures are reported as a status code only.
 

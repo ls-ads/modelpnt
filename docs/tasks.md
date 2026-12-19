@@ -26,7 +26,7 @@ The snapshot is a gzip tar with sorted paths, no owners, no times and one file m
 
 ## Run, wait, pull
 
-The recipe is the global `--recipe` flag: `rust-build`, `rust-test` or `rust-clippy`.
+The recipe is the global `--recipe` flag: `rust-build`, `rust-test`, `rust-clippy` or `render-glb`.
 
 ```sh
 modelpnt task plan my-game --recipe rust-build --packages game --bin game --profile release
@@ -47,7 +47,29 @@ If the queue write fails or is never answered, the task is recorded as `unsent` 
 
 `artifact pull` downloads into the folder you name and checks each file's SHA-256 and size. A file already there with the right hash is left alone. A file with the wrong hash is replaced. Artifact names are plain file names. Anything else in a result is not listed.
 
-`rust-test` takes harness arguments with `--test-args`. Write one that starts with a hyphen as `--test-args=--nocapture`.
+`rust-test` takes harness arguments with `--test-args`. The cargo recipes need `--packages`; `render-glb` takes none. Write one that starts with a hyphen as `--test-args=--nocapture`.
+
+## Render GLB files
+
+`render-glb` renders every `.glb` file in the snapshot to PNG images on the worker's CPUs, so the outputs of a mesh, retopology or rigging run can be looked at without a desktop. Register a workspace whose patterns take the files in:
+
+```sh
+modelpnt workspace add renders --root /full/path/to/models --worker build-1 --pattern "**/*.glb"
+modelpnt task plan renders --recipe render-glb
+modelpnt task run  renders --recipe render-glb --wireframe --timeout-s 5400 --yes
+modelpnt artifact pull t-20261218T201500Z-3f9c2a1b --dir /full/path/to/renders
+```
+
+| flag | values | worker's default |
+| --- | --- | --- |
+| `--views` | turntable views per file, the first from the front | 4 |
+| `--size` | width and height in pixels, 256 to 2048 | 1024 |
+| `--samples` | render samples per pixel, 1 to 256 | 32 |
+| `--wireframe` | also render each view with the mesh's edges drawn over it | off |
+
+Each file is shown as imported, with an armature in its rest pose. For a file `models/rock.glb` the artifacts are `models-rock-shaded-0.png` and on, `models-rock-wire-0.png` with `--wireframe`, `models-rock-bones-0.png` when the file has joints (the mesh see-through, the bones drawn inside it), and `models-rock-sheet.png`, a contact sheet with a row per kind. `render.json` lists every file with its counts of meshes, vertices, faces, triangles, quads, joints, skinned meshes, materials, images and animations, its size, and the images made from it.
+
+The worker fetches one pinned Blender release the first time and checks its SHA-256; later tasks reuse it. A file that fails to render fails the task, and the other files' images are still kept. `--timeout-s` covers all the renders together: a few seconds per image at the defaults on 16 vCPUs, more for dense meshes.
 
 ## Commands
 
