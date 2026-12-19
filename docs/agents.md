@@ -1,5 +1,187 @@
 # For agents
 
+This page is for an AI agent that has modelpnt's MCP tools and nothing else. The first half is how to get GPU work done with them. The second half, [launching the server](#launching-the-server-and-its-powers), is for the person who starts it.
+
+## The model in ten lines
+
+1. A **session** is one Colab A100 with a queue. It is started once, runs whatever is queued on it, and gives the GPU back when the queue has been empty for its idle window, or at its lifetime.
+2. A **recipe** is one pinned model run: `trellis2-512` turns an image into a mesh, `unirig` a mesh into a rig. `list_recipes` with `kind: "batch"` names them and says what each takes and makes.
+3. A **pipeline** is a chain of recipes where each step's product is the next step's input. You submit it once; nobody carries a file between steps.
+4. The **bucket** is how files move. You put inputs under `PREFIX/inputs/`, a run writes under `PREFIX/out/`. Nothing else goes in or out of the GPU machine.
+5. **Defaults** (the bucket, the Colab quota project, a prefix root, session limits) are set by the person once. Leave those arguments out; the result's `defaults_used` says what was filled in.
+6. `plan_*` tools change and cost nothing. Call the plan first; it tells you what the real call needs.
+7. Anything that spends or cannot be undone needs `confirm: true`, and a **power** the person granted when starting the server. A call without its power is refused with the line that grants it: pass that line to the person, do not work around it.
+8. `run_colab`, `run_batch`, `run_pipeline` and `send_input` need the `deploy` and `content` powers. Content is off unless the person turned it on.
+9. Every result has a `next`. When in doubt, do what it says.
+10. Arriving with no context, call `status`. It asks no provider anything and its `gpu_work` block says what is configured, whether a session is up, what ran lately and what to call.
+
+## Start here: `status`
+
+```json
+{"tool": "status", "args": {}}
+```
+
+Read `gpu_work`:
+
+| Field | What it tells you |
+| --- | --- |
+| `defaults.set` | The bucket, project, prefix root and session limits your calls will get. |
+| `defaults.unset` | What is not configured, each with the `set_with` command. Only the person can run it: give them the command. |
+| `session` | The session the ledger has as up, with its `session_id`, `stop_at` and `slots`; `null` when none. The ledger can be behind: `show_session` asks Colab. |
+| `session_runs_open` | Runs queued or running on it. |
+| `pipelines`, `batches` | The last three of each, with their states. |
+| `verified` | Recipes that have finished a live run, per platform. |
+| `next` | The calls for the common intents below. |
+
+## Make a rigged low-poly prop from an image
+
+1. Plan. `asset` is a short name for the thing; with a prefix root configured, the chain's folder becomes `ROOT/ASSET`.
+
+   ```json
+   {"tool": "plan_pipeline", "args": {"pipeline": "character", "asset": "stump-01"}}
+   ```
+
+   Read `plan.problems` (must be empty, or you understand each line), `plan.use.output_use` (what the result may be used for), `plan.runs` (whether a session is up) and `plan.you_stage`: every input you must send, each with a ready `send_with` call.
+
+2. If `plan.runs.session` is `null`, start one. The limits come from the defaults; `plan_session` shows them first. With no default lifetime configured, give `max_life_s` (seconds) yourself.
+
+   ```json
+   {"tool": "start_session", "args": {"confirm": true}}
+   ```
+
+3. Send each input `plan.you_stage` lists, using its `send_with.args` with the real path. The path is on the machine modelpnt runs on.
+
+   ```json
+   {"tool": "send_input", "args": {"prefix": "art/stump-01/1-trellis2-512", "name": "source.png", "path": "C:/work/stump.png", "confirm": true}}
+   ```
+
+4. Run, with the same arguments as the plan and `confirm`.
+
+   ```json
+   {"tool": "run_pipeline", "args": {"pipeline": "character", "asset": "stump-01", "confirm": true}}
+   ```
+
+   Keep `pipeline_id`. `state` is `running` and every step is `queued`. If the answer has `staged: false`, the recipe's pinned weights were still being copied to the bucket: call it again with the same arguments, as its `next` says.
+
+5. Read it, as often as you like. Nothing else is needed for the chain to complete: each step starts by itself when the one before finishes.
+
+   ```json
+   {"tool": "show_pipeline", "args": {"pipeline_id": "p-0123456789ab"}}
+   ```
+
+   Read `state` (`running`, `finished`, `failed`, `stopped`), each `steps[].state` and `stage`, and when `state` is `finished`, `final_product.path`: the rigged GLB in the bucket. Each step's other files are under its own `steps[].prefix`, in `out/`.
+
+For another chain give your own steps instead of a name: `"steps": ["trellis2-512", "bpt", "skintokens"]`. The plan refuses a chain whose kinds do not meet, and says which step.
+
+## Make a motion clip from a prompt
+
+The same four calls with the `motion` pipeline. Its input is text, sent as text:
+
+```json
+{"tool": "plan_pipeline", "args": {"pipeline": "motion", "asset": "shuffle-walk"}}
+{"tool": "send_input", "args": {"prefix": "art/shuffle-walk/1-momask", "name": "prompt.txt", "text": "a person shuffles forward slowly, dragging one leg", "confirm": true}}
+{"tool": "run_pipeline", "args": {"pipeline": "motion", "asset": "shuffle-walk", "confirm": true}}
+{"tool": "show_pipeline", "args": {"pipeline_id": "p-0123456789ab"}}
+```
+
+`final_product.path` is a BVH file.
+
+## Run my own Python on the GPU
+
+Queue code on the session. It needs no recipe.
+
+```json
+{"tool": "run_colab", "args": {
+  "code": "import os, pathlib\nsrc = pathlib.Path(os.environ['MODELPNT_INPUT_DIR'])\nout = pathlib.Path(os.environ['MODELPNT_OUT_DIR'])\n(out / 'sizes.txt').write_text(str((src / 'mesh.glb').stat().st_size))\n",
+  "detach": true, "max_run_s": 900, "session_id": "s-0123456789ab",
+  "prefix": "scratch/mesh-size", "inputs": ["mesh.glb"], "vram_gb": 4, "confirm": true}}
+```
+
+What the code can rely on:
+
+- Each name in `inputs` is fetched from `PREFIX/inputs/` in the bucket into the folder named by the environment variable `MODELPNT_INPUT_DIR` before the code starts. `send_input` puts a file there. A name that is not in the bucket fails the run before the code runs.
+- Every file the code writes under the folder named by `MODELPNT_OUT_DIR` is uploaded to `PREFIX/out/` when the run ends. Files written anywhere else stay on the machine and go when it does.
+- `max_run_s` is a hard stop. `vram_gb` says how much GPU memory the code needs, so the session can run it beside other work; leave it out and it runs alone.
+- Without `prefix` the run has no bucket: nothing is fetched or uploaded, and its printed output is all you get.
+
+Then read it with the `colab_id` the call returned. `stdout` is the end of the log, and is only passed on when the server has the content power.
+
+```json
+{"tool": "show_colab", "args": {"colab_id": "c-0123456789ab", "log_bytes": 4000}}
+```
+
+Never put a key, token or password in `code`.
+
+## The session is gone
+
+Sessions end by design: at the idle window, at the lifetime, or when Colab takes the machine back. `show_session` or `show_pipeline` then says so, and `run_pipeline` refuses with "no Colab session is up".
+
+- To carry on: `start_session` with `confirm`, then the same `run_pipeline` call again. Or pass `"renew": true` to `run_pipeline` (or `run_colab`) to start a new session with the last one's limits and queue on it in one call.
+- Nothing finished is lost. Finished steps are in the bucket; `run_pipeline` for the same prefix skips them and feeds the next step from the bucket.
+- A step that was running when the machine went is rerun from its last finished stage. A new machine has to install the recipe's environment again, which for `trellis2-512` was most of the run (about 22 of 29 minutes, measured).
+
+## A step failed: read the log and retry
+
+`show_pipeline` answers `state: "failed"`, and its `next` holds both calls:
+
+- `next.read_its_log` is the `show_colab` (or `show_batch`) call for the step that failed. Read `reason`, `stage` and `stdout`.
+- `next.then_retry` is the `run_pipeline` call to make once you have fixed the cause (a missing input, too little `max_run_s`). It skips the steps that finished and reruns from the one that failed. Add `"fresh": true` only to rerun everything.
+
+The steps after a failed one show `interrupted` with the reason "the step before it ... ended failed": they never started, and nothing was spent on them.
+
+## Use RunPod instead
+
+When no Colab session is available, or the work should not wait for one, add `"target": "runpod"`:
+
+```json
+{"tool": "run_pipeline", "args": {"pipeline": "character", "asset": "stump-01", "target": "runpod", "confirm": true}}
+```
+
+It differs in one way that matters. Each step is a Pod of its own, and a Pod costs money, so **one call starts one step**:
+
+1. `run_pipeline` starts step 1 and answers `at_step: 1`, `started: true`.
+2. `show_pipeline` reads it. When the step has finished and another is due, `state` is `waiting` and `next.start_it` is the call to make.
+3. Make that call: the same `run_pipeline` again. It copies the product into the next step's inputs inside the bucket, and starts the next Pod.
+
+`show_pipeline` never creates a Pod. For one recipe alone, `plan_batch` shows the price and the most the run can cost, and `run_batch` runs it. Check `plan.problems` first: a recipe that has finished on Colab may not have on RunPod.
+
+## What am I allowed to ship
+
+Every recipe declares what its outputs may be used for, and a chain is as restricted as its most restricted step. `plan_pipeline` and `show_pipeline` give the chain's `output_use` and every step's `restriction`:
+
+| `output_use` | Meaning |
+| --- | --- |
+| `releasable` | The licence allows release. Keep its notices. |
+| `owner-accepted` | A restriction, usually non-commercial use only, that the owner has accepted for development. |
+| `private-study` | Private study only. The files are marked `PRIVATE-study` and must not enter any asset pipeline. |
+
+Most of the models here are `owner-accepted`: non-commercial, or under terms the owner took on knowingly. Treat everything they make as development and prototyping material. It must not go into a shipping asset pipeline that requires CC0 or otherwise unrestricted inputs unless the owner decides so. That is the owner's decision, not yours: report the `output_use` and the restrictions with the result, and do not launder a file by renaming or converting it.
+
+## Costs and limits
+
+- A session consumes Colab compute units for the whole time it is up, idle time included. Nothing reads the remaining balance. `stop_session` when the work is done; do not leave one idling for its window.
+- One A100 at a time: Colab refused this account a second runtime while one was up. More work means more runs on the one session (`slots`), or RunPod.
+- The storage token a run uses lasts about an hour. `show_pipeline` hands the session a fresh one each time it is called, so call it now and then during a long chain. For a single run, `show_session` or `show_colab` with `"upload": true` does the same.
+- On RunPod the most a run can cost is its hourly price times `max_run_s`. `plan_batch` shows it, and a run that could cost more than the balance or the MCP compute budget is refused.
+- What has actually been run, on which GPU, and how long it took is in [`recipes/verified.ini`](../recipes/verified.ini), and in every plan. A recipe not listed there has not finished a live run.
+
+## Launching the server and its powers
+
+### Defaults for GPU work
+
+An agent should not have to be told your bucket or project on every call. Set them once, at a terminal; `config` is not an MCP operation, so an agent cannot. The names stay in your per-user config and in no repository.
+
+```sh
+modelpnt config set colab --project PROJECT --session-max-life-seconds 14400 --session-idle-seconds 900 --session-slots 2
+modelpnt config set batch --bucket BUCKET --prefix-root art --recipes-dir /path/to/modelpnt/recipes
+```
+
+`--recipes-dir` lets a call name a recipe or pipeline (`unirig`, `character`) instead of giving a path; without it, names resolve only when the server was started in the repository. A call that names a bucket, project or prefix itself is never overridden. Each result lists what was filled in under `defaults_used`, and `status` shows what is set. The environment and `--env-file` override the config, under `COLAB_QUOTA_PROJECT`, `MODELPNT_BUCKET`, `MODELPNT_PREFIX_ROOT`, `MODELPNT_RECIPES_DIR`, `COLAB_SESSION_MAX_LIFE_S`, `COLAB_SESSION_IDLE_S` and `COLAB_SESSION_SLOTS`.
+
+Running anything on a GPU also needs the content power (below), a Colab key command, a Google key command for the bucket, and a storage token: see [Google setup](google-cloud.md) and [queue coordination](gpu-queue.md).
+
+### The server
+
 For shared CPU builds, Cloud Run tasks and personal Colab runtimes, see [queue coordination](gpu-queue.md).
 
 ```sh

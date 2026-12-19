@@ -1,5 +1,7 @@
 # Shared GPU and CPU queue
 
+> **For agents:** to make an asset or run code on the GPU with only the MCP tools, start with `status` and follow [the agent guide](agents.md). This page is the reference behind it.
+
 Use the same Modelpnt executable, OS user, machine configuration and ledger for all coordinators in one pool. Different Google projects need separate explicit configurations or per-process GOOGLE_PROJECT overrides. Verify the intended project before any submission. Never change the default gcloud project for other work. Use the correct personal ADC credentials for Colab. See [Google setup](google-cloud.md).
 
 ## Agent access
