@@ -1674,6 +1674,17 @@ mod tests {
             if recipe.produces == "retopology" {
                 continue;
             }
+            // A gated video model is its own files, every one from the
+            // repository and commit the recipe names as its checkpoint.
+            if recipe.produces == "video" {
+                for file in &recipe.fetch {
+                    assert_eq!(file.repo, recipe.checkpoint, "{}", recipe.name);
+                    assert_eq!(file.revision, recipe.revision, "{}", recipe.name);
+                    assert!(recipe.gated.contains(&file.repo), "{}", recipe.name);
+                    assert!(file.sha256.is_some(), "{}", recipe.name);
+                }
+                continue;
+            }
             // Stable Audio's gated weights are its own checkpoint, pinned
             // the same way; the recipe's own tests hold each file.
             if recipe.name == "stable-audio-3" {
@@ -1714,6 +1725,7 @@ mod tests {
             declaring,
             [
                 "bpt",
+                "ltx25-i2v",
                 "meshanything",
                 "meshanything-v2",
                 "pixal3d",
@@ -1979,6 +1991,7 @@ mod tests {
                 "idol",
                 "lingbot-map",
                 "ltx2-i2v",
+                "ltx25-i2v",
                 "mdm",
                 "meshanything",
                 "meshanything-v2",
