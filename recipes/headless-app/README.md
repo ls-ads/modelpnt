@@ -74,6 +74,10 @@ With `runs` the last two rows are `unpack`, one `run-NAME` for each run (writing
 
 `report.json` holds the exit code, whether it timed out, wall time, the adapter the program logged (Bevy and wgpu log `AdapterInfo`), whether that adapter is the NVIDIA card or software, peak and mean GPU use, peak GPU memory, frames and fps where the log has a frame-time summary or an `N fps` line, and `result`. The run counts as failed when the program exits non-zero or times out; its evidence is uploaded either way.
 
+The program has to log its adapter for this to be known. A Bevy program does so at info level from its renderer, so a quieter log setting hides it: `"env": {"RUST_LOG": "bevy_render::renderer=info"}` lets that one line through. Colour codes in the log are ignored.
+
+A collected file keeps its whole relative path: `shots/plain/a.png` from run `NAME` is stored as `files/NAME/shots/plain/a.png`.
+
 `on_nvidia_gpu` answers one question: what did the program draw with? It is read from the adapter the program logged and from nothing else, and `on_nvidia_gpu_basis` says so.
 
 | `on_nvidia_gpu` | Means |
