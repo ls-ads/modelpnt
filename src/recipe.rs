@@ -1693,6 +1693,7 @@ mod tests {
                 "trellis2-512",
                 "unirig",
                 "vggt",
+                "wan22-i2v-a14b",
                 "wan22-ti2v-5b",
                 "wham",
             ]
