@@ -462,6 +462,11 @@ pub struct BatchRecipe {
     /// among, by the catalog's id. Empty when the recipe does not say: any
     /// type with `min_vram_gb` will do.
     pub runpod_gpus: Vec<String>,
+    /// `[batch] max_cuda_capability`: the newest CUDA compute capability the
+    /// recipe's pinned build has kernels for, as tenths (9.0 is 90). A run
+    /// is never placed on a newer generation of card. None when the recipe
+    /// does not say: any card will do.
+    pub max_cuda_capability: Option<crate::cuda_capability::Capability>,
     /// `[batch] runpod_disk_gb`: the container disk a RunPod Pod needs for
     /// this recipe. None when the recipe does not say.
     pub runpod_disk_gb: Option<u32>,
@@ -744,6 +749,13 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         bail!("[batch] `gated` lists Hugging Face repositories, `owner/name`");
     }
     let fetch = parse_fetch(all.get("fetch"), &inputs)?;
+    let max_cuda_capability = match body.get("max_cuda_capability") {
+        None => None,
+        Some(text) => Some(
+            crate::cuda_capability::parse(text)
+                .ok_or_else(|| anyhow!("[batch] `max_cuda_capability` is a CUDA compute capability such as 9.0"))?,
+        ),
+    };
     let runpod_disk_gb = match body.get("runpod_disk_gb") {
         None => None,
         Some(text) => Some(
@@ -790,6 +802,7 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         fetch,
         params: all.get("params").cloned().unwrap_or_default(),
         runpod_gpus: body.get("runpod_gpus").map(|value| words(value)).unwrap_or_default(),
+        max_cuda_capability,
         runpod_disk_gb,
         graphics: body.get("graphics").is_some_and(|v| v == "true"),
         shared_from,
@@ -883,7 +896,9 @@ impl BatchRecipe {
             "name": self.name, "kind": "batch", "title": self.title, "model_id": self.model_id,
             "checkpoint": self.checkpoint, "revision": self.revision,
             "entry": self.entry, "inputs": self.inputs, "outputs": self.outputs,
-            "min_vram_gb": self.min_vram_gb, "exclusive": self.exclusive, "graphics": self.graphics, "accelerators": self.accelerators,
+            "min_vram_gb": self.min_vram_gb,
+            "max_cuda_capability": self.max_cuda_capability.map(crate::cuda_capability::text),
+            "exclusive": self.exclusive, "graphics": self.graphics, "accelerators": self.accelerators,
             "licence": self.licence, "licence_url": self.licence_url,
             "output_use": self.output_use, "restriction": self.restriction,
             "produces": self.produces, "output_folder": self.output_folder(),
@@ -1260,6 +1275,13 @@ mod tests {
         let hinted = parse_batch(&(BATCH.to_string() + hints)).unwrap();
         assert_eq!(hinted.runpod_gpus, ["NVIDIA RTX A5000", "NVIDIA L4"]);
         assert_eq!(hinted.runpod_disk_gb, Some(120));
+        // And where its pinned build's list of GPU architectures ends.
+        assert!(recipe.max_cuda_capability.is_none() && recipe.summary()["max_cuda_capability"].is_null());
+        let limited = parse_batch(&(BATCH.to_string() + "max_cuda_capability = 9.0\n")).unwrap();
+        assert_eq!(limited.max_cuda_capability, Some(90));
+        assert_eq!(limited.summary()["max_cuda_capability"], "9.0");
+        let error = parse_batch(&(BATCH.to_string() + "max_cuda_capability = cu124\n")).unwrap_err();
+        assert!(error.to_string().contains("such as 9.0"), "{error}");
         assert!(!hinted.graphics);
         assert!(
             parse_batch(&(BATCH.to_string() + "graphics = true\n"))
@@ -1799,6 +1821,21 @@ mod tests {
             // load_batch also reads the entry and support scripts it names.
             let (recipe, scripts) = load_batch(file.to_str().unwrap()).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert_eq!(recipe.name, name, "a batch recipe is named after its folder");
+            // A torch wheel built for CUDA older than 12.8 has no kernels for
+            // the cards after Hopper (CUDA 12.8 is the first that can build
+            // for them): a recipe that pins one must say where its build
+            // stops, or a run of it lands on a card it fails on.
+            let index = recipe.pins.get("torch_index").map(String::as_str).unwrap_or_default();
+            let cuda = index
+                .rsplit_once("/cu")
+                .and_then(|(_, digits)| digits.parse::<u32>().ok());
+            if cuda.is_some_and(|cuda| cuda < 128) {
+                let limit = recipe.max_cuda_capability;
+                assert!(
+                    limit.is_some_and(|limit| limit <= 90),
+                    "{name} pins {index}: say `[batch] max_cuda_capability = 9.0` (or lower)"
+                );
+            }
             if recipe.produces == "playtest" {
                 assert_eq!(
                     (recipe.checkpoint.as_str(), recipe.revision.as_str()),

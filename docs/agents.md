@@ -120,6 +120,8 @@ When `show_pipeline` says `state: "waiting"`, make the call in `next.start_it`: 
 
 If `run_pipeline` answers that RunPod created no Pod, Community Cloud had none of that GPU to give at that moment, whatever the plan's stock figure said. Call again, or add `"secure": true` (`--secure`) to both calls: each step's Pod then comes from Secure Cloud, at its price. `"gpu": "NVIDIA RTX A5000"` (`--gpu`) on both calls makes every step's Pod that GPU type instead of the cheapest that fits, as `run_batch` takes it; a step whose recipe cannot use it is refused before a Pod is made. `plan_pipeline`, `run_pipeline` and the `pipeline` commands all take both. If a tool list shows neither, the MCP server was started from an older build: restart it.
 
+Both recipes in `creature`, like most here, pin a torch build that has no kernels for the newest cards (RTX 50, RTX PRO Blackwell, B200), and say so with `max_cuda_capability` in their `recipe.ini`. Such a step is never placed on a newer card, nor on a card modelpnt cannot place in a generation; a `gpu` naming one is refused before a Pod is made. `plan_batch` for the step's recipe shows `max_cuda_capability`, and its `gpus_ruled_out_by_build` lists the cards it passed over for that, each with its capability or `not known`. If that leaves nothing in stock, try again later or with `secure` changed.
+
 **On a Colab session**, both steps are queued at once and the second starts by itself:
 
 ```json

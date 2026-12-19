@@ -155,6 +155,15 @@ runpod_gpus = NVIDIA RTX A5000, NVIDIA GeForce RTX 4090
 runpod_disk_gb = 120
 ```
 
+**The card's generation.** A PyTorch wheel has kernels for a fixed list of GPU architectures, and fails at the first kernel on a card newer than that list: torch 2.6.0 from the cu124 index stops at CUDA compute capability 9.0, and an RTX 50 or RTX PRO Blackwell card is 12.0. A recipe that pins such a build says where it stops:
+
+```ini
+[batch]
+max_cuda_capability = 9.0
+```
+
+A run of it is then placed only on a card modelpnt knows to be of that generation or an older one. A build runs on every card of a major generation it has kernels for, so `8.6` admits an 8.9 card and not a 9.0 one. A newer card is never chosen, `--gpu` naming one is refused, and so is a card whose generation modelpnt does not know: the names RunPod uses are read in one place, `src/cuda_capability.rs`, and a new generation has to be entered there first. The plan shows `max_cuda_capability` and, under `gpus_ruled_out_by_build`, the cards with the memory and the stock that were passed over, each with its capability or `not known`. Take the figure from the build itself (`python -c "import torch; print(torch.cuda.get_arch_list())"` in the recipe's environment: `sm_90` is 9.0). A recipe that states nothing may land on any card. CUDA 12.8 is the first toolkit that builds for Blackwell, so a wheel from the `cu126` index or an older one stops at 9.0 at most, and a test refuses a recipe whose `torch_index` is such an index and which does not say so. A recipe that uses the Colab image's own torch, or whose torch is not pinned, states nothing. The recipes that state it today: `ace-music-v1-flash`, `obs-splat` (cu126), `trellis2-512`, `pixal3d`, `unirig`, `hunyuan3d-2`, `hunyuan3d-21`, `hunyuanvideo-15-i2v`, `hy-motion-1`, `minimax-h3-i2v`, `wan22-i2v-a14b`, `wan22-ti2v-5b`, `anytop`, `bpt`, `gvhmr`, `meshanything`, `meshanything-v2`, `puppeteer`, `puppeteer-anim` (9.0), `momask`, `wham` (8.6) and `mdm` (8.0).
+
 Without `runpod_disk_gb` the container disk is 80 GB. No network volume is created: the disk goes with the Pod, so the bucket is the only place a result survives, and `--bucket` and `--prefix` are required.
 
 **Where it runs.** RunPod's API places a Pod two ways: a create may name data centers (`dataCenterIds`), and the catalog lists which Secure Cloud data centers have a GPU and can be narrowed by country (`countryCodes`). Community Cloud has neither: the catalog names no data center for a Community host, a create has no country field, and the Pod that comes back often names no data center. So the country of a Community Pod cannot be chosen and is usually not even reported.

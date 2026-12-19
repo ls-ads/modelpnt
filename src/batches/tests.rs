@@ -396,6 +396,68 @@ fn the_cheapest_gpu_with_the_memory_is_chosen_preferring_community_cloud() {
 }
 
 #[test]
+fn a_recipe_is_never_placed_on_a_card_newer_than_its_pinned_build_or_on_one_not_known() {
+    let world = world();
+    // TRELLIS.2 pins torch 2.6.0 from the cu124 index: 24 GB, cards up to 9.0.
+    let trellis = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/trellis2-512/recipe.ini");
+    let limited = job(&args(json!({"recipe": trellis}))).unwrap();
+    assert_eq!(limited.recipe.max_cuda_capability, Some(90));
+    // Secure Cloud's cheapest 24 GB card is a Blackwell one, and there is a
+    // cheaper card still that nobody has entered in the table.
+    let card = |id: &str, usd: f64| GpuType {
+        id: id.into(),
+        name: id.trim_start_matches("NVIDIA ").into(),
+        vram_gb: 24,
+        cloud: "SECURE".into(),
+        usd_per_hour: usd,
+        stock: "HIGH".into(),
+        data_centers: Vec::new(),
+    };
+    let blackwell = "NVIDIA RTX PRO 4000 Blackwell";
+    let offers = [
+        card("NVIDIA Mystery 9000", 0.10),
+        card(blackwell, 0.20),
+        card("NVIDIA GeForce RTX 5090", 0.30),
+        card("NVIDIA RTX A5000", 0.36),
+    ];
+    let choice = choose(&limited, &offers).unwrap();
+    assert_eq!((choice.chosen.id.as_str(), choice.candidates), ("NVIDIA RTX A5000", 1));
+    // The plan's list says why each was passed over: too new, or not known.
+    assert_eq!(
+        json!(ruled_out_by_build(&limited, &offers)),
+        json!({"NVIDIA GeForce RTX 5090": "12.0", "NVIDIA Mystery 9000": "not known", blackwell: "12.0"})
+    );
+    // Naming the card does not get round it, by id or by name.
+    for asked in [blackwell, "RTX PRO 4000 Blackwell"] {
+        let named = job(&args(json!({"recipe": trellis, "gpu": asked}))).unwrap();
+        let refused = choose(&named, &offers).err().unwrap().to_string();
+        assert!(
+            refused.contains("a CUDA compute capability 12.0 card")
+                && refused.contains("up to CUDA compute capability 9.0"),
+            "{refused}"
+        );
+    }
+    let named = job(&args(json!({"recipe": trellis, "gpu": "NVIDIA Mystery 9000"}))).unwrap();
+    let refused = choose(&named, &offers).err().unwrap().to_string();
+    assert!(refused.contains("generation modelpnt does not know"), "{refused}");
+    // With nothing older in stock the run is refused, and says why.
+    let refused = choose(&limited, &offers[..3]).err().unwrap().to_string();
+    assert!(
+        refused.contains("pinned build runs on (CUDA compute capability up to 9.0)"),
+        "{refused}"
+    );
+    // A recipe that states no limit takes the cheapest, as before.
+    let free = job(&args(json!({}))).unwrap();
+    assert_eq!(choose(&free, &offers).unwrap().chosen.id, "NVIDIA Mystery 9000");
+    assert!(ruled_out_by_build(&free, &offers).is_empty());
+    // The plan says where the build stops and what that ruled out.
+    let planned = plan(&world.ops, &world.runpod, &world.fake, &limited).unwrap();
+    assert_eq!(planned["max_cuda_capability"], "9.0");
+    assert_eq!(planned["gpus_ruled_out_by_build"], json!({}));
+    assert_eq!(planned["gpu"]["gpu"], RTX4090);
+}
+
+#[test]
 fn the_most_a_run_can_cost_is_its_price_for_every_second_it_may_exist() {
     assert_eq!(cents_up(max_cost_usd(0.31, 3600)), 0.31);
     assert_eq!(cents_up(max_cost_usd(0.31, 7200)), 0.62);

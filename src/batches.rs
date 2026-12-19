@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     colab_jobs::{self, LAUNCHER, REPORTED, STORAGE_TOKEN},
-    inputs, interrupt,
+    cuda_capability, inputs, interrupt,
     ledger::{WorkingPod, now, rfc3339},
     ops::Ops,
     provider::{
@@ -297,9 +297,13 @@ struct Choice {
 /// allows if it names any. Community cloud is preferred: Secure is taken
 /// only when asked for, or when Community has nothing that fits. An offer
 /// with no stock is never chosen. A GPU the caller names replaces the
-/// search but not the memory check.
+/// search but not the memory check, nor the check that the recipe's pinned
+/// build runs on that generation of card (`max_cuda_capability`): a card
+/// newer than the build, or one whose generation is not known, is never
+/// chosen and is refused when named.
 fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
     let need = job.recipe.min_vram_gb;
+    let limit = job.recipe.max_cuda_capability;
     let allowed = &job.recipe.runpod_gpus;
     let named = |g: &GpuType, word: &str| g.id.eq_ignore_ascii_case(word) || g.name.eq_ignore_ascii_case(word);
     let mut fit: Vec<&GpuType> = offers
@@ -323,8 +327,20 @@ fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
             fit[0].vram_gb,
             job.recipe.name
         );
+        if let Some(limit) = limit.filter(|limit| !runs_on(*limit, fit[0])) {
+            bail!(
+                "{asked} is {}, and recipe {}'s pinned build runs on cards up to CUDA compute capability {}: \
+                 a run of it is never placed there",
+                match cuda_capability::of(&fit[0].id) {
+                    Some(card) => format!("a CUDA compute capability {} card", cuda_capability::text(card)),
+                    None => "a card whose generation modelpnt does not know".to_string(),
+                },
+                job.recipe.name,
+                cuda_capability::text(limit)
+            );
+        }
     }
-    fit.retain(|g| g.vram_gb >= need);
+    fit.retain(|g| g.vram_gb >= need && limit.is_none_or(|limit| runs_on(limit, g)));
     let rank = |g: &GpuType| u8::from(g.cloud != "COMMUNITY");
     fit.sort_by(|a, b| {
         rank(a)
@@ -342,10 +358,13 @@ fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
                 ""
             },
             if job.secure { " on Secure Cloud" } else { "" },
-            if allowed.is_empty() {
-                String::new()
-            } else {
-                format!(" among the recipe's runpod_gpus ({})", allowed.join(", "))
+            match (allowed.is_empty(), limit) {
+                (false, _) => format!(" among the recipe's runpod_gpus ({})", allowed.join(", ")),
+                (true, Some(limit)) => format!(
+                    " that the recipe's pinned build runs on (CUDA compute capability up to {})",
+                    cuda_capability::text(limit)
+                ),
+                (true, None) => String::new(),
             }
         )
     })?;
@@ -354,6 +373,30 @@ fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
         runner_up: fit.get(1).copied().cloned(),
         candidates: fit.len(),
     })
+}
+
+/// Whether a build whose list of GPU architectures ends at `limit` runs on
+/// this offer's card.
+fn runs_on(limit: cuda_capability::Capability, gpu: &GpuType) -> bool {
+    cuda_capability::admits(limit, &gpu.id)
+}
+
+/// For a plan: the cards with the memory and the stock that were passed
+/// over because the recipe's pinned build does not run on them, by id, each
+/// with its CUDA compute capability or `not known`: the two reasons a card
+/// is passed over (too new, or a generation nobody has entered) read apart.
+fn ruled_out_by_build(job: &Job, offers: &[GpuType]) -> std::collections::BTreeMap<String, String> {
+    let Some(limit) = job.recipe.max_cuda_capability else {
+        return Default::default();
+    };
+    offers
+        .iter()
+        .filter(|g| g.stock != "NONE" && g.vram_gb >= job.recipe.min_vram_gb && !runs_on(limit, g))
+        .map(|g| {
+            let card = cuda_capability::of(&g.id).map_or_else(|| "not known".to_string(), cuda_capability::text);
+            (g.id.clone(), card)
+        })
+        .collect()
 }
 
 /// The offers a constrained run may use: Secure Cloud only, each cut down
@@ -810,7 +853,8 @@ pub(crate) fn recorded(ops: &Ops) -> Result<Vec<Value>> {
 
 /// What a confirmed run would create and cost. Spends and changes nothing.
 fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job) -> Result<Value> {
-    let choice = choose(job, &offers(runpod, job)?)?;
+    let offered = offers(runpod, job)?;
+    let choice = choose(job, &offered)?;
     let gpu = &choice.chosen;
     // What the same run would use with no restriction, for the difference.
     let free = match job.constrained() {
@@ -829,6 +873,9 @@ fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job) -> Result<
         "candidates": choice.candidates,
         "placement": placement(job, gpu, free.as_ref().map(|free| &free.chosen)),
         "min_vram_gb": job.recipe.min_vram_gb,
+        // Where the recipe's pinned build stops, and what that ruled out.
+        "max_cuda_capability": job.recipe.max_cuda_capability.map(cuda_capability::text),
+        "gpus_ruled_out_by_build": ruled_out_by_build(job, &offered),
         "max_run_s": job.max_run_s,
         "work_s": job.max_run_s - upload_grace_s(job.max_run_s),
         "max_cost_usd": cents_up(most),
