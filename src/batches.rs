@@ -71,7 +71,8 @@ const START_LIMIT_S: i64 = 1200;
 /// up: the same time. Short in tests.
 const BOOT_LIMIT_S: f64 = if cfg!(test) { 2.0 } else { START_LIMIT_S as f64 };
 /// Why a run that was never started has no Pod any more.
-const NEVER_STARTED: &str = "the Pod ended before the run was started on it: nothing called show_batch in time to                              start the run, so the Pod ended itself at its start-by time, or RunPod took it back";
+const NEVER_STARTED: &str = "the Pod ended before the run was started on it: nothing called show_batch in time to \
+     start the run, so the Pod ended itself at its start-by time, or RunPod took it back";
 /// Said in a plan, so the wait is no surprise.
 const BOOT_NOTE: &str = "a host that does not hold the image pulls several GB before the container starts, \
      which can take many minutes on Community Cloud; boot counts against max_run_s, and a Pod that has not \
