@@ -41,6 +41,8 @@ modelpnt artifact pull t-20261218T201500Z-3f9c2a1b --dir /full/path/to/out
 
 `task run` returns a `task_id` at once. It uploads the snapshot if the bucket lacks it, writes the manifest, then starts the VM if it is not running. Asking for the same workspace, recipe, parameters and source while that task is queued or running returns the existing task with `already: true`.
 
+`rust-test` always passes `--no-fail-fast` to cargo, so with several packages every crate's suites run and one failing crate does not hide the others; the task ends `failed` if any did. `test_args` go to the test harness, after `--`.
+
 `task wait` holds for at most 50 seconds and returns the current state either way. Call it again while `done` is false. A task ends as `passed`, `failed`, `cancelled`, `timed_out`, `refused` or `interrupted`. While a task is still queued, `task show` and `task wait` start the worker again if it has powered off.
 
 If the queue write fails or is never answered, the task is recorded as `unsent` and the error names it. `task show` then says whether the worker has it. The same work can be run again.

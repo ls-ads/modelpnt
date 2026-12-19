@@ -67,6 +67,8 @@ pub enum Why {
     /// Content not asked for at launch.
     #[default]
     NotGranted,
+    /// Content allowed for this ledger, but not asked for at launch.
+    NotAsked,
     /// Content asked for at launch, but not allowed for this ledger.
     NotAllowed,
     /// Denied at launch, by `--deny-spend` or the power's own flag.
@@ -118,7 +120,11 @@ impl Powers {
                     None
                 }
             } else if !asked.contains(&power) {
-                Some(Why::NotGranted)
+                if allowed.iter().any(|a| a == power.word()) {
+                    Some(Why::NotAsked)
+                } else {
+                    Some(Why::NotGranted)
+                }
             } else if !allowed.iter().any(|a| a == power.word()) {
                 Some(Why::NotAllowed)
             } else {
@@ -140,9 +146,14 @@ impl Powers {
                  --allow {word}` at a terminal",
                 power.flag()
             ),
+            Why::NotAsked => format!(
+                "which this ledger allows but this server was started without: the person adds {} to the line that \
+                 starts `modelpnt mcp` and reconnects the server",
+                power.flag()
+            ),
             Why::NotAllowed => format!(
-                "which this ledger does not allow: the person runs `modelpnt config set ledger --allow {word}` at a \
-                 terminal"
+                "which this server was started with but this ledger does not allow: the person runs `modelpnt config \
+                 set ledger --allow {word}` at a terminal and reconnects the server"
             ),
             Why::DeniedAtLaunch { spend } => format!(
                 "which this server was started without ({}): the person starts `modelpnt mcp` without that flag",
@@ -231,6 +242,24 @@ fn allowed_under_compute_budget(tool: &str, args: &Value) -> bool {
         // A pipeline on RunPod starts one batch run a call, which
         // reserves its own cost; on Colab it has no bounded reservation.
         || (tool == "run_pipeline" && args["target"] == "runpod")
+}
+
+/// The call a plan is a plan of, when the two are separate tools.
+fn planned_by(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "plan_task" => "run_task",
+        "plan_workspace" => "add_workspace",
+        "plan_batch" => "run_batch",
+        "plan_pipeline" => "run_pipeline",
+        "plan_session" => "start_session",
+        "plan_input" => "send_input",
+        "plan_job" => "run_job",
+        "plan_build" => "run_build",
+        "plan_deploy" => "deploy",
+        "plan_caches" => "add_caches",
+        "plan_experiment" => "run_experiment",
+        _ => return None,
+    })
 }
 
 impl Server {
@@ -326,8 +355,53 @@ impl Server {
                 });
                 Ok(json!({"closed": closed}))
             }
-            _ => dispatch::call(&self.ops, tool, args, install::For::Agent),
+            _ => {
+                let mut result = dispatch::call(&self.ops, tool, args, install::For::Agent)?;
+                if let Some(fields) = result.as_object_mut() {
+                    // A plan is never refused for a power; it says when
+                    // the call it plans would be, to save that round.
+                    if let Some(planned) = planned_by(tool).and_then(table::find)
+                        && let Some(missing) = planned.powers.iter().find(|p| !self.powers.has(**p))
+                    {
+                        fields.insert(
+                            "would_be_refused".to_string(),
+                            json!(format!(
+                                "the call this plans needs {}, {}",
+                                missing.word(),
+                                self.powers.fix(*missing)
+                            )),
+                        );
+                    }
+                    if tool == "status" {
+                        fields.insert("server".to_string(), self.about());
+                    }
+                }
+                Ok(result)
+            }
         }
+    }
+
+    /// What this server holds and reads: the first thing to check when a
+    /// call is refused or a result looks like another ledger's.
+    fn about(&self) -> Value {
+        let on: Vec<&str> = Power::ALL
+            .iter()
+            .filter(|p| self.powers.has(**p))
+            .map(|p| p.word())
+            .collect();
+        let withheld: serde_json::Map<String, Value> = Power::ALL
+            .iter()
+            .filter(|p| !self.powers.has(**p))
+            .map(|p| (p.word().to_string(), json!(self.powers.fix(*p))))
+            .collect();
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "ledger": self.ops.db_path.display().to_string(),
+            "powers_on": on,
+            "powers_withheld": withheld,
+            "note": "powers are fixed when the server starts: a change to the launch line or to the ledger's \
+                     allowance takes effect when the server is reconnected",
+        })
     }
 
     /// Serve until standard input ends.
@@ -700,6 +774,49 @@ mod tests {
             "`show_log` needs content, which the person grants by starting `modelpnt mcp` with --allow-content and \
              running `modelpnt config set ledger --allow content` at a terminal"
         );
+        // One half present: the refusal names the half that is missing.
+        let allowed = ["content".to_string()];
+        let mut flagless = server(Powers::effective(&[], &[], false, &allowed, &[]));
+        let text = reply_text(&call(&mut flagless, "show_log", json!({})));
+        assert!(
+            text.contains("this ledger allows") && text.contains("adds --allow-content"),
+            "{text}"
+        );
+        assert!(!text.contains("config set"), "{text}");
+        let mut unallowed = server(Powers::effective(&[Power::Content], &[], false, &[], &[]));
+        let text = reply_text(&call(&mut unallowed, "show_log", json!({})));
+        assert!(
+            text.contains("config set ledger --allow content") && text.contains("reconnects"),
+            "{text}"
+        );
+        // Status says what the server holds; a plan says its run would be refused.
+        let status: Value = serde_json::from_str(&reply_text(&call(&mut flagless, "status", json!({})))).unwrap();
+        assert_eq!(status["server"]["powers_on"], json!(["lifecycle", "deploy", "bench"]));
+        assert!(
+            status["server"]["powers_withheld"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("--allow-content")
+        );
+        assert!(status["server"]["ledger"].is_string());
+        for name in [
+            "plan_task",
+            "plan_workspace",
+            "plan_batch",
+            "plan_pipeline",
+            "plan_session",
+            "plan_input",
+            "plan_job",
+            "plan_build",
+            "plan_deploy",
+            "plan_caches",
+            "plan_experiment",
+        ] {
+            assert!(
+                table::find(name).is_some() && planned_by(name).and_then(table::find).is_some(),
+                "{name}"
+            );
+        }
         let logs = call(&mut s, "show_log", json!({}));
         assert!(
             logs["result"]["content"][0]["text"]

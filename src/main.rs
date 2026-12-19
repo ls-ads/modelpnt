@@ -2759,7 +2759,12 @@ mod tests {
             let cli_says = on_cli(&ops, tool, &args).unwrap();
             let (text, failed) = over_mcp(&mut server, tool, &args);
             assert!(!failed, "{tool}: {text}");
-            assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), cli_says, "{tool} {args}");
+            let mut mcp_says = serde_json::from_str::<Value>(&text).unwrap();
+            // The one addition a face makes: the server describes itself.
+            if tool == "status" {
+                assert!(mcp_says.as_object_mut().unwrap().remove("server").is_some());
+            }
+            assert_eq!(mcp_says, cli_says, "{tool} {args}");
             // Follow a page's cursor on both faces too.
             if let Some(cursor) = cli_says["next_cursor"].as_str() {
                 seen_cursor = true;
