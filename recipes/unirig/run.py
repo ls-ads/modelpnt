@@ -13,12 +13,21 @@ from recipe.ini through the run's job file. Stages:
               launch/inference/merge.sh              skin + mesh -> rigged.glb
               then the GLB is read back: joints, and a mesh weighted to them
     result    result.json
+
+With `meshes.tar` staged in place of `mesh.glb` the run is the many-items
+form (many.py): generate rigs each mesh of the archive in turn, into
+out/items/NAME/, and the run ends with `rigs.tar` and a result that lists
+every item. Install and weights are paid once. Upstream's three commands
+are still three processes for each item, so the two checkpoints are read
+from disk again for each: that keeps one bad mesh from ending the rest.
 """
 from pathlib import Path
+import shutil
 import sys
 
 import anim
 import batch
+import many
 import py_env
 import stages
 
@@ -34,6 +43,9 @@ LIBRARIES = ("libEGL.so.1", "libGL.so.1", "libgomp.so.1", "libX11.so.6", "libXre
 # What upstream's three scripts execute: run.py (skeleton and skin), the
 # mesh extraction before each, and the merge.
 IMPORTS = ("run", "src.data.extract", "src.inference.merge", "scipy", "torch_scatter", "torch_cluster", "spconv")
+# What the first item of a many-items run is allowed before any has been
+# timed: a single live run's three commands took 72 s.
+FIRST_ITEM_S = 240
 
 
 def needs(_recipe):
@@ -96,15 +108,38 @@ def stage_weights(run, _inputs):
     return facts
 
 
-def stage_generate(run, inputs):
-    mesh = (inputs / "mesh.glb").resolve()
+def rig(recipe, mesh, work):
+    """One mesh through upstream's three commands, in `work`. Returns the
+    commands' facts and the rigged GLB they left."""
     # A truncated upload is found here, not after the model has loaded.
     if not stages.glb_header(mesh):
-        raise ValueError("mesh.glb is not a complete GLB file")
-    work = (Path.cwd() / "rig").resolve()
-    work.mkdir(exist_ok=True)
+        raise ValueError(f"{mesh.name} is not a complete GLB file")
+    work.mkdir(parents=True, exist_ok=True)
     if any(character.isspace() for character in f"{mesh}{work}"):
         raise ValueError("upstream's shell scripts cannot take a path with a space in it")
+    return anim.run_commands(commands(recipe, mesh, work), Path("upstream").resolve()), work / "rigged.glb"
+
+
+def generate_many(run, inputs, form):
+    """Every mesh of the archive, each into its own folder of the outputs
+    with its own validation. One that fails is recorded and the next runs."""
+    recipe = run.recipe
+    items, _missing = form.unpack(inputs, Path.cwd() / many.ITEMS)
+
+    def make(name, mesh, folder):
+        facts, rigged = rig(recipe, mesh.resolve(), (Path.cwd() / "rig" / name).resolve())
+        shutil.copyfile(rigged, folder / "rigged.glb")
+        facts["validation"] = anim.validate_rig(folder / "rigged.glb")
+        stages.write_json(folder / "validation.json", facts["validation"])
+        return facts
+
+    budget = many.Budget(many.deadline(run.job), FIRST_ITEM_S)
+    entries = many.each(run, items, many.key_for(recipe), make, budget,
+                        ("rigged.glb", "validation.json", "result.json"), batch.revisions(recipe))
+    return {"items": entries, "gpu": batch.gpu_name()}
+
+
+def stage_generate(run, inputs):
     py_env.use_environment()
     # Lightning restores the skin checkpoint with torch.load's default,
     # which torch 2.6 made tensors-only; the file holds its config as a
@@ -112,15 +147,18 @@ def stage_generate(run, inputs):
     # hashed again here before the full unpickle is allowed.
     snapshot = batch.snapshot_folder(run.recipe["checkpoint"], run.recipe["revision"])
     py_env.trust_checkpoints(run.recipe, {"skeleton_sha256": snapshot / SKELETON, "skin_sha256": snapshot / SKIN})
-    facts = anim.run_commands(commands(run.recipe, mesh, work), Path("upstream").resolve())
-    anim.report(run, anim.validate_rig(anim.keep(work / "rigged.glb", run, "rigged.glb")))
+    form = many.form(run.recipe)
+    if form and form.staged(inputs):
+        return generate_many(run, inputs, form)
+    facts, rigged = rig(run.recipe, (inputs / "mesh.glb").resolve(), (Path.cwd() / "rig").resolve())
+    anim.report(run, anim.validate_rig(anim.keep(rigged, run, "rigged.glb")))
     return facts
 
 
 SCRIPT = anim.Script(
     __file__, __doc__,
     {"gpu": py_env.stage_gpu, "install": stage_install, "weights": stage_weights, "generate": stage_generate},
-    product="rigged.glb", needs=needs, check=check, python=py_env.python_for,
+    product="rigged.glb", needs=needs, check=check, python=py_env.python_for, many=many.orchestrate,
 )
 main = SCRIPT.main
 

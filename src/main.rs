@@ -1117,13 +1117,21 @@ struct PipelineSpec {
     target: String,
     #[arg(long, default_value_t = modelpnt::pipelines::STEP_S)]
     max_run_s: i64,
+    /// The recipes' many-items form: one archive of named files in, one
+    /// archive of products out, every item in one run of each step.
+    #[arg(long)]
+    many: bool,
+    /// On RunPod, Secure Cloud only for each step's Pod.
+    #[arg(long)]
+    secure: bool,
 }
 
 impl PipelineSpec {
     fn args(self) -> Value {
         modelpnt::table::compact(
             json!({"pipeline": self.pipeline, "steps": self.steps, "asset": self.asset,
-            "bucket": self.bucket, "prefix": self.prefix, "target": self.target, "max_run_s": self.max_run_s}),
+            "bucket": self.bucket, "prefix": self.prefix, "target": self.target, "max_run_s": self.max_run_s,
+            "many": self.many.then_some(true), "secure": self.secure.then_some(true)}),
         )
     }
 }

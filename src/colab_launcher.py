@@ -35,6 +35,11 @@ A recipe may name one of its JSON inputs as `shared_from`. That file's
 same bucket, each with the SHA-256 its bytes must have, so a large file
 that many runs read is uploaded once. See `fetch_shared`.
 
+A recipe may have a many-items form: one archive of named files staged in
+place of one of its inputs (`many` in the job's recipe). Which form a run
+is follows from which of the two is in its inputs folder, and a prefix
+that holds both is refused. See `staged_form`.
+
 A job may name `work_dir`, a folder that outlives the run so a later run of
 the same recipe finds what was installed there, and `cache_prefix`, a
 folder of the bucket where a built environment is kept between runtimes
@@ -353,13 +358,35 @@ def fetch_shared(store, job, run):
     return fetched
 
 
+def staged_form(store, job):
+    """The inputs to fetch, for a recipe that has a many-items form: its
+    declared inputs, or the same with the archive in place of the single
+    input it stands in for, when the archive is what the prefix holds.
+
+    The recipe names both files (`many.takes` in the job's recipe: `file`
+    is the archive and `replaces` the single input), so nothing here is
+    chosen by a caller. A prefix that holds both is refused: which one the
+    run meant cannot be known, and the outputs of the two forms differ."""
+    inputs = list(job.get("inputs", []))
+    takes = ((job.get("recipe") or {}).get("many") or {}).get("takes") or {}
+    archive, single = takes.get("file"), takes.get("replaces")
+    if not archive or single not in inputs:
+        return inputs
+    if not isinstance(archive, str) or not inside(archive) or "/" in archive or archive in inputs:
+        raise ValueError("unexpected input name")
+    held = {name for name, _size in store.names("inputs")}
+    if archive in held and single in held:
+        raise ValueError(f"both {single} and {archive} are staged under this prefix: a run takes one or the other")
+    return [archive if name == single else name for name in inputs] if archive in held else inputs
+
+
 def pull(store, job, run, storage=None):
     """Fetch the declared inputs, and whatever an earlier run of this
     prefix already uploaded, so finished stages can be proven and skipped.
     `storage`, the run's storage record, is told which shared inputs came
     from elsewhere in the bucket."""
     linked = link_input(store, job, run)
-    for name in job.get("inputs", []):
+    for name in staged_form(store, job):
         if not inside(name):
             raise ValueError("unexpected input name")
         if name != linked:

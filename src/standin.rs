@@ -251,6 +251,13 @@ pub(crate) fn bucket() -> (String, Arc<Mutex<BucketState>>) {
         // A copy inside the bucket: .../o/FROM/rewriteTo/b/BUCKET/o/TO.
         if let Some((from, to)) = path.split_once("/rewriteTo/") {
             assert_eq!(request.method, "POST");
+            // As the real API does: a copy's body is JSON metadata or nothing.
+            if request
+                .header("content-type")
+                .is_some_and(|kind| kind != "application/json")
+            {
+                return Reply::new(400);
+            }
             let from = unescape(from.rsplit('/').next().unwrap());
             let to = unescape(to.rsplit('/').next().unwrap());
             return match state.objects.get(&from).cloned() {

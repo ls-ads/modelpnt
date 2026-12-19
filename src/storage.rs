@@ -367,6 +367,12 @@ impl Bucket {
         tail: Option<u64>,
         timeout: Duration,
     ) -> Result<(u16, ureq::http::Response<ureq::Body>)> {
+        // A copy's body is the new object's metadata, as JSON. Cloud Storage
+        // answers 400 to any other content type there, even with no body.
+        let content_type = match ask {
+            Ask::Feed { .. } => "application/json",
+            _ => "application/octet-stream",
+        };
         let (method, path) = shape(&self.bucket, &self.prefix, ask)?;
         let url = format!("{}{path}", self.base);
         let auth = self.auth()?;
@@ -378,7 +384,7 @@ impl Bucket {
                 .timeout_global(Some(timeout))
                 .build()
                 .header("Authorization", &auth)
-                .content_type("application/octet-stream")
+                .content_type(content_type)
                 .send(body),
             ("DELETE", _) => self.agent.delete(&url).header("Authorization", &auth).call(),
             _ => {

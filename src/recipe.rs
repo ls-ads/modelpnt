@@ -320,6 +320,84 @@ impl Port {
     }
 }
 
+/// A recipe's many-items form: one archive of named files staged in place
+/// of one input, worked through in a single run, and one archive of the
+/// products (recipes/batch_common/many.py). Which form a run is follows
+/// from which input is staged; the launcher refuses a prefix with both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Many {
+    /// `[batch] many_takes`: the archive, with the kind of what it holds.
+    pub takes: Port,
+    /// The single input the archive is staged in place of: the one
+    /// `takes` of that kind.
+    pub replaces: String,
+    /// `[batch] many_product`: the archive of products, with their kind.
+    pub product: Port,
+    /// The single product the archive holds one of for each item.
+    pub of: String,
+}
+
+impl Many {
+    pub fn summary(&self) -> Value {
+        json!({
+            "takes": {"kind": self.takes.kind, "file": self.takes.file, "replaces": self.replaces},
+            "product": {"kind": self.product.kind, "file": self.product.file, "of": self.of},
+        })
+    }
+}
+
+/// `[batch] many_takes` and `many_product`, checked against the single
+/// form they stand in for. Both or neither.
+fn parse_many(
+    body: &BTreeMap<String, String>,
+    takes: &[Port],
+    product: Option<&Port>,
+    inputs: &[String],
+    outputs: &[String],
+) -> Result<Option<Many>> {
+    let (archive, made) = match (body.get("many_takes"), body.get("many_product")) {
+        (None, None) => return Ok(None),
+        (Some(archive), Some(made)) => (archive, made),
+        _ => bail!("[batch] a many-items form states both `many_takes` and `many_product`"),
+    };
+    let port = |text: &str, key: &str| -> Result<Port> {
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        let [kind, file] = parts[..] else {
+            bail!("[batch] `{key}` is written `kind file.tar`");
+        };
+        if !file.ends_with(".tar") || file.contains('/') || !inside(file) {
+            bail!("[batch] `{key}` names one archive of plain name, ending in .tar");
+        }
+        if inputs.iter().chain(outputs).any(|name| name == file) {
+            bail!("[batch] `{key}` names `{file}`, which the single form already reads or writes");
+        }
+        Ok(Port {
+            kind: kind.to_string(),
+            file: file.to_string(),
+        })
+    };
+    let (archive, made) = (port(archive, "many_takes")?, port(made, "many_product")?);
+    let of_kind: Vec<&Port> = takes.iter().filter(|port| port.kind == archive.kind).collect();
+    let [replaces] = of_kind[..] else {
+        bail!(
+            "[batch] `many_takes` holds {}s, and the recipe's `takes` must name exactly one input of that kind",
+            archive.kind
+        );
+    };
+    let single = product
+        .filter(|port| port.kind == made.kind)
+        .ok_or_else(|| anyhow!("[batch] `many_product` is of the kind the recipe's `product` is"))?;
+    if archive.file == made.file {
+        bail!("[batch] `many_takes` and `many_product` are two archives");
+    }
+    Ok(Some(Many {
+        takes: archive,
+        replaces: replaces.file.clone(),
+        product: made,
+        of: single.file.clone(),
+    }))
+}
+
 /// Every file a `private-study` recipe writes carries this in its name, so
 /// one that strays into a release is recognised on sight.
 pub const PRIVATE_MARK: &str = "PRIVATE-study";
@@ -394,6 +472,9 @@ pub struct BatchRecipe {
     /// many runs (`fetch_shared` in colab_launcher.py). None when the
     /// recipe does not say, and then a run reads its own prefix only.
     pub shared_from: Option<String>,
+    /// `[batch] many_takes` and `many_product`: the recipe's many-items
+    /// form. None for a recipe that takes one item a run and no more.
+    pub many: Option<Many>,
 }
 
 /// One file a batch recipe lets modelpnt download for the person: where it
@@ -675,6 +756,11 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
     {
         bail!("[batch] `shared_from` is one of `inputs`, a .json file");
     }
+    let many = parse_many(body, &takes, product.as_ref(), &inputs, &outputs)?;
+    // The marked names of private study are not carried into an item's folder.
+    if many.is_some() && output_use == "private-study" {
+        bail!("[batch] a private-study recipe has no many-items form");
+    }
     Ok(BatchRecipe {
         name: field(head, "name", "recipe")?,
         title: head.get("title").cloned().unwrap_or_default(),
@@ -704,6 +790,7 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         runpod_disk_gb,
         graphics: body.get("graphics").is_some_and(|v| v == "true"),
         shared_from,
+        many,
     })
 }
 
@@ -803,7 +890,32 @@ impl BatchRecipe {
             "fetch": self.fetch.iter().map(Fetch::summary).collect::<Vec<_>>(),
             "unverified": self.unverified(),
             "shared_from": self.shared_from,
+            "many": self.many.as_ref().map(Many::summary),
         })
+    }
+
+    /// This recipe as a chain sees its many-items form: it takes the
+    /// archive where it took the single input, and its product is the
+    /// archive of products. Nothing else differs, so everything that
+    /// links, checks and feeds steps works on it unchanged. The run itself
+    /// is still started from the recipe's file.
+    pub fn many_form(&self) -> Result<BatchRecipe> {
+        let many = self.many.as_ref().with_context(|| {
+            format!(
+                "recipe {} has no many-items form: it states no `many_takes` and `many_product`",
+                self.name
+            )
+        })?;
+        let mut form = self.clone();
+        for name in form.inputs.iter_mut().filter(|name| **name == many.replaces) {
+            *name = many.takes.file.clone();
+        }
+        for port in form.takes.iter_mut().filter(|port| port.file == many.replaces) {
+            port.file = many.takes.file.clone();
+        }
+        form.outputs.push(many.product.file.clone());
+        form.product = Some(many.product.clone());
+        Ok(form)
     }
 }
 
@@ -1172,6 +1284,79 @@ mod tests {
         }
     }
 
+    /// The many-items form stands in for the single one: the archive for
+    /// the one input of its kind, the archive of products for the product.
+    #[test]
+    fn a_batch_recipe_may_state_a_many_items_form() {
+        let single = BATCH.replace(
+            "gated =",
+            "takes = image source.png\nproduct = mesh candidate.glb\ngated =",
+        );
+        let plain = parse_batch(&single).unwrap();
+        assert!(plain.many.is_none() && plain.summary()["many"].is_null());
+        assert!(
+            plain
+                .many_form()
+                .unwrap_err()
+                .to_string()
+                .contains("no many-items form")
+        );
+        let with = |takes: &str, product: &str| {
+            let mut text = single.clone();
+            for (key, value) in [("many_takes", takes), ("many_product", product)] {
+                if !value.is_empty() {
+                    text += &format!("{key} = {value}\n");
+                }
+            }
+            parse_batch(&text)
+        };
+        let recipe = with("image items.tar", "mesh meshes.tar").unwrap();
+        assert_eq!(
+            recipe.summary()["many"],
+            json!({"takes": {"kind": "image", "file": "items.tar", "replaces": "source.png"},
+                   "product": {"kind": "mesh", "file": "meshes.tar", "of": "candidate.glb"}})
+        );
+        // The single form is what it was.
+        assert_eq!(recipe.inputs, ["source.png"]);
+        assert_eq!(recipe.product.as_ref().unwrap().file, "candidate.glb");
+        let form = recipe.many_form().unwrap();
+        assert_eq!(form.inputs, ["items.tar"]);
+        assert_eq!(form.takes[0].summary(), json!({"kind": "image", "file": "items.tar"}));
+        assert_eq!(
+            form.product.as_ref().unwrap().summary(),
+            json!({"kind": "mesh", "file": "meshes.tar"})
+        );
+        for (takes, product, expected) in [
+            ("image items.tar", "", "states both"),
+            ("", "mesh meshes.tar", "states both"),
+            ("image items.zip", "mesh meshes.tar", "ending in .tar"),
+            ("image ../items.tar", "mesh meshes.tar", "ending in .tar"),
+            ("image in/items.tar", "mesh meshes.tar", "ending in .tar"),
+            ("image", "mesh meshes.tar", "written `kind file.tar`"),
+            ("mesh items.tar", "mesh meshes.tar", "exactly one input of that kind"),
+            (
+                "image items.tar",
+                "rig rigs.tar",
+                "of the kind the recipe's `product` is",
+            ),
+            ("image items.tar", "mesh items.tar", "two archives"),
+        ] {
+            let error = with(takes, product).unwrap_err().to_string();
+            assert!(error.contains(expected), "{takes} / {product}: {error}");
+        }
+        let taken = single.replace("inputs = source.png", "inputs = source.png, items.tar");
+        let error =
+            parse_batch(&(taken + "many_takes = image items.tar\nmany_product = mesh meshes.tar\n")).unwrap_err();
+        assert!(error.to_string().contains("already reads or writes"), "{error}");
+        let private = single.replace(
+            "output_use = releasable",
+            "output_use = private-study\nrestriction = Study only.",
+        );
+        let error =
+            parse_batch(&(private + "many_takes = image items.tar\nmany_product = mesh meshes.tar\n")).unwrap_err();
+        assert!(error.to_string().contains("private-study"), "{error}");
+    }
+
     #[test]
     fn a_restricted_recipe_names_its_restriction_and_only_private_study_is_quarantined() {
         let restricted = |output_use: &str, restriction: &str| {
@@ -1521,7 +1706,7 @@ mod tests {
             let names: Vec<&str> = scripts.iter().map(|(n, _)| n.as_str()).collect();
             // Each also carries the helpers that build its own Python environment.
             let expected: &[&str] = if name == "trellis2-512" {
-                &["run.py", "stages.py", "pinned_env.py", "trellis_env.py"]
+                &["run.py", "stages.py", "pinned_env.py", "trellis_env.py", "many.py"]
             } else {
                 &["run.py", "stages.py", "batch.py", "py_env.py", "hunyuan_shape.py"]
             };

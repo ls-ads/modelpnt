@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import time
@@ -313,6 +314,74 @@ class LauncherTest(unittest.TestCase):
         code, status = self.watch_with(self.shared_job(None))
         self.assertEqual((code, status["state"], status["storage"]["state"]), (1, "failed", "ok"))
         self.assertNotIn("shared", status["storage"])
+
+    SEEN_WORKLOAD = ("import json, os, pathlib\n"
+                     "inputs = pathlib.Path(os.environ['MODELPNT_INPUT_DIR'])\n"
+                     "seen = {p.name: p.read_bytes().decode() for p in sorted(inputs.iterdir()) if p.is_file()}\n"
+                     "(pathlib.Path(os.environ['MODELPNT_OUT_DIR']) / 'seen.json').write_text(json.dumps(seen))\n")
+    MANY = {"many": {"takes": {"kind": "image", "file": "items.tar", "replaces": "source.png"},
+                     "product": {"kind": "mesh", "file": "meshes.tar", "of": "candidate.glb"}}}
+
+    def many_job(self, objects, recipe=None, **changes):
+        bucket = Bucket({f"art/m/inputs/{name}": data for name, data in objects.items()})
+        # Each is a run of its own, with its own folder.
+        shutil.rmtree(self.run_dir / "inputs", ignore_errors=True)
+        self.job(self.SEEN_WORKLOAD, bucket="b", prefix="art/m", inputs=["source.png", "dino/config.json"],
+                 recipe=self.MANY if recipe is None else recipe, **changes)
+        return bucket
+
+    def test_a_recipe_with_a_many_items_form_reads_whichever_input_is_staged(self):
+        # The archive in place of the single input: the other inputs as ever.
+        bucket = self.many_job({"items.tar": b"archive", "dino/config.json": b"{}"})
+        code, status = self.watch_with(bucket)
+        self.assertEqual((code, status["state"]), (0, "finished"))
+        self.assertEqual(json.loads(bucket.objects["art/m/out/seen.json"]), {"items.tar": "archive"})
+        self.assertFalse(any("source.png" in r.full_url for r in bucket.requests))
+        # The single input alone: the run it always was.
+        bucket = self.many_job({"source.png": b"picture", "dino/config.json": b"{}"})
+        code, status = self.watch_with(bucket)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(bucket.objects["art/m/out/seen.json"]), {"source.png": "picture"})
+        # Neither: the missing input is the single one, as before.
+        code, status = self.watch_with(self.many_job({"dino/config.json": b"{}"}))
+        self.assertEqual((code, status["reason"]), (1, "restore failed (404)"))
+
+    def test_a_prefix_that_holds_both_forms_of_an_input_is_refused(self):
+        bucket = self.many_job({"items.tar": b"archive", "source.png": b"picture", "dino/config.json": b"{}"})
+        code, status = self.watch_with(bucket)
+        self.assertEqual((code, status["state"]), (1, "failed"))
+        self.assertEqual(status["reason"],
+                         "both source.png and items.tar are staged under this prefix: a run takes one or the other")
+        self.assertNotIn("art/m/out/seen.json", bucket.objects)
+
+    def test_only_the_archive_the_recipe_names_stands_in_for_an_input(self):
+        staged = {"items.tar": b"archive", "dino/config.json": b"{}"}
+        # A recipe without the form never reads the archive, staged or not.
+        code, status = self.watch_with(self.many_job(staged, recipe={}))
+        self.assertEqual((code, status["reason"]), (1, "restore failed (404)"))
+        # An archive name that leaves the inputs folder, or that would
+        # replace another declared input, is refused before anything is read.
+        for file in ("../out/meshes.tar", "sub/items.tar", "dino/config.json", ["items.tar"]):
+            takes = dict(self.MANY["many"]["takes"], file=file)
+            bucket = self.many_job(staged, recipe={"many": {"takes": takes}})
+            code, status = self.watch_with(bucket)
+            self.assertEqual((code, status["reason"]), (1, "unexpected input name"), file)
+            self.assertFalse(any("inputs" in r.full_url for r in bucket.requests), file)
+        # A form that replaces something the run does not read changes nothing.
+        takes = dict(self.MANY["many"]["takes"], replaces="other.png")
+        code, status = self.watch_with(self.many_job(staged, recipe={"many": {"takes": takes}}))
+        self.assertEqual((code, status["reason"]), (1, "restore failed (404)"))
+
+    def test_a_chained_step_takes_the_archive_of_the_step_before(self):
+        bucket = Bucket({"art/p/1-mesh/out/meshes.tar": b"meshes"})
+        recipe = {"many": {"takes": {"kind": "mesh", "file": "meshes.tar", "replaces": "mesh.glb"}}}
+        link = {"run": "c-0", "prefix": "art/p/1-mesh", "out_name": "out", "file": "meshes.tar", "as": "meshes.tar"}
+        self.job(self.SEEN_WORKLOAD, bucket="b", prefix="art/p/2-rig", inputs=["mesh.glb"], input_from=link,
+                 recipe=recipe)
+        code, status = self.watch_with(bucket)
+        self.assertEqual((code, status["state"]), (0, "finished"))
+        self.assertEqual(json.loads(bucket.objects["art/p/2-rig/out/seen.json"]), {"meshes.tar": "meshes"})
+        self.assertEqual(bucket.objects["art/p/2-rig/inputs/meshes.tar"], b"meshes")
 
     def test_an_expired_token_leaves_outputs_for_a_later_upload(self):
         self.job("import os, pathlib\n"
