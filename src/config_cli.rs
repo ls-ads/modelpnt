@@ -22,21 +22,21 @@ pub enum ConfigCommand {
     Path,
     /// Every entry.
     List,
-    /// One entry: runpod, google, colab, endpoint, huggingface or ledger (this ledger's allowances).
+    /// One entry: runpod, google, colab, batch, endpoint, huggingface or ledger (this ledger's allowances).
     Show {
-        /// runpod, google, colab, endpoint, huggingface or ledger.
+        /// runpod, google, colab, batch, endpoint, huggingface or ledger.
         name: String,
     },
     /// Merge settings into an entry. With no flags on a terminal it asks for each.
     Set {
-        /// runpod, google, colab, endpoint, huggingface or ledger.
+        /// runpod, google, colab, batch, endpoint, huggingface or ledger.
         name: String,
         #[command(flatten)]
         flags: Box<SetFlags>,
     },
     /// Remove an entry. Asks on a terminal, or takes --yes.
     Remove {
-        /// runpod, google, colab, endpoint, huggingface or ledger.
+        /// runpod, google, colab, batch, endpoint, huggingface or ledger.
         name: String,
         /// Remove it without asking.
         #[arg(long)]
@@ -65,9 +65,27 @@ pub struct SetFlags {
     /// runpod: the data center for deploy and volume add; google: the zone.
     #[arg(long)]
     data_center: Option<String>,
-    /// google: the project ID.
+    /// google: the project ID; colab: the project whose Colab API quota is used when a call names none.
     #[arg(long)]
     project: Option<String>,
+    /// colab: the lifetime a session gets when a call gives no max_life_s, in seconds.
+    #[arg(long)]
+    session_max_life_seconds: Option<i64>,
+    /// colab: the idle window a session gets when a call gives no idle_s, in seconds.
+    #[arg(long)]
+    session_idle_seconds: Option<i64>,
+    /// colab: how many runs share a session's card when a call gives no slots.
+    #[arg(long)]
+    session_slots: Option<i64>,
+    /// batch: the Cloud Storage bucket runs and pipelines use when a call names none, without gs://.
+    #[arg(long)]
+    bucket: Option<String>,
+    /// batch: the folder of the bucket a run's files go under when a call gives no prefix.
+    #[arg(long)]
+    prefix_root: Option<String>,
+    /// batch: the folder that holds the batch recipes, so a call can name a recipe or pipeline instead of a path.
+    #[arg(long)]
+    recipes_dir: Option<String>,
     /// google: the VM's machine type, such as g2-standard-8.
     #[arg(long)]
     machine_type: Option<String>,
@@ -114,6 +132,18 @@ impl SetFlags {
         add("key-store", &self.key_store);
         add("data-center", &self.data_center);
         add("project", &self.project);
+        add(
+            "session-max-life-seconds",
+            &self.session_max_life_seconds.map(|n| n.to_string()),
+        );
+        add(
+            "session-idle-seconds",
+            &self.session_idle_seconds.map(|n| n.to_string()),
+        );
+        add("session-slots", &self.session_slots.map(|n| n.to_string()));
+        add("bucket", &self.bucket);
+        add("prefix-root", &self.prefix_root);
+        add("recipes-dir", &self.recipes_dir);
         add("machine-type", &self.machine_type);
         add("accelerator", &self.accelerator);
         add("max-run-seconds", &self.max_run_seconds.map(|n| n.to_string()));
@@ -137,7 +167,7 @@ fn entry_name(name: &str, db: &Path) -> Result<String> {
     match name {
         "ledger" => Ok(format!("ledger {}", machine::ledger_key(db))),
         n if machine::ENTRIES.iter().any(|(e, _)| *e == n) => Ok(n.to_string()),
-        n => bail!("`{n}` is not an entry: runpod, google, colab, endpoint, huggingface or ledger"),
+        n => bail!("`{n}` is not an entry: runpod, google, colab, batch, endpoint, huggingface or ledger"),
     }
 }
 

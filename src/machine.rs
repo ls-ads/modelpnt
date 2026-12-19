@@ -15,6 +15,14 @@
 //! key-env = QW_API_KEY
 //! local-port = 8004
 //!
+//! [colab]
+//! project = my-quota-project
+//! session-max-life-seconds = 14400
+//!
+//! [batch]
+//! bucket = my-art-bucket
+//! prefix-root = art
+//!
 //! [ledger C:/Users/me/AppData/Local/modelpnt/modelpnt.sqlite3]
 //! allow = lifecycle bench
 //! ```
@@ -52,7 +60,21 @@ pub const ENTRIES: &[(&str, &[&str])] = &[
             "termination-action",
         ],
     ),
-    ("colab", &[]),
+    // Defaults an agent would otherwise have to be told: the project whose
+    // Colab API quota is used, and the limits a session starts with.
+    (
+        "colab",
+        &[
+            "project",
+            "session-max-life-seconds",
+            "session-idle-seconds",
+            "session-slots",
+        ],
+    ),
+    // Where batch runs and pipelines keep their files, and where the batch
+    // recipes are on this machine. Names of the person's own
+    // infrastructure, so they live here and in no repository.
+    ("batch", &["bucket", "prefix-root", "recipes-dir"]),
     ("endpoint", &["local-port"]),
     ("huggingface", &[]),
 ];
@@ -79,6 +101,13 @@ pub fn variable(entry: &str, setting: &str) -> Option<&'static str> {
         ("google", "max-run-seconds") => "GOOGLE_MAX_RUN_SECONDS",
         ("google", "termination-action") => "GOOGLE_TERMINATION_ACTION",
         ("colab", "key") => "COLAB_ACCESS_TOKEN",
+        ("colab", "project") => crate::defaults::PROJECT,
+        ("colab", "session-max-life-seconds") => crate::defaults::MAX_LIFE_S,
+        ("colab", "session-idle-seconds") => crate::defaults::IDLE_S,
+        ("colab", "session-slots") => crate::defaults::SLOTS,
+        ("batch", "bucket") => crate::defaults::BUCKET,
+        ("batch", "prefix-root") => crate::defaults::PREFIX_ROOT,
+        ("batch", "recipes-dir") => crate::defaults::RECIPES_DIR,
         ("endpoint", "key") => "QW_API_KEY",
         ("endpoint", "local-port") => "LOCAL_PORT",
         ("huggingface", "key") => "HF_TOKEN",
@@ -370,6 +399,18 @@ fn check_value(entry: &Entry, key: &str, value: &str) -> Result<()> {
         }
         "local-port" if !value.parse::<u16>().is_ok_and(|p| p >= 1024) => {
             bail!("local-port is 1024-65535")
+        }
+        "bucket" if !crate::storage::bucket_name(value) => {
+            bail!("bucket is a Cloud Storage bucket name, without gs://")
+        }
+        "prefix-root" if !crate::storage::prefix_name(value) => {
+            bail!("prefix-root is a path of plain names inside the bucket, such as art")
+        }
+        "session-max-life-seconds" | "session-idle-seconds" | "session-slots" => {
+            let (least, most) = crate::defaults::session_limits(key);
+            if !value.parse::<i64>().is_ok_and(|n| (least..=most).contains(&n)) {
+                bail!("{key} is {least} to {most}");
+            }
         }
         _ => {}
     }

@@ -48,7 +48,14 @@ pub fn call(ops: &Ops, tool: &str, args: &Value, reader: For) -> Result<Value> {
     let before = (!op.hints.read_only && !op.dry_run(args))
         .then(|| ops.ledger.last_event_id())
         .transpose()?;
+    // An argument left out that the person has a default for is filled in
+    // here, for both faces, and the result says which were. (defaults)
+    let (args, defaults_used) = crate::defaults::fill(&ops.settings, op, args)?;
+    let args = &args;
     let mut value = route(ops, op, args, reader)?;
+    if !defaults_used.is_empty() && value.is_object() {
+        value["defaults_used"] = json!(defaults_used);
+    }
     if let Some(before) = before {
         let events = ops.ledger.events_after(before)?;
         if !value.is_object() {

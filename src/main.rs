@@ -725,11 +725,11 @@ enum GoogleCommand {
 enum ColabCommand {
     Status {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
     },
     Run {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long, conflicts_with = "code_file")]
         code: Option<String>,
         /// Read trusted Python source from this local file.
@@ -762,7 +762,7 @@ enum ColabCommand {
     },
     Show {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
         colab_id: String,
         #[arg(long, default_value_t = 2000)]
@@ -775,7 +775,7 @@ enum ColabCommand {
     List(Page),
     Stop {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
         runtime: String,
         #[arg(long)]
@@ -787,10 +787,10 @@ impl ColabCommand {
     /// `recipe` is the global `--recipe`: for `run`, a batch recipe's file.
     fn arguments(self, recipe: Option<&str>) -> Result<(&'static str, Value)> {
         Ok(match self {
-            Self::Status { project } => ("status_colab", json!({"project":project})),
+            Self::Status { project } => ("status_colab", modelpnt::table::compact(json!({"project":project}))),
             Self::Stop { project, runtime, yes } => (
                 "stop_colab",
-                json!({"project":project, "runtime":runtime, "confirm":yes}),
+                modelpnt::table::compact(json!({"project":project, "runtime":runtime, "confirm":yes})),
             ),
             Self::List(page) => ("list_colabs", page.args()),
             Self::Show {
@@ -853,9 +853,9 @@ impl ColabCommand {
 #[derive(clap::Args)]
 struct BatchSpec {
     #[arg(long)]
-    bucket: String,
+    bucket: Option<String>,
     #[arg(long)]
-    prefix: String,
+    prefix: Option<String>,
     #[arg(long)]
     max_run_s: i64,
     #[arg(long)]
@@ -877,11 +877,11 @@ impl BatchSpec {
 #[derive(clap::Args)]
 struct SessionSpec {
     #[arg(long)]
-    max_life_s: i64,
-    #[arg(long, default_value_t = modelpnt::colab_sessions::IDLE_S)]
-    idle_s: i64,
-    #[arg(long, default_value_t = 1)]
-    slots: i64,
+    max_life_s: Option<i64>,
+    #[arg(long)]
+    idle_s: Option<i64>,
+    #[arg(long)]
+    slots: Option<i64>,
     #[arg(long, default_value_t = modelpnt::colab_sessions::GRACE_S)]
     first_job_grace_s: i64,
     #[arg(long)]
@@ -903,7 +903,7 @@ enum SessionCommand {
     Plan(SessionSpec),
     Start {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[command(flatten)]
         spec: SessionSpec,
         #[arg(long)]
@@ -911,7 +911,7 @@ enum SessionCommand {
     },
     Show {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
         session_id: String,
         #[arg(long)]
@@ -920,7 +920,7 @@ enum SessionCommand {
     List(Page),
     Stop {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
         session_id: String,
         #[arg(long)]
@@ -934,7 +934,9 @@ impl SessionCommand {
             Self::Plan(spec) => ("plan_session", spec.args()),
             Self::Start { project, spec, yes } => {
                 let mut args = spec.args();
-                args["project"] = json!(project);
+                if let Some(project) = project {
+                    args["project"] = json!(project);
+                }
                 args["confirm"] = json!(yes);
                 ("start_session", args)
             }
@@ -944,7 +946,7 @@ impl SessionCommand {
                 upload,
             } => (
                 "show_session",
-                json!({"project": project, "session_id": session_id, "upload": upload}),
+                modelpnt::table::compact(json!({"project": project, "session_id": session_id, "upload": upload})),
             ),
             Self::List(page) => ("list_sessions", page.args()),
             Self::Stop {
@@ -953,7 +955,7 @@ impl SessionCommand {
                 yes,
             } => (
                 "stop_session",
-                json!({"project": project, "session_id": session_id, "confirm": yes}),
+                modelpnt::table::compact(json!({"project": project, "session_id": session_id, "confirm": yes})),
             ),
         }
     }
@@ -1019,10 +1021,10 @@ impl BatchCommand {
 struct InputPlace {
     /// Cloud Storage bucket the run reads its inputs from, without gs://.
     #[arg(long)]
-    bucket: String,
+    bucket: Option<String>,
     /// Path inside the bucket that is the run's folder.
     #[arg(long)]
-    prefix: String,
+    prefix: Option<String>,
 }
 
 #[derive(Subcommand)]

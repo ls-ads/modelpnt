@@ -244,45 +244,57 @@ const JOB_INPUTS: Param = must("inputs", TEXT, "Read-only GCS bucket with the ap
 const JOB_OUTPUTS: Param = must("outputs", TEXT, "Separate GCS bucket for results.");
 const JOB_WORKER: Param = must("worker_sha256", TEXT, "SHA-256 of the authorized worker.");
 const JOB_PAYLOAD: Param = must("payload_sha256", TEXT, "SHA-256 of the expected payload.");
-const COLAB_PROJECT: Param = must("project", TEXT, "Google Cloud project used only for Colab API quota.");
-const INPUT_RECIPE: Param = must("recipe", TEXT, "Path to a batch recipe's recipe.ini.");
-const INPUT_BUCKET: Param = must(
+const COLAB_PROJECT: Param = p(
+    "project",
+    TEXT,
+    "Google Cloud project used only for Colab API quota. Leave it out to use the configured default.",
+);
+const INPUT_RECIPE: Param = must(
+    "recipe",
+    TEXT,
+    "A batch recipe by name, as list_recipes names it, or the path to its recipe.ini.",
+);
+const INPUT_BUCKET: Param = p(
     "bucket",
     TEXT,
-    "Cloud Storage bucket the run reads its inputs from, without gs://.",
+    "Cloud Storage bucket the run reads its inputs from, without gs://. Leave it out to use the configured default.",
 );
-const INPUT_PREFIX: Param = must("prefix", TEXT, "Path inside the bucket that is the run's folder.");
+const INPUT_PREFIX: Param = p(
+    "prefix",
+    TEXT,
+    "Path inside the bucket that is the run's folder. Left out, it is the configured prefix root and the \
+     recipe's name.",
+);
 pub const COLAB_ACCELERATORS: &[&str] = &["A100", "L4", "T4"];
 const SESSION_ID: Param = must("session_id", TEXT, "The session_id start_session returned.");
 /// What a Colab session is: the same for its plan and for its start.
 const SESSION_PARAMS: [Param; 6] = [
-    must(
+    p(
         "max_life_s",
         Kind::Int {
             min: crate::colab_sessions::MIN_LIFE_S,
             max: crate::colab_sessions::MAX_LIFE_S,
         },
-        "Hard limit on how long the runtime exists, in seconds from the call, whatever is queued or running.",
+        "Hard limit on how long the runtime exists, in seconds from the call, whatever is queued or running. \
+         Needed unless a default is configured.",
     ),
-    or(
+    p(
         "idle_s",
         Kind::Int {
             min: crate::colab_sessions::MIN_IDLE_S,
             max: crate::colab_sessions::MAX_IDLE_S,
         },
-        Default::Int(crate::colab_sessions::IDLE_S),
-        "Give the runtime back once nothing has been queued or running this long. Reading status does not \
-         restart it.",
+        "Give the runtime back once nothing has been queued or running this long: the configured default, or \
+         600. Reading status does not restart it.",
     ),
-    or(
+    p(
         "slots",
         Kind::Int {
             min: 1,
             max: crate::colab_sessions::MAX_SLOTS,
         },
-        Default::Int(1),
-        "How many runs may share the card at once. A run starts beside others only when the GPU memory it \
-         declares fits; one marked exclusive, or declaring nothing, runs alone.",
+        "How many runs may share the card at once: the configured default, or 1. A run starts beside others \
+         only when the GPU memory it declares fits; one marked exclusive, or declaring nothing, runs alone.",
     ),
     or(
         "first_job_grace_s",
@@ -310,10 +322,11 @@ const BATCH_ID: Param = must("batch_id", TEXT, "The batch_id run_batch returned.
 /// What a RunPod batch run is: the same for its plan and for the run.
 const BATCH_PARAMS: [Param; 7] = [
     INPUT_RECIPE,
-    must(
+    p(
         "bucket",
         TEXT,
-        "Cloud Storage bucket the run reads inputs from and uploads outputs to, without gs://.",
+        "Cloud Storage bucket the run reads inputs from and uploads outputs to, without gs://. Leave it out to \
+         use the configured default.",
     ),
     INPUT_PREFIX,
     must(
@@ -610,7 +623,11 @@ pub const OPS: &[Op] = &[
         params: &[
             COLAB_PROJECT,
             p("code", TEXT, "Python source text. Never include secrets."),
-            p("recipe", TEXT, "Path to a batch recipe's recipe.ini, instead of code."),
+            p(
+                "recipe",
+                TEXT,
+                "Instead of code: a batch recipe by name, as list_recipes names it, or the path to its recipe.ini.",
+            ),
             p(
                 "accelerator",
                 Kind::Choice(COLAB_ACCELERATORS),
@@ -640,9 +657,15 @@ pub const OPS: &[Op] = &[
             p(
                 "bucket",
                 TEXT,
-                "Cloud Storage bucket a detached run reads inputs from and uploads outputs to.",
+                "Cloud Storage bucket a detached run reads inputs from and uploads outputs to. Left out, a run \
+                 that names a prefix or a recipe uses the configured default.",
             ),
-            p("prefix", TEXT, "Path inside the bucket that is this run's folder."),
+            p(
+                "prefix",
+                TEXT,
+                "Path inside the bucket that is this run's folder. Left out, a recipe's run uses the configured \
+                 prefix root and the recipe's name.",
+            ),
             p(
                 "session_id",
                 TEXT,
