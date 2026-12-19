@@ -277,6 +277,7 @@ pub const PRODUCES: &[&str] = &[
     "rig",
     "motion",
     "playtest",
+    "video",
 ];
 /// What one of a batch recipe's input files is to it, so a pipeline can hand
 /// it an earlier step's product without reading the script. `frames` is an
@@ -288,7 +289,9 @@ pub const TAKES: &[&str] = &["image", "mesh", "rig", "prompt", "video", "frames"
 /// The kinds of primary output file. A product fills a later step's input
 /// of the same word only: a `mesh` a `mesh`, a `rig` a `rig`.
 /// A `report` is measurements of a run, which no later step takes.
-pub const PRODUCT_KINDS: &[&str] = &["mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report"];
+pub const PRODUCT_KINDS: &[&str] = &[
+    "mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report", "video",
+];
 
 /// The product kind that goes with each of `PRODUCES`: the three mesh-making
 /// sorts of recipe all hand on a mesh, and the rest are named alike.
@@ -1669,6 +1672,7 @@ mod tests {
                 "hi3d-refine",
                 "hunyuan3d-2",
                 "hunyuan3d-21",
+                "hunyuanvideo-15-i2v",
                 "hy-motion-1",
                 "idol",
                 "lingbot-map",
