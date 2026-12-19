@@ -236,6 +236,21 @@ def brief(error):
     return f"{type(error).__name__}: {words}"[:300]
 
 
+def card(name=""):
+    """The GPU as a single run's result.json gives it: an object with the
+    card's `name` and whatever else the gpu stage found, never a bare
+    name. The gpu stage leaves its report in the working folder, where the
+    stage that makes the items runs too. `name` is what the item's own
+    work reported, for when that report is not there."""
+    report = stages.read_json(Path("gpu.info.json"))
+    if not isinstance(report, dict) or not report.get("name"):
+        return {"name": name if isinstance(name, str) else ""}
+    if "image" not in report and "environment" in report:
+        # As the single form says it: that check ran on the image's Python.
+        report["image"] = report.pop("environment")
+    return report
+
+
 def item_result(run, name, state, facts, revisions):
     """An item's own result.json: what a single run's would say of it."""
     recipe = run.recipe
@@ -247,14 +262,16 @@ def item_result(run, name, state, facts, revisions):
         "revisions": revisions, "params": recipe.get("params", {}), "unverified": recipe.get("unverified", []),
     }
     value.update(facts)
+    value["gpu"] = card(facts.get("gpu", ""))
     return value
 
 
 def listed(name, state, facts, **more):
     """An item as the run's result lists it: without its validation,
-    which is a file of its own beside the product."""
+    which is a file of its own beside the product, and without the card,
+    which the run's result names once for every item."""
     entry = {"name": name, "state": state}
-    entry.update({key: value for key, value in facts.items() if key != "validation"})
+    entry.update({key: value for key, value in facts.items() if key not in ("validation", "gpu")})
     entry.update(more)
     return entry
 

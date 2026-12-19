@@ -223,6 +223,40 @@ class ManyTest(unittest.TestCase):
         entries = self.each(self.run_(), items, None)
         self.assertEqual([e["state"] for e in entries], ["not started", "not started"])
 
+    def test_an_items_result_gives_the_gpu_as_the_single_form_does(self):
+        items, _ = self.archive([("fox.png", b"fox"), ("owl.png", b"owl")])
+        run = self.run_()
+
+        def make(name, source, folder):
+            if name == "owl":
+                raise RuntimeError("no mesh")
+            (folder / "candidate.glb").write_bytes(b"mesh")
+            stages.write_json(folder / "validation.json", {"faces": 1})
+            # Some recipes' own work reports the card by its bare name.
+            return {"peak_vram_bytes": 5, "gpu": "Test GPU"}
+
+        def saved(name):
+            return json.loads((self.out / "items" / name / "result.json").read_text())
+
+        # What the gpu stage left in the working folder, as a single run
+        # reads it: one recipe calls the image's Python `environment`.
+        stages.write_json(Path("gpu.info.json"),
+                          {"name": "Test GPU", "total_vram_bytes": 24 * 10**9, "environment": {"python": "3.12.3"}})
+        with unittest.mock.patch("traceback.print_exc"):
+            entries = self.each(run, items, make)
+        card = {"name": "Test GPU", "total_vram_bytes": 24 * 10**9, "image": {"python": "3.12.3"}}
+        # An object, for the item that finished and the one that failed.
+        self.assertEqual(saved("fox")["gpu"], card)
+        self.assertEqual((saved("owl")["state"], saved("owl")["gpu"]), ("failed", card))
+        # The run's result names the card once, so its list of items does not.
+        self.assertTrue(all("gpu" not in entry for entry in entries))
+        self.assertEqual(entries[0]["peak_vram_bytes"], 5)
+        # With no report to read, still an object, from what the work said.
+        Path("gpu.info.json").unlink()
+        self.assertEqual(many.card("Test GPU"), {"name": "Test GPU"})
+        self.assertEqual(many.card(), {"name": ""})
+        self.assertEqual(many.item_result(run, "fox", "finished", {"gpu": "Bare"}, REVISIONS)["gpu"], {"name": "Bare"})
+
     def test_an_item_that_cannot_finish_before_the_hard_stop_is_not_started(self):
         items, _ = self.archive([(f"{name}.png", name.encode()) for name in ("a", "b", "c", "d")])
         clock = Clock(1000.0)
