@@ -65,7 +65,7 @@ modelpnt artifact pull <task_id> --dir /path/to/results
 The MCP tools are the same as for any task. Call `plan_task`, then `run_task` with `recipe: "run-command"`, `command` (a list of words), `outputs` and `platform`, then `wait_task`, `show_task` and `pull_artifact`.
 
 - **No shell.** `command` is a program and its arguments. To use a pipe or `&&`, commit a script to the tree and run it. Never put a secret in a command: it is stored in the bucket and the ledger.
-- **The working folder** is the synced tree on the host. `CARGO_TARGET_DIR` lives on the data disk and stays warm between runs, as does the command's own cargo home. `VK_ICD_FILENAMES` points at lavapipe, Blender is on `PATH`, and `MODELPNT_TASK_ID` names the task. That is the whole environment.
+- **The working folder** is the synced tree on the host. `CARGO_TARGET_DIR` lives on the data disk and stays warm between runs, as does the command's own cargo home. `VK_ICD_FILENAMES` points at lavapipe, Blender is on `PATH`, and `MODELPNT_TASK_ID` names the task. A run that names a Blender version (below) also gets `BLENDER`, that Blender's path. That is the whole environment.
 - **Outputs** are folders under the tree.
   - Files an earlier run left in them are removed first, so what comes back was made by this run.
   - `pull_artifact` writes them under `--dir` at their paths, skipping any file already there with the same hash.
@@ -82,6 +82,25 @@ Build each asset on one platform, always. Give that platform as `platform`:
 - A host of any other platform refuses the run.
 - Every exec host today is `linux-x86_64`.
 - The host's platform is recorded in `outputs.json`, which comes back with the outputs, in `show_task` as `platform`, and in the `pull_artifact` result.
+
+### One asset, one Blender version
+
+Blender writes different bytes from one version to the next, so the version is part of where an asset came from. An asset built with Blender 5.3.0 is rebuilt with exactly 5.3.0:
+
+```sh
+modelpnt task run my-game --recipe run-command --outputs build/assets --platform linux-x86_64 --blender 5.3.0 --yes -- \
+  blender -b --factory-startup --python tools/build_assets.py
+```
+
+Over MCP, give `blender: "5.3.0"` to `plan_task` and `run_task`.
+
+- **Versions.** The runner holds a table of the versions it installs, each pinned by the SHA-256 Blender publishes beside its archive: today `4.5.18` and `5.3.0`. modelpnt reads that same table from the runner it uploads, so a version the runner does not know is refused before anything is sent or queued, with the known versions listed.
+- **Without `blender`,** nothing changes: `4.5.18` is on `PATH` when the host has it, and `BLENDER` is not set.
+- **Install.** The first run that names a version installs it, which takes a download of a few hundred MB and an unpack. The runner does this as itself, never as `mpcmd`, into `/work/_blender/blender-<version>-linux-x64`. The archive is checked against its pin before it is unpacked. It is unpacked into a staging folder and moved into place only when whole. A wrong SHA-256, a failed download or a failed unpack leaves nothing behind, and the run is refused with the reason. Each version keeps its own folder; installing one never touches another.
+- **Who can write it.** The folders are mode 0755 and no file is writable by group or others, and they belong to the runner's user, whose group `mpcmd` is not in. A command can run Blender but cannot change what a later command or render runs.
+- **What is recorded.** The version used is `toolchain.blender` in `result.json` and `blender` in `outputs.json`, beside `platform`. `show_task` shows it as `blender`, and the `pull_artifact` result has it under `outputs`.
+
+The `render-glb` and `decimate-glb` recipes still use `4.5.18`.
 
 ## One run at a time
 
@@ -148,11 +167,31 @@ If you want a shell on one to look around, use SSH through IAP:
 - Use `gcloud compute ssh --tunnel-through-iap`, which puts a key on that instance only.
 - Delete the rule when you are done.
 
+## Moving a host to a newer runner
+
+A host boots only the runner its metadata pins (`mp-runner-sha256`), fetched from `runner/` in the bucket at every boot. `runner set` moves a host modelpnt created onto this build's runner without creating it again:
+
+```sh
+modelpnt runner set heavy-1          # the plan: the pins now and new, the VM's state, any open task
+modelpnt runner set heavy-1 --yes    # upload the runner and its scripts, then set the pin and the startup script
+```
+
+The MCP tool is `set_runner`, with `confirm: true` to apply.
+
+Nothing is stopped, started or reset. The runner on the host goes on with what it is doing, a task included. The host takes the new runner at its next boot, and it boots only after powering itself off between tasks:
+- A runner older than this one powers off when its idle period ends (900 s by default).
+- A runner of this build or later also checks its pin once a minute while idle. When the pin has changed, it powers off then.
+
+modelpnt starts the host again when the next task is queued, about a minute of boot. `worker show` lists `heartbeat.blender_versions` once the host runs the new runner. A task naming `blender` that reaches the old runner first is refused by it, saying `unknown param 'blender'`; run it again once the host has switched.
+
+Every worker reading the same bucket and prefix fetches the new runner at its next boot too. One still pinned to the old runner keeps the copy it has, because the fetched runner does not match its pin. The plan lists those workers under `shares_runner_folder_with`, so set each in turn.
+
+A worker modelpnt did not create is updated by hand, as in [Updating the runner](../recipes/rust-worker/README.md#updating-the-runner).
+
 ## Limits
 
 - Files in the bucket are not removed: `sync/files` grows with every distinct file content sent. Delete old objects with a bucket lifecycle rule.
 - Symbolic links and empty folders are not synced. The executable bit is synced from Linux and macOS. On Windows every file arrives without it.
 - A build script that reads `.git` sees no repository on the host.
 - Two machines driving one host do not share the lock: each has its own ledger.
-- The host is pinned to the runner it was created with. A newer modelpnt's runner reaches it only by creating the host again.
 - No GPU: captures draw on the CPU through lavapipe, so their frame times say nothing about a GPU. A project's GPU quota is often 0 until raised.

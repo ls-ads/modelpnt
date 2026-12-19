@@ -466,6 +466,41 @@ impl NamedVm {
         }
     }
 
+    /// The VM's metadata, key by key, as read now.
+    pub fn metadata(&self) -> Result<BTreeMap<String, String>> {
+        let vm = self.google.call("GET", &self.at, None)?;
+        if vm["name"] != self.name.as_str() {
+            bail!("Google Cloud answered about a different VM");
+        }
+        Ok(vm["metadata"]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| Some((item["key"].as_str()?.to_string(), item["value"].as_str()?.to_string())))
+            .collect())
+    }
+
+    /// Set these metadata keys and keep every other, against the
+    /// fingerprint just read, so a change made meanwhile is not lost: Compute
+    /// Engine then refuses this one. The VM is not reset or restarted.
+    pub fn set_metadata(&self, items: &[(&str, &str)]) -> Result<()> {
+        let vm = self.google.call("GET", &self.at, None)?;
+        if vm["name"] != self.name.as_str() {
+            bail!("Google Cloud answered about a different VM");
+        }
+        let mut kept: Vec<Value> = vm["metadata"]["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| !items.iter().any(|(k, _)| item["key"] == *k))
+            .collect();
+        kept.extend(items.iter().map(|(k, v)| json!({"key": k, "value": v})));
+        let body = json!({"fingerprint": vm["metadata"]["fingerprint"], "items": kept});
+        self.google
+            .operate("POST", &format!("{}/setMetadata", self.at), Some(&body))
+    }
+
     /// Delete this VM, and with it every disk marked to go with it.
     pub fn delete(&self) -> Result<()> {
         let operation = self.google.call("DELETE", &self.at, None)?;

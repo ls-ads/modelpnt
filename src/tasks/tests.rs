@@ -12,6 +12,8 @@ struct Vm {
     created: RefCell<Option<Value>>,
     /// What the project's quotas look like, as `NamedVm::quota` returns them.
     quota: RefCell<Value>,
+    /// The VM's metadata: a create's items, then whatever was set.
+    metadata: RefCell<BTreeMap<String, String>>,
 }
 
 /// Room for one more small host: 32 vCPUs and 500 GB of SSD, part used.
@@ -37,6 +39,7 @@ impl Vm {
             asked: RefCell::new(Vec::new()),
             created: RefCell::new(None),
             quota: RefCell::new(roomy()),
+            metadata: RefCell::new(BTreeMap::new()),
         }
     }
 }
@@ -55,6 +58,12 @@ impl Machine for Vm {
     }
     fn create(&self, payload: &Value) -> Result<()> {
         *self.created.borrow_mut() = Some(payload.clone());
+        for item in payload["metadata"]["items"].as_array().into_iter().flatten() {
+            self.metadata.borrow_mut().insert(
+                item["key"].as_str().unwrap().to_string(),
+                item["value"].as_str().unwrap().to_string(),
+            );
+        }
         self.asked.borrow_mut().push("create");
         Ok(())
     }
@@ -64,6 +73,16 @@ impl Machine for Vm {
     }
     fn quota(&self) -> Result<Value> {
         Ok(self.quota.borrow().clone())
+    }
+    fn metadata(&self) -> Result<BTreeMap<String, String>> {
+        Ok(self.metadata.borrow().clone())
+    }
+    fn set_metadata(&self, items: &[(&str, &str)]) -> Result<()> {
+        for (key, value) in items {
+            self.metadata.borrow_mut().insert(key.to_string(), value.to_string());
+        }
+        self.asked.borrow_mut().push("set_metadata");
+        Ok(())
     }
 }
 
@@ -1290,4 +1309,124 @@ fn a_run_states_its_platform_and_the_outputs_record_where_they_were_made() {
     );
     let shown = refresh(&ops, &id, &Remote { store: &store, vm: &vm }).unwrap();
     assert_eq!(shown["platform"], "linux-x86_64");
+}
+
+#[test]
+fn a_run_names_its_blender_and_the_version_is_recorded() {
+    let tree = Tree::new("exec-blender");
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let ops = host_registered(&tree, &store, &vm);
+    // Without a version the params are what they always were.
+    let plain = run_id(&ops, &command_args(&["blender", "-b"]), &store, &vm);
+    let manifest = store.json(&format!("queue/heavy-1/{plain}.json"));
+    assert!(manifest["params"].get("blender").is_none(), "{manifest}");
+    ops.ledger.update_task(&plain, "passed", Some(0), None, None).unwrap();
+    // A version the runner knows goes into the manifest as given.
+    let mut args = command_args(&["blender", "-b", "--python", "build.py"]);
+    args["blender"] = json!("5.3.0");
+    let id = run_id(&ops, &args, &store, &vm);
+    let manifest = store.json(&format!("queue/heavy-1/{id}.json"));
+    assert_eq!(manifest["params"]["blender"], "5.3.0");
+    ops.ledger.update_task(&id, "running", None, None, None).unwrap();
+    store.set(
+        &format!("tasks/{id}/result.json"),
+        &json!({"protocol": 1, "task_id": id, "state": "passed", "exit_code": 0,
+                "toolchain": {"rustc": null, "cargo": null, "blender": "5.3.0", "platform": "linux-x86_64"},
+                "artifacts": []}),
+    );
+    let shown = refresh(&ops, &id, &Remote { store: &store, vm: &vm }).unwrap();
+    assert_eq!(
+        (&shown["platform"], &shown["blender"]),
+        (&json!("linux-x86_64"), &json!("5.3.0"))
+    );
+}
+
+#[test]
+fn an_unknown_blender_is_refused_before_anything_is_queued() {
+    let tree = Tree::new("exec-blender-unknown");
+    let (store, vm) = (Memory::default(), Vm::new("TERMINATED"));
+    let ops = host_registered(&tree, &store, &vm);
+    let before = store.names();
+    for bad in [json!("9.9.9"), json!("5.3"), json!(""), json!(5), json!(["5.3.0"])] {
+        let mut args = command_args(&["blender", "-b"]);
+        args["blender"] = bad.clone();
+        let refused = format!("{:#}", run(&ops, &args, &store, &vm).unwrap_err());
+        assert!(refused.contains("4.5.18, 5.3.0"), "{bad}: {refused}");
+    }
+    // Nothing was sent, queued or started, and no task was recorded.
+    assert_eq!(store.names(), before);
+    assert!(!vm.asked.borrow().contains(&"start"));
+    assert!(ops.ledger.tasks(None, None, 10).unwrap().is_empty());
+    // Only run-command takes a version.
+    let mut build = build_args();
+    build["blender"] = json!("5.3.0");
+    assert!(task_params("rust-build", &build).is_err());
+    let mut render = json!({"recipe": "render-glb"});
+    render["blender"] = json!("5.3.0");
+    assert!(task_params("render-glb", &render).is_err());
+}
+
+#[test]
+fn set_runner_plans_then_pins_the_new_runner_and_restarts_nothing() {
+    let tree = Tree::new("exec-update");
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let ops = host_registered(&tree, &store, &vm);
+    // A live host created by an older build: its pin and its bucket hold another runner.
+    vm.metadata
+        .borrow_mut()
+        .insert("mp-runner-sha256".into(), "0".repeat(64));
+    store
+        .objects
+        .borrow_mut()
+        .insert("runner/runner.py".into(), b"old runner".to_vec());
+    // A task is running on it.
+    let id = run_id(&ops, &command_args(&["make"]), &store, &vm);
+    ops.ledger.update_task(&id, "running", None, None, None).unwrap();
+    vm.asked.borrow_mut().clear();
+    let worker = ops.ledger.worker("heavy-1").unwrap().unwrap();
+    let remote = Remote { store: &store, vm: &vm };
+    let events = ops.ledger.events(None, 100).unwrap().len();
+    // Without confirm: the plan, and nothing sent, set or recorded.
+    let plan = set_runner(&ops, &worker, &remote, false).unwrap();
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["runner_sha256_now"], "0".repeat(64));
+    assert_eq!(plan["runner_sha256_new"], exec_host::runner_sha256());
+    assert_eq!(plan["task_open"], id);
+    assert_eq!(plan["blender_versions_new"], json!(["4.5.18", "5.3.0"]));
+    assert!(plan["switch"].as_str().unwrap().contains("a running task included"));
+    assert_eq!(store.objects.borrow()["runner/runner.py"], b"old runner");
+    assert_eq!(vm.metadata.borrow()["mp-runner-sha256"], "0".repeat(64));
+    assert!(vm.asked.borrow().is_empty());
+    assert_eq!(ops.ledger.events(None, 100).unwrap().len(), events);
+    // Confirmed: the runner and its scripts are uploaded, then the pin and the
+    // startup script set. The VM is not stopped, started or reset, so the
+    // task it is running goes on; the host switches at its next boot.
+    let done = set_runner(&ops, &worker, &remote, true).unwrap();
+    assert_eq!(done["updated"], true);
+    for (name, text) in exec_host::RUNNER_FILES {
+        assert_eq!(store.objects.borrow()[&format!("runner/{name}")], text.as_bytes());
+    }
+    assert_eq!(vm.metadata.borrow()["mp-runner-sha256"], exec_host::runner_sha256());
+    assert_eq!(vm.metadata.borrow()["startup-script"], exec_host::STARTUP_SCRIPT);
+    assert_eq!(*vm.asked.borrow(), ["set_metadata"]);
+    assert_eq!(ops.ledger.task(&id).unwrap().unwrap()["state"], "running");
+    assert_eq!(
+        kinds(&ops)[kinds(&ops).len() - 2..],
+        ["set_runner:requested", "set_runner:ok"]
+    );
+    // A second call finds nothing to do.
+    let again = set_runner(&ops, &worker, &remote, true).unwrap();
+    assert_eq!(again["up_to_date"], true);
+    assert_eq!(*vm.asked.borrow(), ["set_metadata"]);
+}
+
+#[test]
+fn set_runner_touches_only_an_exec_host_modelpnt_created() {
+    let tree = Tree::new("exec-update-other");
+    let ops = registered(&tree);
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let worker = ops.ledger.worker("build-1").unwrap().unwrap();
+    let refused = set_runner(&ops, &worker, &Remote { store: &store, vm: &vm }, true).unwrap_err();
+    assert!(refused.to_string().contains("README"), "{refused}");
+    assert!(vm.asked.borrow().is_empty() && store.names().is_empty());
 }

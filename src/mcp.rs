@@ -238,6 +238,8 @@ fn allowed_under_compute_budget(tool: &str, args: &Value) -> bool {
             | "cancel_task"
             | "remove_worker"
             | "remove_workspace"
+            // Changes which runner a host boots; it starts and spends nothing.
+            | "set_runner"
     ) || (tool == "fanout" && args["cleanup"] == true)
         // A pipeline on RunPod starts one batch run a call, which
         // reserves its own cost; on Colab it has no bounded reservation.

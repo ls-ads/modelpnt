@@ -75,6 +75,11 @@ pub trait Machine {
     /// The vCPU and disk quotas of the VM's project and region, read
     /// before an exec host is created or started.
     fn quota(&self) -> Result<Value>;
+    /// The VM's metadata, key by key.
+    fn metadata(&self) -> Result<BTreeMap<String, String>>;
+    /// Set these metadata keys, keeping every other. Nothing is restarted:
+    /// what runs on the VM goes on, and reads the new values when it looks.
+    fn set_metadata(&self, items: &[(&str, &str)]) -> Result<()>;
 }
 
 impl Machine for NamedVm {
@@ -92,6 +97,12 @@ impl Machine for NamedVm {
     }
     fn quota(&self) -> Result<Value> {
         NamedVm::quota(self)
+    }
+    fn metadata(&self) -> Result<BTreeMap<String, String>> {
+        NamedVm::metadata(self)
+    }
+    fn set_metadata(&self, items: &[(&str, &str)]) -> Result<()> {
+        NamedVm::set_metadata(self, items)
     }
 }
 
@@ -232,7 +243,7 @@ fn task_params(recipe: &str, args: &Value) -> Result<Value> {
         ensure!(args["wireframe"] != true, "`{recipe}` takes no `wireframe`");
         return exec_host::params(args);
     }
-    for key in ["command", "outputs", "platform"] {
+    for key in ["command", "outputs", "platform", "blender"] {
         ensure!(
             !given(key),
             "`{recipe}` takes no `{key}`: only {} does",
@@ -641,6 +652,10 @@ fn heartbeat(store: &dyn Store, worker: &str) -> Result<Value> {
         "idle_since": clean(&beat["idle_since"], 40),
         "runner_version": clean(&beat["runner_version"], 40),
         "recipes": recipes,
+        // Only a runner that installs Blender by version lists them.
+        "blender_versions": beat["blender_versions"].as_array().map(|versions| {
+            versions.iter().take(32).map(|v| clean(v, 20)).collect::<Vec<_>>()
+        }),
         "machine_type": clean(&beat["machine_type"], 40),
         "vcpus": count(&beat["vcpus"]),
         "disk_free_gb": count(&beat["disk_free_gb"]),
@@ -688,6 +703,92 @@ fn switch_worker(ops: &Ops, tool: &str, worker: &Worker, remote: &Remote) -> Res
         json!({"worker": worker.name, "requested": action.word(), "instance_status_before": before,
               "next": "worker show"}),
     )
+}
+
+/// Move an exec host modelpnt created onto this build's runner, without
+/// creating it again and without touching a task it is running.
+///
+/// A host fetches its runner only at boot, from the bucket, and keeps it
+/// only if its SHA-256 is the one `mp-runner-sha256` in the VM's metadata
+/// pins. So this uploads the runner and its scripts, then sets the pin and
+/// the startup script, and nothing else: no stop, no reset. The runner now
+/// running goes on. The host takes the new one at its next boot, and a host
+/// boots only after it has powered itself off, which a runner does only
+/// between tasks: when its idle period ends, or, for a runner of this build
+/// or later, within a minute of finding the pin changed. Without `confirm`
+/// this is the plan, and nothing is sent or changed.
+fn set_runner(ops: &Ops, worker: &Worker, remote: &Remote, confirm: bool) -> Result<Value> {
+    ensure!(
+        worker.exec_host() && worker.profile["created"] == true,
+        "modelpnt updates the runner only on an exec host it created; for another worker, follow \
+         `Updating the runner` in recipes/rust-worker/README.md"
+    );
+    let new_pin = exec_host::runner_sha256();
+    let metadata = remote.vm.metadata()?;
+    let now_pin = metadata.get("mp-runner-sha256").filter(|p| sha_shape(p)).cloned();
+    let script_changes = metadata.get("startup-script").map(String::as_str) != Some(exec_host::STARTUP_SCRIPT);
+    let status = remote.vm.status()?;
+    let open = ops.ledger.busy_with(&worker.name)?;
+    let beat = heartbeat(remote.store, &worker.name).unwrap_or(Value::Null);
+    // Every worker reading the same runner folder fetches the new runner at
+    // its next boot too; one pinned to another keeps its installed copy.
+    let sharing: Vec<String> = ops
+        .ledger
+        .workers()?
+        .into_iter()
+        .filter(|w| w.name != worker.name && w.bucket == worker.bucket && w.prefix == worker.prefix)
+        .map(|w| w.name)
+        .collect();
+    let mut shown = json!({
+        "worker": worker.name, "instance": worker.instance, "instance_status": status,
+        "runner_sha256_now": now_pin, "runner_sha256_new": new_pin,
+        "startup_script_changes": script_changes, "task_open": open,
+        "heartbeat_state": beat["state"], "blender_versions_new": exec_host::blender_versions(),
+    });
+    if now_pin.as_deref() == Some(new_pin.as_str()) && !script_changes {
+        shown["up_to_date"] = json!(true);
+        shown["next"] = json!("nothing to do: the host is pinned to this build's runner");
+        return Ok(shown);
+    }
+    shown["switch"] = json!(if up(&status) {
+        "The runner on the host goes on with what it is doing, a running task included. The host takes the \
+         new runner at its next boot, after it powers off between tasks: when its idle period ends, and, once \
+         it runs a runner of this build or later, within a minute of becoming idle after the pin changes. \
+         modelpnt starts it again when a task is queued."
+    } else {
+        "The VM is not running: it boots the new runner when modelpnt next starts it for a task."
+    });
+    shown["shares_runner_folder_with"] = json!(sharing);
+    if !confirm {
+        shown["dry_run"] = json!(true);
+        shown["would"] = json!([
+            format!(
+                "upload {} to runner/ in gs://{}/{}",
+                exec_host::RUNNER_FILES.map(|(n, _)| n).join(", "),
+                worker.bucket,
+                worker.prefix
+            ),
+            "set the VM's metadata mp-runner-sha256 to runner_sha256_new, and startup-script to this build's",
+            "nothing else: the VM is not stopped, started or reset",
+        ]);
+        shown["next"] = json!("the same call with confirm: true (--yes) makes the change");
+        return Ok(shown);
+    }
+    let detail = json!({"worker": worker.name, "instance": worker.instance, "from": now_pin, "to": new_pin});
+    ops.ledger
+        .record(&ops.actor, None, "set_runner", "requested", detail.clone())?;
+    // The runner goes first, as for a new host: a host that boots between
+    // the two steps finds the old pin and a runner that does not match it,
+    // and keeps the runner it has.
+    exec_host::upload_runner(remote.store)?;
+    remote.vm.set_metadata(&[
+        ("mp-runner-sha256", new_pin.as_str()),
+        ("startup-script", exec_host::STARTUP_SCRIPT),
+    ])?;
+    ops.ledger.record(&ops.actor, None, "set_runner", "ok", detail)?;
+    shown["updated"] = json!(true);
+    shown["next"] = json!("worker show: heartbeat.blender_versions appears once the host runs the new runner");
+    Ok(shown)
 }
 
 fn up(status: &str) -> bool {
@@ -1122,6 +1223,10 @@ fn refresh(ops: &Ops, task_id: &str, remote: &Remote) -> Result<Value> {
         if let Some(platform) = result.as_ref().and_then(|r| r["toolchain"]["platform"].as_str()) {
             shown["platform"] = clean(&json!(platform), 40);
         }
+        // And with which Blender: its output differs from one version to the next.
+        if let Some(blender) = result.as_ref().and_then(|r| r["toolchain"]["blender"].as_str()) {
+            shown["blender"] = clean(&json!(blender), 20);
+        }
         shown["next"] = json!("pull_artifact brings the log's artifacts and the named output folders here");
     }
     if state == "queued" {
@@ -1348,7 +1453,7 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
                 plan_remote(&remote, source_sha256, worker.exec_host())
             });
         }
-        "show_worker" | "start_worker" | "stop_worker" => worker_named(ops, text(args, "name")?)?,
+        "show_worker" | "start_worker" | "stop_worker" | "set_runner" => worker_named(ops, text(args, "name")?)?,
         "run_task" => prepare(ops, args)?.worker,
         _ => {
             let row = task_row(ops, text(args, "task_id")?)?;
@@ -1364,6 +1469,7 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
     match tool {
         "show_worker" => Ok(show_worker(&worker, &remote)),
         "start_worker" | "stop_worker" => switch_worker(ops, tool, &worker, &remote),
+        "set_runner" => set_runner(ops, &worker, &remote, args["confirm"] == true),
         "run_task" => run_task(ops, &prepare(ops, args)?, &remote, args["replace_task_id"].as_str()),
         "show_task" => {
             let task_id = text(args, "task_id")?;

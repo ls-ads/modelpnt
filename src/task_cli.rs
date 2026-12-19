@@ -233,6 +233,27 @@ impl WorkerCommand {
     }
 }
 
+/// The runner an exec host boots. (docs/exec-hosts.md)
+#[derive(Subcommand)]
+pub enum RunnerCommand {
+    /// Move an exec host onto this build's runner; it switches at its next boot, between tasks. Without --yes, the plan.
+    Set {
+        #[command(flatten)]
+        target: Named,
+        /// Upload the runner and set the pin.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl RunnerCommand {
+    pub fn arguments(self) -> (&'static str, Value) {
+        match self {
+            Self::Set { target, yes } => confirmed("set_runner", "name", target.name, yes),
+        }
+    }
+}
+
 /// What a task runs. The recipe is the global --recipe flag: rust-build,
 /// rust-test, rust-clippy, render-glb or decimate-glb.
 #[derive(clap::Args)]
@@ -290,6 +311,9 @@ pub struct TaskSpec {
     /// run-command only: the platform the run must happen on, such as linux-x86_64; recorded with the outputs.
     #[arg(long)]
     platform: Option<String>,
+    /// run-command only: the Blender version on PATH and in BLENDER, such as 5.3.0; recorded with the outputs.
+    #[arg(long)]
+    blender: Option<String>,
     /// run-command only: the program and its arguments, after `--`; no shell.
     #[arg(last = true)]
     command: Vec<String>,
@@ -316,6 +340,9 @@ impl TaskSpec {
         }
         if let Some(platform) = self.platform {
             args["platform"] = json!(platform);
+        }
+        if let Some(blender) = self.blender {
+            args["blender"] = json!(blender);
         }
         args
     }

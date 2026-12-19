@@ -413,3 +413,58 @@ fn a_run_names_its_platform_and_the_pull_reports_it() {
     list["platform"] = json!("BAD PLATFORM");
     assert!(pull_outputs(&list, &dir.0, &store).unwrap()["platform"].is_null());
 }
+
+#[test]
+fn the_blender_versions_are_the_runners_own_table() {
+    // Read from the runner this build uploads, not kept twice: the pins are
+    // the runner's, and the versions modelpnt accepts are exactly its keys.
+    assert_eq!(
+        blender_pins(),
+        [
+            (
+                "4.5.18",
+                "1109ac2261edee8d1074283ddefc6f150a7590e1d6c73ac00144ce64cc81ffad"
+            ),
+            (
+                "5.3.0",
+                "dacb8264197a3f7fda6001285a5a506fc97ee943881261c2c3bd63c882f22e05"
+            ),
+        ]
+    );
+    assert_eq!(blender_versions(), ["4.5.18", "5.3.0"]);
+    assert_eq!(blender_default(), Some("4.5.18"));
+    // Every `"version": "sha256",` line of the runner's table is read, so a
+    // version added there is accepted here with nothing else to change.
+    let runner = RUNNER_FILES[0].1;
+    let table = &runner[runner.find("BLENDER_VERSIONS = {").unwrap()..];
+    let table = &table[..table.find('}').unwrap()];
+    assert_eq!(table.matches(": \"").count(), blender_pins().len());
+    // The help text names the same default.
+    let help = crate::table::find("run_task")
+        .unwrap()
+        .params
+        .iter()
+        .find(|p| p.name == "blender")
+        .unwrap()
+        .help;
+    assert!(help.contains(blender_default().unwrap()), "{help}");
+}
+
+#[test]
+fn a_run_may_name_a_blender_the_runner_knows_and_the_pull_reports_it() {
+    let command = |blender: Value| params(&json!({"command": ["blender"], "blender": blender}));
+    assert_eq!(command(json!("5.3.0")).unwrap()["blender"], "5.3.0");
+    assert_eq!(command(json!("4.5.18")).unwrap()["blender"], "4.5.18");
+    assert!(command(Value::Null).unwrap().get("blender").is_none());
+    for bad in [json!("9.9.9"), json!("5.3"), json!("latest"), json!(5), json!("")] {
+        let refused = command(bad.clone()).unwrap_err().to_string();
+        assert!(refused.contains("4.5.18, 5.3.0"), "{bad}: {refused}");
+    }
+    let store = Memory::default();
+    let mut list = listing(json!([]));
+    list["blender"] = json!("5.3.0");
+    let dir = Tree::new("exec-blender-pull");
+    assert_eq!(pull_outputs(&list, &dir.0, &store).unwrap()["blender"], "5.3.0");
+    list["blender"] = json!("5.3.0; rm");
+    assert!(pull_outputs(&list, &dir.0, &store).unwrap()["blender"].is_null());
+}

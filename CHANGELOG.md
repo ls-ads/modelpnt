@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- A `run-command` task on an exec host may name its Blender version
+  (`--blender 5.3.0`, `blender: "5.3.0"`). The runner installs it on first
+  use, checked against the SHA-256 in its own table, and puts it on `PATH`
+  and in `BLENDER`. An unknown version is refused before anything is
+  queued. The version used is recorded in `result.json` and `outputs.json`
+  and shown by `show_task` and the pull. Without it the default stays
+  4.5.18.
+- `runner set NAME` (`set_runner`) moves an exec host modelpnt created onto
+  this build's runner without creating it again; without `--yes`, the plan.
+  The host switches at its next boot, after a power-off between tasks.
+
 ### Changed
 
 - `install mcp-claude-code` registers the MCP server with Claude Code
