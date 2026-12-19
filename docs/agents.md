@@ -86,7 +86,16 @@ One comparison on a four-legged creature image, on a Colab A100, decided this. I
 | `trellis2-512` → `meshanything-v2` → `unirig` or `skintokens` | Low-poly but with holes and no texture; 34 joints |
 | `hunyuan3d-21` → `meshanything-v2` → `unirig` | Mesh broken into slabs; not usable |
 
-The learned retopology recipes drop the texture and, on organic shapes, tear the surface. To lower the triangle count of a rigged result, decimate it in a modelling tool instead: that keeps the texture and the skin weights. `character` keeps its retopology step for hard-surface props where a clean low-poly shell matters more than texture.
+The learned retopology recipes drop the texture and, on organic shapes, tear the surface. To lower the triangle count of a rigged result, decimate it with the `decimate-glb` task instead: that keeps the texture, the skeleton and the skin weights, and needs no desktop. Pull the chain's `final_product` into a folder, register the folder as a workspace on a build worker, and run:
+
+```json
+{"tool": "add_workspace", "args": {"name": "creature-low", "root": "/full/path/to/folder", "worker": "build-1", "patterns": ["*.glb"]}}
+{"tool": "run_task", "args": {"workspace": "creature-low", "recipe": "decimate-glb", "faces": 5000, "confirm": true}}
+{"tool": "wait_task", "args": {"task_id": "t-20261218T201500Z-3f9c2a1b"}}
+{"tool": "pull_artifact", "args": {"task_id": "t-20261218T201500Z-3f9c2a1b", "dir": "/full/path/to/low"}}
+```
+
+Give `faces` (triangles per file) or `percent` (of the file's own triangles). Read `decimate.json`: every `kept` value should be `true`, and `change` says how far the surface, the texture colour and the skin weights moved. Then render the pulled files with `render-glb` and `wireframe: true` and look, because thin parts such as fur tufts, ears and toes are what a low target flattens first. On the one creature tried, 49,000 triangles went to 10,000 with little visible loss and to 5,000 with a visibly faceted outline; both kept the texture and all 26 joints. [Tasks on a worker VM](tasks.md#decimate-glb-files) has the details. `character` keeps its retopology step for hard-surface props where a clean low-poly shell matters more than texture.
 
 ## Animating a rigged result
 

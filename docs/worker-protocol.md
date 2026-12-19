@@ -62,6 +62,7 @@ workers/<worker>/heartbeat.json     rewritten every 30 s while the runner is ali
 | `rust-test` | `cargo test --locked` | `packages` (required), `profile`, `features`, `jobs`, `test_args` (list of strings matching `^[A-Za-z0-9_:=.,-]{1,80}$`) |
 | `rust-clippy` | `cargo clippy --locked --all-targets -- -D warnings` | `packages` (required), `features`, `jobs` |
 | `render-glb` | a pinned Blender, headless on the CPU, once per `.glb` file in the snapshot | `views` (1 to 8, default 4), `size` (256 to 2048, default 1024), `samples` (1 to 256, default 32), `wireframe` (boolean, default false) |
+| `decimate-glb` | the same Blender, once per `.glb` file in the snapshot, lowering its triangle count | exactly one of `faces` (100 to 1000000) and `percent` (1 to 99) |
 
 - `target` is one of `x86_64-unknown-linux-gnu` (default) or `x86_64-pc-windows-gnu`.
   `x86_64-pc-windows-msvc` is reserved and refused until the owner has accepted the
@@ -150,6 +151,14 @@ and producing task for every artifact listed.
   holds its SHA-256 and refuses to run one that differs. Blender is unpacked under `/work/_blender`.
 - `timeout_s` covers all of a render task's Blender runs together. `toolchain.blender` is the
   Blender version; `rustc` and `cargo` are null for a render task.
+- `decimate-glb` takes no `packages` and exactly one of `faces` and `percent`; none or both is
+  refused. Its artifacts are `<file>.glb` for each file, named as `render-glb` names its images,
+  then `decimate.json`:
+  `{protocol, task_id, blender, params, files: [{source, name, state, exit_code, facts, output}]}`.
+  `facts` is `{target, before, after, joints, change, kept}` as the script measured them; `output`
+  is the artifact's name, or null when none was written. A file whose script left with 4 was
+  written but lost something named in `kept`: it is uploaded and its state is `failed`.
+- The decimate script is `runner/decimate_glb.py`, pinned by the runner as the render script is.
 
 ## What never goes in the bucket
 

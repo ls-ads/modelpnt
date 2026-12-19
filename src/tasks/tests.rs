@@ -257,6 +257,36 @@ fn render_params_are_bounded_and_need_no_packages() {
 }
 
 #[test]
+fn decimate_params_are_one_bounded_target_and_no_packages() {
+    let decimate = |args: Value| task_params("decimate-glb", &args);
+    assert_eq!(decimate(json!({"faces": 5000})).unwrap(), json!({"faces": 5000}));
+    assert_eq!(decimate(json!({"percent": 25})).unwrap(), json!({"percent": 25}));
+    // One target, never none and never two.
+    for bad in [json!({}), json!({"faces": 5000, "percent": 25})] {
+        let error = decimate(bad).unwrap_err().to_string();
+        assert!(error.contains("exactly one of `faces` and `percent`"), "{error}");
+    }
+    for &(key, low, high) in DECIMATE_RANGES {
+        let one = |value: Value| {
+            let mut args = json!({});
+            args[key] = value;
+            decimate(args)
+        };
+        assert!(one(json!(low)).is_ok() && one(json!(high)).is_ok());
+        let error = one(json!(high + 1)).unwrap_err().to_string();
+        assert!(error.contains(&format!("from {low} to {high}")), "{error}");
+        assert!(one(json!(low - 1)).is_err(), "{key}");
+        assert!(one(json!(0.5)).is_err() && one(json!("5000")).is_err(), "{key}");
+    }
+    // Each recipe takes only its own params.
+    assert!(decimate(json!({"faces": 5000, "packages": ["game"]})).is_err());
+    assert!(decimate(json!({"faces": 5000, "views": 4})).is_err());
+    assert!(decimate(json!({"faces": 5000, "wireframe": true})).is_err());
+    assert!(task_params("render-glb", &json!({"faces": 5000})).is_err());
+    assert!(task_params("rust-build", &json!({"packages": ["game"], "percent": 50})).is_err());
+}
+
+#[test]
 fn a_run_uploads_once_queues_once_and_starts_a_stopped_worker() {
     let tree = Tree::new("run");
     let ops = registered(&tree);

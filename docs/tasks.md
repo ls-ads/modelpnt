@@ -26,7 +26,7 @@ The snapshot is a gzip tar with sorted paths, no owners, no times and one file m
 
 ## Run, wait, pull
 
-The recipe is the global `--recipe` flag: `rust-build`, `rust-test`, `rust-clippy` or `render-glb`.
+The recipe is the global `--recipe` flag: `rust-build`, `rust-test`, `rust-clippy`, `render-glb` or `decimate-glb`.
 
 ```sh
 modelpnt task plan my-game --recipe rust-build --packages game --bin game --profile release
@@ -49,7 +49,7 @@ If the queue write fails or is never answered, the task is recorded as `unsent` 
 
 `artifact pull` downloads into the folder you name and checks each file's SHA-256 and size. A file already there with the right hash is left alone. A file with the wrong hash is replaced. Artifact names are plain file names. Anything else in a result is not listed.
 
-`rust-test` takes harness arguments with `--test-args`. The cargo recipes need `--packages`; `render-glb` takes none. Write one that starts with a hyphen as `--test-args=--nocapture`.
+`rust-test` takes harness arguments with `--test-args`. The cargo recipes need `--packages`; `render-glb` and `decimate-glb` take none. Write one that starts with a hyphen as `--test-args=--nocapture`.
 
 ## Render GLB files
 
@@ -72,6 +72,29 @@ modelpnt artifact pull t-20261218T201500Z-3f9c2a1b --dir /full/path/to/renders
 Each file is shown as imported, with an armature in its rest pose. For a file `models/rock.glb` the artifacts are `models-rock-shaded-0.png` and on, `models-rock-wire-0.png` with `--wireframe`, `models-rock-bones-0.png` when the file has joints (the mesh see-through, the bones drawn inside it), and `models-rock-sheet.png`, a contact sheet with a row per kind. `render.json` lists every file with its counts of meshes, vertices, faces, triangles, quads, joints, skinned meshes, materials, images and animations, its size, and the images made from it.
 
 The worker fetches one pinned Blender release the first time and checks its SHA-256; later tasks reuse it. A file that fails to render fails the task, and the other files' images are still kept. `--timeout-s` covers all the renders together: a few seconds per image at the defaults on 16 vCPUs, more for dense meshes.
+
+## Decimate GLB files
+
+`decimate-glb` lowers the triangle count of every `.glb` file in the snapshot on the worker's CPUs, with the same pinned Blender. It keeps each file's UVs, materials and images, and for a rigged file its skeleton and skin weights. Give the target as a triangle count or as a share of each file's own triangles, never both:
+
+```sh
+modelpnt workspace add models --root /full/path/to/models --worker build-1 --pattern "**/*.glb"
+modelpnt task plan models --recipe decimate-glb --faces 5000
+modelpnt task run  models --recipe decimate-glb --faces 5000 --yes
+modelpnt task run  models --recipe decimate-glb --percent 20 --yes
+modelpnt artifact pull t-20261218T201500Z-3f9c2a1b --dir /full/path/to/low
+```
+
+| flag | values |
+| --- | --- |
+| `--faces` | triangles to bring each file down to, 100 to 1,000,000; a file that already has fewer is not reduced |
+| `--percent` | share of each file's own triangles to keep, 1 to 99 |
+
+For a file `models/rock.glb` the artifact is `models-rock.glb`. `decimate.json` lists every file with what was measured in the source (`before`) and in the written file read back (`after`): meshes, vertices, faces and triangles; meshes with UVs, materials, textured materials and images; joints, skinned vertices, vertices with no bone weight and the most bones on one vertex; open and non-manifold edges, counted with coincident vertices welded; and the bounding box. `kept` says whether the UVs, materials, images, joints, skin and animations are all still there. `change` says how far the result moved: `surface_mean` and `surface_most` are distances from the new surface to the old one, and `box` the bounding box's movement, all as fractions of the model's diagonal; `colour_mean` is the difference in texture colour seen at the same place, 0 to 1; `skin_mean` and `skin_most` are the share of a vertex's bone weight that now sits on other bones than at the nearest old vertex.
+
+The method is edge collapse, Blender's Decimate modifier. A GLB stores a vertex once for each UV island it borders, so the file as stored is open along every texture seam; decimating it that way pulls the seams apart. The recipe therefore welds coincident vertices first, which leaves the UV seams on the face corners, collapses edges, and writes smooth normals with edges bent more than 60 degrees kept hard. It does not make new UVs or bake a new texture, so a model whose texture is cut into many small islands keeps many more vertices than a clean low-poly of the same triangle count would have.
+
+A file fails, and so does the task, when Blender cannot read or write it or when `kept` has a `false`; the other files' outputs are kept, and a file that lost something is still uploaded so it can be looked at. Numbers do not show a damaged silhouette: run `render-glb --wireframe` over the pulled files and look. One file of 49,000 triangles takes under a minute on 16 vCPUs, once Blender is there.
 
 ## Commands
 
