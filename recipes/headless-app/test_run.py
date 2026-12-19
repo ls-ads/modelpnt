@@ -1,4 +1,5 @@
 """python -B -m unittest discover -s recipes/headless-app"""
+import gzip
 import io
 import json
 import os
@@ -41,8 +42,12 @@ REPAIRED = {
 
 
 def archive(path, files, extra=None):
-    """A tar.gz of name -> bytes, executable when the name has no dot."""
-    with tarfile.open(path, "w:gz") as tar:
+    """A tar.gz of name -> bytes, executable when the name has no dot.
+    The same files give the same bytes whenever it is written: gzip would
+    otherwise stamp the second into its header, and a run's key is the
+    SHA-256 of its inputs, so staging the same app twice would look like
+    a new build whenever the clock ticked in between."""
+    with gzip.GzipFile(path, "wb", mtime=0) as packed, tarfile.open(fileobj=packed, mode="w") as tar:
         for name, data in files.items():
             info = tarfile.TarInfo(name)
             info.size, info.mode = len(data), 0o755 if "." not in name else 0o644
@@ -412,8 +417,8 @@ class HeadlessAppTest(unittest.TestCase):
             return FakeProcess([BEVY_LOG, f"quality {command[-1]}\n"])
         return start
 
-    def run_matrix(self, settings=MATRIX, job=None, samples=None, started=None, graphics=REPAIRED):
-        self.stage_inputs(settings)
+    def run_matrix(self, settings=MATRIX, job=None, samples=None, started=None, graphics=REPAIRED, files=None):
+        self.stage_inputs(settings, files)
         if graphics is not None:
             stages.write_json(self.out / "graphics.json", graphics)
         run_dir = self.run_dir()
@@ -480,9 +485,20 @@ class HeadlessAppTest(unittest.TestCase):
         result, started, _ = self.run_matrix(both)
         self.assertEqual((result["report"]["result"], result["report"]["failed"], len(started)), ("passed", 0, 2))
         self.assertTrue(result["report"]["on_nvidia_gpu"])
+        # The same inputs staged again later are the same inputs, whatever
+        # the clock says: the rerun is recognised by their bytes.
+        digest = stages.sha256(self.inputs / "app.tar.gz")
+        with mock.patch("time.time", return_value=4_000_000_000.0):
+            self.stage_inputs(both)
+        self.assertEqual(stages.sha256(self.inputs / "app.tar.gz"), digest)
         again, started, _ = self.run_matrix(both)
-        self.assertEqual(started, [])
+        # Commands only: what a run was started with holds the environment.
+        self.assertEqual([command for command, _ in started], [])
         self.assertEqual(again["report"], result["report"])
+        self.assertTrue(all(again["stages"][name]["skipped"] for name in ("unpack", "run-low", "run-high", "collect")))
+        # A different app under the same names is a new build, and runs.
+        _, started, _ = self.run_matrix(both, files={"my-game": b"\x7fELF2"})
+        self.assertEqual(len(started), 2)
 
     def new_pod(self):
         """Another machine, with nothing of the last one's disk."""
