@@ -1,6 +1,6 @@
 # bpt
 
-BPT ("Blocked and Patchified Tokenization", from the Tencent Hunyuan3D team; the open 500m point-cloud model `whaohan/bpt`) rebuilds a dense mesh as an artist-style mesh of **up to about 8k faces**: `mesh.glb` in, one untextured `retopo.glb` out. It produces a `retopology` result and comes after an image-to-3D recipe such as [trellis2-512](../trellis2-512/README.md); it does not replace one. A `kind = batch` recipe for a Colab GPU, `owner-accepted`. **Not yet run.** The facts here were read from upstream's repository and model card on 2026-12-18.
+BPT ("Blocked and Patchified Tokenization", from the Tencent Hunyuan3D team; the open 500m point-cloud model `whaohan/bpt`) rebuilds a dense mesh as an artist-style mesh of **up to about 8k faces**: `mesh.glb` in, one untextured `retopo.glb` out. It produces a `retopology` result and comes after an image-to-3D recipe such as [trellis2-512](../trellis2-512/README.md); it does not replace one. A `kind = batch` recipe for a Colab GPU, `owner-accepted`. **No run has finished**: the first, on a Colab A100, installed, loaded the checkpoint and stopped in upstream's mesh loader, which the trimesh pin below answers and no run has yet confirmed. The facts here were read from upstream's repository and model card on 2026-12-18.
 
 | | |
 | --- | --- |
@@ -33,11 +33,12 @@ Upstream states no hard face limit: the paper speaks of meshes exceeding 8k face
 - Python 3.9, a standalone CPython downloaded by `uv`; torch 2.1.2 and torchvision 0.16.2 from the cu121 index, with later installs constrained to them.
 - setuptools 75.8.0 and wheel 0.45.1, pinned and held, with ninja; the environment is used as an activated one (`VIRTUAL_ENV`, `env/bin` first on `PATH`, `CC`/`CXX` defaulting to gcc and g++, and the CUDA headers and libraries of torch's own wheels on `CPATH` and `LIBRARY_PATH`).
 - Upstream's `requirements.txt` at the pinned commit, installed with `pip -v` so a failed compile shows in `run.log`, and **without `open3d-python`**: PyPI has that package for Python 2.7 to 3.7 only, so the documented install cannot complete on Python 3.9, and no file on the inference path imports it. The install stops if the file no longer lists it.
+- trimesh held at 4.5.3. Upstream lists it without a version, and its `utils.py` passes an already loaded mesh to `trimesh.load`, which trimesh 4.6.0 and later refuse. The first live run (Colab A100, trimesh 4.12.2) installed, loaded the checkpoint and then stopped there with `file_type 'None' not supported`; MeshAnything pins trimesh 4.2.3 itself and was not affected.
 - No flash-attn: BPT's attention is torch's own.
 
 `result.json` records the versions that were actually there, the requirement that was left out, the GPU, peak memory sampled from `nvidia-smi` and the timings.
 
-**Unverified.** Nothing but the territory confirmation blocks a run: every pin the script needs was read upstream. Not yet seen: that the remaining requirements (deepspeed among them) install on Python 3.9, that torch built for CUDA 12.1 runs on the image's driver, that the checkpoint loads, the real face ceiling, how a TRELLIS.2 mesh fares as input, peak memory, install and run time. Upstream's image-conditioned inference and training are not released.
+**Unverified.** Nothing but the territory confirmation blocks a run: every pin the script needs was read upstream. The first live run showed the requirements installing on Python 3.9, torch 2.1.2 running on the A100 and the checkpoint loading; `recipe.ini` still marks those `UNVERIFIED` until a run finishes. Not yet seen: generation itself with trimesh 4.5.3, the real face ceiling, how a TRELLIS.2 mesh fares as input, peak memory, install and run time. Upstream's image-conditioned inference and training are not released.
 
 ## Run
 

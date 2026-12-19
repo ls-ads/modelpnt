@@ -44,6 +44,13 @@ class BptTest(retopo_cases.Cases, unittest.TestCase):
             "main.py", "--config", "config/BPT-open-8k-8-16.yaml", "--model_path", "w.pt", "--output_path", "out",
             "--batch_size", "1", "--temperature", "0.5", "--input_type", "mesh", "--input_path", "mesh.obj"])
         self.assertNotIn("weights", recipe_run.SCRIPT.stages)
+        # utils.py loads a loaded mesh again: only trimesh before 4.6 allows it.
+        self.assertEqual(self.recipe["pins"]["trimesh"], "4.5.3")
+        self.assertIn("trimesh", recipe_run.needs(self.recipe))
+        installed = []
+        with mock.patch.object(recipe_run.retopo, "install", side_effect=lambda *a, **k: installed.append(k)):
+            recipe_run.stage_install(stages.Run(self.pinned(), self.out), self.inputs)
+        self.assertEqual(installed[0]["held"], ("trimesh",))
         self.assertEqual(recipe_run.SKIPPED, ("open3d-python",))
         self.assertIn("requirements", self.recipe["unverified"])
         self.assertEqual(self.recipe["pins"]["torch_index"], "https://download.pytorch.org/whl/cu121")
