@@ -27,6 +27,11 @@ import urllib.request
 
 import stages
 
+# A notebook runtime exports MPLBACKEND=module://matplotlib_inline..., a
+# package the recipe's own environment does not have (measured: MoMask's
+# import check failed on Colab for that reason). Every child draws off screen.
+os.environ["MPLBACKEND"] = "Agg"
+
 ENV = "env"
 # These run before the environment exists, on the runtime's own Python.
 LAUNCHER_STAGES = ("gpu", "install")
