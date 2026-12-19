@@ -121,6 +121,7 @@ Ledger rows and events hold task IDs, names, hashes and states. They hold no tok
 
 ## Limits
 
+- Before it creates or starts an exec host, modelpnt checks the project's vCPU and disk quotas. It does not check them for a plain worker.
 - Modelpnt does not create, resize or delete a plain worker's VM, and does not remove a finished task's objects from the bucket. It creates and deletes only exec hosts.
 - A stopped VM still bills for its disk. A removed worker's VM keeps billing if it is running.
 - Starting or stopping returns once Google accepts the request. `worker show` says where the VM stands.

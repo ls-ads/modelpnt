@@ -326,7 +326,7 @@ For builds, captures and Blender runs on a CPU, use an [exec host](exec-hosts.md
 2. `run_task` with `confirm: true`. Only the files changed since the last run are sent. A busy host is refused, naming the task holding it; pass `replace_task_id` to stop that task and run yours.
 3. `wait_task` until it is done, then `pull_artifact` with a `dir` to bring back the log and the output folders.
 
-The host runs one command at a time, without a shell. Put pipes and several steps in a script in the tree. Never put a secret in a command: it is stored in the bucket and the ledger.
+The host runs one command at a time, without a shell. Put pipes and several steps in a script in the tree. Never put a secret in a command: it is stored in the bucket and the ledger. When a run builds an asset, pass `platform` (`linux-x86_64`), because the same asset built on another platform can come out with different bytes. A host whose project quota has no room is refused before anything starts, with the quota and the workers to stop named: pass that on to the person.
 
 ## What am I allowed to ship
 
