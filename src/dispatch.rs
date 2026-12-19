@@ -558,7 +558,7 @@ mod tests {
         assert_eq!(of("unirig")["takes"], json!([{"kind": "mesh", "file": "mesh.glb"}]));
         assert_eq!(of("unirig")["product"], json!({"kind": "rig", "file": "rigged.glb"}));
         assert_eq!(of("unirig")["verified"], json!({"colab": "passed", "runpod": "passed"}));
-        assert_eq!(of("bpt")["verified"], json!({"colab": "failed", "runpod": "not run"}));
+        assert_eq!(of("bpt")["verified"], json!({"colab": "failed", "runpod": "passed"}));
         assert_eq!(of("trellis2-512")["verified"]["runpod"], "passed");
         assert_eq!(
             of("hunyuan3d-21")["verified"],

@@ -16,7 +16,7 @@ The `Verified` column is where a recipe has finished a live run, and is copied f
 | [hi3d-refine](hi3d-refine/README.md) | `hi3d-official/Hi3Dv1.0` | refiner | Hi3D Open License 1.0 | owner-accepted | 24 (guard) | none named (not a T4) | none | inference | no |
 | [meshanything](meshanything/README.md) | `Yiwen-ntu/MeshAnything` | retopology | S-Lab 1.0 (non-commercial); GPL-3.0 encoder code | owner-accepted | 7 | A6000 (tested upstream) | none | inference | Colab A100, RunPod RTX 3070 |
 | [meshanything-v2](meshanything-v2/README.md) | `Yiwen-ntu/MeshAnythingV2` | retopology | S-Lab 1.0 code (non-commercial); card says MIT | owner-accepted | 8 | A6000 (tested upstream) | none | inference | Colab A100, RunPod RTX 3070 |
-| [bpt](bpt/README.md) | `whaohan/bpt` | retopology | Tencent Hunyuan 3D 2.0 Community code; card says MIT | owner-accepted | 12 | none named (12 GB) | none | inference | no (failed on Colab A100) |
+| [bpt](bpt/README.md) | `whaohan/bpt` | retopology | Tencent Hunyuan 3D 2.0 Community code; card says MIT | owner-accepted | 24 | none named (12 GB) | none | inference | RunPod RTX A5000 |
 | [edgerunner](edgerunner/README.md) | none released (`NVlabs/EdgeRunner` code) | retopology | NVIDIA Source Code (non-commercial) | owner-accepted | 16 | none named (16 GB) | none | refuses | no |
 | [blip-3d](blip-3d/README.md) | `weikaih/BLIP-3D` | object-mesh | CC BY-NC 4.0 | owner-accepted | 24 (guard) | none (authors ran on H200) | DINOv3 (variant unconfirmed) | inference | no |
 | [flito](flito/README.md) | `apple/FLiTo` | object-mesh | Apple ML Research Model License | owner-accepted | 24 (guard) | none named (not a T4) | `briaai/RMBG-2.0` | refuses | no |

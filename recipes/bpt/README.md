@@ -1,13 +1,13 @@
 # bpt
 
-BPT ("Blocked and Patchified Tokenization", from the Tencent Hunyuan3D team; the open 500m point-cloud model `whaohan/bpt`) rebuilds a dense mesh as an artist-style mesh of **up to about 8k faces**: `mesh.glb` in, one untextured `retopo.glb` out. It produces a `retopology` result and comes after an image-to-3D recipe such as [trellis2-512](../trellis2-512/README.md); it does not replace one. A `kind = batch` recipe for a Colab GPU, `owner-accepted`. **No run has finished**: the first, on a Colab A100, installed, loaded the checkpoint and stopped in upstream's mesh loader, which the trimesh pin below answers and no run has yet confirmed. The facts here were read from upstream's repository and model card on 2026-12-18.
+BPT ("Blocked and Patchified Tokenization", from the Tencent Hunyuan3D team; the open 500m point-cloud model `whaohan/bpt`) rebuilds a dense mesh as an artist-style mesh of **up to about 8k faces**: `mesh.glb` in, one untextured `retopo.glb` out. It produces a `retopology` result and comes after an image-to-3D recipe such as [trellis2-512](../trellis2-512/README.md); it does not replace one. A `kind = batch` recipe, `owner-accepted`. **Passed on RunPod** (RTX A5000, 2026-12-19, batch `b-d970244d4f41`): a 106,496-face GLB became 4,700 faces in 414 s of generation, 7.5 GB peak by nvidia-smi, after a 3.7-minute install; see [`verified.ini`](../verified.ini). Earlier Colab A100 runs stopped in upstream's mesh loader (answered by the trimesh pin) and then on NaNs in fp16 sampling, which is why main.py now runs in fp32. The facts here were read from upstream's repository and model card on 2026-12-18.
 
 | | |
 | --- | --- |
 | Entry | `run.py`, with `../batch_common/stages.py`, `../batch_common/batch.py`, `../batch_common/pinned_env.py` and `../batch_common/retopo.py` |
 | Inputs | `mesh.glb` (yours), and `weights/bpt-8-16-500m.pt` (1.6 GB, staged by modelpnt) |
 | Outputs | `retopo.glb`, `retopology.json`, `validation.json`, `preview-030.png`, `preview-210.png`, `result.json` |
-| GPU | `min_vram_gb = 12` (upstream: about 12 GB at fp16, two minutes a mesh on average); unmeasured here. Colab runs use the A100 |
+| GPU | `min_vram_gb = 24`: upstream says about 12 GB at fp16, two minutes a mesh on average, and this recipe runs main.py in fp32 because fp16 sampling died on NaNs; unmeasured here. Colab runs use the A100 |
 | Code | `github.com/Tencent-Hunyuan/bpt` at `4e6510e7ebaac6d21f558252ad7eb573aed0234a` (`whaohan/bpt` on GitHub is the project's website only) |
 | Weights | `whaohan/bpt` at `4a7c93a2691b38682fc33ba8a414f2bf849700e3`, public |
 
