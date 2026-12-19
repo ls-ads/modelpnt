@@ -15,7 +15,8 @@ import trellis_env  # noqa: E402
 class Pixal3dTest(recipe_cases.Runs, unittest.TestCase):
     HERE, MODULE = HERE, recipe_run
     USE = "owner-accepted"
-    WORDS = ("Non-commercial", "nvdiffrast", "nvdiffrec", "RMBG-2.0", "CC BY-NC", "European Union")
+    WORDS = ("Non-commercial", "nvdiffrast", "nvdiffrec", "RMBG-2.0", "CC BY-NC", "MoGe-2", "European Union")
+    CODE_PINNED = True
     GATED = ["facebook/dinov3-vitl16-pretrain-lvd1689m", "briaai/RMBG-2.0"]
     PARAM_SETS = ({}, {"background": "ZhengPeng7/BiRefNet"})
 
@@ -37,19 +38,18 @@ class Pixal3dTest(recipe_cases.Runs, unittest.TestCase):
             with self.assertRaises(ValueError):
                 recipe_run.background({"params": {"background": bad}})
 
-    def test_the_command_is_the_model_cards_and_the_trellis_pins_are_trellis2_512s(self):
-        words = recipe_run.command(self.recipe, "in.png", "out.glb")
-        self.assertEqual(words[1:], ["inference.py", "--image", "in.png", "--output", "out.glb"])
-        low = dict(self.recipe, params=dict(self.recipe["params"], low_vram="true"))
-        self.assertEqual(recipe_run.command(low, "in.png", "out.glb")[-1], "--low_vram")
+    def test_the_trellis_pins_are_trellis2_512s_but_utils3d_is_moges(self):
         trellis = recipe_cases.recipe_job.job(HERE.parent / "trellis2-512")["recipe"]["pins"]
-        for name in ("dino", "utils3d", "nvdiffrast", "nvdiffrec", "cumesh", "flexgemm", "flash_attn",
-                     "transformers"):
+        for name in ("dino", "nvdiffrast", "nvdiffrec", "cumesh", "flexgemm", "flash_attn", "transformers"):
             self.assertEqual(self.recipe["pins"][name], trellis[name], name)
         self.assertEqual(self.recipe["pins"]["trellis_code"], trellis["code"])
+        self.assertEqual(self.recipe["pins"]["utils3d"], "c5daf6f6c244d251f252102d09e9b7bcef791a38")
         # The same three DINOv3 files, pinned the same way.
         self.assertEqual(self.recipe["fetch"], recipe_cases.recipe_job.job(HERE.parent / "trellis2-512")["recipe"]["fetch"])
         self.assertEqual(len(self.recipe["fetch"]), 3)
+        for bad in ({"resolution": "2048"}, {"low_vram": "maybe"}, {"seed": "-1"}):
+            with self.assertRaises(ValueError):
+                recipe_run.SCRIPT.refuse(self.pinned(**bad)["recipe"])
 
     def test_it_builds_the_trellis_environment_and_runs_on_its_interpreter(self):
         from unittest import mock
@@ -60,23 +60,48 @@ class Pixal3dTest(recipe_cases.Runs, unittest.TestCase):
             for stage in ("gpu", "install", "weights", "generate"):
                 self.script.child(stage)
         self.assertEqual([c[0] for c in ran], [sys.executable, sys.executable, env_python, env_python])
-        # The environment's pins are needed, and checked, before anything starts.
         pinned = self.pinned()["recipe"]
-        for name in ("python", "torch", "torchvision", "cuda", "flash_attn"):
+        for name in ("python", "torch", "torchvision", "cuda", "flash_attn", "moge", "naf_code"):
             self.assertIn(name, recipe_run.needs(pinned))
         wrong = dict(pinned, pins=dict(pinned["pins"], python="3.13"))
         with self.assertRaises(ValueError):
             self.script.refuse(wrong)
-        calls = []
+        calls, built = [], []
         run = mock.Mock(recipe=pinned)
         with mock.patch.object(trellis_env, "install", return_value={"environment": {"torch": "2.6.0+cu124"}}) as install, \
                 mock.patch.object(batch, "checkout") as checkout, \
-                mock.patch.object(trellis_env, "pip", side_effect=lambda *a, **k: calls.append((a, k))):
-            facts = recipe_run.stage_install(run, self.inputs)
+                mock.patch.object(trellis_env, "pip", side_effect=lambda *a, **k: calls.append((a, k))), \
+                mock.patch.object(trellis_env, "build_native", side_effect=built.append), \
+                mock.patch.object(recipe_run, "import_check", return_value="IMPORTS-OK"), \
+                mock.patch.dict(recipe_run.os.environ, {}):
+            facts = recipe_run.stage_install(run, self.inputs, output=lambda *a, **k: "8.6\n")
+            self.assertEqual(recipe_run.os.environ["NATTEN_CUDA_ARCH"], "8.6")
         install.assert_called_once_with(pinned, code="trellis_code")
-        checkout.assert_called_once_with("upstream", recipe_run.URL, "a" * 40)
-        self.assertEqual(calls, [(("natten==0.21.0",), {"options": ["--no-binary", "natten"]})])
-        self.assertEqual(facts, {"environment": {"torch": "2.6.0+cu124"}})
+        checkout.assert_called_once_with("upstream", recipe_run.URL, "f7cf38429b0bd264f1995f0f8743a88b1c728b94")
+        self.assertEqual(built, ["natten==0.21.0"])
+        self.assertEqual(calls[-1], ((f"moge @ git+{recipe_run.MOGE_URL}@0286b495230a074aadf1c76cc5c679e943e5d1c6",),
+                                     {"options": ["--no-deps"]}))
+        self.assertEqual(facts["environment"]["natten_cuda_arch"], "8.6")
+        with self.assertRaises(RuntimeError):
+            recipe_run.cuda_arch(lambda *a, **k: "N/A\n")
+
+    def test_the_local_pipeline_never_names_the_background_model(self):
+        import json
+        snapshot = self.root / "snap"
+        (snapshot / "ckpts").mkdir(parents=True)
+        (snapshot / "pipeline.json").write_text(json.dumps(
+            {"args": {"rembg_model": {"name": "BiRefNet", "args": {"model_name": "briaai/RMBG-2.0"}}}}))
+        try:
+            name = recipe_run.local_pipeline(snapshot, self.root / "weights", self.recipe)
+        except OSError:
+            self.skipTest("this system cannot make a folder link")
+        self.assertEqual(name, "AlphaOnly")
+        written = json.loads((self.root / "weights" / "pipeline.json").read_text())
+        self.assertNotIn("RMBG", json.dumps(written))
+        model = self.root / "model.pt"
+        model.write_bytes(b"moge")
+        with self.assertRaises(ValueError):
+            recipe_run.check_moge(self.recipe, model)
 
     def test_dino_files_must_be_the_pinned_ones(self):
         dino = self.inputs / "dino"

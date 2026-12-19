@@ -131,10 +131,12 @@ class TrellisEnvTest(unittest.TestCase):
             for part in trellis_env.TOOLKIT_PINS:
                 self.assertRegex(pins[part + "_sha256"], r"^[0-9a-f]{64}$")
                 self.assertTrue(pins[part].startswith("https://developer.download.nvidia.com/compute/cuda/redist/"))
-        # The same environment in both recipes.
+        # The same environment in both recipes, but for the utils3d MoGe-2
+        # needs in pixal3d: a later commit of the same API.
         both = [recipe_job.job(HERE.parent / name)["recipe"]["pins"] for name in ("trellis2-512", "pixal3d")]
         for name in trellis_env.PLAIN_PINS + trellis_env.URL_PINS:
-            self.assertEqual(both[0][name], both[1][name], name)
+            if name != "utils3d":
+                self.assertEqual(both[0][name], both[1][name], name)
 
     def test_pins_that_disagree_are_refused(self):
         def with_pin(**changed):
