@@ -470,6 +470,11 @@ pub struct BatchRecipe {
     /// `[batch] runpod_disk_gb`: the container disk a RunPod Pod needs for
     /// this recipe. None when the recipe does not say.
     pub runpod_disk_gb: Option<u32>,
+    /// `[batch] runpod_image`: an image that already holds this recipe's
+    /// built environment, which a RunPod Pod starts from in place of the
+    /// shared base image. Always pinned by digest. None when the recipe
+    /// does not say, and then the install stage builds as it always has.
+    pub runpod_image: Option<String>,
     /// `[batch] graphics = true`: the container is given the NVIDIA driver's
     /// graphics libraries (Vulkan, OpenGL) as well as its compute ones, for
     /// a program that draws. False when the recipe does not say.
@@ -619,6 +624,19 @@ fn repository(value: &str) -> bool {
     })
 }
 
+/// A container image named by registry path and SHA-256 digest. A tag may
+/// sit before the digest for the reader's sake; a tag alone is refused.
+fn pinned_image(value: &str) -> bool {
+    value.split_once("@sha256:").is_some_and(|(name, digest)| {
+        let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/:".contains(&b);
+        name.contains('/')
+            && name.bytes().all(plain)
+            && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
     let all = sections(text)?;
     if !is_batch(&all)? {
@@ -765,6 +783,15 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
                 .ok_or_else(|| anyhow!("[batch] `runpod_disk_gb` is a number of GB, 10 to 2000"))?,
         ),
     };
+    let runpod_image = body.get("runpod_image").cloned();
+    if let Some(image) = &runpod_image
+        && !pinned_image(image)
+    {
+        bail!(
+            "[batch] `runpod_image` is an image pinned by digest, `registry/name@sha256:` and 64 hex digits: \
+             a tag can be moved to another image, a digest cannot"
+        );
+    }
     let shared_from = body.get("shared_from").cloned();
     if let Some(name) = &shared_from
         && !(inputs.contains(name) && name.ends_with(".json"))
@@ -804,6 +831,7 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         runpod_gpus: body.get("runpod_gpus").map(|value| words(value)).unwrap_or_default(),
         max_cuda_capability,
         runpod_disk_gb,
+        runpod_image,
         graphics: body.get("graphics").is_some_and(|v| v == "true"),
         shared_from,
         many,
@@ -908,6 +936,7 @@ impl BatchRecipe {
             "fetch": self.fetch.iter().map(Fetch::summary).collect::<Vec<_>>(),
             "unverified": self.unverified(),
             "shared_from": self.shared_from,
+            "runpod_image": self.runpod_image,
             "many": self.many.as_ref().map(Many::summary),
         })
     }
@@ -1289,6 +1318,25 @@ mod tests {
                 .graphics
         );
         assert!(parse_batch(&(BATCH.to_string() + "runpod_disk_gb = 5\n")).is_err());
+        // A prebuilt image is stated by digest, and by nothing less.
+        assert!(recipe.runpod_image.is_none() && recipe.summary()["runpod_image"].is_null());
+        let image = format!("ghcr.io/example/env-trellis@sha256:{}", "a".repeat(64));
+        let stated = parse_batch(&format!("{BATCH}runpod_image = {image}\n")).unwrap();
+        assert_eq!(stated.runpod_image.as_deref(), Some(image.as_str()));
+        assert_eq!(stated.summary()["runpod_image"], image.as_str());
+        let tagged = format!("ghcr.io/example/env:abc1234@sha256:{}", "0".repeat(64));
+        assert!(parse_batch(&format!("{BATCH}runpod_image = {tagged}\n")).is_ok());
+        for floating in [
+            "ghcr.io/example/env:latest".to_string(),
+            "ghcr.io/example/env".to_string(),
+            format!("ghcr.io/example/env@sha256:{}", "a".repeat(63)),
+            format!("ghcr.io/example/env@sha256:{}", "A".repeat(64)),
+            format!("env@sha256:{}", "a".repeat(64)),
+            format!("ghcr.io/example/env @sha256:{}", "a".repeat(64)),
+        ] {
+            let error = parse_batch(&format!("{BATCH}runpod_image = {floating}\n")).unwrap_err();
+            assert!(error.to_string().contains("pinned by digest"), "{floating}: {error}");
+        }
     }
 
     /// Only a JSON file the recipe already takes may name inputs kept
@@ -1750,7 +1798,15 @@ mod tests {
             let names: Vec<&str> = scripts.iter().map(|(n, _)| n.as_str()).collect();
             // Each also carries the helpers that build its own Python environment.
             let expected: &[&str] = if name == "trellis2-512" {
-                &["run.py", "stages.py", "pinned_env.py", "trellis_env.py", "many.py"]
+                &[
+                    "run.py",
+                    "stages.py",
+                    "pinned_env.py",
+                    "trellis_env.py",
+                    "many.py",
+                    "prebuilt.py",
+                    "mesh_pieces.py",
+                ]
             } else {
                 &["run.py", "stages.py", "batch.py", "py_env.py", "hunyuan_shape.py"]
             };

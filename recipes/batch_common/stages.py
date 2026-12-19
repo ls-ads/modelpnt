@@ -257,6 +257,19 @@ class Run:
             self.stages[stage]["waited_s"] = waited
         return self.stages[stage]["info"]
 
+    def adopt(self, stage, key, local, info, seconds=0.0):
+        """Record as finished a stage whose products were already on this
+        machine when the run began, because its image was built with them
+        (prebuilt.py, which decides whether they are the right ones). The
+        marker is an ordinary one, so the stage is then proven like any
+        other, and stops being so if a product goes missing."""
+        marker = {
+            "stage": stage, "key": key, "seconds": seconds, "finished_unix": self.clock(), "info": info,
+            "files": {}, "local": [str(p) for p in local], "machine": self.machine, "prebuilt": True,
+        }
+        write_json(self._marker(stage), marker)
+        write_json(self._local_marker(stage), marker)
+
     def _run(self, stage, work, outputs, local, key, cache, shared):
         started = self.clock()
         cached = self._restored(stage, key, cache, local) if cache else None
@@ -334,9 +347,10 @@ class Run:
 
 def stage_summary(stage):
     """What result.json says of a stage: how long, and whether it ran here,
-    was skipped as proven or was restored from the environment cache."""
+    was skipped as proven or was restored from the environment cache, and
+    for a run on a prebuilt image whether the image's environment was used."""
     summary = {"seconds": stage["seconds"], "skipped": stage["skipped"]}
-    summary.update({name: stage[name] for name in ("restored", "cache", "waited_s") if name in stage})
+    summary.update({name: stage[name] for name in ("restored", "cache", "waited_s", "image") if name in stage})
     return summary
 
 

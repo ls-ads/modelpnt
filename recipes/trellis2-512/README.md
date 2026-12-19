@@ -35,6 +35,23 @@ Install-only run: set `stop_after = install` in `[params]` and run as usual, on 
 
 Unverified: that the native extensions compile in this environment, the CPython patch release and the unpinned pip packages, peak memory, install and run time. Untested choice: `background = ZhengPeng7/BiRefNet` (MIT). There is no attention option: TRELLIS.2's sparse attention accepts only flash-attn or xformers, so the recipe always uses flash-attn.
 
+## A prebuilt image for RunPod
+
+On a fresh RunPod Pod the install stage is most of a run: 1098 s of the live run below, about 18 to 20 of every 25 to 31 minutes. `image/Dockerfile` builds that environment ahead of time, on the base image every RunPod batch run starts from, by running this recipe's own install stage (`../batch_common/prebuilt.py build`). Every version comes from `recipe.ini`; the Dockerfile names none. No weights, no Hugging Face key and nothing secret are in the image: DINOv3 is gated and is still fetched and checked by every run.
+
+A run on the image uses its environment only when the marker the build left (`/opt/modelpnt/prebuilt/trellis2-512/.modelpnt-prebuilt.json`) names this recipe and exactly its current pins, the built folders are there and the environment's own version check passes. On anything else it installs as usual and `result.json` says why under `image.fallback`. So after a pin changes, the image is simply not used until it is rebuilt.
+
+The recipe names no image yet, because none has been built. Two steps make it use one:
+
+1. In the repository's Actions tab, run **Recipe images** by hand with `recipe` = `trellis2-512` and `dockerfile` = `image/Dockerfile` (`tag` is not used for this kind). It pushes `ghcr.io/OWNER/REPO-trellis2-512:SHORTCOMMIT` and prints in its summary the line to paste, `runpod_image = ghcr.io/...@sha256:...`. The first time, the new package is private: set it public once in its package settings, or a Pod cannot pull it.
+2. Paste that line under `[batch]` in `recipe.ini` and commit. `batch plan` then shows the image and `prebuilt_image: true`.
+
+After any change to `[pins]` or to how the install stage builds, run step 1 again and paste the new digest. A run given the old image installs as before and says so.
+
+Size, estimated, not measured: the base image is roughly 8 to 12 GB unpacked, and the environment adds about 8 to 10 GB (torch 2.6 with its CUDA libraries is most of it; the toolkit, flash-attn and the five extensions built for five GPU generations are the rest), so about 17 to 22 GB unpacked and 8 to 11 GB compressed. A standard GitHub runner has about 14 GB free as it starts, too little; the workflow first removes preinstalled toolchains it does not use, which usually leaves 40 GB or more, and pushes straight from the builder without loading the image a second time. That should fit, with little room to spare, and the workflow prints the free space before and after. If it does not, the next step is to move Docker's data to the runner's second disk (`/mnt`), or to use a larger runner; neither is done here. Building the five extensions on four cores is the long part: expect one to two hours for the first build.
+
+Unproven until a real build and a live Pod: that the native extensions compile without a GPU on the build machine (the Dockerfile sets the GPU generations, `FORCE_CUDA` and the stub `libcuda` for that), the image's real size and whether it fits the runner, that a Pod pulls it in less time than the install takes, and that the environment then imports and generates on a Pod.
+
 ## Many pictures in one run
 
 Stage `items.tar` in place of `source.png` and one run makes every picture in it. The archive holds `NAME.png` cutouts at its top, 1 to 64 of them (`tar -cf items.tar -C pictures .`); `NAME` is letters, digits, `.`, `_` and `-`. The DINOv3 files are staged and checked as for a single run, and the call is the same: the form follows from which input the prefix holds, and a prefix with both is refused.
@@ -49,6 +66,12 @@ Stage `items.tar` in place of `source.png` and one run makes every picture in it
 **One live run.** Four cutouts on a RunPod RTX A5000, 2026-12-19: all four finished. Install 1098 s and weights 12 s, once; pipeline load 81 s, once; then 91, 51, 51 and 26 s for the four pictures (219 s together), the first being slower as the first always is. Peak GPU memory as torch counts it was 2.8 GB during each. A single run of one picture on the same GPU type pays the install, the weights and the load for that one picture.
 
 See [many items in one run](../../docs/cloud-art.md#many-items-in-one-run).
+
+## Keeping only the largest piece
+
+TRELLIS.2 sometimes leaves stray geometry beside its subject: a flat plate, a sliver under a belly. Set `largest_piece_only = true` in `[params]` and every connected piece of the mesh but the one with the most surface area is dropped before the GLB is written (`../batch_common/mesh_pieces.py`). Pieces are found on positions, so a texture seam does not split a piece, and pieces that touch at a single point are one. The mesh's vertices, UVs, normals, material and texture are filtered, never rewritten. `validation.json` then says under `pieces` how many pieces there were, how many were removed, and what share of the triangles and of the surface went; in the many-items form each item's own `validation.json` does.
+
+Only the largest is kept, not every piece above some share of it: a stray plate can carry more area than a real part, so no threshold would be dependable. The cost is that a subject honestly made of separate pieces (eyes set into a head, a sword beside its owner) loses all but its largest: leave the option off for such a subject, and read `pieces` when it is on. Off by default; a recipe that does not name it makes what it always made, and turning it on makes the meshes again. Tested on small synthetic meshes (two cubes apart, a cube with a stray quad, a seamed textured mesh written to GLB and read back); unproven on real TRELLIS.2 output until a live run.
 
 Pins come from an earlier private worker script, this repository's earlier worker and upstream's `setup.sh` at the pinned commit.
 

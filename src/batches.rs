@@ -56,6 +56,16 @@ pub const IMAGE: &str = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404@sha256:
 const IMAGE_NOTE: &str = "UNVERIFIED: no batch run has started on this image yet. That RunPod accepts a tag with a \
                           digest, that the image's /start.sh brings SSH up under the Pod's own command, and that the \
                           recipes build on it, are all unseen.";
+/// Said of an image a recipe states for itself (`[batch] runpod_image`).
+const PREBUILT_NOTE: &str = "the recipe's own prebuilt image, pinned by digest. Its install stage is skipped only \
+                             when the image's marker names this recipe and exactly its current pins and the \
+                             environment passes its check; otherwise the stage builds as on the base image. \
+                             result.json says which happened under `image`. No weights are in the image.";
+/// Where a prebuilt image keeps each recipe's built environment, by recipe
+/// name. A run on such an image works in that folder, where the paths
+/// inside the environment are the ones it was built with. The recipe's
+/// image/Dockerfile builds there.
+const PREBUILT_ROOT: &str = "/opt/modelpnt/prebuilt";
 /// The shortest and longest a run may be given. (table: `max_run_s`)
 pub const MIN_RUN_S: i64 = 600;
 pub const MAX_RUN_S: i64 = 43_200;
@@ -255,6 +265,22 @@ impl Job {
                 .into(),
         );
         why.join("; ")
+    }
+
+    /// The image the Pod starts from: the recipe's own prebuilt one when it
+    /// states one, else the base image every recipe installs onto.
+    fn image(&self) -> &str {
+        self.recipe.runpod_image.as_deref().unwrap_or(IMAGE)
+    }
+
+    fn prebuilt(&self) -> bool {
+        self.recipe.runpod_image.is_some()
+    }
+
+    /// What a plan says of the image: for the base image, what it always
+    /// said; for a recipe's own, how its install stage is decided.
+    fn image_note(&self) -> &'static str {
+        if self.prebuilt() { PREBUILT_NOTE } else { IMAGE_NOTE }
     }
 
     fn disk_gb(&self) -> u32 {
@@ -613,7 +639,7 @@ fn pod_command(batch_id: &str, start_by: f64, stop_at: f64) -> Vec<String> {
 /// job.json: everything the launcher and the workload are told. No secret.
 fn job_file(detail: &Value, recipe: &BatchRecipe, entry: &str) -> Value {
     let batch_id = detail["batch_id"].as_str().unwrap_or_default();
-    json!({
+    let mut file = json!({
         "run_id": batch_id,
         // The recipes' own scripts read the run's id under this name.
         "colab_id": batch_id,
@@ -629,7 +655,14 @@ fn job_file(detail: &Value, recipe: &BatchRecipe, entry: &str) -> Value {
         // Where modelpnt saw the Pod placed: the launcher records it, and
         // refuses a territorial recipe on a machine in an excluded place.
         "runtime_location": detail["location"],
-    })
+    });
+    // From the run's record, not the recipe file as it reads today: what
+    // the workload is told is the image its Pod was really created from.
+    if detail["prebuilt_image"] == true {
+        file["prebuilt_image"] = detail["image"].clone();
+        file["work_dir"] = json!(format!("{PREBUILT_ROOT}/{}", recipe.name));
+    }
+    file
 }
 
 /// One run as the ledger knows it: what its latest record says.
@@ -682,6 +715,7 @@ impl Run {
             "bucket": self.detail["bucket"], "prefix": self.detail["prefix"],
             "output_folder": self.detail["output_folder"], "reason": self.detail["reason"],
             "location": self.detail["location"],
+            "image": self.detail["image"], "prebuilt_image": self.detail["prebuilt_image"],
         })
     }
 
@@ -885,8 +919,9 @@ fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job) -> Result<
         "mcp_compute_budget": budget,
         "ssh_key": outside.public_key().map_or_else(|error| error.to_string(), |_| "ok".into()),
         "boot": BOOT_NOTE,
-        "image": IMAGE,
-        "image_note": IMAGE_NOTE,
+        "image": job.image(),
+        "image_note": job.image_note(),
+        "prebuilt_image": job.prebuilt(),
         "disk_gb": job.disk_gb(),
         "volume": "none: container disk only, gone with the Pod",
         "pod_name": pod_name(&job.recipe.name, "b-RUN", stop_at),
@@ -1033,7 +1068,8 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
             "start_by_unix": start_by, "start_by": rfc3339(start_by),
             "work_stop_at_unix": stop_at - upload_grace_s(job.max_run_s) as f64,
             "gpu": gpu.id, "cloud": gpu.cloud, "usd_per_hour": gpu.usd_per_hour,
-            "max_cost_usd": cents_up(most), "image": IMAGE, "disk_gb": job.disk_gb(),
+            "max_cost_usd": cents_up(most), "image": job.image(), "prebuilt_image": job.prebuilt(),
+            "disk_gb": job.disk_gb(),
             "placement": if job.constrained() {
                 json!({"why": job.placement_reason(), "data_centers": data_centers, "countries": countries})
             } else {
@@ -1055,7 +1091,7 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
     run.note(ops, None, json!({}))?;
     let spec = BatchPod {
         name: name.clone(),
-        image: IMAGE.into(),
+        image: job.image().into(),
         gpu: gpu.id.clone(),
         cloud: gpu.cloud.clone(),
         disk_gb: job.disk_gb(),

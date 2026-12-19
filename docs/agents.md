@@ -289,7 +289,7 @@ Sessions end by design: at the idle window, at the lifetime, or when Colab takes
 
 - To carry on: `start_session` with `confirm`, then the same `run_pipeline` call again. Or pass `"renew": true` to `run_pipeline` (or `run_colab`) to start a new session with the last one's limits and queue on it in one call.
 - Nothing finished is lost. Finished steps are in the bucket; `run_pipeline` for the same prefix skips them and feeds the next step from the bucket.
-- A step that was running when the machine went is rerun from its last finished stage. A new machine has to install the recipe's environment again, which for `trellis2-512` was most of the run (about 22 of 29 minutes, measured).
+- A step that was running when the machine went is rerun from its last finished stage. A new machine has to install the recipe's environment again, which for `trellis2-512` was most of the run (about 22 of 29 minutes, measured). On RunPod a recipe that names a prebuilt image (`runpod_image`) skips that install when the image matches its pins; `plan_batch` shows the image, and `result.json` says under `image` whether the install was skipped and, if not, why. [A recipe's own image](cloud-art.md#on-runpod).
 
 ## A step failed: read the log and retry
 

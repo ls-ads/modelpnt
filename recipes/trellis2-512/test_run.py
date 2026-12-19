@@ -14,6 +14,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "batch_common")]
 import many  # noqa: E402
+import prebuilt  # noqa: E402
 import recipe_job  # noqa: E402
 import run as recipe_run  # noqa: E402
 import stages  # noqa: E402
@@ -25,6 +26,17 @@ ENVIRONMENT = {"python": "3.10.19", "torch": "2.6.0+cu124", "cuda": "12.4", "fla
 def write_glb(path):
     body = b"{}  "
     Path(path).write_bytes(struct.pack("<4sII", b"glTF", 2, 12 + len(body)) + body)
+
+
+# What mesh_pieces.keep_largest reports of a mesh with two stray pieces.
+PIECES = {"rule": "largest connected piece by surface area", "pieces": 3, "removed_pieces": 2, "faces_before": 1000,
+          "removed_faces": 40, "removed_face_share": 0.04, "removed_area_share": 0.01}
+
+
+def pieces_for(recipe):
+    """What make_glb reports of the pieces it dropped: a record when the
+    recipe asks for the largest piece only, else None."""
+    return dict(PIECES) if recipe["params"].get("largest_piece_only") == "true" else None
 
 
 class TrellisTest(unittest.TestCase):
@@ -169,7 +181,10 @@ class TrellisTest(unittest.TestCase):
             calls.append(stage)
             if stage == "generate":
                 write_glb(run.path("candidate.glb"))
-                return {"peak_vram_bytes": 123, "timings": {"sample_s": 1.5}, "gpu": "Test A100"}
+                made = {"peak_vram_bytes": 123, "timings": {"sample_s": 1.5}, "gpu": "Test A100"}
+                if pieces_for(run.recipe):
+                    made["pieces"] = pieces_for(run.recipe)
+                return made
             if stage == "install":
                 Path("trellis").mkdir(exist_ok=True)
                 Path("env/bin").mkdir(parents=True, exist_ok=True)
@@ -220,6 +235,94 @@ class TrellisTest(unittest.TestCase):
         self.assertEqual(set(saved["stages"]), {"install", "weights", "generate", "validate", "preview"})
         self.assertIn("skipped", saved["preview"])
         self.assertEqual(saved["validation"]["geometry"]["faces"], 1)
+        # Not on a prebuilt image: nothing is said of one.
+        self.assertNotIn("image", saved)
+        self.assertEqual(set(saved["stages"]["install"]), {"seconds", "skipped", "cache"})
+
+    # --- the prebuilt image ------------------------------------------------
+
+    def on_image(self, pins=None):
+        """A run told it is on the recipe's prebuilt image, in a work
+        folder holding what the image build leaves."""
+        self.job["prebuilt_image"] = "registry.example/trellis-env@sha256:" + "a" * 64
+        Path("trellis").mkdir()
+        Path("env/bin").mkdir(parents=True)
+        Path("env/bin/python").write_text("")
+        prebuilt.write_marker(self.root, "trellis2-512", "install", pins or recipe_run.revisions(self.recipe),
+                              {"environment": ENVIRONMENT})
+
+    def test_on_its_prebuilt_image_install_is_skipped_once_the_environment_is_shown_to_be_the_pinned_one(self):
+        self.on_image()
+        calls = []
+        with mock.patch.object(trellis_env, "measure", return_value=ENVIRONMENT) as measure:
+            result = self.orchestrate(calls)
+        self.assertEqual(calls, ["gpu", "weights", "generate", "validate", "preview"])
+        # The marker's word was checked against what is really installed.
+        measure.assert_called_once_with(self.recipe)
+        self.assertEqual(result["image"]["reference"], self.job["prebuilt_image"])
+        self.assertIs(result["image"]["install_skipped"], True)
+        self.assertTrue(result["stages"]["install"]["skipped"])
+        self.assertEqual(result["stages"]["install"]["image"], result["image"])
+        self.assertEqual(result["environment"], ENVIRONMENT)
+        # The image holds no weights: the stage that fetches them still ran.
+        self.assertFalse(result["stages"]["weights"]["skipped"])
+
+    def test_an_image_built_from_other_pins_is_not_used_and_the_result_says_why(self):
+        other = dict(recipe_run.revisions(self.recipe), code="0" * 40, torch="2.5.0")
+        self.on_image(other)
+        calls = []
+        with mock.patch.object(trellis_env, "measure") as measure, mock.patch("sys.stdout", io.StringIO()):
+            result = self.orchestrate(calls)
+        self.assertEqual(calls, ["gpu", "install", "weights", "generate", "validate", "preview"])
+        measure.assert_not_called()
+        self.assertIs(result["image"]["install_skipped"], False)
+        self.assertIn("other pins: code, torch", result["image"]["fallback"])
+        self.assertFalse(result["stages"]["install"]["skipped"])
+        # An environment that is not the pinned one is refused the same way.
+        self.out = self.root / "second"
+        self.out.mkdir()
+        prebuilt.write_marker(self.root, "trellis2-512", "install", recipe_run.revisions(self.recipe),
+                              {"environment": ENVIRONMENT})
+        for marker in Path(stages.LOCAL_MARKERS).glob("*.json"):
+            marker.unlink()
+        calls = []
+        with mock.patch.object(trellis_env, "measure", side_effect=RuntimeError("not the pinned one")), \
+                mock.patch("sys.stdout", io.StringIO()):
+            result = self.orchestrate(calls)
+        self.assertIn("install", calls)
+        self.assertIn("did not pass its check", result["image"]["fallback"])
+
+    def test_the_install_check_says_which_image_it_ran_on(self):
+        self.job["recipe"] = dict(self.recipe, params=dict(self.recipe["params"], stop_after="install"))
+        self.recipe = self.job["recipe"]
+        self.on_image()
+        calls = []
+        with mock.patch.object(trellis_env, "measure", return_value=ENVIRONMENT):
+            self.orchestrate(calls)
+        self.assertEqual(calls, ["gpu"])
+        saved = json.loads((self.out / "install-check.json").read_text())
+        self.assertTrue(saved["image"]["install_skipped"])
+        self.assertTrue(saved["stages"]["install"]["skipped"])
+
+    def test_the_image_is_built_by_the_install_stage_from_the_recipes_own_files(self):
+        dockerfile = (HERE / "image" / "Dockerfile").read_text(encoding="utf-8")
+        # The base is pinned by digest, and it is the only image named.
+        self.assertRegex(dockerfile, r"(?m)^FROM \S+@sha256:[0-9a-f]{64}$")
+        self.assertEqual(dockerfile.count("\nFROM "), 1)
+        # Every script a run is given is in the image's build, and the
+        # stage is the recipe's own: no pip or git line of the Dockerfile's.
+        read = prebuilt.read_recipe(HERE / "recipe.ini")
+        for name in [read["entry"], "recipe.ini"] + [Path(path).name for path in read["support"]]:
+            self.assertIn(name, dockerfile, name)
+        self.assertIn('prebuilt.py" build', dockerfile)
+        for word in ("pip install", "git clone", "git+", "HF_TOKEN", "--mount=type=secret", "hf_hub"):
+            self.assertNotIn(word, dockerfile, word)
+        # One source of truth: no pin's value is written a second time here.
+        for name, value in self.recipe["pins"].items():
+            if "UNVERIFIED" not in value and len(value) >= 5:
+                self.assertNotIn(value, dockerfile, name)
+        # The recipe states no image until one has been built and its digest read.
+        self.assertNotIn("\nrunpod_image", (HERE / "recipe.ini").read_text(encoding="utf-8"))
 
     def test_stopping_after_install_never_looks_like_a_model_run(self):
         self.assertEqual(recipe_run.stop_after(self.recipe), "none")
@@ -284,6 +387,73 @@ class TrellisTest(unittest.TestCase):
         self.orchestrate(calls)
         self.assertEqual(calls, ["gpu", "install", "generate", "validate", "preview"])
 
+    # --- keeping the largest piece ----------------------------------------
+
+    def with_params(self, **params):
+        self.job["recipe"] = dict(self.recipe, params=dict(self.recipe["params"], **params))
+        self.recipe = self.job["recipe"]
+
+    def test_largest_piece_only_is_off_unless_asked_for_and_is_true_or_false(self):
+        self.assertNotIn("largest_piece_only", self.recipe["params"])
+        self.assertFalse(recipe_run.largest_piece_only(self.recipe))
+        self.assertTrue(recipe_run.largest_piece_only({"params": {"largest_piece_only": "true"}}))
+        with self.assertRaises(ValueError):
+            recipe_run.largest_piece_only({"params": {"largest_piece_only": "yes"}})
+
+    def make_glb(self, glb, **params):
+        """make_glb on a stand-in pipeline whose GLB step returns `glb`."""
+        self.with_params(**params)
+        mesh = mock.MagicMock()
+        pipeline = mock.MagicMock()
+        pipeline.run.return_value = [mesh]
+        o_voxel = mock.MagicMock()
+        o_voxel.postprocess.to_glb.return_value = glb
+        return recipe_run.make_glb(self.recipe, pipeline, o_voxel, b"image", self.root / "candidate.glb")
+
+    def test_the_pieces_are_dropped_from_the_mesh_before_it_is_written_and_only_when_asked(self):
+        fake = mock.MagicMock()
+        sys.modules.setdefault("mesh_pieces", fake)
+        self.addCleanup(lambda: sys.modules.pop("mesh_pieces") if sys.modules.get("mesh_pieces") is fake else None)
+        order = []
+        glb = mock.MagicMock()
+        glb.export.side_effect = lambda *_a, **_k: order.append("export")
+        with mock.patch("mesh_pieces.keep_largest", side_effect=lambda m: order.append("keep") or dict(PIECES)) as keep:
+            times, pieces = self.make_glb(glb)
+            keep.assert_not_called()
+            self.assertIsNone(pieces)
+            self.assertEqual(set(times), {"sample_s", "export_s"})
+            order.clear()
+            _times, pieces = self.make_glb(glb, largest_piece_only="true")
+            keep.assert_called_once_with(glb)
+        self.assertEqual((order, pieces), (["keep", "export"], PIECES))
+        # Something other than one mesh is refused rather than written unfiltered.
+        with self.assertRaises(RuntimeError):
+            self.make_glb(object(), largest_piece_only="true")
+
+    def test_validation_says_what_was_dropped_and_turning_it_on_makes_the_mesh_again(self):
+        self.orchestrate([])
+        self.assertNotIn("pieces", json.loads((self.out / "validation.json").read_text()))
+        self.with_params(largest_piece_only="true")
+        calls = []
+        result = self.orchestrate(calls)
+        # Another setting: the earlier mesh is not this one. (The weights
+        # are staged again too, as for any change of [params].)
+        self.assertEqual(calls, ["gpu", "weights", "generate", "validate", "preview"])
+        saved = json.loads((self.out / "validation.json").read_text())
+        self.assertEqual(saved["pieces"], PIECES)
+        self.assertEqual(saved["geometry"]["faces"], 1)
+        self.assertEqual(result["validation"]["pieces"], PIECES)
+
+    def test_each_item_of_many_records_its_own_pieces(self):
+        self.with_params(largest_piece_only="true")
+        self.stage_pictures({"owl": b"owl", "fox": b"fox"})
+        result, _loads, made, _ = self.orchestrate_many([])
+        self.assertEqual(made, ["fox", "owl"])
+        for name in ("fox", "owl"):
+            saved = json.loads((self.out / "items" / name / "validation.json").read_text())
+            self.assertEqual(saved["pieces"], PIECES)
+        self.assertEqual([e["state"] for e in result["items"]], ["finished", "finished"])
+
     # --- the many-items form ---------------------------------------------
 
     def stage_pictures(self, pictures):
@@ -311,7 +481,7 @@ class TrellisTest(unittest.TestCase):
             loads.append(1)
             return "pipeline", "o_voxel", 34.0
 
-        def make_glb(_recipe, pipeline, o_voxel, image, target):
+        def make_glb(recipe, pipeline, o_voxel, image, target):
             self.assertEqual((pipeline, o_voxel), ("pipeline", "o_voxel"))
             made.append(target.parent.name)
             if clock:
@@ -319,7 +489,7 @@ class TrellisTest(unittest.TestCase):
             if image == b"breaks":
                 raise RuntimeError("CUDA out of memory")
             write_glb(target)
-            return {"sample_s": 50.0, "export_s": 8.0}
+            return {"sample_s": 50.0, "export_s": 8.0}, pieces_for(recipe)
 
         geometry = {"header_ok": True, "geometry": {"vertices": 3, "faces": 1}}
 
@@ -389,6 +559,8 @@ class TrellisTest(unittest.TestCase):
             self.assertEqual(saved["restriction"], self.recipe["restriction"])
             self.assertEqual(saved["revisions"]["code"], self.recipe["pins"]["code"])
             self.assertEqual(saved["validation"]["geometry"]["faces"], 1)
+            # Nothing was asked to be dropped, so nothing is said of pieces.
+            self.assertNotIn("pieces", saved["validation"])
         saved = json.loads((self.out / "result.json").read_text())
         self.assertEqual(saved, result)
         self.assertEqual((saved["form"], saved["result"], saved["finished"], saved["failed"]), ("many", "partial", 2, 2))
