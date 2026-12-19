@@ -178,6 +178,12 @@ modelpnt config set batch --bucket BUCKET --prefix-root art --recipes-dir /path/
 
 `--recipes-dir` lets a call name a recipe or pipeline (`unirig`, `character`) instead of giving a path; without it, names resolve only when the server was started in the repository. A call that names a bucket, project or prefix itself is never overridden. Each result lists what was filled in under `defaults_used`, and `status` shows what is set. The environment and `--env-file` override the config, under `COLAB_QUOTA_PROJECT`, `MODELPNT_BUCKET`, `MODELPNT_PREFIX_ROOT`, `MODELPNT_RECIPES_DIR`, `COLAB_SESSION_MAX_LIFE_S`, `COLAB_SESSION_IDLE_S` and `COLAB_SESSION_SLOTS`.
 
+The storage token is short-lived, so name the command that mints it instead of a value; a server that stays up for hours then gets a fresh one for every call:
+
+```sh
+modelpnt config set storage --key-command "gcloud auth print-access-token --impersonate-service-account=WORKER_ACCOUNT --scopes=https://www.googleapis.com/auth/devstorage.read_write"
+```
+
 Running anything on a GPU also needs the content power (below), a Colab key command, a Google key command for the bucket, and a storage token: see [Google setup](google-cloud.md) and [queue coordination](gpu-queue.md).
 
 ### The server

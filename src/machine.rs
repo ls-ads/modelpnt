@@ -77,6 +77,9 @@ pub const ENTRIES: &[(&str, &[&str])] = &[
     ("batch", &["bucket", "prefix-root", "recipes-dir"]),
     ("endpoint", &["local-port"]),
     ("huggingface", &[]),
+    // The short-lived, bucket-scoped token a run is handed. Best from a
+    // key command, so a long-lived server mints a fresh one for each call.
+    ("storage", &[]),
 ];
 
 /// Ways to name a key. Exactly one per entry.
@@ -108,6 +111,7 @@ pub fn variable(entry: &str, setting: &str) -> Option<&'static str> {
         ("batch", "bucket") => crate::defaults::BUCKET,
         ("batch", "prefix-root") => crate::defaults::PREFIX_ROOT,
         ("batch", "recipes-dir") => crate::defaults::RECIPES_DIR,
+        ("storage", "key") => "MODELPNT_STORAGE_TOKEN",
         ("endpoint", "key") => "QW_API_KEY",
         ("endpoint", "local-port") => "LOCAL_PORT",
         ("huggingface", "key") => "HF_TOKEN",
