@@ -1676,6 +1676,7 @@ mod tests {
                 "hy-motion-1",
                 "idol",
                 "lingbot-map",
+                "ltx2-i2v",
                 "mdm",
                 "meshanything",
                 "meshanything-v2",
