@@ -205,7 +205,7 @@ class RetopoTest(unittest.TestCase):
     def test_the_input_is_stripped_to_one_bare_mesh_and_the_output_put_back_over_it(self):
         dense = Mesh(9000, low=(10.0, 0.0, -1.0), high=(12.0, 1.0, 1.0))
         facts = retopo.bare_mesh("in.glb", self.root / "work" / "mesh.obj", fake_trimesh({".glb": dense}))
-        self.assertEqual(facts, {"vertices": 3, "faces": 9000, "bounds": [[10.0, 0.0, -1.0], [12.0, 1.0, 1.0]]})
+        self.assertEqual(facts, {"vertices": 9002, "faces": 9000, "bounds": [[10.0, 0.0, -1.0], [12.0, 1.0, 1.0]]})
         self.assertEqual((self.root / "work" / "mesh.obj").read_text(), "9000 faces")
         with self.assertRaises(ValueError):
             retopo.bare_mesh("in.glb", self.root / "x.obj", fake_trimesh({".glb": Mesh(0)}))

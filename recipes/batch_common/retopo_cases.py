@@ -17,7 +17,12 @@ class Mesh:
     """As much of a trimesh.Trimesh as retopo.py touches."""
 
     def __init__(self, faces, low=(0.0, 0.0, 0.0), high=(1.0, 1.0, 1.0)):
-        self.faces, self.vertices = [(0, 1, 2)] * faces, [low, high, low]
+        # A strip of real triangles from one corner of the box to the
+        # other, so the cleanup has a mesh with area to work on.
+        steps = faces + 1
+        self.vertices = [[lo + (hi - lo) * k / steps if axis != 1 else (lo if k % 2 else hi)
+                          for axis, (lo, hi) in enumerate(zip(low, high))] for k in range(faces + 2)] if faces else []
+        self.faces = [(k, k + 1, k + 2) for k in range(faces)]
         self.bounds = [list(low), list(high)]
 
     def apply_translation(self, by):
@@ -138,6 +143,12 @@ class Cases(recipe_cases.Runs):
         self.assertEqual(record["output"]["placement"]["scale"], 8.0)
         self.assertEqual(record["output"]["bounds"], [[-4.0, 0.0, -4.0], [4.0, 8.0, 4.0]])
         self.assertIn("MESH", record["arguments"])
+        # The cleanup's counts, before and after, travel with the product.
+        cleanup = record["output"]["cleanup"]
+        self.assertEqual(cleanup["before"]["faces"], min(self.LIMIT, 640))
+        self.assertIn("watertight", cleanup["after"])
+        with mock.patch.object(stages, "validate_glb", return_value={"geometry": {"vertices": 9, "faces": 12}}):
+            self.assertEqual(self.script.validate(run)["cleanup"], cleanup)
         self.assertNotIn(str(self.root), " ".join(record["arguments"]))
         run, _commands, _facts = self.generated(min(self.LIMIT, 640), fit_to_input="false")
         kept = stages.read_json(run.path("retopology.json"))["output"]

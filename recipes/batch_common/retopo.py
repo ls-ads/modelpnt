@@ -11,7 +11,9 @@ recipe's GLB. Each one
     from the hub inside the runtime, and no key is there to do it with;
     strips the input to bare geometry, runs upstream's command, and turns
     the OBJ it writes into `retopo.glb`, placed where the input was;
-    counts the faces against the model's limit.
+    counts the faces against the model's limit;
+    repairs what holds the mesh together and counts its faults before and
+    after (mesh_tidy.py).
 
 A recipe's run.py states only what differs: the repository, the cache
 layout, the command and the limit.
@@ -210,8 +212,13 @@ def collect(made, target, limit, hard, wanted, fit, trimesh=None):
         mesh.apply_scale(scale)
         mesh.apply_translation(home)
         facts["placement"] = {"scale": scale, "moved_from": centre, "moved_to": home}
-    trimesh.Trimesh(vertices=mesh.vertices, faces=mesh.faces, process=False).export(str(target))
     facts["bounds"] = corners(mesh)
+    # numpy is the environment's, like trimesh: imported where it is used.
+    import mesh_tidy
+    vertices, faces, facts["cleanup"] = mesh_tidy.tidy(mesh.vertices, mesh.faces)
+    if not len(faces):
+        raise RuntimeError("upstream wrote no triangle with any area")
+    trimesh.Trimesh(vertices=vertices, faces=faces, process=False).export(str(target))
     return facts
 
 
@@ -256,6 +263,10 @@ class Script(batch.Script):
     def validate(self, run, _inputs=None):
         report = stages.validate_glb(run.path(self.product))
         report["face_limit"] = face_limit(report["geometry"].get("faces"), self.limit, self.hard)
+        # What the cleanup found in upstream's mesh and left in the product.
+        record = Path(run.path(RECORD))
+        if record.is_file():
+            report["cleanup"] = stages.read_json(record).get("output", {}).get("cleanup")
         return report
 
     def main(self, argv=None):

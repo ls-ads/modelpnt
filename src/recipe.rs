@@ -1513,7 +1513,14 @@ mod tests {
     /// modelpnt stages for it; the one without released weights names none.
     #[test]
     fn the_retopology_recipes_take_a_mesh_and_pin_their_code_and_weights() {
-        let shared = ["run.py", "stages.py", "batch.py", "pinned_env.py", "retopo.py"];
+        let shared = [
+            "run.py",
+            "stages.py",
+            "batch.py",
+            "pinned_env.py",
+            "retopo.py",
+            "mesh_tidy.py",
+        ];
         for (name, weights, word) in [
             ("meshanything", 1, "S-Lab License 1.0"),
             ("meshanything-v2", 2, "S-Lab License 1.0"),
