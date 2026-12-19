@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(record.of("bpt")["runpod"]["result"], "not run");
         assert_eq!(record.cell("bpt"), "no (failed on Colab A100)");
         assert_eq!(record.cell("skintokens"), "Colab A100, RunPod RTX A4000");
-        assert_eq!(record.cell("hunyuan3d-21"), "no");
+        assert_eq!(record.cell("hunyuan3d-21"), "RunPod RTX 2000 Ada");
         assert_eq!(record.of("hunyuan3d-21")["colab"]["result"], "not run");
         assert_eq!(record.total_s("trellis2-512"), Some(29 * 60));
         assert_eq!(record.total_s("unirig"), None);

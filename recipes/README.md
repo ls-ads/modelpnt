@@ -7,7 +7,7 @@ The `Verified` column is where a recipe has finished a live run, and is copied f
 | Recipe | Model | Produces | Licence | `output_use` | Min VRAM (GB) | Smallest documented GPU | Gates | `run.py` | Verified |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | [trellis2-512](trellis2-512/README.md) | `microsoft/TRELLIS.2-4B` | object-mesh | MIT; NVIDIA non-commercial deps | owner-accepted | 24 | A100 (tested upstream) | `facebook/dinov3-vitl16-pretrain-lvd1689m`, `briaai/RMBG-2.0` | inference | Colab A100, RunPod RTX A5000 |
-| [hunyuan3d-21](hunyuan3d-21/README.md) | `tencent/Hunyuan3D-2.1` | object-mesh | Tencent Hunyuan 3D 2.1 Community | owner-accepted | 10 | none named (10 GB, shape) | none | inference | no |
+| [hunyuan3d-21](hunyuan3d-21/README.md) | `tencent/Hunyuan3D-2.1` | object-mesh | Tencent Hunyuan 3D 2.1 Community | owner-accepted | 10 | none named (10 GB, shape) | none | inference | RunPod RTX 2000 Ada |
 | [pixal3d](pixal3d/README.md) | `TencentARC/Pixal3D` | object-mesh | MIT; NVIDIA non-commercial deps | owner-accepted | 24 (guard) | none named | `facebook/dinov3-vitl16-pretrain-lvd1689m`, `briaai/RMBG-2.0` | inference | no |
 | [direct3d-v3](direct3d-v3/README.md) | `wushuang98/Direct3D-V3` | object-mesh | MIT | releasable | 24 (guard) | none named | `facebook/dinov3-vith16plus-pretrain-lvd1689m` | inference | no |
 | [stable-fast-3d](stable-fast-3d/README.md) | `stabilityai/stable-fast-3d` | object-mesh | Stability AI Community | owner-accepted | 6 | T4 | `stabilityai/stable-fast-3d` | inference | no |
