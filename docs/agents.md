@@ -73,6 +73,21 @@ Read `gpu_work`:
 
 For another chain give your own steps instead of a name: `"steps": ["trellis2-512", "bpt", "skintokens"]`. The plan refuses a chain whose kinds do not meet, and says which step.
 
+## Which chain to use
+
+Use `creature` (`trellis2-512`, then `unirig`) for anything with limbs, and for any asset that should keep its texture. It is the same four calls with `"pipeline": "creature"`.
+
+One comparison on a four-legged creature image, on a Colab A100, decided this. It is one image, so treat it as a starting point and look at every result with `render-glb`.
+
+| Chain | Result |
+|---|---|
+| `trellis2-512` → `unirig` | Textured mesh; 26 joints laid out as a spine, neck, head and four legs |
+| `trellis2-512` → `skintokens` | Textured mesh; 25 joints, less clearly connected than UniRig's |
+| `trellis2-512` → `meshanything-v2` → `unirig` or `skintokens` | Low-poly but with holes and no texture; 34 joints |
+| `hunyuan3d-21` → `meshanything-v2` → `unirig` | Mesh broken into slabs; not usable |
+
+The learned retopology recipes drop the texture and, on organic shapes, tear the surface. To lower the triangle count of a rigged result, decimate it in a modelling tool instead: that keeps the texture and the skin weights. `character` keeps its retopology step for hard-surface props where a clean low-poly shell matters more than texture.
+
 ## Make a motion clip from a prompt
 
 The same four calls with the `motion` pipeline. Its input is text, sent as text:

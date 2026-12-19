@@ -377,8 +377,8 @@ fn a_plan_shows_the_chain_its_use_what_to_send_and_asks_nobody_anything() {
 fn the_shipped_definitions_are_valid_chains() {
     let bare = ops(&[(defaults::RECIPES_DIR, RECIPES)]);
     let names: Vec<Value> = definitions(&bare).iter().map(|d| d["pipeline"].clone()).collect();
-    assert_eq!(names, [json!("character"), json!("motion")]);
-    for name in ["character", "motion"] {
+    assert_eq!(names, [json!("character"), json!("creature"), json!("motion")]);
+    for name in ["character", "creature", "motion"] {
         let (found, steps) = asked(&bare, &json!({"pipeline": name})).unwrap();
         assert_eq!(found, name);
         assert!(!steps.is_empty());
