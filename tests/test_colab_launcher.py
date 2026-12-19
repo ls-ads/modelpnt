@@ -252,6 +252,33 @@ class LauncherTest(unittest.TestCase):
             raise urllib.error.URLError("no route")
 
         self.assertIsNone(launcher.gce_zone(absent))
+        # A name that does not resolve is not the end: the host the image
+        # names for Google's libraries and the fixed address are tried too.
+        hosts = launcher.metadata_hosts({"GCE_METADATA_HOST": "172.28.0.1:8009"})
+        self.assertEqual(hosts, ["metadata.google.internal", "172.28.0.1:8009", "169.254.169.254"])
+        self.assertEqual(launcher.metadata_hosts({"GCE_METADATA_HOST": "evil.example/x?"}), [hosts[0], hosts[2]])
+        self.assertEqual(launcher.metadata_hosts({}), [hosts[0], hosts[2]])
+        seen.clear()
+
+        def by_address(request, timeout):
+            seen.append(request.full_url)
+            if "169.254.169.254" not in request.full_url:
+                raise urllib.error.URLError("name not resolved")
+            return Answer(b"projects/123456/zones/us-west4-a")
+
+        self.assertEqual(launcher.gce_zone(by_address, hosts), "us-west4-a")
+        self.assertEqual(len(seen), 3)
+        # Found nowhere: unknown, with what was tried and what the firmware
+        # calls the machine, which says who runs it and never where.
+        with mock.patch.object(launcher, "machine_maker", lambda: "Google Compute Engine"):
+            unknown = launcher.runtime_location({}, lambda: None)
+        self.assertEqual((unknown["country"], unknown["excluded"], unknown["machine"]),
+                         ("unknown", None, "Google Compute Engine"))
+        self.assertEqual(len(unknown["tried"]), len(launcher.metadata_hosts()))
+        self.assertEqual(launcher.machine_maker("/no/such/file"), "")
+        # Nothing but the machine's own addresses is ever asked where it is.
+        source = Path(launcher.__file__).read_text(encoding="utf-8")
+        self.assertFalse(any(word in source for word in ("ipinfo", "ip-api", "geoip", "ifconfig.")))
 
     def test_where_the_machine_is_comes_from_modelpnt_or_the_zone_and_is_unknown_otherwise(self):
         seoul = launcher.runtime_location({}, lambda: "asia-northeast3-a")

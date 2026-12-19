@@ -76,7 +76,16 @@ pub(crate) struct Job {
     pub(crate) renew: bool,
     /// The folder of the bucket where a built environment is kept.
     pub(crate) cache_prefix: Option<String>,
+    /// The GPU memory the work declares, by which a session decides what
+    /// may run beside it: a recipe's minimum card, or what a code job was
+    /// given. None is a job that says nothing, and runs alone.
+    pub(crate) vram_gb: Option<i64>,
+    /// Run alone on the card, whatever it declares.
+    pub(crate) exclusive: bool,
 }
+
+/// The largest card Colab hands out is an 80 GB A100. (table: `vram_gb`)
+pub const MAX_VRAM_GB: i64 = 80;
 
 pub(crate) fn bucket_name(name: &str) -> bool {
     (3..=63).contains(&name.len())
@@ -195,6 +204,19 @@ pub(crate) fn job(args: &Value) -> Result<Job> {
         args["renew"] != true || session_id.is_some(),
         "renew belongs to a run in a session: give session_id"
     );
+    let vram_gb = args["vram_gb"].as_i64();
+    if let Some(need) = vram_gb {
+        ensure!(
+            session_id.is_some() && recipe.is_none(),
+            "vram_gb says what a code job queued on a session needs: a recipe declares its own, and a run with \
+             a runtime of its own has the whole card"
+        );
+        ensure!((1..=MAX_VRAM_GB).contains(&need), "vram_gb is 1 to {MAX_VRAM_GB}");
+    }
+    ensure!(
+        args["exclusive"] != true || session_id.is_some(),
+        "exclusive belongs to a run in a session: give session_id"
+    );
     let cache_prefix = text("cache_prefix");
     if let Some(cache) = cache_prefix {
         ensure!(
@@ -210,6 +232,8 @@ pub(crate) fn job(args: &Value) -> Result<Job> {
         session_id: session_id.map(str::to_string),
         renew: args["renew"] == true,
         cache_prefix: cache_prefix.map(str::to_string),
+        vram_gb: vram_gb.or(recipe.as_ref().map(|r| i64::from(r.min_vram_gb))),
+        exclusive: args["exclusive"] == true || recipe.as_ref().is_some_and(|r| r.exclusive),
         highmem: args["highmem"] == true || recipe.as_ref().is_some_and(|r| r.highmem),
         scripts,
         accelerators,
@@ -284,6 +308,11 @@ impl Job {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn plan_for_test(&self) -> Value {
+        self.plan()
+    }
+
     /// What a confirmed call would do. Never the source itself.
     fn plan(&self) -> Value {
         let mut plan = json!({
@@ -320,6 +349,13 @@ impl Job {
                 "queued behind the session's other runs and started in order; max_run_s counts from its own \
                  start and never past the session's lifetime"
             );
+            plan["vram_gb"] = json!(self.vram_gb);
+            plan["shares_card"] = json!(match (self.exclusive, self.vram_gb) {
+                (true, _) => "no: exclusive, it runs alone".to_string(),
+                (false, None) => "no: it declares no vram_gb, so it runs alone".to_string(),
+                (false, Some(need)) =>
+                    format!("when the session has a free slot and {need} GB fits beside what the running jobs declared"),
+            });
         }
         if let Some(cache) = &self.cache_prefix {
             plan["env_cache"] = json!({
@@ -550,8 +586,13 @@ fn job_file(job: &Job, colab_id: &str, stop_at: f64) -> Value {
         file["cache_prefix"] = json!(cache);
     }
     match &job.session_id {
-        // The session's supervisor owns the runtime's release.
-        Some(id) => file["session_id"] = json!(id),
+        // The session's supervisor owns the runtime's release, and decides
+        // by these what may run beside this job.
+        Some(id) => {
+            file["session_id"] = json!(id);
+            file["vram_gb"] = json!(job.vram_gb);
+            file["exclusive"] = json!(job.exclusive);
+        }
         // A run with a runtime of its own gives it back itself.
         None => {
             file["release_at_unix"] = json!(stop_at);

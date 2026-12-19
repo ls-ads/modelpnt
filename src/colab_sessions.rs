@@ -10,13 +10,16 @@
 //! A session is not a server. Nothing listens on the runtime: a run reaches
 //! it as any detached run does, through Colab's API and the bucket, and is
 //! queued by a file. A supervisor inside the runtime (`colab_session.py`)
-//! starts queued runs in order.
+//! starts queued runs in order: one at a time, or up to `slots` at once
+//! when the GPU memory each declares fits on the card together.
 //!
 //! The runtime exists only while it has work, or inside the idle window,
 //! and never past its lifetime. Three things hold that:
 //!
-//! 1. The supervisor ends the session when the queue has been empty for
-//!    `idle_s`, or at the lifetime, and asks Colab to take the runtime back.
+//! 1. The supervisor ends the session when nothing has been queued or
+//!    running for `idle_s`, or at the lifetime, and asks Colab to take the
+//!    runtime back. Before a first run is queued the window starts
+//!    `first_job_grace_s` late, and no later.
 //! 2. Every later Colab operation releases the runtime of a session that is
 //!    past its lifetime, whose supervisor has ended it or has died (`sweep`).
 //! 3. `stop_session` releases it at once.
@@ -34,6 +37,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 /// A session's runtime is always this one. (table: plan_session)
@@ -45,15 +49,21 @@ pub const MIN_LIFE_S: i64 = 600;
 pub const IDLE_S: i64 = 600;
 pub const MIN_IDLE_S: i64 = 60;
 pub const MAX_IDLE_S: i64 = 3600;
+/// The most runs that may share the card. (table: `slots`)
+pub const MAX_SLOTS: i64 = 8;
+/// How long the idle window waits for a first run. (table: `first_job_grace_s`)
+pub const GRACE_S: i64 = 300;
+pub const MAX_GRACE_S: i64 = 1800;
 /// A run is not queued on a session with less than this left to live.
 const LEAST_LEFT_S: f64 = 120.0;
 
 const SUPERVISOR: (&str, &str) = ("modelpnt_session.py", include_str!("colab_session.py"));
 
 /// What no run has shown yet, said wherever a release is promised.
-pub(crate) const SELF_RELEASE_UNVERIFIED: &str = "UNVERIFIED until a first live run: that a runtime made through \
-    Colab's API can give itself back from inside (the request google.colab.runtime.unassign() makes). If it cannot, \
-    the runtime stays until the next Colab operation releases it, or Colab reclaims it.";
+pub(crate) const SELF_RELEASE_UNVERIFIED: &str = "UNVERIFIED beyond one observation (a session's runtime was gone at \
+    its idle deadline with no delete recorded): that a runtime made through Colab's API can give itself back from \
+    inside (the request google.colab.runtime.unassign() makes). If it cannot, the runtime stays until the next \
+    Colab operation releases it, or Colab reclaims it.";
 
 pub(crate) fn session_name(id: &str) -> bool {
     id.strip_prefix("s-")
@@ -68,6 +78,8 @@ fn session_dir(session_id: &str) -> String {
 struct Spec {
     max_life_s: i64,
     idle_s: i64,
+    slots: i64,
+    first_job_grace_s: i64,
     highmem: bool,
     purpose: String,
 }
@@ -85,6 +97,13 @@ fn spec(args: &Value) -> Result<Spec> {
         (MIN_IDLE_S..=MAX_IDLE_S).contains(&idle_s),
         "idle_s is {MIN_IDLE_S} to {MAX_IDLE_S}"
     );
+    let slots = args["slots"].as_i64().unwrap_or(1);
+    ensure!((1..=MAX_SLOTS).contains(&slots), "slots is 1 to {MAX_SLOTS}");
+    let first_job_grace_s = args["first_job_grace_s"].as_i64().unwrap_or(GRACE_S);
+    ensure!(
+        (0..=MAX_GRACE_S).contains(&first_job_grace_s),
+        "first_job_grace_s is 0 to {MAX_GRACE_S}"
+    );
     let purpose = args["purpose"].as_str().unwrap_or_default().to_string();
     ensure!(
         purpose.len() <= 80
@@ -96,6 +115,8 @@ fn spec(args: &Value) -> Result<Spec> {
     Ok(Spec {
         max_life_s,
         idle_s,
+        slots,
+        first_job_grace_s,
         highmem: args["highmem"] == true,
         purpose,
     })
@@ -116,11 +137,28 @@ impl Spec {
         json!({
             "runtimeSpec": self.runtime(), "accelerator": ACCELERATOR,
             "max_life_s": self.max_life_s, "idle_s": self.idle_s, "purpose": self.purpose,
+            "slots": self.slots, "first_job_grace_s": self.first_job_grace_s,
+            "sharing": if self.slots == 1 {
+                "one run at a time".to_string()
+            } else {
+                format!(
+                    "up to {} runs at once on the one card, which Colab hands out with 40 GB or 80 GB: a run \
+                     starts beside others only when the GPU memory it declares fits in the card's total less what \
+                     the running ones declared and a 2 GB margin, and in what is free at that moment. A run marked \
+                     exclusive or declaring nothing runs alone, two runs of one recipe never overlap, and a run \
+                     passed over three times by later ones is passed over no more",
+                    self.slots
+                )
+            },
             "billing": format!(
                 "personal Colab compute units, consumed for the whole time the runtime is up, idle time included: \
                  at most {} s. Nothing reads the remaining balance.", self.max_life_s),
             "release": [
-                format!("its supervisor gives the runtime back when the queue has been empty for {} s", self.idle_s),
+                format!(
+                    "its supervisor gives the runtime back when nothing has been queued or running for {} s; until \
+                     a first run is queued that window starts {} s after the session did",
+                    self.idle_s, self.first_job_grace_s
+                ),
                 format!("and at the latest {} s after start_session, whatever is queued or running", self.max_life_s),
                 "every later Colab operation releases a session past its lifetime, or one that has ended or died",
                 "stop_session releases it at once",
@@ -172,6 +210,7 @@ impl Session {
             "started": rfc3339(self.time), "stop_at": self.detail["stop_at"],
             "overdue": self.live() && now() > self.stop_at(),
             "max_life_s": self.detail["max_life_s"], "idle_s": self.detail["idle_s"],
+            "slots": self.detail["slots"].as_i64().unwrap_or(1),
             "accelerator": self.detail["runtimeSpec"]["accelerator"], "purpose": self.detail["purpose"],
             "started_by": self.detail["started_by"], "self_release": self.detail["self_release"],
         })
@@ -285,15 +324,18 @@ fn pack(files: &[(String, String)]) -> String {
     STANDARD.encode(Value::Object(map).to_string())
 }
 
-/// The Python that writes a folder's files. `folder` is a variable name.
-fn lay_out(folder: &str, path: &str, files: &[(String, String)]) -> String {
+/// The Python that writes a folder's files, unless the file `done` is
+/// already there: the cell can then be sent again without disturbing what
+/// the first sending started. `folder` is a variable name.
+fn lay_out(folder: &str, path: &str, done: &str, files: &[(String, String)]) -> String {
     format!(
         "import base64, json, os, subprocess, sys, time\n\
          {folder} = '{path}'\n\
-         os.makedirs({folder})\n\
-         for _mp_name, _mp_text in json.loads(base64.b64decode('{}')).items():\n\
-         \x20   with open(os.path.join({folder}, _mp_name), 'w', encoding='utf-8', newline='') as _mp_file:\n\
-         \x20       _mp_file.write(_mp_text)\n",
+         if not os.path.exists(os.path.join({folder}, '{done}')):\n\
+         \x20   os.makedirs({folder}, exist_ok=True)\n\
+         \x20   for _mp_name, _mp_text in json.loads(base64.b64decode('{}')).items():\n\
+         \x20       with open(os.path.join({folder}, _mp_name), 'w', encoding='utf-8', newline='') as _mp_file:\n\
+         \x20           _mp_file.write(_mp_text)\n",
         pack(files)
     )
 }
@@ -302,7 +344,7 @@ fn lay_out(folder: &str, path: &str, files: &[(String, String)]) -> String {
 /// detached, then says whether it came up and whether this runtime has the
 /// address a runtime gives itself back through.
 fn start_cell(session_id: &str, files: &[(String, String)]) -> String {
-    lay_out("_mp_dir", &session_dir(session_id), files)
+    lay_out("_mp_dir", &session_dir(session_id), "status.json", files)
         + &format!(
             "_mp_child = subprocess.Popen(\n\
              \x20   [sys.executable, os.path.join(_mp_dir, '{}'), _mp_dir], stdin=subprocess.PIPE,\n\
@@ -322,10 +364,11 @@ fn start_cell(session_id: &str, files: &[(String, String)]) -> String {
 
 /// The Python that lays out a run's folder and puts it in the session's
 /// queue. The token set by the call before goes to the supervisor through
-/// its pipe and is forgotten by the kernel.
+/// its pipe and is forgotten by the kernel. Sent twice it queues the run
+/// once: the folder is left alone once it is queued, and so is the queue.
 fn submit_cell(session_id: &str, run: &str, files: &[(String, String)]) -> String {
     let dir = session_dir(session_id);
-    lay_out("_mp_run", run, files)
+    lay_out("_mp_run", run, "queued.json", files)
         + &format!(
             "print(subprocess.run([sys.executable, '{dir}/{}', '{dir}', '--enqueue', _mp_run],\n\
              \x20   input=globals().pop('_mp_token', '') + '\\n', capture_output=True, text=True, timeout=120).stdout)\n",
@@ -337,6 +380,11 @@ fn submit_cell(session_id: &str, run: &str, files: &[(String, String)]) -> Strin
 const REPORTED: &[&str] = &[
     "current",
     "queued",
+    "waiting",
+    "slots",
+    "gpu",
+    "vram_declared_gb",
+    "vram_margin_gb",
     "done",
     "reason",
     "life_remaining_s",
@@ -564,6 +612,7 @@ fn start(ops: &Ops, client: &dyn Colab, spec: &Spec, live: &[Value]) -> Result<S
     let mut detail = json!({
         "session_id": session_id, "runtime": name, "runtimeSpec": runtime_spec, "request_id": id,
         "max_life_s": spec.max_life_s, "idle_s": spec.idle_s, "highmem": spec.highmem,
+        "slots": spec.slots, "first_job_grace_s": spec.first_job_grace_s,
         "stop_at_unix": stop_at.floor(), "stop_at": rfc3339(stop_at),
         "purpose": spec.purpose, "started_by": ops.actor,
     });
@@ -600,7 +649,7 @@ fn start(ops: &Ops, client: &dyn Colab, spec: &Spec, live: &[Value]) -> Result<S
         let info = json!({
             "session_id": session_id, "runtime": name, "purpose": spec.purpose, "started_by": ops.actor,
             "idle_s": spec.idle_s, "max_life_s": spec.max_life_s, "stop_at_unix": stop_at.floor(),
-            "stop_at": rfc3339(stop_at),
+            "stop_at": rfc3339(stop_at), "slots": spec.slots, "first_job_grace_s": spec.first_job_grace_s,
         });
         let files = vec![
             ("launcher.py".to_string(), colab_jobs::LAUNCHER.to_string()),
@@ -709,6 +758,8 @@ pub(crate) fn submit(
         let like = Spec {
             max_life_s: session.detail["max_life_s"].as_i64().unwrap_or(MIN_LIFE_S),
             idle_s: session.detail["idle_s"].as_i64().unwrap_or(IDLE_S),
+            slots: session.detail["slots"].as_i64().unwrap_or(1),
+            first_job_grace_s: session.detail["first_job_grace_s"].as_i64().unwrap_or(GRACE_S),
             highmem,
             purpose: session.text("purpose").to_string(),
         };
@@ -722,7 +773,7 @@ pub(crate) fn submit(
         session.id(),
         left.max(0.0) as i64
     );
-    let colab_id = format!("c-{}", &colab_jobs::request_id().replace('-', "")[..12]);
+    let colab_id = run_name(ops, &session, &claim)?;
     let job = Job {
         session_id: Some(session.id().to_string()),
         ..job
@@ -732,24 +783,31 @@ pub(crate) fn submit(
     let files = job.files(&colab_id, session.stop_at());
     let cell = submit_cell(session.id(), &colab_jobs::run_dir(&colab_id), &files);
     let runtime = session.text("runtime").to_string();
-    // The kernel the session started with, or a new one if it is gone. It
-    // is tried with a cell that does nothing, so the cell that queues is
-    // sent once: a run queued twice would run twice.
-    let mut kernel = session.text("session").to_string();
-    if client.execute(&kernel, "pass").is_err() {
-        kernel = client.create_session(&runtime, "")?;
-    }
-    if let Some(token) = &token {
-        colab_jobs::give_token(client, &kernel, token)?;
-    }
-    let reply = colab_jobs::upload(client, &kernel, &cell)
-        .and_then(|output| colab_jobs::launcher_reply(&output))
-        .with_context(|| {
-            format!(
-                "session {} on {runtime} did not confirm the run: show_session says whether {colab_id} was queued",
-                session.id()
-            )
+    // Each run is queued through a kernel of its own, which `show_colab`
+    // then reads it through. A kernel runs one cell at a time, so on a
+    // shared one this call would wait behind another run's upload or
+    // status read; and nothing in the cell waits for the supervisor. If it
+    // is not seen to answer it is sent once more: sent twice, it queues the
+    // run once.
+    let queue = || -> Result<(String, Value)> {
+        let kernel = client.create_session(&runtime, "").or_else(|_| {
+            client
+                .execute(session.text("session"), "pass")
+                .map(|_| session.text("session").to_string())
         })?;
+        if let Some(token) = &token {
+            colab_jobs::give_token(client, &kernel, token)?;
+        }
+        let reply = colab_jobs::launcher_reply(&colab_jobs::upload(client, &kernel, &cell)?)?;
+        Ok((kernel, reply))
+    };
+    let (kernel, reply) = queue().or_else(|_| queue()).with_context(|| {
+        format!(
+            "session {} on {runtime} did not confirm run {colab_id}, and nothing was recorded. The same call \
+             again is safe: it queues the run once, whether or not this one arrived",
+            session.id()
+        )
+    })?;
     ensure!(
         reply["queued"] == true,
         "session {} has ended on its runtime and took no run: nothing was queued. The next Colab operation \
@@ -763,16 +821,32 @@ pub(crate) fn submit(
         "bucket": job.bucket, "prefix": job.prefix, "output_folder": job.output_folder(),
         "recipe": job.recipe.as_ref().map(|r| r.name.as_str()),
         "output_use": job.recipe.as_ref().map(|r| r.output_use.as_str()),
+        "vram_gb": job.vram_gb, "exclusive": job.exclusive,
     });
     ops.ledger.record(&ops.actor, None, "run_colab", "started", detail)?;
     Ok(json!({
         "colab_id": colab_id, "session_id": session.id(), "renewed_from": renewed, "runtime": runtime,
         "detached": true, "state": "queued", "queue_position": reply["queue_position"],
+        "vram_gb": job.vram_gb, "exclusive": job.exclusive,
+        "already_queued": reply["already"] == true,
         "max_run_s": job.max_run_s, "session_stop_at": session.detail["stop_at"],
         "output_folder": job.output_folder(), "inputs": staged,
         "next": "show_colab reads this run; show_session reads the queue. The session gives its runtime back \
                  when the queue has been empty for its idle window, and at its lifetime",
     }))
+}
+
+/// The id of the run a submission makes. It follows from the session, the
+/// work and how often this ledger has recorded that work on that session,
+/// so a submission whose answer was lost names the same run when it is
+/// made again, and the same work queued a second time on purpose does not.
+fn run_name(ops: &Ops, session: &Session, claim: &str) -> Result<String> {
+    let before = colab_jobs::ledger_runs(ops)?
+        .iter()
+        .filter(|run| run.detail["claim"] == claim && run.detail["session_id"] == session.id())
+        .count();
+    let name = Sha256::digest(format!("{}\n{claim}\n{before}", session.id()));
+    Ok(format!("c-{}", &format!("{name:x}")[..12]))
 }
 
 #[cfg(test)]

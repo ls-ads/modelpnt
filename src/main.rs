@@ -752,6 +752,10 @@ enum ColabCommand {
         #[arg(long)]
         renew: bool,
         #[arg(long)]
+        vram_gb: Option<i64>,
+        #[arg(long)]
+        exclusive: bool,
+        #[arg(long)]
         cache_prefix: Option<String>,
         #[arg(long)]
         yes: bool,
@@ -812,6 +816,8 @@ impl ColabCommand {
                 prefix,
                 session_id,
                 renew,
+                vram_gb,
+                exclusive,
                 cache_prefix,
                 yes,
             } => {
@@ -832,7 +838,8 @@ impl ColabCommand {
                     modelpnt::table::compact(
                         json!({"project":project, "code":code, "recipe":recipe, "accelerator":accelerator,
                         "highmem":highmem, "detach":detach, "max_run_s":max_run_s, "bucket":bucket,
-                        "prefix":prefix, "session_id":session_id, "renew":renew, "cache_prefix":cache_prefix,
+                        "prefix":prefix, "session_id":session_id, "renew":renew, "vram_gb":vram_gb, "exclusive":exclusive,
+                        "cache_prefix":cache_prefix,
                         "confirm":yes}),
                     ),
                 )
@@ -873,6 +880,10 @@ struct SessionSpec {
     max_life_s: i64,
     #[arg(long, default_value_t = modelpnt::colab_sessions::IDLE_S)]
     idle_s: i64,
+    #[arg(long, default_value_t = 1)]
+    slots: i64,
+    #[arg(long, default_value_t = modelpnt::colab_sessions::GRACE_S)]
+    first_job_grace_s: i64,
     #[arg(long)]
     highmem: bool,
     #[arg(long)]
@@ -882,6 +893,7 @@ struct SessionSpec {
 impl SessionSpec {
     fn args(self) -> Value {
         modelpnt::table::compact(json!({"max_life_s": self.max_life_s, "idle_s": self.idle_s,
+            "slots": self.slots, "first_job_grace_s": self.first_job_grace_s,
             "highmem": self.highmem, "purpose": self.purpose}))
     }
 }
@@ -2228,7 +2240,7 @@ mod tests {
         assert_eq!(tool, "run_colab");
         assert_eq!(
             fields,
-            json!({"project":"quota-project","code":"print(42)","highmem":false,"detach":false,"renew":false,
+            json!({"project":"quota-project","code":"print(42)","highmem":false,"detach":false,"renew":false,"exclusive":false,
                 "confirm":false})
         );
         let (_, fields) = run(&["--detach", "--max-run-s", "3600", "--bucket", "b", "--prefix", "p"])
@@ -2237,7 +2249,7 @@ mod tests {
         assert_eq!(
             fields,
             json!({"project":"quota-project","recipe":"recipe.ini","highmem":false,"detach":true,
-                "max_run_s":3600,"bucket":"b","prefix":"p","renew":false,"confirm":false})
+                "max_run_s":3600,"bucket":"b","prefix":"p","renew":false,"exclusive":false,"confirm":false})
         );
     }
 
