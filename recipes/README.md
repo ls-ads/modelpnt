@@ -73,3 +73,13 @@ Reading this table:
 - `refuses` here has a different cause from the rows above. Upstream has a command; what is missing is an environment or a dependency that could be written down credibly without running it. Each README says which.
 
 `batch_common/py_env.py` builds the environment: a standalone CPython and virtual environment by uv, torch from its pinned index, and files named by URL or Drive id held to a digest. `batch_common/anim.py` reads the prompt file, refuses a run without a body model it needs, and checks that a product is a rig (joints, and a mesh weighted to them) or a motion (frames, joints, finite values). `batch_common/anim_cases.py` is the set of tests these recipes pass.
+
+## Running a program: headless-app
+
+`headless-app` runs no model. It takes the caller's own Linux program in `app.tar.gz` and how to start it in `run.json`, runs it on a RunPod GPU for a bounded time, and returns its log, the files it wrote and `report.json`: exit code, wall time, the adapter the program drew with, GPU use and memory, frames and fps. Its `checkpoint` and `revision` are `none`, it `produces = playtest`, and it asks for the driver's graphics libraries with `graphics = true`. See [playtest a build on a GPU](../docs/agents.md#playtest-a-build-on-a-gpu).
+
+| Recipe | Model | Produces | Input | Output | Licence | `output_use` | Min VRAM (GB) | You must supply | `run.py` | Verified |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [headless-app](headless-app/README.md) | none (your program) | playtest | `app.tar.gz`, `run.json` | `report.json`, `app.log`, collected files | MIT (the recipe) | releasable | 8 (guard) | the program | runs it | RunPod RTX 3070 |
+
+On RunPod so far the NVIDIA Vulkan driver has not started inside the container (three hosts, two clouds), so a Vulkan program draws on the CPU through Mesa's lavapipe, and `report.json` says so (`on_nvidia_gpu: false`).

@@ -301,13 +301,18 @@ pub struct BatchPod {
     pub public_key: String,
     /// The only data centers the Pod may be placed in; any when empty.
     pub data_centers: Vec<String>,
+    /// Ask the NVIDIA container toolkit for the driver's graphics libraries
+    /// too: the image's own setting gives a container compute only, and a
+    /// program that draws through Vulkan then finds no NVIDIA device.
+    pub graphics: bool,
 }
 
 /// The create body for a batch Pod. `restarts` with policy NEVER and
 /// `terminateOnExit` makes Runpod terminate the Pod when the command (the
 /// container's PID 1) exits, so the Pod can end itself with no credential;
 /// `stopAt` is Runpod's own clock for the case where the command hangs.
-/// No `mounts`, and nothing in `env` but the SSH public key: a create's
+/// No `mounts`, and nothing in `env` but the SSH public key and, for a
+/// program that draws, which driver libraries to mount: a create's
 /// environment is readable in the provider's console and API, so no secret
 /// may ride in it. The key is named here rather than left to the one the
 /// account holds, so the Pod admits the key modelpnt will connect with.
@@ -332,6 +337,9 @@ pub fn batch_payload(pod: &BatchPod) -> Value {
     // deploy "is limited to" in another, so the caller checks the answer.
     if !pod.data_centers.is_empty() {
         payload["dataCenterIds"] = json!(pod.data_centers);
+    }
+    if pod.graphics {
+        payload["env"]["NVIDIA_DRIVER_CAPABILITIES"] = json!("all");
     }
     payload
 }
@@ -753,8 +761,17 @@ mod tests {
             command: vec!["/bin/bash".into(), "-c".into(), "wait".into()],
             public_key: "ssh-ed25519 AAAA".into(),
             data_centers: Vec::new(),
+            graphics: false,
         };
         let payload = batch_payload(&pod);
+        let drawing = batch_payload(&BatchPod {
+            graphics: true,
+            ..pod.clone()
+        });
+        assert_eq!(
+            drawing["env"],
+            json!({"PUBLIC_KEY": "ssh-ed25519 AAAA", "NVIDIA_DRIVER_CAPABILITIES": "all"})
+        );
         let placed = batch_payload(&BatchPod {
             data_centers: vec!["US-TX-3".into(), "US-IL-1".into()],
             ..pod
