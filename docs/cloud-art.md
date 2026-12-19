@@ -110,7 +110,7 @@ States: `running`, `finished`, `failed`, `deadline` (stopped at the hard stop ti
 
 ## Where a Colab runtime is
 
-Colab gives no choice of location. The launcher asks the machine's own metadata server for its zone (`computeMetadata/v1/instance/zone`, three seconds at most, nothing outside the machine) and records `runtime_location` in `status.json`, in `colab show` and in `runtime_location.json` beside the outputs; the workload gets it as `MODELPNT_RUNTIME_LOCATION`.
+Colab gives no choice of location. The launcher asks the machine's own metadata server for its zone (`computeMetadata/v1/instance/zone`, three seconds at most per address, nothing outside the machine). On the first live Colab runs the server's name gave nothing and every run recorded `unknown`. The launcher now also tries the host named by `GCE_METADATA_HOST`, when the image sets one, and the server's fixed address `169.254.169.254`; whether either answers on Colab is unproven. No outside geolocation service is asked. When all fail the record stays `unknown`, lists what was tried and adds what the firmware calls the machine, which says who runs it and never where. The launcher records `runtime_location` in `status.json`, in `colab show` and in `runtime_location.json` beside the outputs; the workload gets it as `MODELPNT_RUNTIME_LOCATION`.
 
 For a recipe with `eligible_territory`, a readable zone in any `europe-*` region or in `asia-northeast3` (Seoul) ends the run as `failed` before the entry script starts. Every European region is treated as excluded, including the few outside the Union. When the zone cannot be read, the location is recorded as `unknown` with a note that the run continues only because the owner confirmed their own location: nothing then shows where the runtime was. That it is readable on a Colab runtime is UNVERIFIED until a live run.
 
@@ -118,7 +118,7 @@ For a recipe with `eligible_territory`, a readable zone in any `europe-*` region
 
 `max_run_s` is required, at most 21600, and counts from the confirmed call. The ledger records the stop time before the runtime is created. The launcher ends the workload at that time, or after `max_run_s` on its own clock, whichever is earlier.
 
-At the stop time, or 600 seconds after the work ended with its outputs stored, the launcher asks Colab to take the runtime back, with the request Colab's own `google.colab.runtime.unassign()` makes. Whether a runtime made through the API honours it has not been seen yet; if the runtime is still there afterwards, `colab show` gives the answer it got as `self_release`. modelpnt is not running in between calls, so the second line is the next call: `colab status`, `colab show`, `colab run` and the session commands release every modelpnt runtime past its stop time before they do anything else. `colab list` reads the ledger only and marks such a run overdue. Nothing keeps a runtime alive: no pings, no hidden activity. How long Colab leaves an idle runtime made through this API is not something this project has measured.
+At the stop time, or 600 seconds after the work ended with its outputs stored, the launcher asks Colab to take the runtime back, with the request Colab's own `google.colab.runtime.unassign()` makes. One live session's runtime was gone at its idle deadline with no delete recorded, so the request appears to work; that is one observation. If the runtime is still there afterwards, `colab show` gives the answer it got as `self_release`. modelpnt is not running in between calls, so the second line is the next call: `colab status`, `colab show`, `colab run` and the session commands release every modelpnt runtime past its stop time before they do anything else. `colab list` reads the ledger only and marks such a run overdue. Nothing keeps a runtime alive: no pings, no hidden activity. How long Colab leaves an idle runtime made through this API is not something this project has measured.
 
 ## On RunPod
 
@@ -193,6 +193,8 @@ The script writes a marker when a stage finishes. A later run with the same buck
 A runtime reclaimed during install or generate loses that stage. If the upload never happened, by token expiry with no `show --upload` or by reclaim before a stage finished, nothing survives. When generate is restored instead of rerun, `result.json` says so and carries the original run's peak memory and timings.
 
 ## Reusing an environment
+
+A session can run several jobs on its card at once; see [Colab sessions](gpu-queue.md#colab-sessions). A recipe takes part with its `min_vram_gb`, or not at all with `exclusive = true` under `[batch]`.
 
 **In one session.** A recipe's work folder is `/content/modelpnt/work/RECIPE` on every runtime, whatever the run. The install stage leaves a marker beside what it built, so a later run on the same runtime, under any prefix, skips the install when its key matches: the same pins and params. The stage's marker in the output folder then says `reused`. Start a session (`modelpnt session start --project PROJECT --max-life-s 7200 --highmem --yes`) and give each run `--session-id`; see [Colab sessions](gpu-queue.md#colab-sessions). All recipes built on the shared batch module and Hunyuan3D-2.1 reuse an install this way. Weights are not reused: each run checks and places its own.
 

@@ -255,7 +255,7 @@ const INPUT_PREFIX: Param = must("prefix", TEXT, "Path inside the bucket that is
 pub const COLAB_ACCELERATORS: &[&str] = &["A100", "L4", "T4"];
 const SESSION_ID: Param = must("session_id", TEXT, "The session_id start_session returned.");
 /// What a Colab session is: the same for its plan and for its start.
-const SESSION_PARAMS: [Param; 4] = [
+const SESSION_PARAMS: [Param; 6] = [
     must(
         "max_life_s",
         Kind::Int {
@@ -271,7 +271,28 @@ const SESSION_PARAMS: [Param; 4] = [
             max: crate::colab_sessions::MAX_IDLE_S,
         },
         Default::Int(crate::colab_sessions::IDLE_S),
-        "Give the runtime back once the queue has been empty this long. Reading status does not restart it.",
+        "Give the runtime back once nothing has been queued or running this long. Reading status does not \
+         restart it.",
+    ),
+    or(
+        "slots",
+        Kind::Int {
+            min: 1,
+            max: crate::colab_sessions::MAX_SLOTS,
+        },
+        Default::Int(1),
+        "How many runs may share the card at once. A run starts beside others only when the GPU memory it \
+         declares fits; one marked exclusive, or declaring nothing, runs alone.",
+    ),
+    or(
+        "first_job_grace_s",
+        Kind::Int {
+            min: 0,
+            max: crate::colab_sessions::MAX_GRACE_S,
+        },
+        Default::Int(crate::colab_sessions::GRACE_S),
+        "Until a first run is queued, the idle window starts this long after the session did, so inputs \
+         still being staged do not find it gone.",
     ),
     or(
         "highmem",
@@ -636,6 +657,21 @@ pub const OPS: &[Op] = &[
                  window and queue the run on it.",
             ),
             p(
+                "vram_gb",
+                Kind::Int {
+                    min: 1,
+                    max: crate::colab_jobs::MAX_VRAM_GB,
+                },
+                "With session_id and code: the GPU memory this job needs, so it may share the card. Without it \
+                 a code job runs alone. A recipe declares its own.",
+            ),
+            or(
+                "exclusive",
+                Kind::Bool,
+                Default::Bool(false),
+                "With session_id: run alone on the card, whatever the session's slots.",
+            ),
+            p(
                 "cache_prefix",
                 TEXT,
                 "A folder of the bucket for a batch recipe's built environment: restored from there instead of \
@@ -738,6 +774,8 @@ pub const OPS: &[Op] = &[
             SESSION_PARAMS[1],
             SESSION_PARAMS[2],
             SESSION_PARAMS[3],
+            SESSION_PARAMS[4],
+            SESSION_PARAMS[5],
             CONFIRM,
         ],
         powers: &[Power::Deploy],

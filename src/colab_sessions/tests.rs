@@ -50,6 +50,19 @@ struct Altered<'a> {
     no_a100: bool,
     /// The kernel runs nothing that is uploaded to it.
     silent: bool,
+    /// How many uploaded cells run, but whose answer never arrives.
+    lost: std::cell::Cell<usize>,
+}
+
+impl<'a> Altered<'a> {
+    fn of(fake: &'a Fake) -> Self {
+        Altered {
+            fake,
+            no_a100: false,
+            silent: false,
+            lost: std::cell::Cell::new(0),
+        }
+    }
 }
 
 impl Colab for Altered<'_> {
@@ -74,6 +87,10 @@ impl Colab for Altered<'_> {
         let mut reply = self.fake.execute(session, code)?;
         if self.silent && code.contains("exec(compile(") {
             reply["stdout"] = json!("");
+        }
+        if self.lost.get() > 0 && code.contains("exec(compile(") {
+            self.lost.set(self.lost.get() - 1);
+            bail!("Colab tool failed");
         }
         Ok(reply)
     }
@@ -153,9 +170,8 @@ fn a_session_is_never_started_on_anything_but_an_a100_and_a_failed_start_costs_n
     let (ops, fake) = (ops(&[]), Fake::new());
     let args = json!({"max_life_s":3600,"confirm":true});
     let without = Altered {
-        fake: &fake,
         no_a100: true,
-        silent: false,
+        ..Altered::of(&fake)
     };
     let refused = op(&ops, &without, "start_session", args.clone()).unwrap_err();
     assert!(refused.to_string().contains("A100"), "{refused}");
@@ -163,9 +179,8 @@ fn a_session_is_never_started_on_anything_but_an_a100_and_a_failed_start_costs_n
     assert!(session_outcomes(&ops).is_empty());
     // A supervisor that does not come up: the runtime is released again.
     let silent = Altered {
-        fake: &fake,
-        no_a100: false,
         silent: true,
+        ..Altered::of(&fake)
     };
     let error = op(&ops, &silent, "start_session", args).unwrap_err();
     assert!(error.to_string().contains("did not answer"), "{error}");
@@ -574,4 +589,265 @@ fn two_callers_cannot_start_a_session_at_once() {
         .record("mcp:first", None, "start_session", "failed", first)
         .unwrap();
     ledger.claim_session("mcp:second", &second).unwrap();
+}
+
+#[test]
+fn the_plan_and_the_session_carry_its_slots_and_the_grace_for_a_first_run() {
+    let plan = offline("plan_session", &json!({"max_life_s":7200,"slots":3}))
+        .unwrap()
+        .unwrap();
+    let plan = &plan["plan"];
+    assert_eq!(
+        (&plan["slots"], &plan["first_job_grace_s"]),
+        (&json!(3), &json!(GRACE_S))
+    );
+    let sharing = plan["sharing"].as_str().unwrap();
+    assert!(
+        sharing.contains("up to 3 runs") && sharing.contains("40 GB or 80 GB"),
+        "{sharing}"
+    );
+    assert!(sharing.contains("exclusive") && sharing.contains("passed over three times"));
+    assert!(
+        plan["release"][0]
+            .as_str()
+            .unwrap()
+            .contains("300 s after the session did")
+    );
+    // One slot unless asked: a session is as it was.
+    let one = offline("plan_session", &json!({"max_life_s":7200})).unwrap().unwrap();
+    assert_eq!(
+        (&one["plan"]["slots"], &one["plan"]["sharing"]),
+        (&json!(1), &json!("one run at a time"))
+    );
+    let refused = |args: Value| offline("plan_session", &args).unwrap_err().to_string();
+    assert!(refused(json!({"max_life_s":3600,"slots":0})).contains("1 to 8"));
+    assert!(refused(json!({"max_life_s":3600,"slots":9})).contains("1 to 8"));
+    assert!(refused(json!({"max_life_s":3600,"first_job_grace_s":1801})).contains("0 to 1800"));
+    // The supervisor is told both, and the ledger keeps them for a renewal.
+    let (ops, fake) = (ops(&[]), Fake::new());
+    let args = json!({"max_life_s":3600,"slots":4,"first_job_grace_s":900,"confirm":true});
+    let session = op(&ops, &fake, "start_session", args).unwrap();
+    assert_eq!(session["slots"], 4);
+    let sent = fake.sources.borrow().join("\n");
+    let packed = sent.split("b64decode('").nth(1).unwrap().split('\'').next().unwrap();
+    let files: Value = serde_json::from_slice(&STANDARD.decode(packed).unwrap()).unwrap();
+    let info: Value = serde_json::from_str(files["session.json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (&info["slots"], &info["first_job_grace_s"], &info["idle_s"]),
+        (&json!(4), &json!(900), &json!(IDLE_S))
+    );
+    fake.live.borrow_mut().clear();
+    let mut again = work(&session, "print('x')");
+    again["renew"] = json!(true);
+    run(&ops, &fake, again).unwrap();
+    let (_, _, detail) = ops.ledger.session_events().unwrap().pop().unwrap();
+    assert_eq!(
+        (&detail["slots"], &detail["first_job_grace_s"]),
+        (&json!(4), &json!(900))
+    );
+    // What the supervisor says of its slots and the card reaches the caller.
+    *fake.supervisor.borrow_mut() = json!({"state":"busy","current":"c-1","queued":["c-3"],
+        "slots":[{"slot":1,"state":"running","run_id":"c-1","vram_gb":8,"stage":"generate"},{"slot":2,"state":"free"}],
+        "waiting":[{"run_id":"c-3","vram_gb":36,"exclusive":false,"passed_over":2}],
+        "gpu":{"name":"NVIDIA A100-SXM4-40GB","memory_total_mib":40960,"memory_used_mib":5120},
+        "vram_declared_gb":8,"vram_margin_gb":2,"pid":4242});
+    let id = sessions(&ops).unwrap()[0]["session_id"].clone();
+    let shown = op(&ops, &fake, "show_session", json!({"session_id":id})).unwrap();
+    assert_eq!(shown["slots"][0]["vram_gb"], 8);
+    assert_eq!(shown["slots"][1]["state"], "free");
+    assert_eq!(shown["waiting"][0]["passed_over"], 2);
+    assert_eq!(shown["gpu"]["memory_total_mib"], 40960);
+    assert_eq!(
+        (&shown["vram_declared_gb"], &shown["vram_margin_gb"]),
+        (&json!(8), &json!(2))
+    );
+    assert!(shown.get("pid").is_none());
+}
+
+#[test]
+fn a_run_tells_the_session_what_memory_it_needs_and_whether_it_must_run_alone() {
+    let told = |args: Value| {
+        let job = crate::colab_jobs::job(&args).unwrap();
+        let files = job.files("c-0123456789ab", 0.0);
+        let file: Value = serde_json::from_str(&files[1].1).unwrap();
+        (file["vram_gb"].clone(), file["exclusive"].clone(), job.plan_for_test())
+    };
+    let code = |more: Value| {
+        let mut args = json!({"code":"x","detach":true,"max_run_s":600,"session_id":"s-0123456789ab"});
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        args
+    };
+    // A code job that says nothing has the card to itself.
+    let (need, alone, plan) = told(code(json!({})));
+    assert_eq!((need, alone), (Value::Null, json!(false)));
+    assert!(
+        plan["shares_card"]
+            .as_str()
+            .unwrap()
+            .starts_with("no: it declares no vram_gb")
+    );
+    let (need, alone, plan) = told(code(json!({"vram_gb":6})));
+    assert_eq!((need, alone), (json!(6), json!(false)));
+    assert!(plan["shares_card"].as_str().unwrap().contains("6 GB fits"));
+    let (need, alone, plan) = told(code(json!({"vram_gb":6,"exclusive":true})));
+    assert_eq!((need, alone), (json!(6), json!(true)));
+    assert!(plan["shares_card"].as_str().unwrap().starts_with("no: exclusive"));
+    // A recipe declares its own: its minimum card, and whether it shares at all.
+    let recipe = |name: &str| {
+        let path = format!("{}/recipes/{name}/recipe.ini", env!("CARGO_MANIFEST_DIR"));
+        told(
+            json!({"recipe":path,"detach":true,"max_run_s":1800,"bucket":"art-bucket","prefix":"zoo/x",
+            "session_id":"s-0123456789ab"}),
+        )
+    };
+    for alone in ["trellis2-512", "pixal3d"] {
+        let (need, exclusive, _) = recipe(alone);
+        assert_eq!((need, exclusive), (json!(24), json!(true)), "{alone}");
+    }
+    let (need, exclusive, _) = recipe("unirig");
+    assert_eq!((need, exclusive), (json!(8), json!(false)));
+    // Neither belongs to a run with a runtime of its own, and a recipe's need is not the caller's to give.
+    let refused = |args: Value| crate::colab_jobs::job(&args).err().unwrap().to_string();
+    let plain = json!({"code":"x","detach":true,"max_run_s":600});
+    let with = |more: Value| {
+        let mut args = plain.clone();
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        args
+    };
+    assert!(refused(with(json!({"vram_gb":6}))).contains("queued on a session"));
+    assert!(refused(with(json!({"exclusive":true}))).contains("session_id"));
+    assert!(refused(code(json!({"vram_gb":81}))).contains("1 to 80"));
+    let path = format!("{}/recipes/unirig/recipe.ini", env!("CARGO_MANIFEST_DIR"));
+    let own = json!({"recipe":path,"detach":true,"max_run_s":1800,"bucket":"art-bucket","prefix":"zoo/x",
+        "session_id":"s-0123456789ab","vram_gb":4});
+    assert!(refused(own).contains("a recipe declares its own"));
+}
+
+#[test]
+fn each_run_is_queued_through_a_kernel_of_its_own_so_no_other_call_holds_it_up() {
+    let (ops, fake) = (ops(&[]), Fake::new());
+    let session = started(&ops, &fake);
+    let own = session["runtime"].as_str().unwrap().to_string() + "/sessions/s1";
+    let first = run(&ops, &fake, work(&session, "print('one')")).unwrap();
+    let second = run(&ops, &fake, work(&session, "print('two')")).unwrap();
+    let kernels: Vec<String> = ops
+        .ledger
+        .colab_events()
+        .unwrap()
+        .iter()
+        .map(|(_, _, detail)| detail["session"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(kernels.len(), 2);
+    assert!(kernels[0] != kernels[1] && !kernels.contains(&own), "{kernels:?}");
+    assert_eq!(
+        (&first["already_queued"], &second["already_queued"]),
+        (&json!(false), &json!(false))
+    );
+    // The cell that queues waits for nothing: it writes the run's folder,
+    // unless that is already queued, and runs the enqueue.
+    let sources = fake.sources.borrow();
+    let sent = sources.last().unwrap();
+    assert!(sent.contains("if not os.path.exists(os.path.join(_mp_run, 'queued.json')):"));
+    assert!(sent.contains("'--enqueue', _mp_run"));
+}
+
+#[test]
+fn a_submission_that_is_not_confirmed_is_sent_again_and_queues_the_run_once() {
+    let (ops, fake) = (ops(&[]), Fake::new());
+    let session = started(&ops, &fake);
+    let run_folder = |fake: &Fake| -> Vec<String> {
+        let sources = fake.sources.borrow();
+        sources
+            .iter()
+            .filter(|source| source.contains("'--enqueue'"))
+            .map(|source| {
+                let at = source.find("_mp_run = '").unwrap() + 11;
+                source[at..at + 32].split('\'').next().unwrap().to_string()
+            })
+            .collect()
+    };
+    // The answer to the first sending is lost; the second is seen.
+    let lossy = Altered::of(&fake);
+    lossy.lost.set(1);
+    let through = |args: Value| {
+        let job = crate::colab_jobs::job(&args).unwrap();
+        call_with(&ops, &lossy, "run_colab", &args, Some(job), inputs::PERSON_TIME)
+    };
+    let queued = through(work(&session, "print('one')")).unwrap();
+    let folders = run_folder(&fake);
+    assert_eq!(folders.len(), 2);
+    // Both sendings name the one run, which is what makes the second harmless.
+    assert_eq!(folders[0], folders[1]);
+    assert!(folders[0].ends_with(queued["colab_id"].as_str().unwrap()));
+    assert_eq!(runs(&ops).unwrap().len(), 1);
+    // Never confirmed: an error, nothing recorded, and it says the call can be repeated.
+    lossy.lost.set(2);
+    let error = through(work(&session, "print('two')")).unwrap_err().to_string();
+    assert!(
+        error.contains("did not confirm") && error.contains("again is safe"),
+        "{error}"
+    );
+    assert_eq!(runs(&ops).unwrap().len(), 1);
+    // The same call again names the same run; the runtime says it was already queued.
+    *fake.enqueue.borrow_mut() = json!({"queued":true,"already":true,"queue_position":2,"state":"busy"});
+    let again = run(&ops, &fake, work(&session, "print('two')")).unwrap();
+    assert_eq!(
+        (&again["already_queued"], &again["queue_position"]),
+        (&json!(true), &json!(2))
+    );
+    let folders = run_folder(&fake);
+    assert_eq!(folders.len(), 5);
+    assert!(folders[2] == folders[3] && folders[3] == folders[4]);
+    assert_ne!(folders[0], folders[2]);
+    assert!(folders[4].ends_with(again["colab_id"].as_str().unwrap()));
+    assert_eq!(runs(&ops).unwrap().len(), 2);
+    // The same work queued again on purpose, once the first has ended, is a new run.
+    *fake.status.borrow_mut() = json!({"state":"finished"});
+    op(&ops, &fake, "show_colab", json!({"colab_id":again["colab_id"]})).unwrap();
+    *fake.enqueue.borrow_mut() = json!({"queued":true,"queue_position":1,"state":"idle"});
+    let anew = run(&ops, &fake, work(&session, "print('two')")).unwrap();
+    assert_ne!(anew["colab_id"], again["colab_id"]);
+    assert_eq!(anew["already_queued"], false);
+}
+
+#[test]
+fn a_renewed_session_is_not_started_until_the_runs_inputs_are_staged() {
+    let world = inputs::tests::world_with("session-stage", None, true, &[("COLAB_STORAGE_TOKEN", TOKEN)]);
+    let fake = Fake::new();
+    let session = op(
+        &world.ops,
+        &fake,
+        "start_session",
+        json!({"max_life_s":3600,"highmem":true,"confirm":true}),
+    )
+    .unwrap();
+    // That session is over; the next call is to stage, renew and queue in one.
+    fake.live.borrow_mut().clear();
+    let args = json!({"recipe":world.path,"detach":true,"max_run_s":1800,"bucket":"art-bucket",
+        "prefix":"zoo/stump-01","session_id":session["session_id"],"renew":true,"confirm":true});
+    let work = crate::colab_jobs::job(&args).unwrap();
+    // Out of time while staging: no runtime was allocated to sit idle meanwhile.
+    let waiting = call_with(&world.ops, &fake, "run_colab", &args, Some(work), Duration::ZERO).unwrap();
+    assert_eq!(
+        (&waiting["staged"], &waiting["state"]),
+        (&json!(false), &json!("staging"))
+    );
+    assert!(fake.live.borrow().is_empty());
+    assert_eq!(sessions(&world.ops).unwrap().len(), 1);
+    // Given time: staged, then the session started, then the run queued.
+    let queued = run(&world.ops, &fake, args).unwrap();
+    assert_eq!(
+        (&queued["state"], &queued["inputs"]["done"]),
+        (&json!("queued"), &json!(true))
+    );
+    assert_eq!(fake.live.borrow().len(), 1);
+    let mut kinds: Vec<String> = world
+        .events()
+        .iter()
+        .map(|e| format!("{} {}", e["kind"].as_str().unwrap(), e["outcome"].as_str().unwrap()))
+        .collect();
+    kinds.reverse();
+    let staged = kinds.iter().rposition(|kind| kind == "add_input ok").unwrap();
+    let renewed = kinds.iter().rposition(|kind| kind == "start_session started").unwrap();
+    assert!(staged < renewed, "{kinds:?}");
 }

@@ -302,6 +302,9 @@ pub struct BatchRecipe {
     /// Accelerators to try, best first.
     pub accelerators: Vec<String>,
     pub highmem: bool,
+    /// Never run beside another job on one card: its memory use is not
+    /// known well enough to share by.
+    pub exclusive: bool,
     pub licence: String,
     pub licence_url: String,
     /// One of `OUTPUT_USES`.
@@ -584,6 +587,7 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         min_vram_gb,
         accelerators,
         highmem: body.get("highmem").is_some_and(|v| v == "true"),
+        exclusive: body.get("exclusive").is_some_and(|v| v == "true"),
         licence: field(body, "licence", "batch")?,
         licence_url,
         output_use,
@@ -653,7 +657,7 @@ impl BatchRecipe {
             "name": self.name, "kind": "batch", "title": self.title, "model_id": self.model_id,
             "checkpoint": self.checkpoint, "revision": self.revision,
             "entry": self.entry, "inputs": self.inputs, "outputs": self.outputs,
-            "min_vram_gb": self.min_vram_gb, "accelerators": self.accelerators,
+            "min_vram_gb": self.min_vram_gb, "exclusive": self.exclusive, "accelerators": self.accelerators,
             "licence": self.licence, "licence_url": self.licence_url,
             "output_use": self.output_use, "restriction": self.restriction,
             "produces": self.produces, "output_folder": self.output_folder(),

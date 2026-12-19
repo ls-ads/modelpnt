@@ -79,17 +79,34 @@ A session is the answer to "a place on Colab to keep submitting jobs to". It is 
 | Parameter | Meaning |
 | --- | --- |
 | `max_life_s` | Required, 600 to 43200. The runtime is released this long after `start_session`, whatever is queued or running. |
-| `idle_s` | 60 to 3600, default 600. The runtime is released when the queue has been empty this long. |
+| `idle_s` | 60 to 3600, default 600. The runtime is released when nothing has been queued or running this long. |
+| `slots` | 1 to 8, default 1. How many runs may share the card at once. |
+| `first_job_grace_s` | 0 to 1800, default 300. Until a first run is queued, the idle window starts this long after the session did. |
 | `highmem` | The high-memory shape, which some recipes need. |
 | `purpose` | A few words recorded with the session, so a runtime can be traced to why it exists. |
 
 `plan_session` shows the A100, both limits, the release rules and the billing: **compute units are consumed for the whole time the runtime is up, idle time included**. `start_session` needs deploy and `confirm`. One session exists at a time. The ledger records who started it, the purpose, the runtime and the stop time.
 
-Submit with `run_colab`, `detach: true` and `session_id`. The call copies the run's files, hands them to the supervisor inside the runtime and returns at once with a `colab_id` and a `queue_position`. Nothing is allocated. Runs start one at a time in the order they were submitted. Each is a run like any other: `show_colab` and `list_colabs` work per `colab_id`, with the extra state `queued`. A run's `max_run_s` is its own allowance; the session's lifetime ends it earlier if it comes first, and a run is refused when the session has under 120 seconds left.
+Submit with `run_colab`, `detach: true` and `session_id`. The call copies the run's files, hands them to the supervisor inside the runtime and returns at once with a `colab_id` and a `queue_position`. Nothing is allocated. Runs start in the order they were submitted, one at a time unless the session has more `slots`. Each is a run like any other: `show_colab` and `list_colabs` work per `colab_id`, with the extra state `queued`. A run's `max_run_s` is its own allowance; the session's lifetime ends it earlier if it comes first, and a run is refused when the session has under 120 seconds left.
 
 A session that has ended, by any route, refuses a run and allocates nothing. `renew: true` on `run_colab` is the one explicit way to have the call start a new session with the old one's limits and queue the run there. Nothing ever replaces a runtime on its own.
 
-**Release.** The supervisor asks Colab to take the runtime back when the idle window or the lifetime runs out, with the same unverified request a plain detached run makes. Every later Colab operation releases a session that is past its lifetime, whose supervisor reports it has ended, or whose supervisor has died, and closes the record of one whose runtime is already gone. `stop_session` and `stop_colab` release it at once. Reading status does not restart the idle window; only a submitted run does. Nothing imitates activity, and Colab's own idle and lifetime limits apply unchanged: if Colab takes the runtime first, the session is over and queued runs are recorded `interrupted`.
+**Several runs on one card.** One runtime at a time is the practical limit: a second A100 could not be created while one was up. So a session with `slots` above 1 runs jobs side by side on its one card, which Colab hands out with either 40 GB or 80 GB. The rules, all applied by the supervisor on the runtime:
+
+- A run declares the GPU memory it needs. A recipe's is its `min_vram_gb`. A code job's is `vram_gb` on `run_colab`; without it the job runs alone.
+- A run starts beside others only when its need fits twice over: in the card's total less what the running jobs declared less a 2 GB margin, and in what `nvidia-smi` reports free at that moment less the same margin. A job that takes more than it declared therefore holds the next one back instead of crashing it. A card whose memory cannot be read is not shared.
+- `exclusive` (a flag on `run_colab`, or `exclusive = true` in a recipe's `[batch]`) runs a job alone whatever it declares. TRELLIS.2 and Pixal3D are marked so, because their recorded peaks are not reliable. A job that needs more than the card has runs alone too, when its turn comes.
+- Two runs of one recipe never overlap: they build and work in the same folder. The second waits, then finds the install done.
+- Install stages of different recipes take turns on one lock, since native builds fill every core and the disk. The stages that use the GPU overlap. The wait counts against the waiting run's `max_run_s` and is recorded as `waited_s`.
+- Order is first come, first served. A later run may start ahead of one that does not fit yet, but a run passed over three times is passed over no more: nothing behind it starts until it has.
+
+`show_session` lists each slot with its run, stage and declared memory, the waiting runs with how often each was passed over, and the card's total and used memory. `min_vram_gb` is the smallest card a recipe runs on, which is usually well above what it uses: UniRig peaked at 4.5 GB, MeshAnything at 4.6 GB and MeshAnything V2 at 5.0 GB. The declared figure is the safe one to share by, and nothing lowers it automatically.
+
+**Submitting is confirmed at once.** Each run is queued through a Colab kernel of its own, so the call does not wait behind another run's upload or status read, and the step that queues only writes a file. If the answer is lost the call sends it once more, and says so if it is still unconfirmed. The same call again is safe: the run's id follows from the session and the work, and the runtime queues a run once however often it is asked. Each kernel is an idle Python process that goes with the runtime.
+
+**The idle window and staging.** Compute units are consumed while a session waits. Stage a recipe's files with `add_input` before `start_session`. A `run_colab` with `renew` stages first and starts the session only when every input is verified. `first_job_grace_s` covers the gap between `start_session` and a first submission; it applies once, and never past the lifetime.
+
+**Release.** The supervisor asks Colab to take the runtime back when the idle window or the lifetime runs out, with the same request a plain detached run makes. One live session's runtime was gone at its idle deadline with no delete recorded, which is one observation and not yet a guarantee. Every later Colab operation releases a session that is past its lifetime, whose supervisor reports it has ended, or whose supervisor has died, and closes the record of one whose runtime is already gone. `stop_session` and `stop_colab` release it at once. Reading status does not restart the idle window; only a submitted run does. Nothing imitates activity, and Colab's own idle and lifetime limits apply unchanged: if Colab takes the runtime first, the session is over and queued runs are recorded `interrupted`.
 
 **The storage token.** It lasts about an hour and lives only in the supervisor's memory. A fresh one arrives with every submitted run, with `show_colab --upload` and with `show_session --upload`. A queue that outlives its token does not fail: the supervisor reports `needs_token` and waits, inside the same idle window and lifetime, for a Modelpnt call to bring one. Only such a call can; an unattended queue longer than an hour needs somebody to make it.
 
