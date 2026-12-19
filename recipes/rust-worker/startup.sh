@@ -10,6 +10,22 @@ SCCACHE_VERSION="0.10.0"
 # runner works without it. Fill this in from a checked download; never guess it.
 SCCACHE_SHA256=""
 
+# --- exec-host toolset ------------------------------------------------------------------
+# Installed only on a VM provisioned with mp-profile=exec-host: a host for heavy commands
+# (Rust builds, headless captures on software Vulkan, Blender on the CPU) sent by an agent
+# that stays on the person's machine. No agent CLI and no credential is ever installed here.
+# Everything is a Debian 12 package, pinned by the image's release; Rust comes from rustup
+# below and Blender from the runner's own checksummed download. Edit this list, and bump
+# the marker's version, to change what a host gets.
+EXEC_HOST_MARKER="apt-exec-host-v1"
+EXEC_HOST_PACKAGES=(
+  python3 python3-venv git rsync xz-utils unzip zstd
+  pkg-config clang lld cmake ninja-build
+  libasound2-dev libudev-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+  libwayland-dev libxkbcommon-dev libfontconfig1-dev libssl-dev
+  libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb
+)
+
 WORK=/work
 DATA_DISK=/dev/disk/by-id/google-mp-work
 STATE=/var/lib/mp-worker
@@ -30,6 +46,7 @@ PREFIX=$(attribute mp-prefix mp)
 PREFIX=${PREFIX#/}
 PREFIX=${PREFIX%/}
 TOOLCHAIN=$(attribute mp-rust-toolchain 1.100.1)
+PROFILE=$(attribute mp-profile "")
 RUNNER_SHA256=$(attribute mp-runner-sha256 "")
 
 [[ $BUCKET =~ ^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$ ]] || { say "mp-bucket is missing or invalid"; exit 1; }
@@ -56,6 +73,16 @@ if [[ ! -e $STATE/apt-render-v1 ]]; then
     xz-utils libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 libice6 \
     libxext6 libgl1 libegl1 libglib2.0-0 libgomp1
   touch "$STATE/apt-render-v1"
+fi
+
+if [[ $PROFILE == exec-host && ! -e $STATE/$EXEC_HOST_MARKER ]]; then
+  say "installing the exec-host toolset"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -q
+  apt-get install -y -q --no-install-recommends "${EXEC_HOST_PACKAGES[@]}"
+  # lavapipe must be the Vulkan driver a headless program finds.
+  [[ -e /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]] || { say "lavapipe's driver file is missing"; exit 1; }
+  touch "$STATE/$EXEC_HOST_MARKER"
 fi
 
 # --- data disk -----------------------------------------------------------------------

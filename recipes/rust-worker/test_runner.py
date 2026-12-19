@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -84,6 +85,8 @@ class FakeLauncher:
         self.clock, self.started, self.processes = clock, [], []
         self.seconds, self.code, self.output, self.produce = 20, 0, "   Compiling game\n", []
         self.blender_codes, self.blender_version = {}, 0
+        # Files a command writes, relative to its working folder.
+        self.writes = {}
 
     def start(self, argv, cwd, env, log_path):
         self.started.append((argv, Path(cwd), env))
@@ -92,6 +95,10 @@ class FakeLauncher:
         if "--python" in argv:
             script = Path(argv[argv.index("--python") + 1]).name
             return self.decimate(argv) if script == "decimate_glb.py" else self.render(argv)
+        for relative, body in self.writes.items():
+            path = Path(cwd) / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
         for relative in self.produce:
             path = Path(env["CARGO_TARGET_DIR"]) / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -877,6 +884,191 @@ class SyncTreeCase(unittest.TestCase):
             (fresh / "a" / "x.rs").write_text("fn a() {}")
             self.assertEqual(runner.sync_tree(fresh, dest), (1, 0))
             self.assertEqual((dest / "a" / "x.rs").read_text(), "fn a() {}")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class CommandCase(RunnerCase):
+    """run-command on an exec host: a synced tree, a command line, output folders back."""
+
+    def exec_host(self):
+        """These tests' runner is an exec host; the inherited ones run on a plain worker."""
+        self.config = runner.Config("demo-bucket", WORKER, "mp", 900, self.work, "exec-host")
+        self.runner = runner.Runner(self.config, self.storage, self.launcher, self.clock, self.host)
+
+    def sync(self, files, executable=()):
+        """Store files and their tree as modelpnt's sync does; returns the tree's hash."""
+        entries = []
+        for path, body in sorted(files.items()):
+            self.storage.objects[f"mp/sync/files/{sha(body)}"] = body
+            entries.append([path, sha(body), len(body), path in executable])
+        tree = json.dumps({"protocol": 1, "files": entries}).encode()
+        self.storage.objects[f"mp/sync/trees/{sha(tree)}.json"] = tree
+        return sha(tree)
+
+    def queue_command(self, files, command=("cargo", "build", "--release"), outputs=(), task_id=TASK,
+                      executable=()):
+        digest = self.sync(files, executable)
+        if not self.config.exec_host and task_id == TASK:
+            self.exec_host()
+        manifest = {"protocol": 1, "task_id": task_id, "workspace": "my-game", "recipe": "run-command",
+                    "source_sha256": digest, "params": {"command": list(command), "outputs": list(outputs)},
+                    "timeout_s": 600, "submitted_at": "2026-12-18T20:15:00Z", "owner": "mcp:claude-code"}
+        self.storage.objects[f"mp/queue/{WORKER}/{task_id}.json"] = json.dumps(manifest).encode()
+        return manifest
+
+    def tree(self):
+        return self.work / "my-game" / "tree"
+
+    def test_a_command_runs_in_the_synced_tree_without_a_shell(self):
+        self.queue_command({"Cargo.toml": b"[workspace]\n", "tools/run.sh": b"#!/bin/sh\n"},
+                           command=["blender", "-b", "--python-expr", "print(1); import os"],
+                           executable={"tools/run.sh"})
+        self.assertFalse(self.runner.tick())
+        argv, cwd, env = self.launcher.started[0]
+        self.assertEqual(argv, ["blender", "-b", "--python-expr", "print(1); import os"])
+        self.assertEqual(cwd, self.tree())
+        self.assertEqual((cwd / "Cargo.toml").read_bytes(), b"[workspace]\n")
+        self.assertEqual(os.stat(cwd / "tools" / "run.sh").st_mode & 0o111 != 0, os.name != "nt")
+        self.assertEqual(env["VK_ICD_FILENAMES"], runner.LAVAPIPE_ICD)
+        self.assertEqual(env["CARGO_TARGET_DIR"], str(self.work / "my-game" / "target"))
+        self.assertEqual(env["MODELPNT_TASK_ID"], TASK)
+        self.assertTrue(env["PATH"].startswith(str(self.work / "_blender" / "blender-test")))
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("passed", 0))
+        self.assertEqual(result["toolchain"]["blender"], runner.BLENDER_VERSION)
+        self.assertIn(b"synced tree: 2 files written, 0 deleted", self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+
+    def test_a_failing_command_is_failed_with_its_exit_code(self):
+        self.queue_command({"a.txt": b"a"})
+        self.launcher.code = 3
+        self.runner.tick()
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("failed", 3))
+
+    def test_a_plain_worker_refuses_a_command(self):
+        self.queue_command({"a.txt": b"a"})
+        self.config.exec_host = False
+        self.refused("only on a VM provisioned as an exec host")
+
+    def test_the_profile_comes_from_instance_metadata_only(self):
+        attributes = {"mp-bucket": "demo-bucket", "mp-worker": WORKER, "mp-profile": "exec-host"}
+        self.assertTrue(runner.load_config({}, attributes.get).exec_host)
+        # The environment cannot make a runner an exec host, and no metadata means not one.
+        self.assertFalse(runner.load_config({"MP_PROFILE": "exec-host"},
+                                            {"mp-bucket": "demo-bucket", "mp-worker": WORKER}.get).exec_host)
+        self.assertFalse(runner.load_config({}, {"mp-bucket": "demo-bucket", "mp-worker": WORKER,
+                                                 "mp-profile": None}.get).exec_host)
+
+    def test_only_what_changed_is_written_and_what_was_removed_is_deleted(self):
+        files = {"src/main.rs": b"fn main() {}", "src/lib.rs": b"pub fn a() {}", "gone.txt": b"x"}
+        self.queue_command(files)
+        self.runner.tick()
+        tree = self.tree()
+        (tree / "target-made.txt").write_bytes(b"a build made this")
+        for name in ("src/main.rs", "src/lib.rs"):
+            os.utime(tree / name, ns=(10 ** 18, 10 ** 18))
+        later = "t-20261218T201600Z-3f9c2a1c"
+        self.queue_command({"src/main.rs": b"fn main() { run() }", "src/lib.rs": b"pub fn a() {}"},
+                           task_id=later)
+        self.runner.tick()
+        self.assertEqual((tree / "src" / "lib.rs").stat().st_mtime_ns, 10 ** 18, "unchanged: untouched")
+        self.assertNotEqual((tree / "src" / "main.rs").stat().st_mtime_ns, 10 ** 18)
+        self.assertEqual((tree / "src" / "main.rs").read_bytes(), b"fn main() { run() }")
+        self.assertFalse((tree / "gone.txt").exists())
+        self.assertTrue((tree / "target-made.txt").exists(), "a file the tree never held is left alone")
+        self.assertIn(b"1 files written, 1 deleted", self.storage.objects[f"mp/tasks/{later}/log.txt"])
+        # The record of what was applied lives beside the tree, not in it.
+        self.assertTrue((self.work / "my-game" / ".mp-tree.json").is_file())
+        self.assertFalse((self.work / "my-game" / ".mp-tree.dirty").exists())
+
+    def test_after_a_crash_every_file_is_checked_by_hash(self):
+        self.queue_command({"a.txt": b"one"})
+        self.runner.tick()
+        (self.tree() / "a.txt").write_bytes(b"two")     # same size, other bytes
+        (self.work / "my-game" / ".mp-tree.dirty").touch()
+        self.queue_command({"a.txt": b"one"}, task_id="t-20261218T201600Z-3f9c2a1c")
+        self.runner.tick()
+        self.assertEqual((self.tree() / "a.txt").read_bytes(), b"one")
+
+    def test_a_missing_file_is_refused_in_words_modelpnt_recognises(self):
+        self.queue_command({"a.txt": b"one"})
+        del self.storage.objects[f"mp/sync/files/{sha(b'one')}"]
+        result = self.refused("^" + runner.MISSING)
+        self.assertIn("a.txt", result["refusal"])
+
+    def test_an_unsafe_tree_is_refused(self):
+        for bad in (["../x", sha(b"x"), 1, False], ["/etc/x", sha(b"x"), 1, False],
+                    ["a\\b", sha(b"x"), 1, False], ["a", "ABC", 1, False], ["a", sha(b"x"), -1, False]):
+            tree = json.dumps({"protocol": 1, "files": [bad]}).encode()
+            with self.assertRaises(runner.Refusal):
+                runner.parse_tree(tree, sha(tree))
+        tree = json.dumps({"protocol": 1, "files": [["a", sha(b"x"), 1, False],
+                                                    ["a/b", sha(b"x"), 1, False]]}).encode()
+        with self.assertRaisesRegex(runner.Refusal, "both a file and a folder"):
+            runner.parse_tree(tree, sha(tree))
+        with self.assertRaisesRegex(runner.Refusal, "does not match"):
+            runner.parse_tree(tree, "0" * 64)
+
+    def test_command_params_are_checked(self):
+        ok = runner.validate_command({"command": ["cargo", "build"], "outputs": ["captures/run-1"]})
+        self.assertEqual(ok, {"command": ["cargo", "build"], "outputs": ["captures/run-1"]})
+        for bad in ({"command": []}, {"command": "cargo build"}, {"command": ["-rf"]},
+                    {"command": ["a\nb"]}, {"command": ["x"] * 65}, {"command": ["x"], "outputs": ["../up"]},
+                    {"command": ["x"], "outputs": ["/abs"]}, {"command": ["x"], "outputs": ["c:/x"]}):
+            with self.assertRaises(runner.Refusal):
+                runner.validate_command(bad)
+        with self.assertRaises(runner.Refusal):
+            runner.validate_params("run-command", {"command": ["x"], "packages": ["game"]})
+
+    def test_outputs_come_back_stored_once_and_stale_ones_are_cleared(self):
+        self.queue_command({"Cargo.toml": b"[workspace]\n", "captures/keep.txt": b"synced"},
+                           outputs=["captures"])
+        stale = self.tree() / "captures" / "old.png"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"from an earlier run")
+        self.launcher.writes = {"captures/shot.png": b"png bytes", "captures/sub/frames.json": b"{}"}
+        self.runner.tick()
+        result = self.read("result.json")
+        self.assertEqual([a["name"] for a in result["artifacts"]], ["outputs.json"])
+        listing = json.loads(self.storage.objects[f"mp/tasks/{TASK}/artifacts/outputs.json"])
+        self.assertEqual(listing["task_id"], TASK)
+        self.assertFalse(listing["truncated"])
+        names = [entry[0] for entry in listing["files"]]
+        self.assertEqual(names, ["captures/keep.txt", "captures/shot.png", "captures/sub/frames.json"])
+        self.assertFalse(stale.exists(), "an earlier run's output is not passed off as this run's")
+        for path, digest, size in listing["files"]:
+            self.assertEqual(len(self.storage.objects[f"mp/sync/files/{digest}"]), size)
+
+    def test_a_cancel_before_the_start_runs_nothing(self):
+        self.queue_command({"a.txt": b"a"})
+        self.storage.objects[f"mp/tasks/{TASK}/cancel"] = b""
+        self.runner.tick()
+        self.assertEqual(self.launcher.started, [])
+        self.assertEqual(self.read("result.json")["state"], "cancelled")
+
+    def test_an_exec_host_polls_quickly_after_work_and_slowly_later(self):
+        self.exec_host()
+        start = self.clock.now()
+        self.runner.idle_since = start
+        self.runner.tick()
+        self.assertEqual(self.clock.now() - start, runner.HOT_POLL_S)
+        self.runner.idle_since = self.clock.now() - runner.HOT_FOR_S
+        before = self.clock.now()
+        self.runner.tick()
+        self.assertEqual(self.clock.now() - before, runner.POLL_S)
+
+    def test_the_heartbeat_offers_run_command_only_on_an_exec_host(self):
+        self.exec_host()
+        self.runner.heartbeat(force=True)
+        beat = json.loads(self.storage.objects[f"mp/workers/{WORKER}/heartbeat.json"])
+        self.assertIn("run-command", beat["recipes"])
+        self.config.exec_host = False
+        self.runner.heartbeat(force=True)
+        beat = json.loads(self.storage.objects[f"mp/workers/{WORKER}/heartbeat.json"])
+        self.assertNotIn("run-command", beat["recipes"])
 
 
 if __name__ == "__main__":

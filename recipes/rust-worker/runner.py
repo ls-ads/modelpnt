@@ -2,10 +2,13 @@
 
 The recipes are three cargo runs and two that work on the snapshot's GLB files with a pinned,
 checksummed Blender on the CPU: `render-glb` renders them to PNG, `decimate-glb` lowers
-their triangle count.
+their triangle count. On a VM provisioned as an exec host there is one more, `run-command`:
+a command line sent by an agent on the person's machine, run in a working tree synced file
+by file, with named output folders sent back.
 
 Runs on a persistent Debian 12 VM with Python 3.11 and nothing from pip. It opens no
-port. A manifest never carries a command: every argv is built here from validated values.
+port. Only `run-command` carries a command, and only an exec host accepts it, as its own
+instance metadata says; every other argv is built here from validated values.
 Storage, the process launcher, the clock and the host are passed in, so the tests run the
 whole loop against in-memory stand-ins.
 """
@@ -59,7 +62,25 @@ RECIPES = {
     "rust-clippy": {"packages", "features", "jobs"},
     "render-glb": {"views", "size", "samples", "wireframe"},
     "decimate-glb": {"faces", "percent"},
+    "run-command": {"command", "outputs"},
 }
+# The exec-host profile: set in the VM's instance metadata when modelpnt provisions it.
+# A runner that cannot read it is not an exec host, so a command line is refused.
+EXEC_PROFILE = "exec-host"
+COMMAND_RECIPE = "run-command"
+MAX_ARGS, MAX_ARG_CHARS, MAX_OUTPUTS = 64, 4096, 16
+MAX_TREE_BYTES = 32 * 1024 * 1024
+MAX_TREE_FILES = 100_000
+MAX_OUTPUT_FILES = 20_000
+MAX_OUTPUT_BYTES = 50 * 1024 ** 3
+# How a refusal begins when a synced file is gone; modelpnt then checks every file again.
+MISSING = "a synced file is missing from the bucket"
+# Mesa's software Vulkan driver, so wgpu and Vulkan programs draw on the CPU.
+LAVAPIPE_ICD = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+# An exec host is called many times an hour: after a task it looks at its queue every
+# second for a while, then every POLL_S as before. A listing costs a fraction of a cent.
+HOT_POLL_S = 1
+HOT_FOR_S = 600
 SUBCOMMAND = {"rust-build": "build", "rust-test": "test", "rust-clippy": "clippy"}
 # render-glb: (lowest, highest, default) of each whole-number param.
 RENDER_RANGES = {"views": (1, 8, 4), "size": (256, 2048, 1024), "samples": (1, 256, 32)}
@@ -142,6 +163,8 @@ def validate_params(recipe, params):
         return validate_render(params)
     if recipe == "decimate-glb":
         return validate_decimate(params)
+    if recipe == COMMAND_RECIPE:
+        return validate_command(params)
     # A null optional param means "not given": typed submitters often write absent fields that way.
     clean = {"packages": _names(params, "packages", required=True),
              "features": _names(params, "features")}
@@ -172,6 +195,60 @@ def validate_params(recipe, params):
         raise Refusal("param test_args must be a list of plain test arguments")
     clean["test_args"] = list(args)
     return clean
+
+
+def safe_relative(path):
+    """A relative path inside the tree: plain parts, forward slashes, no `..`."""
+    return (isinstance(path, str) and 0 < len(path) <= 400 and not path.startswith("/")
+            and "\\" not in path and ":" not in path
+            and not any(ord(c) < 32 or ord(c) == 127 for c in path)
+            and all(part not in ("", ".", "..") for part in path.split("/")))
+
+
+def validate_command(params):
+    """run-command's params: the command as a list of words (no shell) and output folders."""
+    command = params.get("command")
+    if (not isinstance(command, list) or not 1 <= len(command) <= MAX_ARGS
+            or not all(isinstance(w, str) and 0 < len(w) <= MAX_ARG_CHARS
+                       and not any(ord(c) < 32 or ord(c) == 127 for c in w) for w in command)
+            or command[0].startswith("-")):
+        raise Refusal(f"param command must be a program and its arguments, 1 to {MAX_ARGS} words")
+    outputs = params.get("outputs")
+    if outputs is None:
+        outputs = []
+    if (not isinstance(outputs, list) or len(outputs) > MAX_OUTPUTS
+            or not all(safe_relative(o) for o in outputs)):
+        raise Refusal(f"param outputs must be up to {MAX_OUTPUTS} relative folders")
+    return {"command": list(command), "outputs": list(outputs)}
+
+
+def parse_tree(data, digest):
+    """The tree modelpnt synced: [(parts, path, sha256, bytes, executable)], every entry checked."""
+    if len(data) > MAX_TREE_BYTES:
+        raise Refusal("the synced tree's list is too large")
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise Refusal("the synced tree does not match source_sha256")
+    try:
+        files = json.loads(data.decode("utf-8")).get("files")
+    except (UnicodeDecodeError, ValueError, AttributeError, RecursionError):
+        raise Refusal("the synced tree is not valid JSON") from None
+    if not isinstance(files, list) or len(files) > MAX_TREE_FILES:
+        raise Refusal("the synced tree lists too many files")
+    entries, seen, folders = [], set(), set()
+    for item in files:
+        if not (isinstance(item, list) and len(item) == 4 and safe_relative(item[0])
+                and isinstance(item[1], str) and SHA256.fullmatch(item[1])
+                and _is_int(item[2]) and item[2] >= 0 and isinstance(item[3], bool)):
+            raise Refusal("the synced tree has an entry that is not a safe file")
+        parts = item[0].split("/")
+        if item[0] in seen:
+            raise Refusal("the synced tree names a file twice")
+        seen.add(item[0])
+        folders.update("/".join(parts[:i]) for i in range(1, len(parts)))
+        entries.append((parts, item[0], item[1], item[2], item[3]))
+    if seen & folders:
+        raise Refusal("the synced tree names one path as both a file and a folder")
+    return entries
 
 
 def validate_render(params):
@@ -501,7 +578,8 @@ def sccache_counts(output):
 # ---------------------------------------------------------------- the runner
 
 class Config:
-    def __init__(self, bucket, worker, prefix="mp", idle_shutdown_s=900, work_dir="/work"):
+    def __init__(self, bucket, worker, prefix="mp", idle_shutdown_s=900, work_dir="/work",
+                 profile=None):
         if not isinstance(bucket, str) or not BUCKET.fullmatch(bucket):
             raise ValueError("mp-bucket is missing or not a bucket name")
         if not isinstance(worker, str) or not WORKER.fullmatch(worker):
@@ -515,6 +593,7 @@ class Config:
         self.bucket, self.worker, self.prefix = bucket, worker, prefix
         self.idle_shutdown_s = idle      # 0 keeps the VM running
         self.work_dir = Path(work_dir)
+        self.exec_host = profile == EXEC_PROFILE
 
 
 class Runner:
@@ -561,7 +640,8 @@ class Runner:
             "protocol": PROTOCOL, "worker": self.config.worker, "updated_at": stamp(now),
             "state": state, "task_id": self.current,
             "idle_since": None if self.current else stamp(self.idle_since),
-            "runner_version": RUNNER_VERSION, "recipes": sorted(RECIPES),
+            "runner_version": RUNNER_VERSION,
+            "recipes": sorted(r for r in RECIPES if r != COMMAND_RECIPE or self.config.exec_host),
             "machine_type": self.host.machine_type(), "vcpus": self.host.vcpus(),
             "disk_free_gb": self.host.disk_free_gb(self.work)})
 
@@ -596,13 +676,15 @@ class Runner:
                 self.heartbeat(force=True)
             return False
         idle = self.config.idle_shutdown_s
-        if idle and self.clock.now() - self.idle_since >= idle:
+        quiet = self.clock.now() - self.idle_since
+        if idle and quiet >= idle:
             self.stopping = True
             self.heartbeat(force=True)
             log("runner: idle period over, powering off")
             self.host.shutdown()
             return True
-        self.clock.sleep(POLL_S)
+        hot = self.config.exec_host and quiet < HOT_FOR_S
+        self.clock.sleep(HOT_POLL_S if hot else POLL_S)
         return False
 
     def task_ids(self, folder):
@@ -757,9 +839,17 @@ class Runner:
                 pass
             try:
                 manifest = parse_manifest(data, task_id)
-                self.status(task_id, "running", "fetch source", started, 0)
-                src = self.work / manifest["workspace"] / "src"
-                self.fetch_source(manifest, src)
+                if manifest["recipe"] == COMMAND_RECIPE:
+                    if not self.config.exec_host:
+                        raise Refusal("run-command runs only on a VM provisioned as an exec host")
+                    self.status(task_id, "running", "sync tree", started, 0)
+                    src = self.work / manifest["workspace"] / "tree"
+                    written, deleted = self.apply_tree(manifest, src)
+                    self.note(log_path, f"synced tree: {written} files written, {deleted} deleted")
+                else:
+                    self.status(task_id, "running", "fetch source", started, 0)
+                    src = self.work / manifest["workspace"] / "src"
+                    self.fetch_source(manifest, src)
                 outcome, extra = self.execute(manifest, src, log_path, started)
             except Refusal as refusal:
                 log(f"runner: refused {task_id}: {refusal}")
@@ -812,6 +902,8 @@ class Runner:
 
     def execute(self, manifest, src, log_path, started):
         self.timeout_s = manifest["timeout_s"]
+        if manifest["recipe"] == COMMAND_RECIPE:
+            return self.execute_command(manifest, src, log_path, started)
         if manifest["recipe"] in GLB_SCRIPTS:
             return self.execute_glb(manifest, src, log_path, started)
         task_id, recipe, params = manifest["task_id"], manifest["recipe"], manifest["params"]
@@ -870,6 +962,175 @@ class Runner:
         digest = file_sha256(path)
         self.storage.upload(self.key("tasks", task_id, "artifacts", name), path)
         return {"name": name, "sha256": digest, "bytes": path.stat().st_size}
+
+    # ------------------------------------------------------------ run-command
+
+    def tree_state(self, workspace):
+        """What the last applied tree held, kept beside the tree, never inside it."""
+        return self.work / workspace / ".mp-tree.json"
+
+    def applied(self, workspace):
+        try:
+            state = json.loads(self.tree_state(workspace).read_text(encoding="utf-8"))
+            return {path: tuple(value) for path, value in state["files"].items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    def apply_tree(self, task, dest):
+        """Make `dest` hold the synced tree, writing only the files that differ from the last tree
+        applied and deleting only files that tree held and this one does not. Files a build made
+        are left alone. A changed file is rewritten in place, with this VM's clock, so cargo sees
+        it as new and its folder's own time does not move.
+
+        A dirty mark is set while applying: after a crash every file is checked by hash once.
+        """
+        workspace, digest = task["workspace"], task["source_sha256"]
+        data = self.storage.get(self.key("sync", "trees", digest + ".json"))
+        if data is None:
+            raise Refusal(f"{MISSING}: the tree itself")
+        entries = parse_tree(data, digest)
+        dest.mkdir(parents=True, exist_ok=True)
+        dirty = self.work / workspace / ".mp-tree.dirty"
+        before = self.applied(workspace)
+        check_all = before is None or dirty.exists()
+        before = before or {}
+        dirty.touch()
+        written = deleted = 0
+        for parts, path, sha, size, executable in entries:
+            target = dest.joinpath(*parts)
+            self.no_link_on_the_way(dest, parts)
+            plain = target.is_file() and not target.is_symlink()
+            if plain and target.stat().st_size == size:
+                if not check_all and before.get(path) == (sha, executable):
+                    continue
+                if check_all and file_sha256(target) == sha:
+                    os.chmod(target, 0o755 if executable else 0o644)
+                    continue
+            fresh = self.tmp / (task["task_id"] + ".file")
+            try:
+                if not self.storage.download(self.key("sync", "files", sha), fresh):
+                    raise Refusal(f"{MISSING}: {path[:200]}")
+                if file_sha256(fresh) != sha:
+                    raise Refusal(f"a synced file does not match its hash: {path[:200]}")
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target)
+                elif target.is_symlink() or (target.exists() and not target.is_file()):
+                    target.unlink()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open(fresh, "rb") as source, open(target, "wb") as out:
+                    shutil.copyfileobj(source, out, 1024 * 1024)
+                os.chmod(target, 0o755 if executable else 0o644)
+                written += 1
+            finally:
+                fresh.unlink(missing_ok=True)
+        wanted = {path for _, path, _, _, _ in entries}
+        for path in sorted(set(before) - wanted):
+            target = dest.joinpath(*path.split("/"))
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+                deleted += 1
+        files = {path: [sha, executable] for _, path, sha, _, executable in entries}
+        self.tree_state(workspace).write_text(json.dumps({"tree": digest, "files": files}),
+                                              encoding="utf-8")
+        dirty.unlink(missing_ok=True)
+        return written, deleted
+
+    @staticmethod
+    def no_link_on_the_way(dest, parts):
+        """A folder a build replaced by a link must not carry a synced file out of the tree."""
+        here = dest
+        for part in parts[:-1]:
+            here = here / part
+            if here.is_symlink():
+                raise Refusal("a link on the host stands where the synced tree has a folder")
+
+    def command_env(self, workspace, task_id, blender):
+        """The command's whole environment: the cargo one, Blender on PATH, software Vulkan."""
+        env = self.child_env(workspace, self.host.sccache_path())
+        if blender:
+            env["PATH"] = f"{blender.parent}{os.pathsep}{env['PATH']}"
+        env["VK_ICD_FILENAMES"] = LAVAPIPE_ICD
+        env["MODELPNT_TASK_ID"] = task_id
+        return env
+
+    def clear_outputs(self, workspace, tree, outputs):
+        """Files left in an output folder by an earlier run would come back as this run's, so
+        they go first. A file the synced tree itself holds there is kept."""
+        synced = set((self.applied(workspace) or {}).keys())
+        for folder in outputs:
+            base = tree.joinpath(*folder.split("/"))
+            if base.is_symlink() or not base.is_dir():
+                continue
+            for path in sorted(base.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+                if path.relative_to(tree).as_posix() in synced:
+                    continue
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+
+    def collect_outputs(self, task_id, tree, outputs, log_path):
+        """Send the output folders' files, each stored once by its hash, and list them."""
+        files, total, truncated = [], 0, False
+        root = tree.resolve()
+        for folder in outputs:
+            base = tree.joinpath(*folder.split("/"))
+            if base.is_symlink() or not base.is_dir():
+                self.note(log_path, f"output folder {folder} was not made")
+                continue
+            for path in sorted(base.rglob("*")):
+                if path.is_symlink() or not path.is_file() or root not in path.resolve().parents:
+                    continue
+                size = path.stat().st_size
+                if len(files) >= MAX_OUTPUT_FILES or total + size > MAX_OUTPUT_BYTES:
+                    truncated = True
+                    break
+                digest = file_sha256(path)
+                key = self.key("sync", "files", digest)
+                if not self.storage.exists(key):
+                    self.storage.upload(key, path)
+                files.append([path.relative_to(tree).as_posix(), digest, size])
+                total += size
+        if truncated:
+            self.note(log_path, f"outputs cut at {len(files)} files: the rest stayed on the host")
+        report = self.tmp / (task_id + ".outputs.json")
+        report.write_text(json.dumps({"protocol": PROTOCOL, "task_id": task_id, "files": files,
+                                      "truncated": truncated}) + "\n", encoding="utf-8")
+        try:
+            return self.upload_artifact(task_id, "outputs.json", report)
+        finally:
+            report.unlink(missing_ok=True)
+
+    def execute_command(self, manifest, tree, log_path, started):
+        task_id, params = manifest["task_id"], manifest["params"]
+        toolchain = {"rustc": None, "cargo": None, "blender": None}
+        if self.storage.exists(self.key("tasks", task_id, "cancel")):
+            self.note(log_path, "cancelled before the command started")
+            return {"state": "cancelled", "exit_code": None}, {"toolchain": toolchain}
+        # Blender is fetched once and kept; a command that does not use it is not held up later.
+        blender = None
+        try:
+            blender = self.host.blender(self.work / "_blender", lambda message: self.note(log_path, message))
+        except RenderSetupError as error:
+            self.note(log_path, f"Blender is not available: {error}")
+        env = self.command_env(manifest["workspace"], task_id, blender)
+        for name in ("rustc", "cargo"):
+            toolchain[name] = tool_version(self.launcher.capture([name, "--version"], tree, env)[1])
+        if blender:
+            toolchain["blender"] = BLENDER_VERSION
+        self.clear_outputs(manifest["workspace"], tree, params["outputs"])
+        self.status(task_id, "running", "command", started, 0)
+        try:
+            process = self.launcher.start(params["command"], tree, env, log_path)
+        except OSError:
+            self.note(log_path, "the command's program could not be started")
+            return {"state": "failed", "exit_code": None}, {"toolchain": toolchain}
+        deadline = self.clock.now() + manifest["timeout_s"]
+        state, exit_code = self.supervise(process, task_id, "command", started, log_path, deadline)
+        if state is None:
+            state = "passed" if exit_code == 0 else "failed"
+        artifacts = []
+        if params["outputs"]:
+            artifacts.append(self.collect_outputs(task_id, tree, params["outputs"], log_path))
+        return {"state": state, "exit_code": exit_code}, {"toolchain": toolchain, "artifacts": artifacts}
 
     # ------------------------------------------------------------ render-glb, decimate-glb
 
@@ -1217,8 +1478,10 @@ def load_config(environ=os.environ, attribute=None):
         value = environ.get(name.upper().replace("-", "_"))
         return value if value else (attribute(name) or default)
     worker = setting("mp-worker") or metadata("instance/name")
+    # The profile is read from instance metadata only: what the VM was provisioned as.
     return Config(setting("mp-bucket"), worker, setting("mp-prefix", "mp"),
-                  setting("mp-idle-shutdown-s", "900"), environ.get("MP_WORK_DIR", "/work"))
+                  setting("mp-idle-shutdown-s", "900"), environ.get("MP_WORK_DIR", "/work"),
+                  attribute("mp-profile"))
 
 
 def main():
