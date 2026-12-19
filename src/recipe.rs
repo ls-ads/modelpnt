@@ -275,6 +275,39 @@ pub const PRODUCES: &[&str] = &[
     "rig",
     "motion",
 ];
+/// What one of a batch recipe's input files is to it, so a pipeline can hand
+/// it an earlier step's product without reading the script. `frames` is an
+/// archive of ordered stills; the weights a recipe is staged are no role.
+pub const TAKES: &[&str] = &["image", "mesh", "prompt", "video", "frames"];
+/// The kinds of primary output file. A `mesh` product can fill a `mesh`
+/// input of a later step, and so can a `rig`, which is a mesh with a skeleton.
+pub const PRODUCT_KINDS: &[&str] = &["mesh", "rig", "motion", "splat", "scene", "hair", "hands"];
+
+/// The product kind that goes with each of `PRODUCES`: the three mesh-making
+/// sorts of recipe all hand on a mesh, and the rest are named alike.
+pub fn product_kind(produces: &str) -> &str {
+    match produces {
+        "object-mesh" | "refiner" | "retopology" => "mesh",
+        other => other,
+    }
+}
+
+/// One file of a batch recipe with what it is: an input and its role in
+/// `takes`, or the primary output and its kind in `product`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Port {
+    /// One of `TAKES` for an input, one of `PRODUCT_KINDS` for the product.
+    pub kind: String,
+    /// The exact file name, as `inputs` or `outputs` lists it.
+    pub file: String,
+}
+
+impl Port {
+    pub fn summary(&self) -> Value {
+        json!({"kind": self.kind, "file": self.file})
+    }
+}
+
 /// Every file a `private-study` recipe writes carries this in its name, so
 /// one that strays into a release is recognised on sight.
 pub const PRIVATE_MARK: &str = "PRIVATE-study";
@@ -311,6 +344,13 @@ pub struct BatchRecipe {
     pub restriction: String,
     /// One of `PRODUCES`; `object-mesh` unless the recipe says.
     pub produces: String,
+    /// `[batch] takes`: the inputs a caller supplies for each run, each with
+    /// its role. Staged weights are inputs too but are not listed here.
+    /// Empty when the recipe does not say.
+    pub takes: Vec<Port>,
+    /// `[batch] product`: the one output a later step would consume, with
+    /// its kind. None when the recipe does not say.
+    pub product: Option<Port>,
     /// Hugging Face repositories the person must have been granted.
     pub gated: Vec<String>,
     /// Every other pinned commit or version the script uses, by name.
@@ -557,6 +597,32 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
     if !PRODUCES.contains(&produces.as_str()) {
         bail!("[batch] `produces` is one of {}", PRODUCES.join(", "));
     }
+    let takes = match body.get("takes") {
+        None => Vec::new(),
+        Some(text) => parse_ports(text, "takes", TAKES, "inputs", &inputs)?,
+    };
+    if body.contains_key("takes") && takes.is_empty() {
+        bail!("[batch] `takes` names at least one input, as `role file`");
+    }
+    let product = match body.get("product") {
+        None => None,
+        Some(text) => {
+            let mut ports = parse_ports(text, "product", PRODUCT_KINDS, "outputs", &outputs)?;
+            if ports.len() != 1 {
+                bail!("[batch] `product` names one output, as `kind file`");
+            }
+            ports.pop()
+        }
+    };
+    // The kind is written out so a pipeline need not know this pairing,
+    // and checked so the two statements cannot drift apart.
+    if let Some(port) = product.as_ref().filter(|port| port.kind != product_kind(&produces)) {
+        bail!(
+            "[batch] a recipe that produces {produces} has a `product` of kind {}, not {}",
+            product_kind(&produces),
+            port.kind
+        );
+    }
     let gated = stated("gated")?;
     if !gated.iter().all(|repo| repository(repo)) {
         bail!("[batch] `gated` lists Hugging Face repositories, `owner/name`");
@@ -589,6 +655,8 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         output_use,
         restriction,
         produces,
+        takes,
+        product,
         gated,
         pins: all.get("pins").cloned().unwrap_or_default(),
         fetch,
@@ -596,6 +664,37 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         runpod_gpus: body.get("runpod_gpus").map(|value| words(value)).unwrap_or_default(),
         runpod_disk_gb,
     })
+}
+
+/// The `kind file` pairs of `[batch] takes` or `product`, separated by
+/// commas. Each kind is one of `kinds` and each file one of `listed`, the
+/// recipe's own `inputs` or `outputs`, and no file is named twice.
+fn parse_ports(text: &str, key: &str, kinds: &[&str], list: &str, listed: &[String]) -> Result<Vec<Port>> {
+    let mut ports: Vec<Port> = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+        let parts: Vec<&str> = item.split_whitespace().collect();
+        let [kind, file] = parts[..] else {
+            bail!(
+                "[batch] `{key}` is written `kind file`, such as `{} {}`; `{item}` is not",
+                kinds[0],
+                listed.first().map_or("name", |name| name.as_str())
+            );
+        };
+        if !kinds.contains(&kind) {
+            bail!("[batch] `{key}` has `{kind}`, which is not one of {}", kinds.join(", "));
+        }
+        if !listed.iter().any(|name| name == file) {
+            bail!("[batch] `{key}` names `{file}`, which is not one of the recipe's `{list}`");
+        }
+        if ports.iter().any(|port| port.file == file) {
+            bail!("[batch] `{key}` names `{file}` twice");
+        }
+        ports.push(Port {
+            kind: kind.to_string(),
+            file: file.to_string(),
+        });
+    }
+    Ok(ports)
 }
 
 /// A batch recipe file, with the scripts it names: the entry first, each
@@ -657,6 +756,8 @@ impl BatchRecipe {
             "licence": self.licence, "licence_url": self.licence_url,
             "output_use": self.output_use, "restriction": self.restriction,
             "produces": self.produces, "output_folder": self.output_folder(),
+            "takes": self.takes.iter().map(Port::summary).collect::<Vec<_>>(),
+            "product": self.product.as_ref().map(Port::summary),
             "gated": self.gated, "pins": self.pins, "params": self.params,
             "fetch": self.fetch.iter().map(Fetch::summary).collect::<Vec<_>>(),
             "unverified": self.unverified(),
@@ -883,6 +984,92 @@ mod tests {
         revision = 0123456789abcdef0123456789abcdef01234567\n[batch]\nentry = run.py\ninputs = source.png\n\
         outputs = candidate.glb, result.json\nmin_vram_gb = 16\naccelerators = L4, T4\nlicence = MIT\n\
         licence_url = https://example.test/licence\noutput_use = releasable\ngated =\n";
+
+    #[test]
+    fn a_batch_recipe_states_what_it_takes_and_its_one_product() {
+        let stated = |takes: &str, product: &str| {
+            let mut text = BATCH.replace("inputs = source.png", "inputs = source.png, coarse.glb, weights.tar");
+            for (key, value) in [("takes", takes), ("product", product)] {
+                if !value.is_empty() {
+                    text = text.replace("gated =", &format!("{key} = {value}\ngated ="));
+                }
+            }
+            parse_batch(&text)
+        };
+        // Neither is required: a recipe that says nothing has no ports.
+        let silent = stated("", "").unwrap();
+        assert!(silent.takes.is_empty() && silent.product.is_none());
+        assert_eq!(silent.summary()["takes"], json!([]));
+        assert_eq!(silent.summary()["product"], Value::Null);
+
+        let recipe = stated("image source.png, mesh coarse.glb", "mesh candidate.glb").unwrap();
+        let summary = recipe.summary();
+        assert_eq!(
+            summary["takes"],
+            json!([{"kind": "image", "file": "source.png"}, {"kind": "mesh", "file": "coarse.glb"}])
+        );
+        assert_eq!(summary["product"], json!({"kind": "mesh", "file": "candidate.glb"}));
+
+        for (takes, product, expected) in [
+            ("picture source.png", "", "not one of image, mesh"),
+            ("image other.png", "", "not one of the recipe's `inputs`"),
+            ("image", "", "written `kind file`"),
+            ("image source.png extra", "", "written `kind file`"),
+            ("image source.png, image source.png", "", "twice"),
+            (" ", "", "at least one input"),
+            ("", "mesh other.glb", "not one of the recipe's `outputs`"),
+            ("", "model candidate.glb", "not one of mesh, rig"),
+            ("", "mesh candidate.glb, mesh result.json", "names one output"),
+            ("", " ", "names one output"),
+            // The BATCH recipe produces an object-mesh, whose product is a mesh.
+            ("", "splat candidate.glb", "produces object-mesh"),
+        ] {
+            let error = stated(takes, product).unwrap_err().to_string();
+            assert!(error.contains(expected), "{takes} / {product}: {error}");
+        }
+        for produces in PRODUCES {
+            assert!(PRODUCT_KINDS.contains(&product_kind(produces)), "{produces}");
+        }
+    }
+
+    #[test]
+    fn every_shipped_batch_recipe_states_its_inputs_and_product_for_chaining() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
+        let mut ports = BTreeMap::new();
+        for entry in fs::read_dir(&folder).unwrap() {
+            let file = entry.unwrap().path().join("recipe.ini");
+            let Ok(text) = fs::read_to_string(&file) else { continue };
+            if !text.contains("kind = batch") {
+                continue;
+            }
+            let recipe = parse_batch(&text).unwrap_or_else(|error| panic!("{}: {error:#}", file.display()));
+            assert!(!recipe.takes.is_empty(), "{} states no `takes`", recipe.name);
+            let product = recipe
+                .product
+                .clone()
+                .unwrap_or_else(|| panic!("{} states no `product`", recipe.name));
+            let takes: Vec<String> = recipe
+                .takes
+                .iter()
+                .map(|port| format!("{} {}", port.kind, port.file))
+                .collect();
+            ports.insert(
+                recipe.name.clone(),
+                format!("{} -> {} {}", takes.join(", "), product.kind, product.file),
+            );
+        }
+        // The chain the retopology and rigging recipes were written for:
+        // each step's input is the kind of thing the step before hands on.
+        assert_eq!(ports["trellis2-512"], "image source.png -> mesh candidate.glb");
+        assert_eq!(ports["meshanything"], "mesh mesh.glb -> mesh retopo.glb");
+        assert_eq!(ports["unirig"], "mesh mesh.glb -> rig rigged.glb");
+        assert_eq!(
+            ports["hi3d-refine"],
+            "image source.png, mesh coarse.glb -> mesh refined.glb"
+        );
+        assert_eq!(ports["momask"], "prompt prompt.txt -> motion motion.bvh");
+        assert_eq!(ports["gvhmr"], "video video.mp4 -> motion motion.pt");
+    }
 
     #[test]
     fn a_batch_recipe_needs_no_port_context_or_tokenizer() {

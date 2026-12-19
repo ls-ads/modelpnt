@@ -36,7 +36,7 @@ Reading the table:
 - Smallest documented GPU is what upstream names, not what was tried here.
 - Gates are Hugging Face repositories the person must be granted. No token reaches the runtime. `trellis2-512` and `pixal3d` pin their gated DINOv3 files in a `[fetch]` section, and modelpnt downloads those on the person's machine with the person's key and stages them in the bucket. Every other recipe's gated snapshot is not pinned yet (`UNVERIFIED`), so the person stages their own approved copy as inputs, and the recipe's README says how.
 - `run.py`: `inference` means the stages are written, ending in upstream's own command line or pipeline. `refuses` means the recipe is a complete description and the script stops with "not implemented", because upstream has no one-shot command that could be written credibly without reading its code.
-- `retopology` rows take a mesh, not an image: `mesh.glb` is another recipe's GLB, and the result is a low-poly, untextured mesh of at most 800 (`meshanything`), 1600 (`meshanything-v2`) or about 8000 (`bpt`) faces. Their weights are public and pinned under `[fetch]`, so modelpnt stages them like the gated DINOv3 files and the runtime asks Hugging Face for nothing. `edgerunner` refuses because NVIDIA has published no checkpoint. See [chaining](../docs/cloud-art.md#chaining-a-retopology-recipe-after-an-image-to-3d-one).
+- `retopology` rows take a mesh, not an image: `mesh.glb` is another recipe's GLB, and the result is a low-poly, untextured mesh of at most 800 (`meshanything`), about 1600 (`meshanything-v2`, whose live runs gave up to 1725) or about 8000 (`bpt`) faces. `meshanything` and `meshanything-v2` have each finished a run on a Colab A100 and a RunPod RTX 3070; `bpt` has not finished one. Their weights are public and pinned under `[fetch]`, so modelpnt stages them like the gated DINOv3 files and the runtime asks Hugging Face for nothing. `edgerunner` refuses because NVIDIA has published no checkpoint. See [chaining](../docs/cloud-art.md#chaining-a-retopology-recipe-after-an-image-to-3d-one).
 - `direct3d-v3` covers both `wushuang98/Direct3D-V3` and `wushuang98/Direct3D-V3-1.1` through its `variant` param. `Comfy-Org/Direct3D-v3` is a ComfyUI packaging of the same weights and has no recipe.
 
 ## Shared code
@@ -47,7 +47,7 @@ Reading the table:
 for d in recipes/*/; do ls "$d"test_*.py >/dev/null 2>&1 && python -B -m unittest discover -s "$d"; done
 ```
 
-`cargo test` loads every `recipes/*/recipe.ini` of kind batch and fails on one that does not parse or lacks a full revision, a licence, a valid `output_use` with its `restriction`, or a valid `produces`.
+`cargo test` loads every `recipes/*/recipe.ini` of kind batch and fails on one that does not parse or lacks a full revision, a licence, a valid `output_use` with its `restriction`, or a valid `produces`, and on one that does not state `takes` and `product`: the files a caller supplies with their roles, and the one output a later step would take with its kind ([how they are written](../docs/cloud-art.md#what-a-batch-recipe-is)).
 
 ## Rigging and motion recipes
 

@@ -39,7 +39,7 @@ EXCLUDED = "the European Union, the United Kingdom and South Korea, where the li
 
 
 def needs(_recipe):
-    return retopo.needs(flash_attn=False)
+    return retopo.needs(flash_attn=False, more=("trimesh",))
 
 
 def check(recipe):
@@ -60,7 +60,8 @@ def stage_gpu(run, _inputs):
 
 
 def stage_install(run, _inputs):
-    return retopo.install(run.recipe, URL, flash_attn=False, skip=SKIPPED)
+    # trimesh is held at its pin: upstream's loader needs the older one.
+    return retopo.install(run.recipe, URL, flash_attn=False, held=("trimesh",), skip=SKIPPED)
 
 
 def stage_generate(run, inputs):
