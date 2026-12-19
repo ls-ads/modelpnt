@@ -693,11 +693,24 @@ fn pods_of(runpod: &Runpod, run: &Run) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Whether RunPod refused a request about a Pod as a conflict (HTTP 409).
+/// It does that while the Pod is between running and gone: a batch Pod
+/// ends itself, so a read often arrives just then. Nothing has failed, and
+/// the same request succeeds moments later.
+fn ending(error: &anyhow::Error) -> bool {
+    provider::status_of(error) == Some(409)
+}
+
 /// Terminate every Pod of a run and record that none is left.
 fn remove_pods(ops: &Ops, runpod: &Runpod, run: &mut Run) -> Result<Vec<String>> {
     let ids = pods_of(runpod, run)?;
     for id in &ids {
         if let Err(error) = provider::terminate(runpod, id) {
+            // Already on its way out: not a teardown that failed, so
+            // `status` is not told the Pod is stuck. The caller decides.
+            if ending(&error) {
+                return Err(error);
+            }
             ops.ledger.teardown_failed(id, "terminate failed")?;
             return Err(error.context(format!(
                 "Pod {id} of batch {} could not be terminated and may still bill: \
@@ -759,7 +772,11 @@ fn close(ops: &Ops, run: &mut Run, fallback: &str) -> Result<Value> {
 fn sweep(ops: &Ops, runpod: &Runpod) -> Result<Vec<Value>> {
     let mut ended = Vec::new();
     for mut run in ledger_runs(ops)?.into_iter().filter(Run::overdue) {
-        let ids = remove_pods(ops, runpod, &mut run)?;
+        let ids = match remove_pods(ops, runpod, &mut run) {
+            // Ending by itself right now: the next command sees it gone.
+            Err(error) if ending(&error) => continue,
+            removed => removed?,
+        };
         close(ops, &mut run, "deadline")?;
         ended.push(json!({"batch_id": run.text("batch_id"), "pods_terminated": ids, "state": run.state()}));
     }
@@ -1281,6 +1298,33 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
     Ok(result)
 }
 
+/// What a read or a stop answers when RunPod said the run's Pod is in the
+/// middle of ending: the run as the ledger has it, and what to do. An error
+/// that is anything else is passed on.
+fn or_ending(ops: &Ops, args: &Value, answer: Result<Value>) -> Result<Value> {
+    let error = match answer {
+        Err(error) if ending(&error) => error,
+        other => return other,
+    };
+    let Ok(run) = find_run(ops, args["batch_id"].as_str().unwrap_or_default()) else {
+        return Err(error);
+    };
+    let mut result = run.summary();
+    // A run whose end was already read keeps that state; one still open
+    // is on its way to an end the next read will name.
+    if run.open() {
+        result["state"] = json!("ending");
+    }
+    result["pod"] = json!("ending");
+    result["next"] = json!(format!(
+        "the Pod is ending: RunPod answered a conflict (HTTP 409), which it does while a Pod shuts down. Nothing \
+         failed. Call show_batch again in a few seconds to record how the run ended; the Pod is gone by {} at the \
+         latest",
+        run.text("stop_at")
+    ));
+    Ok(result)
+}
+
 fn stop(ops: &Ops, runpod: &Runpod, args: &Value) -> Result<Value> {
     let mut run = find_run(ops, args["batch_id"].as_str().unwrap_or_default())?;
     if run.pod_gone() {
@@ -1311,8 +1355,8 @@ pub fn call(ops: &Ops, tool: &str, args: &Value, time: Duration) -> Result<Value
     let mut result = match (tool, &work) {
         ("plan_batch", Some(job)) => plan(ops, &runpod, &outside, job),
         ("run_batch", Some(job)) => run(ops, &runpod, &outside, job, time),
-        ("show_batch", _) => show(ops, &runpod, &outside, args),
-        ("stop_batch", _) => stop(ops, &runpod, args),
+        ("show_batch", _) => or_ending(ops, args, show(ops, &runpod, &outside, args)),
+        ("stop_batch", _) => or_ending(ops, args, stop(ops, &runpod, args)),
         _ => Err(anyhow!("unknown batch operation")),
     }?;
     if !swept.is_empty() {

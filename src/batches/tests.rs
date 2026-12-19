@@ -39,6 +39,9 @@ struct Account {
     land: Option<Value>,
     /// A data center RunPod's by-country listing leaves out.
     unlisted: Option<&'static str>,
+    /// Answer this request about a Pod ("GET" or "POST") with 409 Conflict,
+    /// as RunPod does while the Pod is shutting down.
+    conflict: Option<&'static str>,
 }
 
 fn catalog() -> Value {
@@ -113,6 +116,9 @@ fn serve(account: Arc<Mutex<Account>>) -> (String, Seen) {
         let pod_id = path
             .strip_prefix("/pods/")
             .map(|rest| rest.split('/').next().unwrap().to_string());
+        if pod_id.is_some() && account.conflict == Some(method) {
+            return (409, json!({"title": "Conflict", "detail": "pod is terminating"}));
+        }
         match (method, path) {
             ("GET", path) if path.starts_with("/catalog/gpus?") => (200, catalog_for(path, account.unlisted)),
             ("GET", "/pods") => (200, json!({"pods": account.pods})),
@@ -807,6 +813,71 @@ fn a_pod_that_ended_itself_is_closed_with_what_its_launcher_stored() {
         (&json!("interrupted"), &json!("gone"))
     );
     assert!(world.pods().is_empty());
+}
+
+#[test]
+fn a_pod_caught_in_the_middle_of_ending_is_reported_as_ending_not_as_an_error() {
+    let world = world();
+    let started = world.run(json!({})).unwrap();
+    let batch_id = &started["batch_id"];
+    let show = |world: &World| {
+        let args = json!({"batch_id": batch_id});
+        or_ending(&world.ops, &args, world.show(batch_id, json!({})))
+    };
+    // The run finished and released its Pod; RunPod is shutting it down
+    // and refuses the terminate this read sends as well.
+    *world.fake.status.borrow_mut() = json!({"state": "finished", "exit_code": 0, "storage": {"state": "ok"}});
+    world.account.lock().unwrap().conflict = Some("POST");
+    let shown = show(&world).unwrap();
+    assert_eq!((&shown["state"], &shown["pod"]), (&json!("finished"), &json!("ending")));
+    let next = shown["next"].as_str().unwrap();
+    assert!(
+        next.contains("Nothing failed") && next.contains("show_batch again"),
+        "{next}"
+    );
+    // Nothing is marked as a teardown that failed, and the Pod stays in
+    // `status` until it is seen gone.
+    let working = world.ops.ledger.working_pods().unwrap();
+    assert!(working.len() == 1 && working[0].teardown_error.is_none());
+    // The next read finds it gone and closes the record.
+    world.account.lock().unwrap().conflict = None;
+    world.account.lock().unwrap().pods.clear();
+    let shown = show(&world).unwrap();
+    assert_eq!((&shown["state"], &shown["pod"]), (&json!("finished"), &json!("gone")));
+    assert!(world.ops.ledger.working_pods().unwrap().is_empty());
+
+    // The same when it is the read of the Pod that RunPod refuses, before
+    // anything was learned of the run's end: the run is `ending`.
+    let started = world.run(json!({})).unwrap();
+    let batch_id = &started["batch_id"];
+    let show = |world: &World| {
+        let args = json!({"batch_id": batch_id});
+        or_ending(&world.ops, &args, world.show(batch_id, json!({})))
+    };
+    world.account.lock().unwrap().conflict = Some("GET");
+    let shown = show(&world).unwrap();
+    assert_eq!((&shown["state"], &shown["pod"]), (&json!("ending"), &json!("ending")));
+    // A stop meanwhile is not an error either, and claims nothing.
+    world.account.lock().unwrap().conflict = Some("POST");
+    let args = json!({"batch_id": batch_id});
+    let stopped = or_ending(&world.ops, &args, stop(&world.ops, &world.runpod, &args)).unwrap();
+    assert_eq!(
+        (&stopped["state"], &stopped["pod"]),
+        (&json!("ending"), &json!("ending"))
+    );
+    // Past its time and still refusing: the sweep leaves it for the next
+    // command instead of failing this one.
+    world.expire(batch_id);
+    assert!(sweep(&world.ops, &world.runpod).unwrap().is_empty());
+    world.account.lock().unwrap().conflict = None;
+    assert_eq!(sweep(&world.ops, &world.runpod).unwrap().len(), 1);
+    // Any other refusal is still an error.
+    let other = anyhow!(provider::ProviderError {
+        status: 500,
+        code: "oops".into(),
+        capacity: false
+    });
+    assert!(or_ending(&world.ops, &args, Err(other)).is_err());
 }
 
 #[test]
