@@ -1669,6 +1669,16 @@ fn json_output_is_the_mcp_result() {
         assert!(!failed, "{tool}: {text}");
         let mut mcp: Value = serde_json::from_str(&text).unwrap();
         mcp.as_object_mut().unwrap().remove("data_note");
+        // Over MCP, status also says what the server itself holds.
+        if *tool == "status" {
+            assert!(
+                mcp["server"]["powers_on"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("content"))
+            );
+            mcp.as_object_mut().unwrap().remove("server");
+        }
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap(),
             mcp,
