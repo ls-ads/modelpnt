@@ -353,16 +353,12 @@ fn a_plan_shows_the_chain_its_use_what_to_send_and_asks_nobody_anything() {
     // No session is recorded: the plan says what to call, and allocates nothing.
     assert_eq!(plan["runs"]["first"]["tool"], "start_session");
     assert_eq!(plan["problems"], json!([]));
-    // On RunPod the first step has no finished run, and the plan says so.
+    // On RunPod every step has a finished run too, so nothing is flagged.
     let mut on_runpod = args.clone();
     on_runpod["target"] = json!("runpod");
     let plan = call_with(&bare, &outside, "plan_pipeline", &on_runpod, inputs::AGENT_TIME).unwrap()["plan"].clone();
     assert_eq!(plan["runs"]["calls"], 3);
-    let problems = plan["problems"].to_string();
-    assert!(
-        problems.contains("step 1 (trellis2-512) has no finished live run on runpod: unknown"),
-        "{problems}"
-    );
+    assert_eq!(plan["problems"], json!([]));
     // A motion's input is text, sent as text.
     let motion = json!({"pipeline": "motion", "bucket": BUCKET, "prefix": "art/walk"});
     let plan = call_with(&bare, &outside, "plan_pipeline", &motion, inputs::AGENT_TIME).unwrap()["plan"].clone();

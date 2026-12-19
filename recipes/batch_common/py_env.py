@@ -131,7 +131,22 @@ def system_libraries(libraries, call=subprocess.check_call, present=loadable, wh
     missing ones are installed with apt, and if that cannot be done the
     stage stops in one line naming the packages. Returns what was done."""
     missing = [name for name in libraries if not present(name)]
-    packages = sorted({SYSTEM_PACKAGES[name] for name in missing})
+    return _apt(missing, SYSTEM_PACKAGES, present, call, which, root)
+
+
+# A program a recipe runs, and the Debian/Ubuntu package it is in.
+SYSTEM_PROGRAMS = {"git-lfs": "git-lfs"}
+
+
+def system_programs(programs, call=subprocess.check_call, which=shutil.which, root=None):
+    """The same for programs: the runpod/pytorch image has git but not
+    git-lfs (measured: HY-Motion's first RunPod run stopped there)."""
+    found = lambda name: bool(which(name))  # noqa: E731
+    return _apt([name for name in programs if not found(name)], SYSTEM_PROGRAMS, found, call, which, root)
+
+
+def _apt(missing, provides, present, call, which, root):
+    packages = sorted({provides[name] for name in missing})
     if not packages:
         return {"missing": [], "installed": []}
     if root is None:

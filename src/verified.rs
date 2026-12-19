@@ -270,21 +270,28 @@ mod tests {
     fn the_record_says_what_ran_where_and_nothing_more() {
         let record = record();
         assert!(record.passed("trellis2-512", "colab"));
+        assert!(record.passed("trellis2-512", "runpod"));
+        assert_eq!(record.cell("trellis2-512"), "Colab A100, RunPod RTX A5000");
         // Started, end not seen: not a pass.
-        assert!(!record.passed("trellis2-512", "runpod"));
-        assert_eq!(record.of("trellis2-512")["runpod"]["result"], "unknown");
-        assert!(!record.passed("bpt", "colab") && !record.passed("bpt", "runpod"));
-        assert_eq!(record.of("bpt")["runpod"]["result"], "not run");
-        assert_eq!(record.cell("bpt"), "no (failed on Colab A100)");
+        let started = parse("[unirig runpod]\nresult = unknown\ndate = 2026-12-18\ngpu = RTX 4090\n").unwrap();
+        assert!(!started.passed("unirig", "runpod"));
+        assert_eq!(started.cell("unirig"), "no");
+        assert!(!record.passed("bpt", "colab") && record.passed("bpt", "runpod"));
+        assert_eq!(record.of("bpt")["colab"]["result"], "failed");
+        // A failure elsewhere is not shown beside a pass.
+        assert_eq!(record.cell("bpt"), "RunPod RTX A5000");
+        let failed = parse("[bpt colab]\nresult = failed\ndate = 2026-12-18\ngpu = A100\n").unwrap();
+        assert_eq!(failed.cell("bpt"), "no (failed on Colab A100)");
         assert_eq!(record.cell("skintokens"), "Colab A100, RunPod RTX A4000");
-        assert_eq!(record.cell("hunyuan3d-21"), "no");
+        assert_eq!(record.cell("hunyuan3d-21"), "RunPod RTX 2000 Ada");
         assert_eq!(record.of("hunyuan3d-21")["colab"]["result"], "not run");
         assert_eq!(record.total_s("trellis2-512"), Some(29 * 60));
         assert_eq!(record.total_s("unirig"), None);
         assert_eq!(record.of("meshanything-v2")["measured"]["faces"], "1687-1725");
         let summary = record.summary();
         assert!(summary["colab"].as_array().unwrap().contains(&json!("momask")));
-        assert!(!summary["runpod"].as_array().unwrap().contains(&json!("trellis2-512")));
+        assert!(summary["runpod"].as_array().unwrap().contains(&json!("trellis2-512")));
+        assert!(!summary["colab"].as_array().unwrap().contains(&json!("hy-motion-1")));
     }
 
     #[test]

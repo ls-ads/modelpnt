@@ -231,6 +231,22 @@ class EnvironmentTest(Folder):
                                     which=lambda _n: "/usr/bin/apt-get", root=True)
         self.assertIn("even after installing", str(refused.exception))
 
+    def test_a_missing_program_is_installed_with_apt(self):
+        have, calls = {"apt-get"}, []
+
+        def apt(words):
+            calls.append(words)
+            if "install" in words:
+                have.add("git-lfs")
+
+        found = lambda name: "/usr/bin/" + name if name in have else None  # noqa: E731
+        self.assertEqual(py_env.system_programs(("git-lfs",), call=apt, which=found, root=True),
+                         {"missing": ["git-lfs"], "installed": ["git-lfs"]})
+        self.assertEqual(calls[1][-1], "git-lfs")
+        calls.clear()
+        self.assertEqual(py_env.system_programs(("git-lfs",), call=apt, which=found)["installed"], [])
+        self.assertEqual(calls, [])
+
     def test_a_module_that_does_not_import_fails_the_install_stage(self):
         found = {"torch": "2.6.0", "open3d": "not importable: ImportError: libEGL.so.1: cannot open"}
         py_env.importable(found, ("torch",))

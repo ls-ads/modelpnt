@@ -1,6 +1,6 @@
 # hy-motion-1
 
-HY-Motion 1.0 (`tencent/HY-Motion-1.0`) turns one line of English into one humanoid skeletal animation: `prompt.txt` in, `motion.fbx` out, at 30 frames a second on upstream's own humanoid template. A `kind = batch` recipe, `owner-accepted`. **Not yet run**: the facts come from upstream's README, `ckpts/README.md`, `local_infer.py` and licence at the pinned commit and the Hugging Face file list, read on 2026-12-18.
+HY-Motion 1.0 (`tencent/HY-Motion-1.0`) turns one line of English into one humanoid skeletal animation: `prompt.txt` in, `motion.fbx` out, at 30 frames a second on upstream's own humanoid template. A `kind = batch` recipe, `owner-accepted`. **Passed on RunPod** (A40, 2026-12-19, batch `b-ca076cf2a4a4`): install 2.6 min, generate 35 s, a 16.8 MB FBX, 23.6 GB peak by nvidia-smi; see [`verified.ini`](../verified.ini). The other facts come from upstream's README, `ckpts/README.md`, `local_infer.py` and licence at the pinned commit and the Hugging Face file list, read on 2026-12-18.
 
 | | |
 | --- | --- |
@@ -21,7 +21,9 @@ HY-Motion 1.0 (`tencent/HY-Motion-1.0`) turns one line of English into one human
 
 **No SMPL files.** The skeleton is upstream's own template, shipped in its repository as Git LFS files. The FBX is the official path to a retargetable animation.
 
-**Unverified.** That the image has `git-lfs`. That `fbxsdkpy` imports; without it upstream writes no file and the run fails. Upstream draws its seeds at random, so a run is not reproducible. The FBX is checked by header and size only: no reader here opens it. The CLIP model card states no licence field. Install time, run time, peak memory.
+**git-lfs.** The runpod/pytorch image has none: the install stage installs it with apt, checks the code out with LFS smudging off, then runs `git lfs pull`.
+
+**Unverified.** That `fbxsdkpy` imports on another image; without it upstream writes no file and the run fails. The environment's `diffusers` does not import (huggingface_hub too new for it); inference never imports it. Upstream draws its seeds at random, so a run is not reproducible. The FBX is checked by header and size only: no reader here opens it. The CLIP model card states no licence field. Install time, run time, peak memory.
 
 ## Run
 

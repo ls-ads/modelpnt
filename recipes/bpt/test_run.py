@@ -48,9 +48,20 @@ class BptTest(retopo_cases.Cases, unittest.TestCase):
         self.assertEqual(self.recipe["pins"]["trimesh"], "4.5.3")
         self.assertIn("trimesh", recipe_run.needs(self.recipe))
         installed = []
+        upstream = Path("upstream")
+        upstream.mkdir()
+        (upstream / "main.py").write_text(
+            "    model = model.half()\n    pc = data['pc_normal'].cuda().half(),\n", encoding="utf-8")
         with mock.patch.object(recipe_run.retopo, "install", side_effect=lambda *a, **k: installed.append(k)):
             recipe_run.stage_install(stages.Run(self.pinned(), self.out), self.inputs)
         self.assertEqual(installed[0]["held"], ("trimesh",))
+        # fp16 sampling died on NaNs: main.py is run in full precision.
+        self.assertEqual((upstream / "main.py").read_text(encoding="utf-8"),
+                         "    model = model.float()\n    pc = data['pc_normal'].cuda().float(),\n")
+        recipe_run.full_precision(upstream / "main.py")
+        (upstream / "main.py").write_text("model = model.cuda()\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            recipe_run.full_precision(upstream / "main.py")
         self.assertEqual(recipe_run.SKIPPED, ("open3d-python",))
         self.assertIn("requirements", self.recipe["unverified"])
         self.assertEqual(self.recipe["pins"]["torch_index"], "https://download.pytorch.org/whl/cu121")
