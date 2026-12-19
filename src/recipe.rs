@@ -1604,6 +1604,18 @@ mod tests {
             if recipe.produces == "retopology" {
                 continue;
             }
+            // Stable Audio's gated weights are its own checkpoint, pinned
+            // the same way; the recipe's own tests hold each file.
+            if recipe.name == "stable-audio-3" {
+                assert!(
+                    recipe
+                        .fetch
+                        .iter()
+                        .all(|f| f.repo == recipe.checkpoint && f.revision == recipe.revision)
+                );
+                assert!(recipe.gated.contains(&recipe.checkpoint) && recipe.gated.len() == 1);
+                continue;
+            }
             // The three DINOv3 files, from the repository and commit the
             // recipe already pins by name.
             let inputs: Vec<&str> = recipe.fetch.iter().map(|f| f.input.as_str()).collect();
@@ -1630,7 +1642,14 @@ mod tests {
         declaring.sort();
         assert_eq!(
             declaring,
-            ["bpt", "meshanything", "meshanything-v2", "pixal3d", "trellis2-512"]
+            [
+                "bpt",
+                "meshanything",
+                "meshanything-v2",
+                "pixal3d",
+                "stable-audio-3",
+                "trellis2-512"
+            ]
         );
     }
 
@@ -1879,6 +1898,7 @@ mod tests {
                 "puppeteer",
                 "puppeteer-anim",
                 "skintokens",
+                "stable-audio-3",
                 "stable-fast-3d",
                 "stable-point-aware-3d",
                 "trellis2-512",
