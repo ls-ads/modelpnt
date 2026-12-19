@@ -51,6 +51,10 @@
 //!   both faces and reported in the result.
 //! - `verified` — the capability record: which batch recipe has run on
 //!   which platform and what was measured, from `recipes/verified.ini`.
+//! - `pipelines` — batch recipes run as one chain, each step's product
+//!   the next step's input: checked from the recipes' declarations, queued
+//!   whole on a Colab session, or one RunPod Pod a step. Definitions are
+//!   `recipes/pipelines/*.ini`.
 //! - `provider` — the provider interface, and Runpod and Google Cloud behind it.
 //! - `recipe` — what to deploy, pinned.
 //! - `ledger` — SQLite: deployments, events, configs, benchmarks, experiments,
@@ -89,6 +93,7 @@ pub mod load;
 pub mod machine;
 pub mod mcp;
 pub mod ops;
+pub mod pipelines;
 pub mod provider;
 pub mod recipe;
 mod runpod_balance;

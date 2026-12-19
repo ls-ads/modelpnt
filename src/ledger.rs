@@ -609,6 +609,12 @@ impl Ledger {
         Ok(())
     }
 
+    /// Every event of a pipeline, oldest first: each carries the whole
+    /// record as it then stood, so the last one is the pipeline now.
+    pub(crate) fn pipeline_events(&self) -> Result<Vec<(f64, String, Value)>> {
+        self.run_events("run_pipeline", "pipeline_id")
+    }
+
     /// Every event of a RunPod batch run, oldest first, as `colab_events`.
     pub(crate) fn batch_events(&self) -> Result<Vec<(f64, String, Value)>> {
         self.run_events("run_batch", "batch_id")

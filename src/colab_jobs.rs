@@ -82,6 +82,12 @@ pub(crate) struct Job {
     pub(crate) vram_gb: Option<i64>,
     /// Run alone on the card, whatever it declares.
     pub(crate) exclusive: bool,
+    /// A pipeline step: the run on the same session that must finish
+    /// before this one starts. The session's supervisor waits for it.
+    pub(crate) needs: Option<String>,
+    /// A pipeline step: the product of the step before, which the launcher
+    /// makes this run's input (`link_input` in colab_launcher.py).
+    pub(crate) input_from: Option<Value>,
 }
 
 /// The largest card Colab hands out is an 80 GB A100. (table: `vram_gb`)
@@ -242,6 +248,8 @@ pub(crate) fn job(args: &Value) -> Result<Job> {
         bucket: bucket.map(str::to_string),
         prefix: prefix.map(str::to_string),
         recipe,
+        needs: None,
+        input_from: None,
     })
 }
 
@@ -585,6 +593,9 @@ fn job_file(job: &Job, colab_id: &str, stop_at: f64) -> Value {
     if let Some(cache) = &job.cache_prefix {
         file["cache_prefix"] = json!(cache);
     }
+    if let Some(source) = &job.input_from {
+        file["input_from"] = source.clone();
+    }
     match &job.session_id {
         // The session's supervisor owns the runtime's release, and decides
         // by these what may run beside this job.
@@ -592,6 +603,9 @@ fn job_file(job: &Job, colab_id: &str, stop_at: f64) -> Value {
             file["session_id"] = json!(id);
             file["vram_gb"] = json!(job.vram_gb);
             file["exclusive"] = json!(job.exclusive);
+            if let Some(needs) = &job.needs {
+                file["needs"] = json!(needs);
+            }
         }
         // A run with a runtime of its own gives it back itself.
         None => {
@@ -753,7 +767,7 @@ pub(crate) fn close_gone(ops: &Ops, run: &Run, otherwise: &str) -> Result<Option
     }))
 }
 
-fn show(ops: &Ops, client: &dyn Colab, args: &Value) -> Result<Value> {
+pub(crate) fn show(ops: &Ops, client: &dyn Colab, args: &Value) -> Result<Value> {
     let run = find_run(ops, args["colab_id"].as_str().unwrap_or_default())?;
     let name = run.text("runtime");
     let mut result = run.summary();
@@ -1232,6 +1246,8 @@ pub(crate) mod tests {
                 "NVIDIA A100-SXM4-40GB\n".to_string()
             } else if supervisor && code.contains("'--status'") {
                 self.supervisor.borrow().to_string()
+            } else if supervisor && code.contains("'--cancel'") {
+                json!({"cancelled":true,"state":"queued"}).to_string()
             } else if supervisor && code.contains("'--token'") {
                 json!({"delivered":true}).to_string()
             } else if code.contains("'--status'") {

@@ -242,6 +242,25 @@ pub(crate) fn bucket() -> (String, Arc<Mutex<BucketState>>) {
             let location = format!("{}{}&upload_id={id}", own.lock().unwrap(), request.path);
             return Reply::new(200).header("Location", &location);
         }
+        if request.method == "POST" && param("uploadType").as_deref() == Some("media") {
+            state
+                .objects
+                .insert(param("name").unwrap(), (request.body.clone(), BTreeMap::new()));
+            return Reply::new(200).json(&json!({}));
+        }
+        // A copy inside the bucket: .../o/FROM/rewriteTo/b/BUCKET/o/TO.
+        if let Some((from, to)) = path.split_once("/rewriteTo/") {
+            assert_eq!(request.method, "POST");
+            let from = unescape(from.rsplit('/').next().unwrap());
+            let to = unescape(to.rsplit('/').next().unwrap());
+            return match state.objects.get(&from).cloned() {
+                Some(object) => {
+                    state.objects.insert(to, object);
+                    Reply::new(200).json(&json!({"done": true}))
+                }
+                None => Reply::new(404),
+            };
+        }
         let name = unescape(path.rsplit('/').next().unwrap());
         match request.method.as_str() {
             "GET" if param("alt").as_deref() == Some("media") => match state.objects.get(&name) {

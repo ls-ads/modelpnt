@@ -303,6 +303,19 @@ pub(crate) fn check(ops: &Ops, tool: &str, args: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The Python that asks a session's supervisor to end one run: unqueued if
+/// it is still waiting, stopped by its launcher if it is running.
+pub(crate) fn cancel_cell(session_id: &str, colab_id: &str) -> String {
+    let dir = session_dir(session_id);
+    format!(
+        "import subprocess, sys\n\
+         print(subprocess.run([sys.executable, '{dir}/{}', '{dir}', '--cancel', '{}'], \
+         capture_output=True, text=True, timeout=120).stdout)\n",
+        SUPERVISOR.0,
+        colab_jobs::run_dir(colab_id)
+    )
+}
+
 /// The Python that asks a session's supervisor something in one short call.
 pub(crate) fn ask(session_id: &str, mode: &str, with_token: bool) -> String {
     let dir = session_dir(session_id);

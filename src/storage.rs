@@ -110,7 +110,22 @@ enum Ask<'a> {
     RunStatus {
         folder: &'a str,
     },
+    /// A pipeline's own record, `pipeline.json`, at the top of its folder.
+    Record,
+    /// Copy a batch run's product, inside the bucket, to be an input of
+    /// the run under another prefix: a pipeline's next step.
+    Feed {
+        folder: &'a str,
+        file: &'a str,
+        to_prefix: &'a str,
+        name: &'a str,
+        /// Where a long copy goes on from.
+        token: Option<&'a str>,
+    },
 }
+
+/// The file a pipeline keeps at the top of its folder.
+pub const PIPELINE_RECORD: &str = "pipeline.json";
 
 /// The method and the path with its query for a request, refused unless
 /// every name in it is one the layout has.
@@ -158,6 +173,40 @@ fn shape(bucket: &str, prefix: &str, ask: Ask) -> Result<(&'static str, String)>
                     query_value(&format!("{prefix}/{folder}/status.json"))
                 ),
             )
+        }
+        Ask::Record => (
+            "POST",
+            format!(
+                "/upload{objects}?uploadType=media&name={}",
+                query_value(&format!("{prefix}/{PIPELINE_RECORD}"))
+            ),
+        ),
+        Ask::Feed {
+            folder,
+            file,
+            to_prefix,
+            name,
+            token,
+        } => {
+            // Named whole, as a run's status is: one plain file of a run's
+            // output folder, to one input of another prefix.
+            ensure!(
+                ["out", crate::recipe::PRIVATE_MARK].contains(&folder) && part(file) && prefix_name(to_prefix),
+                "invalid batch product"
+            );
+            ensure!(
+                object_name(&format!("inputs/{name}")),
+                "invalid Cloud Storage object name"
+            );
+            let mut path = format!(
+                "{objects}/{}/rewriteTo/b/{bucket}/o/{}",
+                query_value(&format!("{prefix}/{folder}/{file}")),
+                query_value(&format!("{to_prefix}/inputs/{name}"))
+            );
+            if let Some(token) = token {
+                path += &format!("?rewriteToken={}", query_value(token));
+            }
+            ("POST", path)
         }
         Ask::List { folder, page } => {
             ensure!(object_name(&format!("{folder}/x")), "invalid Cloud Storage folder");
@@ -375,6 +424,53 @@ impl Bucket {
     /// run's end is read once its machine is gone.
     pub fn run_status(&self, folder: &str) -> Result<Option<Value>> {
         self.json(Ask::RunStatus { folder })
+    }
+
+    /// Write the pipeline's record at the top of this prefix.
+    pub fn put_record(&self, record: &Value) -> Result<()> {
+        let (status, _) = self.send(Ask::Record, Some(record.to_string().as_bytes()), None, QUICK)?;
+        ensure!((200..300).contains(&status), "Cloud Storage HTTP {status}");
+        Ok(())
+    }
+
+    /// Copy a run's product to `inputs/NAME` under another prefix of this
+    /// bucket, without the bytes leaving Cloud Storage. False when the run
+    /// left no such file.
+    pub fn feed(&self, folder: &str, file: &str, to_prefix: &str, name: &str) -> Result<bool> {
+        let mut token: Option<String> = None;
+        // A large copy answers in parts, each with where to go on from.
+        for _ in 0..50 {
+            let ask = Ask::Feed {
+                folder,
+                file,
+                to_prefix,
+                name,
+                token: token.as_deref(),
+            };
+            let (status, mut response) = self.send(ask, Some(&[]), None, BULK)?;
+            if status == 404 {
+                return Ok(false);
+            }
+            ensure!((200..300).contains(&status), "Cloud Storage HTTP {status}");
+            let bytes = response
+                .body_mut()
+                .with_config()
+                .limit(MOST_SMALL)
+                .read_to_vec()
+                .map_err(|_| anyhow!("cannot read the Cloud Storage response"))?;
+            let answer: Value =
+                serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid Cloud Storage response"))?;
+            if answer["done"] == true {
+                return Ok(true);
+            }
+            token = Some(
+                answer["rewriteToken"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("invalid Cloud Storage response"))?
+                    .to_string(),
+            );
+        }
+        bail!("a copy inside Cloud Storage did not finish")
     }
 
     /// An object's size and custom metadata; None when there is none.

@@ -99,6 +99,81 @@ impl Ops {
         Ok(json!(list))
     }
 
+    /// The batch recipes in the recipes folder: what each takes and makes,
+    /// what its output may be used for, and where it has run for real.
+    pub fn batch_recipes(&self) -> Result<Vec<Value>> {
+        let dir = crate::defaults::recipes_dir(&self.settings).context(
+            "no recipes folder is configured: set it once at a terminal with `modelpnt config set batch \
+             --recipes-dir FOLDER`",
+        )?;
+        let record = crate::verified::record();
+        let mut list = Vec::new();
+        for entry in std::fs::read_dir(&dir)
+            .context("cannot read the recipes folder")?
+            .flatten()
+        {
+            let file = entry.path().join("recipe.ini");
+            // A folder with no batch recipe in it is not one.
+            let Ok((recipe, _)) = recipe::load_batch(&file.to_string_lossy()) else {
+                continue;
+            };
+            let known = record.of(&recipe.name);
+            list.push(json!({
+                "recipe": recipe.name, "produces": recipe.produces,
+                "takes": recipe.takes.iter().map(recipe::Port::summary).collect::<Vec<_>>(),
+                "product": recipe.product.as_ref().map(recipe::Port::summary),
+                "output_use": recipe.output_use, "min_vram_gb": recipe.min_vram_gb,
+                "verified": {"colab": known["colab"]["result"], "runpod": known["runpod"]["result"]},
+            }));
+        }
+        list.sort_by_key(|recipe| recipe["recipe"].as_str().unwrap_or_default().to_string());
+        Ok(list)
+    }
+
+    /// What an agent arriving cold needs for GPU work: what is configured,
+    /// whether a session is up and what is on it, what ran lately, what
+    /// has run for real, and what to call. From the ledger alone.
+    fn gpu_work(&self) -> Result<Value> {
+        let session = crate::colab_sessions::live_sessions(self)?.into_iter().next();
+        let open: Vec<Value> = crate::colab_jobs::runs(self)?
+            .into_iter()
+            .filter(|run| run["state"] == "running" && !run["session_id"].is_null())
+            .map(|run| json!({"colab_id": run["colab_id"], "recipe": run["recipe"], "prefix": run["prefix"]}))
+            .collect();
+        let brief = |rows: Vec<Value>, id: &str| -> Vec<Value> {
+            rows.into_iter()
+                .take(3)
+                .map(|row| {
+                    json!({id: row[id], "recipe": row["recipe"], "state": row["state"],
+                    "started": row["started"], "prefix": row["prefix"]})
+                })
+                .collect()
+        };
+        let first = match &session {
+            Some(_) => "a session is recorded as up: show_session checks it is still there",
+            None => "no session is recorded as up: plan_session, then start_session with confirm",
+        };
+        Ok(json!({
+            "defaults": crate::defaults::summary(&self.settings),
+            "session": session,
+            "session_runs_open": open,
+            "pipelines": crate::pipelines::recent(self, 3)?,
+            "batches": brief(crate::batches::recorded(self)?, "batch_id"),
+            "verified": crate::verified::record().summary(),
+            "next": {
+                "first": first,
+                "rigged_asset_from_image": "plan_pipeline pipeline=character asset=NAME; send_input what it lists; \
+                                            run_pipeline; show_pipeline",
+                "motion_from_prompt": "plan_pipeline pipeline=motion asset=NAME; send_input the prompt as text; \
+                                       run_pipeline; show_pipeline",
+                "own_python_on_the_gpu": "run_colab code=... detach=true max_run_s=... session_id=...; show_colab",
+                "without_colab": "run_pipeline target=runpod, or plan_batch and run_batch for one recipe",
+                "what_exists": "list_recipes kind=batch; list_pipelines",
+                "guide": "docs/agents.md",
+            },
+        }))
+    }
+
     pub fn deployments(&self) -> Result<Value> {
         Ok(json!(
             self.ledger
@@ -125,6 +200,7 @@ impl Ops {
             "latest_benchmark": latest(self.ledger.benchmarks(1)?),
             "latest_experiment": latest(self.ledger.experiments(1)?),
             "latest_event": latest(self.ledger.events(None, 1)?),
+            "gpu_work": self.gpu_work()?,
             // Plain about its limit: a Pod made outside the ledger, or one
             // whose record was lost, shows only in the provider's listing. (OPS-003)
             "note": "the ledger's view, as last recorded; to see what is billing now, ask the provider: `modelpnt instance list` and `modelpnt volume list` (MCP: list_instances, list_volumes)",

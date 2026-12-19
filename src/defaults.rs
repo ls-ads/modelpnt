@@ -85,7 +85,6 @@ const COLAB_OPS: &[&str] = &[
     "start_session",
     "show_session",
     "stop_session",
-    "plan_pipeline",
     "run_pipeline",
     "show_pipeline",
     "stop_pipeline",
@@ -95,7 +94,6 @@ const PLACE_OPS: &[&str] = &[
     "run_colab",
     "plan_input",
     "add_input",
-    "send_input",
     "plan_batch",
     "run_batch",
     "plan_pipeline",
@@ -163,7 +161,7 @@ pub(crate) fn path_text(path: &Path) -> String {
 /// scratch default; give each asset its own `prefix` to keep its files.
 fn default_prefix(root: &str, op: &Op, args: &Value) -> Option<String> {
     let subject = match op.name {
-        "plan_pipeline" | "run_pipeline" => args["name"].as_str().map(str::to_string),
+        "plan_pipeline" | "run_pipeline" => args["asset"].as_str().map(str::to_string),
         _ => args["recipe"].as_str().map(|recipe| {
             // A path's folder is the recipe's name: recipes/NAME/recipe.ini.
             match is_name(recipe) {
@@ -185,16 +183,16 @@ fn takes(op: &Op, args: &Value, param: &str) -> Option<bool> {
     op.param(param)?;
     let given = |name: &str| args.get(name).is_some_and(|v| !v.is_null());
     match param {
-        "project" if COLAB_OPS.contains(&op.name) => {
-            // A pipeline's plan and a RunPod pipeline ask Colab nothing.
-            Some(!(op.name == "plan_pipeline" || args["target"] == "runpod"))
-        }
+        // A pipeline may run on RunPod, which asks Colab nothing: it says
+        // so itself when it needs the project and has none.
+        "project" if COLAB_OPS.contains(&op.name) => Some(!op.name.ends_with("_pipeline")),
         "bucket" | "prefix" if op.name == "run_colab" => {
             // A held run has no bucket. A detached one has one when it
             // names a folder, or runs a recipe, which reads its inputs there.
             let wanted = args["detach"] == true && (given("prefix") || given("bucket") || given("recipe"));
             wanted.then_some(false)
         }
+        "bucket" if op.name == "send_input" => Some(true),
         "bucket" | "prefix" if PLACE_OPS.contains(&op.name) => Some(true),
         "max_life_s" if SESSION_OPS.contains(&op.name) => Some(true),
         "idle_s" | "slots" if SESSION_OPS.contains(&op.name) => Some(false),
@@ -241,8 +239,8 @@ pub fn fill(settings: &Settings, op: &Op, args: &Value) -> Result<(Value, Vec<Va
                 "{} needs `prefix`, the folder in the bucket for this run's files: the configured root alone is \
                  not one. Give `prefix`{}",
                 op.name,
-                if op.param("name").is_some() {
-                    ", or `name`, which is put under the root"
+                if op.param("asset").is_some() {
+                    ", or `asset`, which is put under the root"
                 } else {
                     ""
                 }
