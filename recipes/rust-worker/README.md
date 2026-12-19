@@ -53,7 +53,13 @@ Edge collapse was chosen over the modifier's other modes because it is the one t
 
 ## Exec hosts
 
-A VM created by `modelpnt worker add --profile exec-host --create` runs this same runner and startup script. With `mp-profile=exec-host`, `startup.sh` also installs the packages in its `EXEC_HOST_PACKAGES` block: build prerequisites, clang and lld, the Vulkan loader with Mesa's lavapipe, xvfb, git and rsync. The runner then accepts `run-command`: a command line run without a shell in a tree synced file by file, with named output folders sent back. No agent CLI and no credential of the person's is ever installed. See [exec hosts](../../docs/exec-hosts.md).
+A VM created by `modelpnt worker add --profile exec-host --create` runs this same runner and startup script. With `mp-profile=exec-host`, `startup.sh` also installs the packages in its `EXEC_HOST_PACKAGES` block: build prerequisites, clang and lld, the Vulkan loader with Mesa's lavapipe, xvfb, git and rsync. The runner then accepts `run-command`: a command line run without a shell in a tree synced file by file, with named output folders sent back. No agent CLI and no credential of the person's is ever installed.
+
+A command runs as `mpcmd`, which the startup script makes on an exec host together with:
+- an nftables rule (`guard_rules`) rejecting its connections to the metadata server
+- three helpers under `/usr/local/sbin`, which are all the runner may run through sudo: start a command as `mpcmd`, kill every `mpcmd` process, and hand a folder under `/work` back to the runner
+
+The runner directory is readable by `mp` only. See [exec hosts](../../docs/exec-hosts.md).
 
 ## Updating the runner
 

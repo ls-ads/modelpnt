@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -62,7 +63,7 @@ RECIPES = {
     "rust-clippy": {"packages", "features", "jobs"},
     "render-glb": {"views", "size", "samples", "wireframe"},
     "decimate-glb": {"faces", "percent"},
-    "run-command": {"command", "outputs"},
+    "run-command": {"command", "outputs", "platform"},
 }
 # The exec-host profile: set in the VM's instance metadata when modelpnt provisions it.
 # A runner that cannot read it is not an exec host, so a command line is refused.
@@ -75,6 +76,18 @@ MAX_OUTPUT_FILES = 20_000
 MAX_OUTPUT_BYTES = 50 * 1024 ** 3
 # How a refusal begins when a synced file is gone; modelpnt then checks every file again.
 MISSING = "a synced file is missing from the bucket"
+# A command runs as this user, which cannot reach the metadata server and so cannot get the
+# VM's service-account token, and cannot read the runner's files. startup.sh makes the user,
+# the firewall rule and these helpers, the only things the runner may run through sudo.
+COMMAND_USER = "mpcmd"
+COMMAND_GROUP = "mpwork"        # the command user and the runner's user share it
+RUN_AS_COMMAND_USER = "/usr/local/sbin/mp-run-command"
+STOP_COMMAND_USER = "/usr/local/sbin/mp-command-stop"
+RECLAIM = "/usr/local/sbin/mp-work-reclaim"
+# Connects to the metadata server and exits 0 if it could, 3 if it could not.
+METADATA_PROBE = ("import socket, sys\n"
+                  "try:\n socket.create_connection(('169.254.169.254', 80), 3).close()\n"
+                  "except OSError:\n sys.exit(3)\n")
 # Mesa's software Vulkan driver, so wgpu and Vulkan programs draw on the CPU.
 LAVAPIPE_ICD = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
 # An exec host is called many times an hour: after a task it looks at its queue every
@@ -205,21 +218,36 @@ def safe_relative(path):
             and all(part not in ("", ".", "..") for part in path.split("/")))
 
 
+def host_platform():
+    """`<system>-<machine>`, such as linux-x86_64: where a run's outputs were made."""
+    machine = platform.machine().lower()
+    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    return f"{platform.system().lower()}-{machine}"
+
+
 def validate_command(params):
-    """run-command's params: the command as a list of words (no shell) and output folders."""
+    """run-command's params: the command as a list of words (no shell), output folders and
+    the platform the run must happen on."""
     command = params.get("command")
     if (not isinstance(command, list) or not 1 <= len(command) <= MAX_ARGS
             or not all(isinstance(w, str) and 0 < len(w) <= MAX_ARG_CHARS
                        and not any(ord(c) < 32 or ord(c) == 127 for c in w) for w in command)
-            or command[0].startswith("-")):
+            or command[0].startswith("-") or "=" in command[0]):
         raise Refusal(f"param command must be a program and its arguments, 1 to {MAX_ARGS} words")
+    wanted = params.get("platform")
+    if wanted is not None and (not isinstance(wanted, str) or len(wanted) > 40
+                               or not re.fullmatch(r"[a-z0-9_]+-[a-z0-9_-]+", wanted)):
+        raise Refusal("param platform must be a system and a machine, such as linux-x86_64")
     outputs = params.get("outputs")
     if outputs is None:
         outputs = []
     if (not isinstance(outputs, list) or len(outputs) > MAX_OUTPUTS
             or not all(safe_relative(o) for o in outputs)):
         raise Refusal(f"param outputs must be up to {MAX_OUTPUTS} relative folders")
-    return {"command": list(command), "outputs": list(outputs)}
+    checked = {"command": list(command), "outputs": list(outputs)}
+    if wanted is not None:
+        checked["platform"] = wanted
+    return checked
 
 
 def parse_tree(data, digest):
@@ -606,6 +634,7 @@ class Runner:
         self.tmp = self.work / "_tmp"
         self.current = None
         self.idle_since = clock.now()
+        self.metadata_blocked = None     # unknown until a command is about to run
         self.next_heartbeat = 0.0
         self.stopping = False
 
@@ -842,9 +871,15 @@ class Runner:
                 if manifest["recipe"] == COMMAND_RECIPE:
                     if not self.config.exec_host:
                         raise Refusal("run-command runs only on a VM provisioned as an exec host")
+                    wanted, here = manifest["params"].get("platform"), self.host.platform()
+                    if wanted is not None and wanted != here:
+                        raise Refusal(f"this host is {here}, and the run asked for {wanted}")
+                    self.command_ready(log_path)
                     self.status(task_id, "running", "sync tree", started, 0)
                     src = self.work / manifest["workspace"] / "tree"
+                    self.host.reclaim(src)
                     written, deleted = self.apply_tree(manifest, src)
+                    self.host.reclaim(src)
                     self.note(log_path, f"synced tree: {written} files written, {deleted} deleted")
                 else:
                     self.status(task_id, "running", "fetch source", started, 0)
@@ -1004,7 +1039,7 @@ class Runner:
                 if not check_all and before.get(path) == (sha, executable):
                     continue
                 if check_all and file_sha256(target) == sha:
-                    os.chmod(target, 0o755 if executable else 0o644)
+                    os.chmod(target, self.file_mode(executable))
                     continue
             fresh = self.tmp / (task["task_id"] + ".file")
             try:
@@ -1019,7 +1054,7 @@ class Runner:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with open(fresh, "rb") as source, open(target, "wb") as out:
                     shutil.copyfileobj(source, out, 1024 * 1024)
-                os.chmod(target, 0o755 if executable else 0o644)
+                os.chmod(target, self.file_mode(executable))
                 written += 1
             finally:
                 fresh.unlink(missing_ok=True)
@@ -1035,6 +1070,12 @@ class Runner:
         dirty.unlink(missing_ok=True)
         return written, deleted
 
+    def file_mode(self, executable):
+        """On an exec host the tree is shared with the command user's group, which may rewrite
+        a file it holds, such as a lock file an asset build updates."""
+        shared = 0o775 if executable else 0o664
+        return shared if self.config.exec_host else shared & ~0o022
+
     @staticmethod
     def no_link_on_the_way(dest, parts):
         """A folder a build replaced by a link must not carry a synced file out of the tree."""
@@ -1044,9 +1085,33 @@ class Runner:
             if here.is_symlink():
                 raise Refusal("a link on the host stands where the synced tree has a folder")
 
+    @staticmethod
+    def as_command_user(argv, env):
+        """argv that runs `argv` as the command user with exactly `env`, through the one helper
+        sudo lets the runner use for it. sudo clears the runner's environment and the helper
+        starts the command with `env -i`, so nothing of the runner's reaches it."""
+        return (["sudo", "-n", RUN_AS_COMMAND_USER]
+                + [f"{key}={value}" for key, value in sorted(env.items())] + list(argv))
+
+    def command_ready(self, log_path):
+        """Fail closed: a command runs only after its user has been seen unable to reach the
+        metadata server, once per runner start."""
+        if self.metadata_blocked is None:
+            probe = self.as_command_user(["python3", "-I", "-c", METADATA_PROBE], {"PATH": "/usr/bin:/bin"})
+            self.metadata_blocked = self.launcher.capture(probe, self.work, None)[0] == 3
+        if not self.metadata_blocked:
+            raise Refusal("this host's command user can reach the metadata server, so no command runs: "
+                          "the startup script did not finish setting the host up")
+
     def command_env(self, workspace, task_id, blender):
-        """The command's whole environment: the cargo one, Blender on PATH, software Vulkan."""
-        env = self.child_env(workspace, self.host.sccache_path())
+        """The command's whole environment: the cargo one with the command user's own home,
+        cargo home and temporary folder, Blender on PATH, software Vulkan."""
+        env = self.child_env(workspace, None)
+        own = self.work / "_cmd"
+        env.update({"HOME": str(own / "home"), "CARGO_HOME": str(own / "cargo"), "TMPDIR": str(own / "tmp"),
+                    # The rustup proxies stay the runner's, read-only to the command user.
+                    "PATH": f"{self.cargo_home() / 'bin'}{os.pathsep}/usr/local/bin{os.pathsep}/usr/bin"
+                            f"{os.pathsep}/bin"})
         if blender:
             env["PATH"] = f"{blender.parent}{os.pathsep}{env['PATH']}"
         env["VK_ICD_FILENAMES"] = LAVAPIPE_ICD
@@ -1092,8 +1157,8 @@ class Runner:
         if truncated:
             self.note(log_path, f"outputs cut at {len(files)} files: the rest stayed on the host")
         report = self.tmp / (task_id + ".outputs.json")
-        report.write_text(json.dumps({"protocol": PROTOCOL, "task_id": task_id, "files": files,
-                                      "truncated": truncated}) + "\n", encoding="utf-8")
+        report.write_text(json.dumps({"protocol": PROTOCOL, "task_id": task_id, "platform": self.host.platform(),
+                                      "files": files, "truncated": truncated}) + "\n", encoding="utf-8")
         try:
             return self.upload_artifact(task_id, "outputs.json", report)
         finally:
@@ -1101,7 +1166,7 @@ class Runner:
 
     def execute_command(self, manifest, tree, log_path, started):
         task_id, params = manifest["task_id"], manifest["params"]
-        toolchain = {"rustc": None, "cargo": None, "blender": None}
+        toolchain = {"rustc": None, "cargo": None, "blender": None, "platform": self.host.platform()}
         if self.storage.exists(self.key("tasks", task_id, "cancel")):
             self.note(log_path, "cancelled before the command started")
             return {"state": "cancelled", "exit_code": None}, {"toolchain": toolchain}
@@ -1113,18 +1178,26 @@ class Runner:
             self.note(log_path, f"Blender is not available: {error}")
         env = self.command_env(manifest["workspace"], task_id, blender)
         for name in ("rustc", "cargo"):
-            toolchain[name] = tool_version(self.launcher.capture([name, "--version"], tree, env)[1])
+            version = self.launcher.capture(self.as_command_user([name, "--version"], env), tree, None)[1]
+            toolchain[name] = tool_version(version)
         if blender:
             toolchain["blender"] = BLENDER_VERSION
         self.clear_outputs(manifest["workspace"], tree, params["outputs"])
+        # cargo's target folder is written by the command user and kept warm between runs.
+        self.host.share(self.work / manifest["workspace"] / "target")
         self.status(task_id, "running", "command", started, 0)
         try:
-            process = self.launcher.start(params["command"], tree, env, log_path)
+            process = self.launcher.start(self.as_command_user(params["command"], env), tree, None, log_path)
         except OSError:
             self.note(log_path, "the command's program could not be started")
             return {"state": "failed", "exit_code": None}, {"toolchain": toolchain}
         deadline = self.clock.now() + manifest["timeout_s"]
-        state, exit_code = self.supervise(process, task_id, "command", started, log_path, deadline)
+        try:
+            state, exit_code = self.supervise(process, task_id, "command", started, log_path, deadline)
+        finally:
+            # Nothing the command started outlives it, and the runner owns the tree again.
+            self.host.stop_command_user()
+            self.host.reclaim(tree)
         if state is None:
             state = "passed" if exit_code == 0 else "failed"
         artifacts = []
@@ -1469,6 +1542,30 @@ class Host:
         # The sudoers rule installed by startup.sh allows exactly this command.
         subprocess.run(["sudo", "-n", "/sbin/shutdown", "-h", "now"], check=False)
 
+    def platform(self):
+        return host_platform()
+
+    def stop_command_user(self):
+        """Kill every process of the command user: one command at a time, so all of them are
+        the last command's, daemons it left included."""
+        subprocess.run(["sudo", "-n", STOP_COMMAND_USER], check=False, stdin=subprocess.DEVNULL, timeout=60)
+
+    def share(self, path):
+        """A folder the runner owns and the command user's group may write, keeping that group
+        on what is made inside it."""
+        import grp      # Linux only, like the hosts this runs on
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        os.chown(path, -1, grp.getgrnam(COMMAND_GROUP).gr_gid)
+        os.chmod(path, 0o2775)
+
+    def reclaim(self, path):
+        """Give the runner back what the command user made or changed under `path`, so the next
+        sync can rewrite it whatever modes the command set."""
+        if Path(path).exists():
+            subprocess.run(["sudo", "-n", RECLAIM, str(path)], check=False, stdin=subprocess.DEVNULL,
+                           timeout=600)
+
 
 def load_config(environ=os.environ, attribute=None):
     """Instance metadata attributes, each overridden by its environment variable if set."""
@@ -1491,6 +1588,9 @@ def main():
         log(f"runner: {error}")
         return 2
     log(f"runner: version {RUNNER_VERSION}, worker {config.worker}, prefix {config.prefix}")
+    if config.exec_host:
+        # What the runner writes in a shared folder stays writable by the command user's group.
+        os.umask(0o002)
     Runner(config, GcsStorage(config.bucket), Launcher(), Clock(), Host()).run_forever()
     return 0
 
