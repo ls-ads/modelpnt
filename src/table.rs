@@ -454,7 +454,7 @@ const WORKSPACE_NAME: Param = must("name", TEXT, "Workspace name: lowercase lett
 const WORKER_NAME: Param = must("name", TEXT, "Worker name: lowercase letters, digits and hyphens.");
 const TASK_ID: Param = must("task_id", TEXT, "The task, as run_task returned it.");
 /// What a task runs, the same for its plan and its run.
-const TASK_SPEC: [Param; 19] = [
+const TASK_SPEC: [Param; 20] = [
     must(
         "workspace",
         TEXT,
@@ -546,6 +546,15 @@ const TASK_SPEC: [Param; 19] = [
         "run-command only: the platform the run must happen on, such as linux-x86_64; a host of another \
          platform refuses it. Blender and other tools can write different bytes on different platforms, so \
          an asset built on one should always be built there. The host's platform is recorded with the outputs.",
+    ),
+    p(
+        "blender",
+        TEXT,
+        "run-command only: the Blender version the command gets on PATH and in BLENDER, such as 5.3.0; the \
+         host installs it on first use. Blender writes different bytes from one version to the next, so \
+         rebuild an asset with the version it was built with. Without it the host's default, 4.5.18, is on \
+         PATH. A version the runner does not know is refused before anything is queued. The version used is \
+         recorded with the outputs.",
     ),
 ];
 const TASK_TIMEOUT: Param = or(
@@ -1368,6 +1377,23 @@ pub const OPS: &[Op] = &[
         hints: acts(true, true, true),
     },
     Op {
+        name: "set_runner",
+        summary: "Move an exec host modelpnt created onto this build's runner without creating it again: \
+                  uploads the runner and sets the VM's runner pin, stopping and resetting nothing. The host \
+                  takes the new runner at its next boot, which follows a power-off between tasks, so a task \
+                  it is running is never cut short. Without confirm, the plan.",
+        params: &[
+            WORKER_NAME,
+            p(
+                "confirm",
+                Kind::Bool,
+                "Must be true to upload the runner and set the pin; without it nothing is changed.",
+            ),
+        ],
+        powers: &[Power::Deploy],
+        hints: acts(false, true, true),
+    },
+    Op {
         name: "plan_task",
         summary: "What run_task would queue: the worker, the snapshot's SHA-256, whether the VM would need \
                   starting and the most it could cost. Uploads and queues nothing.",
@@ -1391,6 +1417,7 @@ pub const OPS: &[Op] = &[
             TASK_SPEC[16],
             TASK_SPEC[17],
             TASK_SPEC[18],
+            TASK_SPEC[19],
             TASK_TIMEOUT,
         ],
         powers: &[],
@@ -1421,6 +1448,7 @@ pub const OPS: &[Op] = &[
             TASK_SPEC[16],
             TASK_SPEC[17],
             TASK_SPEC[18],
+            TASK_SPEC[19],
             TASK_TIMEOUT,
             p(
                 "replace_task_id",
@@ -1992,7 +2020,8 @@ impl Op {
 
     pub fn dry_run(&self, args: &Value) -> bool {
         // A plan answered in place of the spend it describes.
-        (self.name == "run_colab" || (self.name == "add_worker" && args["create"] == true)) && args["confirm"] != true
+        (self.name == "run_colab" || self.name == "set_runner" || (self.name == "add_worker" && args["create"] == true))
+            && args["confirm"] != true
     }
 
     /// The MCP `tools/list` entry.

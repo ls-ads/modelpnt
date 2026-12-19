@@ -103,6 +103,7 @@ A file fails, and so does the task, when Blender cannot read or write it or when
 | workspace add, show, list, plan, remove | add_workspace, show_workspace, list_workspaces, plan_workspace, remove_workspace | Register a source tree and its allow-list |
 | worker add, show, list, remove | add_worker, show_worker, list_workers, remove_worker | Record a VM and its bucket, or create and delete an exec host; show reads its status, heartbeat and queue |
 | worker start, stop | start_worker, stop_worker | Start or stop the VM |
+| runner set | set_runner | Move an exec host modelpnt created onto this build's runner; it switches at its next boot, between tasks. Without `--yes`, the plan |
 | task plan, run | plan_task, run_task | Preview, then upload and queue |
 | task show, list, wait, cancel | show_task, list_tasks, wait_task, cancel_task | Follow a task or ask the worker to stop it |
 | artifact list, pull | list_artifacts, pull_artifact | See and download what a task produced |
@@ -111,9 +112,9 @@ A file fails, and so does the task, when Blender cannot read or write it or when
 
 Plans, lists, `show_task`, `wait_task`, `show_worker` and `list_artifacts` need no power. A plan returns counts and a hash and names no file.
 
-`add_workspace`, `run_task` and `pull_artifact` need `--allow-content`: they name a local folder, upload from it or write into one. A log tail from `show_task` needs it too, because a build log can echo source. `run_task`, `add_worker`, `remove_worker`, `remove_workspace` and `cancel_task` need the deploy power. `start_worker` and `stop_worker` need the lifecycle power.
+`add_workspace`, `run_task` and `pull_artifact` need `--allow-content`: they name a local folder, upload from it or write into one. A log tail from `show_task` needs it too, because a build log can echo source. `run_task`, `add_worker`, `remove_worker`, `remove_workspace`, `cancel_task` and `set_runner` need the deploy power. `start_worker` and `stop_worker` need the lifecycle power.
 
-`run_task`, `cancel_task`, `start_worker`, `stop_worker` and both removals need `confirm: true`, or `--yes` on the command line. So does `add_worker` with `create: true`; without it, the call returns the plan.
+`run_task`, `cancel_task`, `start_worker`, `stop_worker` and both removals need `confirm: true`, or `--yes` on the command line. So do `add_worker` with `create: true` and `set_runner`; without it, either call returns the plan.
 
 With an MCP compute budget set, `run_task` is refused: a task has no reservation against the budget yet. `cancel_task` and the removals stay available.
 

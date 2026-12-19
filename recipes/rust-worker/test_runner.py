@@ -168,6 +168,8 @@ class FakeHost:
     def __init__(self):
         self.shutdowns, self.sccache = 0, None
         self.calls = []
+        # Blender versions asked for, and those whose install fails; the runner pin in metadata.
+        self.blenders, self.broken_blenders, self.pin = [], set(), "a" * 64
 
     def machine_type(self):
         return "c2d-highcpu-16"
@@ -181,9 +183,18 @@ class FakeHost:
     def sccache_path(self):
         return self.sccache
 
-    def blender(self, home, note):
+    def blender(self, home, note, version=runner.BLENDER_DEFAULT):
+        self.blenders.append(version)
+        if version in self.broken_blenders:
+            raise runner.RenderSetupError(f"Blender {version} could not be fetched with its pinned SHA-256")
         note("Blender is ready")
-        return Path(home) / "blender-test" / "blender"
+        return Path(home) / f"blender-{version}-test" / "blender"
+
+    def runner_pin(self):
+        return self.pin
+
+    def runner_sha256(self):
+        return "a" * 64
 
     def shutdown(self):
         self.shutdowns += 1
@@ -534,12 +545,52 @@ class RunnerCase(unittest.TestCase):
             self.assertFalse(self.runner.tick())
         self.assertEqual(self.host.shutdowns, 0)
 
+    # A new runner pinned in metadata is taken only between tasks.
+
+    def test_a_new_pin_powers_the_host_off_only_when_idle(self):
+        self.host.pin = "b" * 64                         # the metadata pins another runner
+        manifest = self.queue()
+        self.launcher.seconds = 300                      # a task that runs five minutes
+        self.launcher.produce = [f"{LINUX}/measure/game"]
+        self.assertFalse(self.runner.tick())             # the task runs to its end first
+        self.assertEqual(self.host.shutdowns, 0)
+        self.assertEqual(self.read("result.json")["state"], "passed")
+        self.assertEqual(manifest["task_id"], TASK)
+        self.assertTrue(self.runner.tick())              # then, idle, it powers off
+        self.assertEqual(self.host.shutdowns, 1)
+        beat = json.loads(self.storage.objects[f"mp/workers/{WORKER}/heartbeat.json"])
+        self.assertEqual(beat["state"], "stopping")
+
+    def test_a_queued_task_is_run_before_a_new_pin_is_acted_on(self):
+        self.host.pin = "b" * 64
+        self.queue()
+        self.launcher.produce = [f"{LINUX}/measure/game"]
+        self.assertFalse(self.runner.tick())
+        self.assertEqual(self.host.shutdowns, 0)
+        self.assertEqual(self.read("result.json")["state"], "passed")
+
+    def test_the_same_or_no_pin_keeps_the_runner_going(self):
+        for pin in ("a" * 64, None, "", "not a hash"):
+            self.host.pin = pin
+            self.runner.next_runner_check = 0.0
+            for _ in range(30):                          # 150 s, well inside the idle period
+                self.assertFalse(self.runner.tick())
+        self.assertEqual(self.host.shutdowns, 0)
+
+    def test_a_worker_that_never_powers_off_keeps_its_runner(self):
+        self.runner.config.idle_shutdown_s = 0
+        self.host.pin = "b" * 64
+        for _ in range(30):
+            self.assertFalse(self.runner.tick())
+        self.assertEqual(self.host.shutdowns, 0)
+
     def test_heartbeat_shape(self):
         self.runner.tick()
         beat = json.loads(self.storage.objects[f"mp/workers/{WORKER}/heartbeat.json"])
         self.assertEqual(set(beat), {"protocol", "worker", "updated_at", "state", "task_id",
                                      "idle_since", "runner_version", "recipes", "machine_type",
-                                     "vcpus", "disk_free_gb"})
+                                     "vcpus", "disk_free_gb", "blender_versions"})
+        self.assertEqual(beat["blender_versions"], ["4.5.18", "5.3.0"])
         self.assertEqual((beat["state"], beat["task_id"], beat["runner_version"], beat["vcpus"],
                           beat["disk_free_gb"]), ("idle", None, "1", 16, 71))
         self.assertEqual(beat["recipes"],
@@ -619,7 +670,7 @@ class RenderCase(RunnerCase):
         self.assertEqual(len(renders), 3)
         argv, cwd, env = self.launcher.started[0]
         home = self.work / "_blender"
-        self.assertEqual(argv, [str(home / "blender-test" / "blender"), "-b", "--factory-startup",
+        self.assertEqual(argv, [str(home / "blender-4.5.18-test" / "blender"), "-b", "--factory-startup",
                                 "-noaudio", "--python-exit-code", "3", "--python",
                                 str(home / "render_glb.py"), "--", str(cwd / "source.glb"), str(cwd),
                                 "models-rock", "2", "1024", "32", "1"])
@@ -734,7 +785,7 @@ class DecimateCase(RunnerCase):
         self.assertEqual(len(self.launcher.started), 3)
         argv, cwd, env = self.launcher.started[0]
         home = self.work / "_blender"
-        self.assertEqual(argv, [str(home / "blender-test" / "blender"), "-b", "--factory-startup",
+        self.assertEqual(argv, [str(home / "blender-4.5.18-test" / "blender"), "-b", "--factory-startup",
                                 "-noaudio", "--python-exit-code", "3", "--python",
                                 str(home / "decimate_glb.py"), "--", str(cwd / "source.glb"),
                                 str(cwd), "models-rock", "percent", "25"])
@@ -860,35 +911,142 @@ class DecimateScriptCase(unittest.TestCase):
 
 
 class EnsureBlenderCase(unittest.TestCase):
-    def test_fetched_checked_unpacked_once(self):
-        good = b"blender archive"
-        fetched, notes = [], []
+    """Blender is installed by the runner, one folder per version, whole or not at all."""
 
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name) / "_blender"
+        self.good = b"blender archive"
+        self.fetched, self.notes = [], []
+
+    def unpack(self, archive, dest, version="5.3.0"):
+        self.assertEqual(Path(archive).read_bytes(), self.good)
+        folder = Path(dest) / f"blender-{version}-linux-x64"
+        (folder / "lib").mkdir(parents=True)
+        (folder / "blender").write_bytes(b"elf")
+        (folder / "lib" / "libx.so").write_bytes(b"so")
+
+    def pins(self, **versions):
+        return patch.dict(runner.BLENDER_VERSIONS, versions)
+
+    def test_fetched_checked_unpacked_once(self):
         def fetch(url, path):
-            fetched.append(url)
-            if len(fetched) == 1:
+            self.fetched.append(url)
+            if len(self.fetched) == 1:
                 return False                        # the first host refuses
-            Path(path).write_bytes(b"tampered" if len(fetched) == 2 else good)
+            Path(path).write_bytes(b"tampered" if len(self.fetched) == 2 else self.good)
             return True
 
-        def unpack(archive, dest):
-            self.assertEqual(Path(archive).read_bytes(), good)
-            folder = Path(dest) / f"blender-{runner.BLENDER_VERSION}-linux-x64"
-            folder.mkdir()
-            (folder / "blender").write_bytes(b"elf")
-
-        with tempfile.TemporaryDirectory() as folder, \
-                patch.object(runner, "BLENDER_SHA256", hashlib.sha256(good).hexdigest()):
-            home = Path(folder) / "_blender"
-            binary = runner.ensure_blender(home, fetch, unpack, notes.append)
-            self.assertEqual(fetched, list(runner.BLENDER_URLS))
+        with self.pins(**{"5.3.0": sha(self.good)}):
+            binary = runner.ensure_blender(self.home, fetch, self.unpack, self.notes.append, "5.3.0")
+            self.assertEqual(self.fetched, list(runner.blender_urls("5.3.0")))
+            self.assertEqual(binary, self.home / "blender-5.3.0-linux-x64" / "blender")
             self.assertTrue(binary.is_file())
-            self.assertEqual(runner.ensure_blender(home, fetch, unpack, notes.append), binary)
-            self.assertEqual(len(fetched), 3)       # the second call fetched nothing
-            self.assertFalse(any(p.name.endswith(".part") for p in home.iterdir()))
+            self.assertEqual(runner.ensure_blender(self.home, fetch, self.unpack, self.notes.append, "5.3.0"),
+                             binary)
+            self.assertEqual(len(self.fetched), 3)       # the second call fetched nothing
+        # Nothing but the version's folder and its marker is left beside it.
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()),
+                         [".blender-5.3.0.ok", "blender-5.3.0-linux-x64"])
+
+    def test_each_version_has_its_own_folder_and_the_default_is_untouched(self):
+        old = self.home / "blender-4.5.18-linux-x64"
+        old.mkdir(parents=True)
+        (old / "blender").write_bytes(b"old elf")
+        (self.home / ".blender-4.5.18.ok").write_text(runner.BLENDER_VERSIONS["4.5.18"])
+        never = lambda url, path: self.fail("an installed version is not fetched again")
+        self.assertEqual(runner.ensure_blender(self.home, never, self.unpack, self.notes.append), old / "blender")
+        with self.pins(**{"5.3.0": sha(self.good)}):
+            fetch = lambda url, path: Path(path).write_bytes(self.good) > 0
+            new = runner.ensure_blender(self.home, fetch, self.unpack, self.notes.append, "5.3.0")
+        self.assertNotEqual(new.parent, old)
+        self.assertEqual((old / "blender").read_bytes(), b"old elf")
+
+    def test_a_checksum_mismatch_leaves_nothing(self):
+        unpacked = []
+        fetch = lambda url, path: Path(path).write_bytes(b"not what was pinned") > 0
+        with self.assertRaisesRegex(runner.RenderSetupError, "pinned SHA-256"):
+            runner.ensure_blender(self.home, fetch, lambda a, d: unpacked.append(a), self.notes.append, "5.3.0")
+        self.assertEqual(unpacked, [], "a wrong archive is never unpacked")
+        self.assertEqual(list(self.home.iterdir()), [], "no archive, no folder, no marker")
+        self.assertEqual(len(self.notes), 2 * len(runner.BLENDER_HOSTS))
+
+    def test_a_failed_unpack_leaves_nothing(self):
+        def broken(archive, dest):
+            (Path(dest) / "blender-5.3.0-linux-x64").mkdir()
+            (Path(dest) / "blender-5.3.0-linux-x64" / "half").write_bytes(b"x")
+            raise runner.RenderSetupError("the Blender archive could not be unpacked")
+
+        with self.pins(**{"5.3.0": sha(self.good)}):
+            fetch = lambda url, path: Path(path).write_bytes(self.good) > 0
             with self.assertRaises(runner.RenderSetupError):
-                runner.ensure_blender(Path(folder) / "other", lambda url, path: False, unpack, notes.append)
-        self.assertTrue(runner.BLENDER_URLS[0].startswith("https://download.blender.org/"))
+                runner.ensure_blender(self.home, fetch, broken, self.notes.append, "5.3.0")
+            self.assertEqual(list(self.home.iterdir()), [])
+            # An archive without the executable is refused the same way.
+            with self.assertRaisesRegex(runner.RenderSetupError, "expected executable"):
+                runner.ensure_blender(self.home, fetch, lambda a, d: None, self.notes.append, "5.3.0")
+            self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_an_unknown_version_is_refused_without_a_download(self):
+        never = lambda url, path: self.fail("nothing is fetched for an unknown version")
+        with self.assertRaisesRegex(runner.RenderSetupError, "not a version this runner knows"):
+            runner.ensure_blender(self.home, never, self.unpack, self.notes.append, "9.9.9")
+
+    def test_the_install_is_sealed_against_the_command_user(self):
+        """Folders 0755 and files without group or other write: the command user, who is not
+        the runner and is not in its group, can read and run Blender but change nothing."""
+        modes = {}
+        real_chmod = os.chmod
+
+        def chmod(path, mode):
+            modes[Path(path)] = mode
+            real_chmod(path, mode)
+
+        with self.pins(**{"5.3.0": sha(self.good)}), patch.object(runner.os, "chmod", chmod):
+            fetch = lambda url, path: Path(path).write_bytes(self.good) > 0
+            binary = runner.ensure_blender(self.home, fetch, self.unpack, self.notes.append, "5.3.0")
+        folder = binary.parent
+        self.assertEqual(modes[self.home], 0o755)
+        self.assertEqual(modes[self.home / ".blender-5.3.0.ok"], 0o644)
+        sealed = {path.name: mode for path, mode in modes.items() if folder.name in path.parts}
+        self.assertEqual(sorted(sealed), ["blender", "blender-5.3.0-linux-x64", "lib", "libx.so"])
+        for name in ("blender-5.3.0-linux-x64", "lib"):
+            self.assertEqual(sealed[name], 0o755, f"{name}: others may enter and list, not write")
+        for name in ("blender", "libx.so"):
+            self.assertEqual(sealed[name] & 0o022, 0, f"{name} must not be writable by group or others")
+        if os.name == "posix":
+            for path in [folder, *folder.rglob("*")]:
+                self.assertEqual(path.stat().st_mode & 0o022, 0, path)
+
+    def test_the_seal_takes_group_write_away_from_what_the_archive_gave(self):
+        if os.name != "posix":
+            self.skipTest("file modes are POSIX")
+        root = self.home / "x"
+        (root / "sub").mkdir(parents=True)
+        (root / "sub" / "tool").write_bytes(b"#!")
+        os.chmod(root / "sub" / "tool", 0o777)
+        os.chmod(root / "sub", 0o777)
+        runner.seal(root)
+        self.assertEqual(os.stat(root / "sub" / "tool").st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(root / "sub").st_mode & 0o777, 0o755)
+
+    def test_the_table_pins_every_version_and_the_urls_follow_the_series(self):
+        self.assertIn(runner.BLENDER_DEFAULT, runner.BLENDER_VERSIONS)
+        self.assertEqual(runner.BLENDER_DEFAULT, "4.5.18", "callers that name no version keep 4.5.18")
+        self.assertEqual(runner.BLENDER_VERSIONS["5.3.0"],
+                         "dacb8264197a3f7fda6001285a5a506fc97ee943881261c2c3bd63c882f22e05")
+        for version, pin in runner.BLENDER_VERSIONS.items():
+            self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
+            self.assertRegex(pin, r"^[0-9a-f]{64}$")
+        self.assertEqual(runner.blender_urls("5.3.0")[1],
+                         "https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz")
+        self.assertTrue(runner.blender_urls("4.5.18")[0].startswith("https://download.blender.org/release/Blender4.5/"))
+        # modelpnt reads the table from this file, one entry a line: keep that shape.
+        text = Path(runner.__file__).read_text(encoding="utf-8")
+        block = text[text.index("BLENDER_VERSIONS = {"):]
+        block = block[:block.index("}")]
+        self.assertEqual(len([line for line in block.splitlines()[1:] if line.strip()]), len(runner.BLENDER_VERSIONS))
 
 
 class SyncTreeCase(unittest.TestCase):
@@ -945,12 +1103,15 @@ class CommandCase(RunnerCase):
         return sha(tree)
 
     def queue_command(self, files, command=("cargo", "build", "--release"), outputs=(), task_id=TASK,
-                      executable=()):
+                      executable=(), blender=None):
         digest = self.sync(files, executable)
         if not self.config.exec_host and task_id == TASK:
             self.exec_host()
+        params = {"command": list(command), "outputs": list(outputs)}
+        if blender is not None:
+            params["blender"] = blender
         manifest = {"protocol": 1, "task_id": task_id, "workspace": "my-game", "recipe": "run-command",
-                    "source_sha256": digest, "params": {"command": list(command), "outputs": list(outputs)},
+                    "source_sha256": digest, "params": params,
                     "timeout_s": 600, "submitted_at": "2026-12-18T20:15:00Z", "owner": "mcp:claude-code"}
         self.storage.objects[f"mp/queue/{WORKER}/{task_id}.json"] = json.dumps(manifest).encode()
         return manifest
@@ -971,11 +1132,66 @@ class CommandCase(RunnerCase):
         self.assertEqual(env["VK_ICD_FILENAMES"], runner.LAVAPIPE_ICD)
         self.assertEqual(env["CARGO_TARGET_DIR"], str(self.work / "my-game" / "target"))
         self.assertEqual(env["MODELPNT_TASK_ID"], TASK)
-        self.assertTrue(env["PATH"].startswith(str(self.work / "_blender" / "blender-test")))
+        self.assertTrue(env["PATH"].startswith(str(self.work / "_blender" / "blender-4.5.18-test")))
         result = self.read("result.json")
         self.assertEqual((result["state"], result["exit_code"]), ("passed", 0))
-        self.assertEqual(result["toolchain"]["blender"], runner.BLENDER_VERSION)
+        self.assertEqual(result["toolchain"]["blender"], runner.BLENDER_DEFAULT)
         self.assertIn(b"synced tree: 2 files written, 0 deleted", self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+
+    # Blender versions: the default unless one is named; a named one is installed, used, recorded.
+
+    def test_without_a_version_the_default_is_offered_as_before(self):
+        self.queue_command({"a.txt": b"a"}, command=["blender", "-b"], outputs=["out"])
+        self.launcher.writes = {"out/a.glb": b"glb"}
+        self.runner.tick()
+        self.assertEqual(self.host.blenders, ["4.5.18"])
+        _, _, env = self.launcher.started[0]
+        self.assertNotIn("BLENDER", env, "a caller that names no version sees the environment it always had")
+        self.assertTrue(env["PATH"].startswith(str(self.work / "_blender" / "blender-4.5.18-test")))
+        self.assertEqual(self.read("result.json")["toolchain"]["blender"], "4.5.18")
+        listing = json.loads(self.storage.objects[f"mp/tasks/{TASK}/artifacts/outputs.json"])
+        self.assertEqual((listing["platform"], listing["blender"]), ("linux-x86_64", "4.5.18"))
+
+    def test_a_named_version_is_installed_used_and_recorded(self):
+        self.queue_command({"a.txt": b"a"}, command=["blender", "-b"], outputs=["out"], blender="5.3.0")
+        self.launcher.writes = {"out/a.glb": b"glb"}
+        self.runner.tick()
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["params"]["blender"]), ("passed", "5.3.0"))
+        self.assertEqual(self.host.blenders, ["5.3.0"])
+        _, _, env = self.launcher.started[0]
+        binary = self.work / "_blender" / "blender-5.3.0-test" / "blender"
+        self.assertEqual(env["BLENDER"], str(binary))
+        self.assertTrue(env["PATH"].startswith(str(binary.parent) + os.pathsep))
+        self.assertNotIn("4.5.18", env["PATH"])
+        self.assertEqual(result["toolchain"]["blender"], "5.3.0")
+        listing = json.loads(self.storage.objects[f"mp/tasks/{TASK}/artifacts/outputs.json"])
+        self.assertEqual((listing["platform"], listing["blender"]), ("linux-x86_64", "5.3.0"))
+        self.assertIn(b"Blender 5.3.0 is on PATH", self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+        # The install is the runner's own step: nothing about it went through the command user.
+        wrapped = [argv for argv in self.launcher.raw if argv[:3] == ["sudo", "-n", runner.RUN_AS_COMMAND_USER]]
+        self.assertFalse(any("tar" in argv or "curl" in argv for argv in wrapped))
+
+    def test_an_unknown_version_is_refused(self):
+        self.queue_command({"a.txt": b"a"}, blender="9.9.9")
+        result = self.refused("param blender must be a Blender version this runner knows: 4.5.18, 5.3.0")
+        self.assertEqual(self.host.blenders, [])
+        for bad in (5, "", "5.3", "latest"):
+            with self.assertRaises(runner.Refusal):
+                runner.validate_command({"command": ["x"], "blender": bad})
+        self.assertIsNone(result["exit_code"])
+
+    def test_a_named_version_that_cannot_be_installed_refuses_the_run(self):
+        self.host.broken_blenders = {"5.3.0"}
+        self.queue_command({"a.txt": b"a"}, blender="5.3.0")
+        self.refused("Blender 5.3.0 could not be installed: .*pinned SHA-256")
+        # Without a version named, a missing Blender only takes Blender off PATH.
+        self.host.broken_blenders = {"4.5.18"}
+        later = "t-20261218T201600Z-3f9c2a1c"
+        self.queue_command({"a.txt": b"a"}, task_id=later)
+        self.runner.tick()
+        result = self.read("result.json", later)
+        self.assertEqual((result["state"], result["toolchain"]["blender"]), ("passed", None))
 
     def test_a_failing_command_is_failed_with_its_exit_code(self):
         self.queue_command({"a.txt": b"a"})

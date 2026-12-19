@@ -190,7 +190,7 @@ pub fn payload(worker: &ledger::Worker, service_account: &str, profile: &Value) 
             item("mp-idle-shutdown-s", worker.idle_shutdown_s.to_string()),
             item("mp-profile", PROFILE.to_string()),
             // The startup script refuses a fetched runner that is not this one.
-            item("mp-runner-sha256", format!("{:x}", Sha256::digest(RUNNER_FILES[0].1.as_bytes()))),
+            item("mp-runner-sha256", runner_sha256()),
             // Nothing logs in: no project-wide key is admitted either.
             item("block-project-ssh-keys", "TRUE".into()),
             item("startup-script", STARTUP_SCRIPT.to_string()),
@@ -278,6 +278,12 @@ pub fn room(quota: &Value, machine_type: &str, disk_gb: i64, neighbours: &[ledge
     Ok(json!({"region": region, "checked": checked, "unknown": unknown}))
 }
 
+/// This build's runner's SHA-256: the pin a host's `mp-runner-sha256`
+/// metadata holds, which its startup script checks the fetched runner by.
+pub fn runner_sha256() -> String {
+    format!("{:x}", Sha256::digest(RUNNER_FILES[0].1.as_bytes()))
+}
+
 /// Put this build's runner and its scripts where a new host fetches them.
 /// The bucket is the person's: anything already there under these names
 /// is replaced, as an update of the runner would.
@@ -321,6 +327,50 @@ pub fn relative_path(s: &str) -> bool {
 /// The platform every exec host is today: the runner reports its own, and refuses a
 /// run that asks for another.
 pub const PLATFORM: &str = "linux-x86_64";
+
+/// The Blender versions this build's runner installs, each pinned there by
+/// its archive's SHA-256, as (version, sha256). They are read from the
+/// runner's own table (`BLENDER_VERSIONS` in runner.py, one entry a line),
+/// so the list modelpnt checks a run against is the list the host has:
+/// there is no second copy to fall out of step.
+pub fn blender_pins() -> Vec<(&'static str, &'static str)> {
+    RUNNER_FILES[0]
+        .1
+        .lines()
+        .skip_while(|line| *line != "BLENDER_VERSIONS = {")
+        .skip(1)
+        .take_while(|line| line.trim() != "}")
+        .filter_map(|line| {
+            let mut quoted = line.split('"').skip(1).step_by(2);
+            let (version, sha) = (quoted.next()?, quoted.next()?);
+            (blender_version(version) && sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then_some((version, sha))
+        })
+        .collect()
+}
+
+/// The versions alone, in the runner's order.
+pub fn blender_versions() -> Vec<&'static str> {
+    blender_pins().into_iter().map(|(version, _)| version).collect()
+}
+
+/// The version a command gets when it names none: `BLENDER_DEFAULT` in runner.py.
+pub fn blender_default() -> Option<&'static str> {
+    let line = RUNNER_FILES[0]
+        .1
+        .lines()
+        .find(|l| l.starts_with("BLENDER_DEFAULT = \""))?;
+    line.split('"').nth(1).filter(|v| blender_version(v))
+}
+
+/// A release number such as 4.5.18: three whole numbers.
+fn blender_version(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// `<system>-<machine>` in lowercase, as the runner names its own.
 fn platform_name(s: &str) -> bool {
@@ -375,6 +425,19 @@ pub fn params(args: &Value) -> Result<Value> {
             "`platform` is an operating system and a processor, such as linux-x86_64"
         );
         params["platform"] = json!(platform);
+    }
+    // A version the runner does not know would be refused on the host;
+    // refusing it here keeps it from being queued at all.
+    if !args["blender"].is_null() {
+        let known = blender_versions();
+        let version = args["blender"].as_str().filter(|v| known.contains(v));
+        let Some(version) = version else {
+            bail!(
+                "`blender` is a Blender version the exec host's runner installs: {}",
+                known.join(", ")
+            );
+        };
+        params["blender"] = json!(version);
     }
     Ok(params)
 }
@@ -721,6 +784,7 @@ pub fn pull_outputs(listing: &Value, dir: &Path, store: &dyn Store) -> Result<Va
     }
     Ok(
         json!({"files": files.len(), "platform": listing["platform"].as_str().filter(|p| platform_name(p)),
+               "blender": listing["blender"].as_str().filter(|v| blender_version(v)),
                "pulled": pulled, "present": present, "bytes_pulled": bytes,
               "refused": refused}),
     )

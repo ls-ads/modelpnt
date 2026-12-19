@@ -39,7 +39,9 @@ sccache is installed only once `SCCACHE_SHA256` in `startup.sh` holds the checks
 
 ## Rendering
 
-`render-glb` runs one headless Blender per `.glb` file in the snapshot, with Cycles on the CPU. The runner fetches Blender `4.5.18` for Linux the first time, from download.blender.org or, when that host refuses, one of its mirrors, and keeps it only if the archive's SHA-256 is the one pinned in `runner.py`. Each file is copied in as `source.glb` before Blender sees it, so no path from the snapshot reaches a command line. `startup.sh` installs the system libraries Blender loads.
+`render-glb` runs one headless Blender per `.glb` file in the snapshot, with Cycles on the CPU. The runner fetches Blender `4.5.18` (`BLENDER_DEFAULT`) for Linux the first time, from download.blender.org or, when that host refuses, one of its mirrors, and keeps it only if the archive's SHA-256 is the one pinned in `runner.py`.
+
+`BLENDER_VERSIONS` in `runner.py` is the table of versions the runner installs, each with the SHA-256 of `blender-<version>-linux-x64.tar.xz`: `4.5.18` and `5.3.0`. A `run-command` task may name one in its `blender` param. The runner installs that version on first use, as itself and never as the command user, into `/work/_blender/blender-<version>-linux-x64`, and puts it on the command's `PATH` and in `BLENDER`. The archive is checked against its pin, unpacked into a staging folder, sealed (folders 0755, no file writable by group or others) and only then moved into place and marked done. A mismatch or a failed unpack leaves nothing and refuses the task. modelpnt reads the same table from its copy of this file, so keep one `"version": "sha256",` per line. To add a version, read the SHA-256 from `blender-<version>.sha256` on two mirrors, check that they agree, and add the line; `test_runner.py` and modelpnt's tests check the table's shape. Each file is copied in as `source.glb` before Blender sees it, so no path from the snapshot reaches a command line. `startup.sh` installs the system libraries Blender loads.
 
 `render_glb.py` is fetched by the runner from `gs://BUCKET/mp/runner/render_glb.py` and must match `RENDER_SCRIPT_SHA256` in `runner.py`; `test_runner.py` checks that the pin matches this folder's copy.
 
@@ -59,11 +61,13 @@ A command runs as `mpcmd`, which the startup script makes on an exec host togeth
 - an nftables rule (`guard_rules`) rejecting its connections to the metadata server
 - three helpers under `/usr/local/sbin`, which are all the runner may run through sudo: start a command as `mpcmd`, kill every `mpcmd` process, and hand a folder under `/work` back to the runner
 
-The runner directory is readable by `mp` only. See [exec hosts](../../docs/exec-hosts.md).
+The runner directory is readable by `mp` only. Blender's folders under `/work/_blender` are readable and runnable by `mpcmd` but writable only by `mp`. See [exec hosts](../../docs/exec-hosts.md).
 
 ## Updating the runner
 
-The VM fetches `runner.py` at every boot, so an update is an upload and a restart. Upload the three Python files, update the startup script and the optional pin, then start the VM (or reset it if it is running a task you do not need):
+The VM fetches `runner.py` at every boot, so an update is an upload and a new boot. For an exec host modelpnt created, `modelpnt runner set NAME` plans it and `--yes` does it: it uploads the three files and sets the pin and the startup script, and restarts nothing. The host switches at its next boot, after it powers off between tasks. A runner that has `RUNNER_CHECK_S` looks at its pin once a minute while idle and powers off as soon as the pin names another runner; it never does so while a task runs, and never on a worker with `mp-idle-shutdown-s=0`.
+
+For any other worker, upload the three Python files, update the startup script and the optional pin, then start the VM (or reset it if it is running a task you do not need):
 
 ~~~sh
 gcloud storage cp runner.py render_glb.py decimate_glb.py gs://BUCKET/mp/runner/

@@ -247,6 +247,9 @@ enum Command {
     /// Record, inspect, start and stop task worker VMs.
     #[command(subcommand)]
     Worker(task_cli::WorkerCommand),
+    /// Move an exec host onto this build's runner, between tasks.
+    #[command(subcommand)]
+    Runner(task_cli::RunnerCommand),
     /// Plan, queue, watch and cancel tasks on a worker; the recipe is --recipe.
     #[command(subcommand)]
     Task(task_cli::TaskCommand),
@@ -1689,6 +1692,10 @@ fn run() -> Result<u8> {
             print(&call(tool, arguments)?)
         }
         Command::Worker(command) => {
+            let (tool, arguments) = command.arguments();
+            print(&call(tool, arguments)?)
+        }
+        Command::Runner(command) => {
             let (tool, arguments) = command.arguments();
             print(&call(tool, arguments)?)
         }

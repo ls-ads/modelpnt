@@ -98,8 +98,8 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         }
         "add_workspace" | "show_workspace" | "list_workspaces" | "plan_workspace" | "remove_workspace"
         | "add_worker" | "show_worker" | "list_workers" | "remove_worker" | "start_worker" | "stop_worker"
-        | "plan_task" | "run_task" | "show_task" | "list_tasks" | "wait_task" | "cancel_task" | "list_artifacts"
-        | "pull_artifact" => crate::tasks::call(ops, op.name, args),
+        | "set_runner" | "plan_task" | "run_task" | "show_task" | "list_tasks" | "wait_task" | "cancel_task"
+        | "list_artifacts" | "pull_artifact" => crate::tasks::call(ops, op.name, args),
         "status_colab" | "run_colab" | "show_colab" | "stop_colab" | "plan_session" | "start_session"
         | "show_session" | "stop_session" => {
             crate::colab_jobs::call(ops, op.name, args, crate::inputs::time_for(reader))

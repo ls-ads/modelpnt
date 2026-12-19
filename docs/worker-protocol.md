@@ -190,6 +190,19 @@ and producing task for every artifact listed.
   Blender on `PATH` when it is available, and `MODELPNT_TASK_ID`. `toolchain.blender` is set when
   Blender was available.
 
+## Amendments (draft 5): Blender by version
+
+- `run-command` takes one more optional param, `blender`: a version from the runner's
+  `BLENDER_VERSIONS` table, such as `5.3.0`. Any other value is refused. Without it the command
+  gets `BLENDER_DEFAULT` (`4.5.18`) on `PATH` when it can be had, as before. With it, the runner
+  installs that version, refuses the task if it cannot, and puts it on `PATH` and in `BLENDER`.
+- `toolchain.blender` in `result.json` is the version the command had, and `outputs.json` has
+  `blender` beside `platform`: `{protocol, task_id, platform, blender, files, truncated}`.
+- The heartbeat lists `blender_versions`.
+- An idle runner whose instance metadata pins another runner (`mp-runner-sha256`) powers off
+  as at the end of its idle period, so the next boot fetches the new one. It looks once a minute,
+  only between tasks, and never when `mp-idle-shutdown-s` is `0`.
+
 ## What never goes in the bucket
 
 Credentials, tokens, environment dumps, anything from outside the workspace allow-list.

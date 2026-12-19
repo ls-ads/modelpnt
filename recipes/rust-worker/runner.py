@@ -37,6 +37,7 @@ CANCEL_S = 5
 LOG_S = 10          # the protocol asks for 15 s at most
 HEARTBEAT_S = 30
 TICK_S = 1
+RUNNER_CHECK_S = 60     # how often an idle runner reads its pin, to make way for a new runner
 MAX_MANIFEST = 64 * 1024
 MAX_LOG_UPLOAD = 16 * 1024 * 1024
 MAX_UNPACKED = 8 * 1024 ** 3
@@ -63,7 +64,7 @@ RECIPES = {
     "rust-clippy": {"packages", "features", "jobs"},
     "render-glb": {"views", "size", "samples", "wireframe"},
     "decimate-glb": {"faces", "percent"},
-    "run-command": {"command", "outputs", "platform"},
+    "run-command": {"command", "outputs", "platform", "blender"},
 }
 # The exec-host profile: set in the VM's instance metadata when modelpnt provisions it.
 # A runner that cannot read it is not an exec host, so a command line is refused.
@@ -101,16 +102,32 @@ RENDER_RANGES = {"views": (1, 8, 4), "size": (256, 2048, 1024), "samples": (1, 2
 DECIMATE_RANGES = {"faces": (100, 1_000_000), "percent": (1, 99)}
 MAX_GLB_FILES = 64
 
-# Blender is fetched once per version and kept under /work/_blender. The SHA-256 is the one
-# Blender publishes beside the archive (blender-<version>.sha256), checked on two mirrors.
+# Blender is fetched once per version, by the runner itself, and kept in a folder of its own
+# under /work/_blender. Blender writes different bytes from one version to the next, so an
+# asset is rebuilt with the version it was built with: a run-command task may name one.
+# Each SHA-256 is the one Blender publishes beside the archive (blender-<version>.sha256),
+# read on two mirrors and found the same. modelpnt reads this table from its own copy of this
+# file to refuse an unknown version before queueing: keep it one `"version": "sha256",` a line.
+BLENDER_DEFAULT = "4.5.18"
+BLENDER_VERSIONS = {
+    "4.5.18": "1109ac2261edee8d1074283ddefc6f150a7590e1d6c73ac00144ce64cc81ffad",
+    "5.3.0": "dacb8264197a3f7fda6001285a5a506fc97ee943881261c2c3bd63c882f22e05",
+}
 # The official host comes first; its mirrors serve the same bytes, which the pin checks.
-BLENDER_VERSION = "4.5.18"
-BLENDER_ARCHIVE = f"blender-{BLENDER_VERSION}-linux-x64.tar.xz"
-BLENDER_SHA256 = "1109ac2261edee8d1074283ddefc6f150a7590e1d6c73ac00144ce64cc81ffad"
-BLENDER_URLS = tuple(f"{host}/release/Blender4.5/{BLENDER_ARCHIVE}" for host in (
-    "https://download.blender.org",
-    "https://ftp.nluug.nl/pub/graphics/blender",
-    "https://mirrors.ocf.berkeley.edu/blender"))
+BLENDER_HOSTS = ("https://download.blender.org",
+                 "https://ftp.nluug.nl/pub/graphics/blender",
+                 "https://mirrors.ocf.berkeley.edu/blender")
+
+
+def blender_folder(version):
+    """The folder Blender's Linux archive unpacks to, kept under its own version's name."""
+    return f"blender-{version}-linux-x64"
+
+
+def blender_urls(version):
+    """Where a version's archive is, on each host, in the folder of its series (Blender5.3)."""
+    series = ".".join(version.split(".")[:2])
+    return tuple(f"{host}/release/Blender{series}/{blender_folder(version)}.tar.xz" for host in BLENDER_HOSTS)
 # The scripts Blender runs travel beside runner.py in the bucket. They are pinned here, so a
 # runner pinned by mp-runner-sha256 pins its scripts too. test_runner.py checks the pins.
 RENDER_SCRIPT = "render_glb.py"
@@ -247,6 +264,12 @@ def validate_command(params):
     checked = {"command": list(command), "outputs": list(outputs)}
     if wanted is not None:
         checked["platform"] = wanted
+    blender = params.get("blender")
+    if blender is not None:
+        if blender not in BLENDER_VERSIONS:
+            raise Refusal("param blender must be a Blender version this runner knows: "
+                          + ", ".join(sorted(BLENDER_VERSIONS)))
+        checked["blender"] = blender
     return checked
 
 
@@ -356,31 +379,63 @@ class RenderSetupError(Exception):
     """Blender or its script could not be made ready. The task fails; the reason goes in its log."""
 
 
-def ensure_blender(home, fetch, unpack, note):
-    """The pinned Blender's executable, fetched, checked and unpacked on first use only."""
-    folder = home / f"blender-{BLENDER_VERSION}-linux-x64"
+def seal(root):
+    """Leave `root` readable and runnable by every user and writable by its owner only.
+
+    The runner installs Blender; a command, which runs as another user, may run it but must
+    never change what a later command or render runs. The runner's umask on an exec host lets
+    its group write, so the modes are set here rather than trusted. Links are left as they are.
+    """
+    for folder, _, files in os.walk(root):
+        os.chmod(folder, 0o755)
+        for name in files:
+            path = os.path.join(folder, name)
+            if not os.path.islink(path):
+                os.chmod(path, os.lstat(path).st_mode & 0o755)
+
+
+def ensure_blender(home, fetch, unpack, note, version=BLENDER_DEFAULT):
+    """A pinned Blender's executable, fetched, checked and unpacked on its first use only.
+
+    The archive is unpacked into a staging folder and moved into place only once it is whole
+    and sealed, then marked done: a wrong SHA-256, a failed download or a failed unpack leaves
+    no folder, no marker and no archive behind, and the next use starts again.
+    """
+    pin = BLENDER_VERSIONS.get(version)
+    if pin is None:
+        raise RenderSetupError(f"Blender {version} is not a version this runner knows")
+    folder = home / blender_folder(version)
     binary = folder / "blender"
-    marker = home / f".blender-{BLENDER_VERSION}.ok"
+    marker = home / f".blender-{version}.ok"
     if marker.is_file() and binary.is_file():
         return binary
     home.mkdir(parents=True, exist_ok=True)
-    archive = home / (BLENDER_ARCHIVE + ".part")
+    os.chmod(home, 0o755)
+    archive = home / f".{blender_folder(version)}.tar.xz.part"
+    staging = home / f".staging-{version}"
     try:
-        for url in BLENDER_URLS:
+        for url in blender_urls(version):
             host = urllib.parse.urlsplit(url).hostname
-            note(f"fetching Blender {BLENDER_VERSION} from {host}")
-            if fetch(url, archive) and file_sha256(archive) == BLENDER_SHA256:
+            note(f"fetching Blender {version} from {host}")
+            if fetch(url, archive) and file_sha256(archive) == pin:
                 break
             note(f"{host} did not give the pinned archive")
         else:
-            raise RenderSetupError(f"Blender {BLENDER_VERSION} could not be fetched with its pinned SHA-256")
-        shutil.rmtree(folder, ignore_errors=True)
-        unpack(archive, home)
-        if not binary.is_file():
+            raise RenderSetupError(f"Blender {version} could not be fetched with its pinned SHA-256")
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(mode=0o700)
+        unpack(archive, staging)
+        unpacked = staging / folder.name
+        if not (unpacked / "blender").is_file():
             raise RenderSetupError("the Blender archive did not hold the expected executable")
-        marker.write_text(BLENDER_SHA256 + "\n", encoding="utf-8")
+        seal(unpacked)
+        shutil.rmtree(folder, ignore_errors=True)
+        os.replace(unpacked, folder)
+        marker.write_text(pin + "\n", encoding="utf-8")
+        os.chmod(marker, 0o644)
     finally:
         archive.unlink(missing_ok=True)
+        shutil.rmtree(staging, ignore_errors=True)
     return binary
 
 
@@ -636,6 +691,7 @@ class Runner:
         self.idle_since = clock.now()
         self.metadata_blocked = None     # unknown until a command is about to run
         self.next_heartbeat = 0.0
+        self.next_runner_check = 0.0
         self.stopping = False
 
     # Shared folders start with "_", which no workspace name can, so they never collide.
@@ -671,6 +727,7 @@ class Runner:
             "idle_since": None if self.current else stamp(self.idle_since),
             "runner_version": RUNNER_VERSION,
             "recipes": sorted(r for r in RECIPES if r != COMMAND_RECIPE or self.config.exec_host),
+            "blender_versions": sorted(BLENDER_VERSIONS),
             "machine_type": self.host.machine_type(), "vcpus": self.host.vcpus(),
             "disk_free_gb": self.host.disk_free_gb(self.work)})
 
@@ -712,9 +769,27 @@ class Runner:
             log("runner: idle period over, powering off")
             self.host.shutdown()
             return True
+        if idle and self.runner_replaced():
+            # A new runner is fetched only at boot. Between tasks, and only then, the host
+            # powers off as it would when idle, and takes the new runner at its next start.
+            self.stopping = True
+            self.heartbeat(force=True)
+            log("runner: the metadata pins another runner, powering off between tasks to take it")
+            self.host.shutdown()
+            return True
         hot = self.config.exec_host and quiet < HOT_FOR_S
         self.clock.sleep(HOT_POLL_S if hot else POLL_S)
         return False
+
+    def runner_replaced(self):
+        """Whether the metadata now pins a runner other than this one, looked at once a minute.
+        Nothing pinned, or a pin or hash that cannot be read, is not a replacement."""
+        now = self.clock.now()
+        if now < self.next_runner_check:
+            return False
+        self.next_runner_check = now + RUNNER_CHECK_S
+        pin, own = self.host.runner_pin(), self.host.runner_sha256()
+        return bool(pin and own) and SHA256.fullmatch(pin) is not None and pin != own
 
     def task_ids(self, folder):
         base = self.key(folder, self.config.worker) + "/"
@@ -1103,9 +1178,10 @@ class Runner:
             raise Refusal("this host's command user can reach the metadata server, so no command runs: "
                           "the startup script did not finish setting the host up")
 
-    def command_env(self, workspace, task_id, blender):
+    def command_env(self, workspace, task_id, blender, named=False):
         """The command's whole environment: the cargo one with the command user's own home,
-        cargo home and temporary folder, Blender on PATH, software Vulkan."""
+        cargo home and temporary folder, Blender on PATH, software Vulkan. A command that named
+        its Blender version also gets that Blender's path in BLENDER."""
         env = self.child_env(workspace, None)
         own = self.work / "_cmd"
         env.update({"HOME": str(own / "home"), "CARGO_HOME": str(own / "cargo"), "TMPDIR": str(own / "tmp"),
@@ -1114,6 +1190,8 @@ class Runner:
                             f"{os.pathsep}/bin"})
         if blender:
             env["PATH"] = f"{blender.parent}{os.pathsep}{env['PATH']}"
+            if named:
+                env["BLENDER"] = str(blender)
         env["VK_ICD_FILENAMES"] = LAVAPIPE_ICD
         env["MODELPNT_TASK_ID"] = task_id
         return env
@@ -1132,8 +1210,9 @@ class Runner:
                 if path.is_symlink() or path.is_file():
                     path.unlink()
 
-    def collect_outputs(self, task_id, tree, outputs, log_path):
-        """Send the output folders' files, each stored once by its hash, and list them."""
+    def collect_outputs(self, task_id, tree, outputs, log_path, blender=None):
+        """Send the output folders' files, each stored once by its hash, and list them with
+        where they were made: the platform and the Blender version the command had."""
         files, total, truncated = [], 0, False
         root = tree.resolve()
         for folder in outputs:
@@ -1158,7 +1237,8 @@ class Runner:
             self.note(log_path, f"outputs cut at {len(files)} files: the rest stayed on the host")
         report = self.tmp / (task_id + ".outputs.json")
         report.write_text(json.dumps({"protocol": PROTOCOL, "task_id": task_id, "platform": self.host.platform(),
-                                      "files": files, "truncated": truncated}) + "\n", encoding="utf-8")
+                                      "blender": blender, "files": files, "truncated": truncated}) + "\n",
+                          encoding="utf-8")
         try:
             return self.upload_artifact(task_id, "outputs.json", report)
         finally:
@@ -1170,18 +1250,28 @@ class Runner:
         if self.storage.exists(self.key("tasks", task_id, "cancel")):
             self.note(log_path, "cancelled before the command started")
             return {"state": "cancelled", "exit_code": None}, {"toolchain": toolchain}
-        # Blender is fetched once and kept; a command that does not use it is not held up later.
+        # Blender is fetched once per version and kept; a command that does not use it is not
+        # held up later. Without a version named, the default is offered if it can be had. A
+        # version named is part of what the run makes, so without it the run is refused.
+        # The runner fetches and installs it, as itself: the command user only ever runs it.
+        named = params.get("blender")
+        version = named or BLENDER_DEFAULT
         blender = None
+        self.status(task_id, "running", "blender", started, 0)
         try:
-            blender = self.host.blender(self.work / "_blender", lambda message: self.note(log_path, message))
+            blender = self.host.blender(self.work / "_blender", lambda message: self.note(log_path, message),
+                                        version)
         except RenderSetupError as error:
+            if named:
+                raise Refusal(f"Blender {named} could not be installed: {error}") from None
             self.note(log_path, f"Blender is not available: {error}")
-        env = self.command_env(manifest["workspace"], task_id, blender)
+        env = self.command_env(manifest["workspace"], task_id, blender, named is not None)
         for name in ("rustc", "cargo"):
-            version = self.launcher.capture(self.as_command_user([name, "--version"], env), tree, None)[1]
-            toolchain[name] = tool_version(version)
+            version_text = self.launcher.capture(self.as_command_user([name, "--version"], env), tree, None)[1]
+            toolchain[name] = tool_version(version_text)
         if blender:
-            toolchain["blender"] = BLENDER_VERSION
+            toolchain["blender"] = version
+            self.note(log_path, f"Blender {version} is on PATH")
         self.clear_outputs(manifest["workspace"], tree, params["outputs"])
         # cargo's target folder is written by the command user and kept warm between runs.
         self.host.share(self.work / manifest["workspace"] / "target")
@@ -1202,7 +1292,8 @@ class Runner:
             state = "passed" if exit_code == 0 else "failed"
         artifacts = []
         if params["outputs"]:
-            artifacts.append(self.collect_outputs(task_id, tree, params["outputs"], log_path))
+            artifacts.append(self.collect_outputs(task_id, tree, params["outputs"], log_path,
+                                                  toolchain["blender"]))
         return {"state": state, "exit_code": exit_code}, {"toolchain": toolchain, "artifacts": artifacts}
 
     # ------------------------------------------------------------ render-glb, decimate-glb
@@ -1516,6 +1607,10 @@ class Clock:
 class Host:
     def __init__(self):
         self.machine = (metadata("instance/machine-type", "") or "").rsplit("/", 1)[-1] or None
+        try:
+            self.own_sha256 = file_sha256(__file__)
+        except OSError:
+            self.own_sha256 = None
 
     def machine_type(self):
         return self.machine
@@ -1535,8 +1630,16 @@ class Host:
                 return path
         return None
 
-    def blender(self, home, note):
-        return ensure_blender(home, fetch_url, unpack_xz, note)
+    def blender(self, home, note, version=BLENDER_DEFAULT):
+        return ensure_blender(home, fetch_url, unpack_xz, note, version)
+
+    def runner_pin(self):
+        """The runner SHA-256 the instance metadata pins now; it can change while this runs."""
+        return metadata("instance/attributes/mp-runner-sha256")
+
+    def runner_sha256(self):
+        """The SHA-256 of the runner running here, read once: the file is replaced only at boot."""
+        return self.own_sha256
 
     def shutdown(self):
         # The sudoers rule installed by startup.sh allows exactly this command.
