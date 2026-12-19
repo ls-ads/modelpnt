@@ -5,8 +5,9 @@
 //! What may feed what is read from the recipes and nothing else: a step's
 //! `product` (a kind and a file) feeds the next step only through a `takes`
 //! of exactly that kind. A mesh feeds a step that takes a mesh. A rig feeds
-//! nothing, because no recipe declares taking one, though the file is a GLB
-//! too. Whatever else a step takes, the caller stages.
+//! only a step that takes a rig (one that animates it), not one that takes
+//! a mesh, though the file is a GLB too. Whatever else a step takes, the
+//! caller stages.
 //!
 //! Each step is an ordinary run with a folder of its own,
 //! `PREFIX/N-RECIPE/`, so everything that reads a run reads a step. The

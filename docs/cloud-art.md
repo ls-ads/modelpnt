@@ -16,7 +16,7 @@ A recipe with `kind = batch` runs a script to completion instead of serving an e
 
 Two more `[batch]` lines say how a recipe joins a chain, so one step can be wired to the next without reading its script:
 
-- `takes` lists the files a caller supplies for each run, each as `role file`, separated by commas: `takes = image source.png, mesh coarse.glb`. The roles are `image`, `mesh`, `prompt`, `video` and `frames` (an archive of ordered stills). Each file is one of `inputs`. Staged weights are inputs too but have no role and are not listed.
+- `takes` lists the files a caller supplies for each run, each as `role file`, separated by commas: `takes = image source.png, mesh coarse.glb`. The roles are `image`, `mesh`, `rig` (a mesh with a skeleton and skin weights), `prompt`, `video` and `frames` (an archive of ordered stills). Each file is one of `inputs`. Staged weights are inputs too but have no role and are not listed.
 - `product` names the one output a later step would consume, as `kind file`: `product = mesh candidate.glb`. The kinds are `mesh`, `rig`, `motion`, `splat`, `scene`, `hair` and `hands`. The file is one of `outputs`, and the kind must agree with `produces`: `object-mesh`, `refiner` and `retopology` all hand on a `mesh`, and every other kind is named as `produces` names it.
 
 A `mesh` product fills a later step's `mesh` input, under the name that step's `takes` gives: `trellis2-512` (`image source.png` to `mesh candidate.glb`), then `meshanything` (`mesh mesh.glb` to `mesh retopo.glb`), then `unirig` (`mesh mesh.glb` to `rig rigged.glb`). The file in the bucket is `PREFIX/out/` and the product's name, or `PREFIX/PRIVATE-study/` for a private-study recipe. Both lines are optional to the parser and every shipped batch recipe states them; `plan` prints them under `recipe` as `takes` and `product`. A single run does not copy a product to the next run's inputs; a pipeline does (`plan_pipeline`, `run_pipeline`: [the agent guide](agents.md)), from exactly these two lines.
@@ -269,15 +269,16 @@ A name is a warning, not provenance. Renaming or converting a file removes it. K
 
 ## Rigging and motion recipes
 
-Eight batch recipes take the pipeline past a static mesh. `unirig`, `skintokens` and `momask` have finished live runs ([`verified.ini`](../recipes/verified.ini)); the other five have not run. [The recipe table](../recipes/README.md#rigging-and-motion-recipes) lists licences and what each needs; each recipe's README has the detail.
+Nine batch recipes take the pipeline past a static mesh. `unirig`, `skintokens`, `momask`, `hy-motion-1` and `puppeteer-anim` have finished live runs ([`verified.ini`](../recipes/verified.ini)); the other four have not run. [The recipe table](../recipes/README.md#rigging-and-motion-recipes) lists licences and what each needs; each recipe's README has the detail.
 
 | Step | Recipes | In | Out |
 | --- | --- | --- | --- |
 | Rig a mesh | `unirig`, `skintokens` (`puppeteer` refuses) | `mesh.glb` | `rigged.glb`: skeleton and skin weights |
 | Motion from text | `hy-motion-1`, `momask` (`mdm` refuses) | `prompt.txt` | `motion.fbx`, or `motion.bvh` with joint positions |
 | Motion from video | `gvhmr` (`wham` refuses) | `video.mp4` and your body-model files | `motion.pt`: SMPL-X parameters per frame |
+| Animate a rig from a video | `puppeteer-anim` | `rigged.glb` and `video.mp4` of that mesh moving | `animated.glb`: the same GLB with a skeleton animation |
 
-`produces` is `rig` for the first row and `motion` for the other two.
+`produces` is `rig` for the first row and `motion` for the other three.
 
 **The mesh.** `mesh.glb` is an input like `source.png`: upload it to `inputs/` yourself, from another recipe's output or from Blender. The rigging recipes read the result back and refuse a GLB without joints or without a mesh weighted to them. They do not judge the rig: check it in Blender, where a wrong skeleton is quicker to fix than a wrong skin.
 
@@ -297,5 +298,7 @@ A run without one stops before the weights are downloaded and says this. The fil
 **Weights.** Nothing here is gated, so no Hugging Face key is involved. Weights on Hugging Face are fetched by the run at a pinned revision, without a token, and checked against the SHA-256 the recipe pins. `momask` and `gvhmr` take theirs from Google Drive, as upstream does: a Drive file has no revision, so the recipe pins the id from upstream's own script at the pinned commit, and the first run records the digest for the recipe to pin afterwards.
 
 **Environment.** Each of these builds its own Python and torch in the run's folder (`recipes/batch_common/py_env.py`) and asks `nvidia-smi`, not the image's torch, about the GPU. `momask` pins torch 1.12.0 for CUDA 11.3, as upstream does; whether that runs on a current card is one of the things a first run will show.
+
+**Animating a rig.** `puppeteer-anim` is the only recipe here whose result is an animation on your own skeleton. It takes the rig (`takes = rig rigged.glb`) and a short video of that same mesh moving, seen from a known camera on a white background and starting in the rest pose, and fits the joints to it. It does not make the video and does not invent motion; upstream expects the video from an image-to-video model. Its weights are non-commercial. [Its README](../recipes/puppeteer-anim/README.md) has the video's requirements and what one measured run recovered.
 
 **From motion to a game animation.** `hy-motion-1` writes an FBX on its own humanoid skeleton and `momask` a BVH on the 22-joint HumanML3D skeleton; both import into Blender and retarget onto a rigged character there. `gvhmr` writes SMPL-X parameters, and upstream has no BVH or FBX export: that conversion is not part of any recipe yet. No recipe retargets, and none checks that a motion suits a rig.

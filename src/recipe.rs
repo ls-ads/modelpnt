@@ -281,11 +281,12 @@ pub const PRODUCES: &[&str] = &[
 /// What one of a batch recipe's input files is to it, so a pipeline can hand
 /// it an earlier step's product without reading the script. `frames` is an
 /// archive of ordered stills; the weights a recipe is staged are no role.
-/// `app` is an archive of a program and the files it reads; `config` is a
-/// small file that says how to run it.
-pub const TAKES: &[&str] = &["image", "mesh", "prompt", "video", "frames", "app", "config"];
-/// The kinds of primary output file. A `mesh` product can fill a `mesh`
-/// input of a later step, and so can a `rig`, which is a mesh with a skeleton.
+/// `rig` is a mesh with a skeleton and skin weights, which a step that
+/// animates one takes. `app` is an archive of a program and the files it
+/// reads; `config` is a small file that says how to run it.
+pub const TAKES: &[&str] = &["image", "mesh", "rig", "prompt", "video", "frames", "app", "config"];
+/// The kinds of primary output file. A product fills a later step's input
+/// of the same word only: a `mesh` a `mesh`, a `rig` a `rig`.
 /// A `report` is measurements of a run, which no later step takes.
 pub const PRODUCT_KINDS: &[&str] = &["mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report"];
 
@@ -1645,6 +1646,7 @@ mod tests {
                 "momask",
                 "pixal3d",
                 "puppeteer",
+                "puppeteer-anim",
                 "skintokens",
                 "stable-fast-3d",
                 "stable-point-aware-3d",
@@ -1712,6 +1714,7 @@ mod tests {
             ("mdm", "motion"),
             ("gvhmr", "motion"),
             ("wham", "motion"),
+            ("puppeteer-anim", "motion"),
         ] {
             let file = folder.join(name).join("recipe.ini");
             let (recipe, _) = load_batch(file.to_str().unwrap()).unwrap();
