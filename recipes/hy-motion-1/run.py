@@ -77,18 +77,26 @@ def lfs_pull(folder, call=subprocess.check_call):
     try:
         call(git + ["lfs", "install", "--local"])
     except (OSError, subprocess.CalledProcessError):
-        raise RuntimeError("this recipe needs git-lfs on the image: the checkout's model files are Git LFS") from None
+        raise RuntimeError("this recipe needs git-lfs: the checkout's model files are Git LFS") from None
     call(git + ["lfs", "pull", "origin"])
 
 
 def stage_install(run, _inputs):
     recipe = run.recipe
+    # The runpod/pytorch image has git without git-lfs.
+    system = py_env.system_programs(("git-lfs",))
     py_env.make_venv(recipe)
     py_env.install_torch(recipe, extra=("torchvision",))
+    # With git-lfs installed, a checkout would run its smudge filter on
+    # every LFS file before the remote it needs is named (measured: the
+    # second RunPod run stopped there). The files are pulled after.
+    os.environ["GIT_LFS_SKIP_SMUDGE"] = "1"
     batch.checkout("upstream", URL, batch.commit(recipe, "code"))
+    del os.environ["GIT_LFS_SKIP_SMUDGE"]
     lfs_pull("upstream")
     py_env.pip("-r", "requirements.txt", cwd="upstream")
     found = py_env.held(recipe, py_env.measure(("torch", "transformers", "diffusers", "fbx", "numpy")))
+    found["system_programs"] = system
     return {"environment": found}
 
 

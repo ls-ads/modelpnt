@@ -53,14 +53,14 @@ for d in recipes/*/; do ls "$d"test_*.py >/dev/null 2>&1 && python -B -m unittes
 
 ## Rigging and motion recipes
 
-Eight more batch recipes cover the character pipeline after a mesh exists: a rig, a motion from text, a motion from video. `unirig`, `skintokens` and `momask` have finished live runs ([`verified.ini`](verified.ini)); the other five have not run. Unlike the rows above, each has its upstream code commit pinned, read from GitHub on 2026-12-18, and each builds its own Python environment with `batch_common/py_env.py` instead of installing into the image. See [rigging and motion recipes](../docs/cloud-art.md#rigging-and-motion-recipes) for inputs, the prompt file and the body models.
+Eight more batch recipes cover the character pipeline after a mesh exists: a rig, a motion from text, a motion from video. `unirig`, `skintokens`, `momask` and `hy-motion-1` have finished live runs ([`verified.ini`](verified.ini)); the other four have not run. Unlike the rows above, each has its upstream code commit pinned, read from GitHub on 2026-12-18, and each builds its own Python environment with `batch_common/py_env.py` instead of installing into the image. See [rigging and motion recipes](../docs/cloud-art.md#rigging-and-motion-recipes) for inputs, the prompt file and the body models.
 
 | Recipe | Model | Produces | Input | Output | Licence | `output_use` | Min VRAM (GB) | You must supply | `run.py` | Verified |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | [unirig](unirig/README.md) | `VAST-AI/UniRig` | rig | `mesh.glb` | `rigged.glb` | MIT | releasable | 8 | nothing | inference | Colab A100, RunPod RTX 3070 |
 | [skintokens](skintokens/README.md) | `VAST-AI/SkinTokens` | rig | `mesh.glb` | `rigged.glb` | MIT | releasable | 14 | nothing | inference | Colab A100, RunPod RTX A4000 |
 | [puppeteer](puppeteer/README.md) | `Seed3D/Puppeteer` | rig | `mesh.glb` | `rigged.fbx` | Apache-2.0; PartField and Michelangelo deps | owner-accepted | 24 (guard) | nothing | refuses | no |
-| [hy-motion-1](hy-motion-1/README.md) | `tencent/HY-Motion-1.0` | motion | `prompt.txt` | `motion.fbx` | Tencent HY-Motion 1.0 Community | owner-accepted | 26 | territory confirmation | inference | no |
+| [hy-motion-1](hy-motion-1/README.md) | `tencent/HY-Motion-1.0` | motion | `prompt.txt` | `motion.fbx` | Tencent HY-Motion 1.0 Community | owner-accepted | 26 | territory confirmation | inference | RunPod A40 |
 | [momask](momask/README.md) | MoMask (Google Drive) | motion | `prompt.txt` | `motion.bvh`, `motion-joints.npy` | MIT code; HumanML3D-trained weights | owner-accepted | 8 (guard) | nothing | inference | Colab A100, RunPod RTX 3070 |
 | [mdm](mdm/README.md) | MDM (Google Drive) | motion | `prompt.txt`, SMPL | `motion-joints.npy` | MIT code; SMPL | owner-accepted | 8 (guard) | SMPL | refuses | no |
 | [gvhmr](gvhmr/README.md) | GVHMR (Google Drive) | motion | `video.mp4`, SMPL-X, SMPL | `motion.pt` | GVHMR PRL 1.0; SMPL, SMPL-X | owner-accepted | 24 (guard) | SMPL-X and SMPL | inference | no |

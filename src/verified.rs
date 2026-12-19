@@ -288,6 +288,7 @@ mod tests {
         let summary = record.summary();
         assert!(summary["colab"].as_array().unwrap().contains(&json!("momask")));
         assert!(summary["runpod"].as_array().unwrap().contains(&json!("trellis2-512")));
+        assert!(!summary["colab"].as_array().unwrap().contains(&json!("hy-motion-1")));
     }
 
     #[test]
