@@ -68,7 +68,7 @@ fn a_chain_is_accepted_only_where_each_product_is_what_the_next_step_takes() {
 
 #[test]
 fn a_chain_whose_kinds_do_not_meet_is_refused_and_says_which_step() {
-    // A rig is a GLB too, but no recipe declares taking a rig.
+    // A rig is a GLB too, but a step that takes a mesh does not take a rig.
     let rig_to_mesh = refusal(&["unirig", "meshanything-v2"]);
     assert!(
         rig_to_mesh.contains("step 1 (unirig) produces a rig (rigged.glb)")
