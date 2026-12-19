@@ -8,6 +8,26 @@ use std::cell::RefCell;
 struct Vm {
     status: RefCell<&'static str>,
     asked: RefCell<Vec<&'static str>>,
+    /// The payload of a create, when one was asked for.
+    created: RefCell<Option<Value>>,
+    /// What the project's quotas look like, as `NamedVm::quota` returns them.
+    quota: RefCell<Value>,
+}
+
+/// Room for one more small host: 32 vCPUs and 500 GB of SSD, part used.
+fn roomy() -> Value {
+    json!({"region": "us-central1",
+           "global": {"CPUS_ALL_REGIONS": {"limit": 32.0, "usage": 16.0, "remaining": 16.0}},
+           "regional": {"C2D_CPUS": {"limit": 24.0, "usage": 0.0, "remaining": 24.0},
+                        "CPUS": {"limit": 24.0, "usage": 16.0, "remaining": 8.0},
+                        "SSD_TOTAL_GB": {"limit": 500.0, "usage": 360.0, "remaining": 140.0}}})
+}
+
+/// Two 16-vCPU workers already use the project's 32 vCPUs.
+fn full() -> Value {
+    let mut quota = roomy();
+    quota["global"]["CPUS_ALL_REGIONS"] = json!({"limit": 32.0, "usage": 32.0, "remaining": 0.0});
+    quota
 }
 
 impl Vm {
@@ -15,6 +35,8 @@ impl Vm {
         Vm {
             status: RefCell::new(status),
             asked: RefCell::new(Vec::new()),
+            created: RefCell::new(None),
+            quota: RefCell::new(roomy()),
         }
     }
 }
@@ -30,6 +52,18 @@ impl Machine for Vm {
         );
         self.asked.borrow_mut().push(action.word());
         Ok(())
+    }
+    fn create(&self, payload: &Value) -> Result<()> {
+        *self.created.borrow_mut() = Some(payload.clone());
+        self.asked.borrow_mut().push("create");
+        Ok(())
+    }
+    fn delete(&self) -> Result<()> {
+        self.asked.borrow_mut().push("delete");
+        Ok(())
+    }
+    fn quota(&self) -> Result<Value> {
+        Ok(self.quota.borrow().clone())
     }
 }
 
@@ -72,7 +106,7 @@ fn build_args() -> Value {
 }
 
 fn run(ops: &Ops, args: &Value, store: &Memory, vm: &Vm) -> Result<Value> {
-    run_task(ops, &prepare(ops, args)?, &Remote { store, vm })
+    run_task(ops, &prepare(ops, args)?, &Remote { store, vm }, None)
 }
 
 fn run_id(ops: &Ops, args: &Value, store: &Memory, vm: &Vm) -> String {
@@ -763,7 +797,7 @@ fn a_plan_estimates_and_reads_but_never_writes() {
     args.as_object_mut().unwrap().remove("confirm");
     args["timeout_s"] = json!(3600);
     let events = ops.ledger.last_event_id().unwrap();
-    let plan = plan_task(&ops, &args, |_, sha| plan_remote(&remote, sha)).unwrap();
+    let plan = plan_task(&ops, &args, |_, sha| plan_remote(&remote, sha, false)).unwrap();
     assert_eq!((&plan["dry_run"], &plan["worker"]), (&json!(true), &json!("build-1")));
     assert_eq!(
         (&plan["estimated_max_cents"], &plan["idle_tail_cents"]),
@@ -792,7 +826,7 @@ fn a_plan_estimates_and_reads_but_never_writes() {
     // The plan names the task that already holds this work.
     args["confirm"] = json!(true);
     let id = json!(run_id(&ops, &args, &store, &vm));
-    let after = plan_task(&ops, &args, |_, sha| plan_remote(&remote, sha)).unwrap();
+    let after = plan_task(&ops, &args, |_, sha| plan_remote(&remote, sha, false)).unwrap();
     assert_eq!(
         (&after["already_queued"], &after["source_uploaded"]),
         (&id, &json!(true))
@@ -802,7 +836,7 @@ fn a_plan_estimates_and_reads_but_never_writes() {
         let mut wrong = args.clone();
         wrong[key] = json!(bad);
         assert!(
-            plan_task(&ops, &wrong, |_, sha| plan_remote(&remote, sha)).is_err(),
+            plan_task(&ops, &wrong, |_, sha| plan_remote(&remote, sha, false)).is_err(),
             "{key}"
         );
     }
@@ -901,4 +935,359 @@ fn the_table_gives_each_operation_the_power_its_consequence_needs() {
     }
     assert_eq!(STATES.len() + 1, TASK_STATES.len());
     assert!(STATES.iter().all(|s| TASK_STATES.contains(s)));
+}
+
+// ---- exec hosts
+
+const ACCOUNT: &str = "worker@my-project.iam.gserviceaccount.com";
+
+fn host_args() -> Value {
+    json!({"name": "heavy-1", "project": "my-project", "zone": "us-central1-a", "instance": "heavy-1",
+           "bucket": "my-bucket", "profile": "exec-host", "owner": "someone", "purpose": "game-builds",
+           "service_account": ACCOUNT})
+}
+
+type Step<'s> = &'s mut dyn FnMut(&Remote) -> Result<()>;
+
+/// The same bucket and VM for every step, as one worker's would be.
+fn with<'a>(store: &'a Memory, vm: &'a Vm) -> impl Fn(&Worker, Step) -> Result<()> + 'a {
+    move |_, step| step(&Remote { store, vm })
+}
+
+/// A ledger with an exec host and a workspace over a small tree.
+fn host_registered(tree: &Tree, store: &Memory, vm: &Vm) -> Ops {
+    tree.file("Cargo.toml", "[workspace]\n")
+        .file("game/src/main.rs", "fn main() {}\n")
+        .file("assets/big.bin", "ASSET")
+        .file(".env", "SECRET=1");
+    let ops = ops();
+    let mut args = host_args();
+    args["create"] = json!(true);
+    args["confirm"] = json!(true);
+    add_worker(&ops, &args, &with(store, vm)).unwrap();
+    call(
+        &ops,
+        "add_workspace",
+        &json!({"name": "my-game", "root": tree.0.to_str().unwrap(), "worker": "heavy-1",
+                "patterns": ["**", "!target/**"]}),
+    )
+    .unwrap();
+    ops
+}
+
+fn command_args(words: &[&str]) -> Value {
+    json!({"workspace": "my-game", "recipe": "run-command", "command": words, "outputs": ["captures"],
+           "timeout_s": 600, "confirm": true})
+}
+
+#[test]
+fn an_exec_host_is_planned_then_created_with_its_runner_and_recorded() {
+    let ops = ops();
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let mut args = host_args();
+    args["create"] = json!(true);
+    // Without confirm: the plan, and nothing made, sent or recorded.
+    let plan = add_worker(&ops, &args, &with(&store, &vm)).unwrap();
+    assert_eq!(plan["dry_run"], true);
+    let would = &plan["would_create"];
+    assert_eq!(would["machine_type"], "c2d-standard-8");
+    assert_eq!(would["hourly_cents"], 37);
+    assert_eq!(would["most_cents_if_never_idle"], 37 * 24 * 14);
+    assert_eq!(would["disk_gb"], 90);
+    assert_eq!(plan["quota"]["checked"]["SSD_TOTAL_GB"]["need"], 120);
+    assert_eq!(plan["quota"]["checked"]["C2D_CPUS"]["need"], 8);
+    assert!(vm.created.borrow().is_none() && store.names().is_empty());
+    assert!(ops.ledger.worker("heavy-1").unwrap().is_none());
+    assert!(crate::table::find("add_worker").unwrap().dry_run(&args));
+    // Confirmed: the runner goes up first, then the VM is created and recorded.
+    args["confirm"] = json!(true);
+    let made = add_worker(&ops, &args, &with(&store, &vm)).unwrap();
+    assert_eq!(made["profile"]["kind"], "exec-host");
+    assert_eq!(made["profile"]["cleanup"], "deleted-at-date");
+    assert_eq!(
+        store.names(),
+        ["runner/decimate_glb.py", "runner/render_glb.py", "runner/runner.py"]
+    );
+    let payload = vm.created.borrow().clone().unwrap();
+    assert_eq!(payload["labels"]["owner"], "someone");
+    let worker = ops.ledger.worker("heavy-1").unwrap().unwrap();
+    assert!(worker.exec_host());
+    assert_eq!(kinds(&ops), ["create_worker:requested", "add_worker:ok"]);
+    // A plain worker is never created, and an exec host never idles forever.
+    let mut plain = args.clone();
+    plain["profile"] = json!("task");
+    plain["name"] = json!("other");
+    assert!(add_worker(&ops, &plain, &with(&store, &vm)).is_err());
+    let mut forever = args.clone();
+    forever["name"] = json!("forever");
+    forever["idle_shutdown_s"] = json!(0);
+    assert!(add_worker(&ops, &forever, &with(&store, &vm)).is_err());
+    // Adopting a VM the person made records the profile; deleting it is theirs.
+    let mut adopted = host_args();
+    adopted["name"] = json!("adopted");
+    adopted["machine_type"] = json!("c2d-standard-8");
+    adopted["hourly_cents"] = json!(37);
+    let shown = add_worker(&ops, &adopted, &with(&store, &vm)).unwrap();
+    assert_eq!(shown["profile"]["cleanup"], "person-removes");
+    let refused = remove_worker(
+        &ops,
+        &json!({"name": "adopted", "delete_vm": true, "confirm": true}),
+        &with(&store, &vm),
+    );
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("only an exec host it created")
+    );
+}
+
+#[test]
+fn a_command_syncs_the_tree_and_holds_the_host_alone() {
+    let tree = Tree::new("exec-run");
+    let (store, vm) = (Memory::default(), Vm::new("TERMINATED"));
+    let ops = host_registered(&tree, &store, &vm);
+    let words = ["cargo", "build", "--release"];
+    let first = run(&ops, &command_args(&words), &store, &vm).unwrap();
+    let id = first["task_id"].as_str().unwrap().to_string();
+    assert_eq!(first["worker_started"], true);
+    assert_eq!(first["sync"]["files"], 3, "{first}");
+    let tree_sha = first["source_sha256"].as_str().unwrap();
+    assert!(store.names().contains(&format!("sync/trees/{tree_sha}.json")));
+    // The manifest carries the command as words and the tree as its source.
+    let manifest = store.json(&format!("queue/heavy-1/{id}.json"));
+    assert_eq!(manifest["recipe"], "run-command");
+    assert_eq!(manifest["params"], json!({"command": words, "outputs": ["captures"]}));
+    assert_eq!(manifest["source_sha256"], tree_sha);
+    // The same work again is the same task.
+    let again = run(&ops, &command_args(&words), &store, &vm).unwrap();
+    assert_eq!(
+        (again["task_id"].as_str(), &again["already"]),
+        (Some(id.as_str()), &json!(true))
+    );
+    // Other work is refused while it holds the host, naming the holder.
+    let busy = run(&ops, &command_args(&["cargo", "test"]), &store, &vm)
+        .unwrap_err()
+        .to_string();
+    assert!(busy.contains(&id) && busy.contains("replace_task_id"), "{busy}");
+    // Naming it replaces it: a stop is asked of the runner, and the new run queued.
+    let mut replacing = command_args(&["cargo", "test"]);
+    replacing["replace_task_id"] = json!(id);
+    let second = run_task(
+        &ops,
+        &prepare(&ops, &replacing).unwrap(),
+        &Remote { store: &store, vm: &vm },
+        Some(&id),
+    )
+    .unwrap();
+    assert_eq!(second["replaced"], json!(id));
+    assert!(store.names().contains(&format!("tasks/{id}/cancel")));
+    assert_ne!(second["task_id"], json!(id));
+    // A command line runs only on an exec host, and only run-command takes one.
+    let plain = Tree::new("exec-plain");
+    let plain_ops = registered(&plain);
+    let mut on_plain = command_args(&words);
+    on_plain["workspace"] = json!("my-game");
+    assert!(
+        prepare(&plain_ops, &on_plain)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("only on an exec host")
+    );
+    let mut mixed = build_args();
+    mixed["command"] = json!(["ls"]);
+    assert!(prepare(&plain_ops, &mixed).is_err());
+    let mut extra = command_args(&words);
+    extra["packages"] = json!(["game"]);
+    assert!(prepare(&ops, &extra).is_err());
+}
+
+#[test]
+fn a_task_that_never_reached_the_host_does_not_hold_it() {
+    let tree = Tree::new("exec-stale");
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let ops = host_registered(&tree, &store, &vm);
+    let id = run_id(&ops, &command_args(&["make"]), &store, &vm);
+    // As if this machine stopped between the status and the manifest.
+    store.objects.borrow_mut().remove(&format!("queue/heavy-1/{id}.json"));
+    let shown = refresh(&ops, &id, &Remote { store: &store, vm: &vm }).unwrap();
+    assert_eq!(
+        (shown["state"].as_str(), &shown["done"]),
+        (Some("unsent"), &json!(true))
+    );
+    assert!(run(&ops, &command_args(&["make", "all"]), &store, &vm).is_ok());
+}
+
+#[test]
+fn a_commands_outputs_come_back_under_their_paths() {
+    let tree = Tree::new("exec-out");
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let ops = host_registered(&tree, &store, &vm);
+    let id = run_id(&ops, &command_args(&["capture"]), &store, &vm);
+    let shot = b"frame".to_vec();
+    let digest = format!("{:x}", Sha256::digest(&shot));
+    let listing = json!({"protocol": 1, "task_id": id, "truncated": false,
+                         "files": [["captures/frame-1.png", digest, shot.len()]]})
+    .to_string()
+    .into_bytes();
+    let listing_sha = format!("{:x}", Sha256::digest(&listing));
+    store
+        .objects
+        .borrow_mut()
+        .insert(format!("sync/files/{digest}"), shot.clone());
+    store
+        .objects
+        .borrow_mut()
+        .insert(format!("tasks/{id}/artifacts/outputs.json"), listing.clone());
+    store.set(
+        &format!("tasks/{id}/result.json"),
+        &json!({"protocol": 1, "task_id": id, "state": "passed", "exit_code": 0,
+                "artifacts": [{"name": "outputs.json", "sha256": listing_sha, "bytes": listing.len()}]}),
+    );
+    let shown = refresh(&ops, &id, &Remote { store: &store, vm: &vm }).unwrap();
+    assert_eq!(shown["outputs_at"], format!("tasks/{id}/artifacts/outputs.json"));
+    // The host is free once the run has ended.
+    assert!(ops.ledger.busy_with("heavy-1").unwrap().is_none());
+    let out = Tree::new("exec-out-dir");
+    let pulled = pull_artifacts(&ops, &json!({"task_id": id, "dir": out.0.to_str().unwrap()}), &store).unwrap();
+    assert_eq!(pulled["outputs"]["pulled"], 1);
+    assert_eq!(fs::read(out.0.join("captures").join("frame-1.png")).unwrap(), shot);
+    // A run the runner refused for a missing file makes the next sync ask about every file.
+    let next = run_id(&ops, &command_args(&["capture", "again"]), &store, &vm);
+    store.set(
+        &format!("tasks/{next}/result.json"),
+        &json!({"protocol": 1, "task_id": next, "state": "refused", "exit_code": null,
+                "refusal": format!("{}: assets/big.bin", exec_host::MISSING), "artifacts": []}),
+    );
+    refresh(&ops, &next, &Remote { store: &store, vm: &vm }).unwrap();
+    store
+        .objects
+        .borrow_mut()
+        .retain(|name, _| !name.starts_with("sync/files/"));
+    let healed = run(&ops, &command_args(&["capture", "third"]), &store, &vm).unwrap();
+    assert_eq!(healed["sync"]["sent_files"], 3);
+}
+
+#[test]
+fn only_a_created_idle_exec_host_is_deleted_with_its_record() {
+    let tree = Tree::new("exec-delete");
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let ops = host_registered(&tree, &store, &vm);
+    call(&ops, "remove_workspace", &json!({"name": "my-game", "confirm": true})).unwrap();
+    call(
+        &ops,
+        "add_workspace",
+        &json!({"name": "my-game", "root": tree.0.to_str().unwrap(), "worker": "heavy-1", "patterns": ["**"]}),
+    )
+    .unwrap();
+    let id = run_id(&ops, &command_args(&["make"]), &store, &vm);
+    call(&ops, "remove_workspace", &json!({"name": "my-game", "confirm": true})).unwrap();
+    let args = json!({"name": "heavy-1", "delete_vm": true, "confirm": true});
+    let busy = remove_worker(&ops, &args, &with(&store, &vm)).unwrap_err().to_string();
+    assert!(busy.contains(&id), "{busy}");
+    ops.ledger.update_task(&id, "passed", Some(0), None, None).unwrap();
+    let removed = remove_worker(&ops, &args, &with(&store, &vm)).unwrap();
+    assert_eq!(removed["vm_deleted"], true);
+    assert!(vm.asked.borrow().contains(&"delete"));
+    assert!(ops.ledger.worker("heavy-1").unwrap().is_none());
+}
+
+#[test]
+fn a_host_is_created_or_started_only_when_the_quota_has_room() {
+    let ops = ops();
+    let (store, vm) = (Memory::default(), Vm::new("TERMINATED"));
+    // Two 16-vCPU workers recorded in the same project and region.
+    for name in ["build-1", "build-2"] {
+        let mut args = worker_args();
+        args["name"] = json!(name);
+        args["instance"] = json!(name);
+        args["project"] = json!("my-project");
+        args["zone"] = json!("us-central1-b");
+        args["machine_type"] = json!("c2d-highcpu-16");
+        call(&ops, "add_worker", &args).unwrap();
+    }
+    *vm.quota.borrow_mut() = full();
+    let mut args = host_args();
+    args["create"] = json!(true);
+    // The plan says why, and names what to stop.
+    let plan = add_worker(&ops, &args, &with(&store, &vm)).unwrap();
+    assert_eq!(plan["fits"], false);
+    let problem = plan["quota_problem"].as_str().unwrap();
+    for part in [
+        "CPUS_ALL_REGIONS",
+        "needs 8 vCPUs",
+        "0 of 32",
+        "worker stop",
+        "build-1 (c2d-highcpu-16, 16 vCPUs)",
+        "build-2",
+    ] {
+        assert!(problem.contains(part), "{part}: {problem}");
+    }
+    // Confirmed, it is refused before anything is uploaded, recorded or created.
+    args["confirm"] = json!(true);
+    let refused = add_worker(&ops, &args, &with(&store, &vm)).unwrap_err();
+    assert!(format!("{refused:#}").contains("CPUS_ALL_REGIONS"));
+    assert!(vm.created.borrow().is_none() && store.names().is_empty());
+    assert!(ops.ledger.worker("heavy-1").unwrap().is_none());
+    // Too little SSD quota for the disks: the plan says so too.
+    let mut no_disk = roomy();
+    no_disk["regional"]["SSD_TOTAL_GB"] = json!({"limit": 500.0, "usage": 480.0, "remaining": 20.0});
+    *vm.quota.borrow_mut() = no_disk;
+    args["confirm"] = json!(false);
+    let plan = add_worker(&ops, &args, &with(&store, &vm)).unwrap();
+    assert!(plan["quota_problem"].as_str().unwrap().contains("SSD_TOTAL_GB"));
+    assert!(plan["quota_problem"].as_str().unwrap().contains("disk_gb"));
+    // With room it is made; once the quota fills, a stopped host is not started.
+    *vm.quota.borrow_mut() = roomy();
+    args["confirm"] = json!(true);
+    add_worker(&ops, &args, &with(&store, &vm)).unwrap();
+    *vm.quota.borrow_mut() = full();
+    let worker = ops.ledger.worker("heavy-1").unwrap().unwrap();
+    let remote = Remote { store: &store, vm: &vm };
+    let refused = switch_worker(&ops, "start_worker", &worker, &remote).unwrap_err();
+    assert!(format!("{refused:#}").contains("CPUS_ALL_REGIONS"));
+    assert!(!vm.asked.borrow().contains(&"start"));
+    // ... and a run that would start it is not queued.
+    let tree = Tree::new("exec-quota");
+    tree.file("Cargo.toml", "[workspace]\n");
+    call(
+        &ops,
+        "add_workspace",
+        &json!({"name": "my-game", "root": tree.0.to_str().unwrap(), "worker": "heavy-1", "patterns": ["**"]}),
+    )
+    .unwrap();
+    let refused = run(&ops, &command_args(&["make"]), &store, &vm).unwrap_err();
+    assert!(format!("{refused:#}").contains("the run was not queued"), "{refused:#}");
+    assert!(store.names().iter().all(|n| !n.starts_with("queue/")));
+    // Stopping a host needs no room.
+    assert!(switch_worker(&ops, "stop_worker", &worker, &remote).is_ok());
+}
+
+#[test]
+fn a_run_states_its_platform_and_the_outputs_record_where_they_were_made() {
+    let tree = Tree::new("exec-platform");
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let ops = host_registered(&tree, &store, &vm);
+    let mut args = command_args(&["blender", "-b"]);
+    args["platform"] = json!("linux-x86_64");
+    let id = run_id(&ops, &args, &store, &vm);
+    let manifest = store.json(&format!("queue/heavy-1/{id}.json"));
+    assert_eq!(manifest["params"]["platform"], "linux-x86_64");
+    for bad in ["Linux", "x86_64", "linux x86", "linux-x86_64;rm"] {
+        let mut wrong = command_args(&["blender"]);
+        wrong["platform"] = json!(bad);
+        assert!(prepare(&ops, &wrong).is_err(), "{bad}");
+    }
+    let mut elsewhere = build_args();
+    elsewhere["platform"] = json!("linux-x86_64");
+    assert!(task_params("rust-build", &elsewhere).is_err());
+    store.set(
+        &format!("tasks/{id}/result.json"),
+        &json!({"protocol": 1, "task_id": id, "state": "passed", "exit_code": 0,
+                "toolchain": {"rustc": null, "cargo": null, "blender": "4.5.18", "platform": "linux-x86_64"},
+                "artifacts": []}),
+    );
+    let shown = refresh(&ops, &id, &Remote { store: &store, vm: &vm }).unwrap();
+    assert_eq!(shown["platform"], "linux-x86_64");
 }

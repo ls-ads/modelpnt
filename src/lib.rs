@@ -35,6 +35,9 @@
 //! - `tasks` — durable tasks on a persistent worker VM: workspaces, workers,
 //!   tasks and their artifacts, exchanged through a bucket. `snapshot` builds
 //!   the deterministic source archive; `storage` is the bucket.
+//!   `exec_host` is the worker profile for heavy commands an agent on this
+//!   machine sends: provisioning, a content-addressed sync of the working
+//!   tree, and output folders back. The agent and its keys stay here.
 //! - `colab_jobs` — code and batch recipes on a personal Colab runtime;
 //!   `colab_sessions` keeps one A100 runtime for a bounded time with a
 //!   queue of detached runs, and releases any runtime past its time.
@@ -83,6 +86,7 @@ pub mod cuda_capability;
 pub mod defaults;
 pub mod dispatch;
 pub mod endpoint;
+pub mod exec_host;
 pub mod experiment;
 pub mod fanout;
 pub mod folders;

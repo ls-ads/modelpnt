@@ -6,7 +6,7 @@
 //! never read: a failure is its status code and nothing else.
 use std::{cell::OnceCell, collections::BTreeMap, io::Write, time::Duration};
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 
 use crate::{http, provider::query_value, settings::Settings};
@@ -40,6 +40,13 @@ pub trait Store {
     /// Copy an object of at most `most` bytes into `to`; false when there
     /// is no such object.
     fn download(&self, name: &str, most: u64, to: &mut dyn Write) -> Result<bool>;
+    /// Write an object from a file of any size, never holding more than
+    /// one chunk of it in memory. Only for content-addressed names, so a
+    /// rewrite of the same name writes the same bytes.
+    fn put_file(&self, name: &str, path: &std::path::Path) -> Result<()> {
+        let body = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        self.put(name, &body, false).map(|_| ())
+    }
 }
 
 /// A bucket name as Cloud Storage allows it, without the dotted domain form.
@@ -66,12 +73,17 @@ pub fn prefix_name(s: &str) -> bool {
 /// Whether a name is one the protocol's layout has: a known top folder,
 /// then plain parts. No part can be empty, hidden or `..`. `inputs` is
 /// not the worker protocol's: it is where a batch run reads the files
-/// staged for it. (docs/cloud-art.md)
+/// staged for it. (docs/cloud-art.md) `sync` holds an exec host's
+/// content-addressed files and trees, and `runner` the runner a new exec
+/// host fetches. (docs/exec-hosts.md)
 fn object_name(name: &str) -> bool {
     let mut parts = name.split('/');
     let top = parts.next().unwrap_or_default();
     let rest: Vec<&str> = parts.collect();
-    ["source", "queue", "claimed", "tasks", "workers", "inputs"].contains(&top)
+    [
+        "source", "queue", "claimed", "tasks", "workers", "inputs", "sync", "runner",
+    ]
+    .contains(&top)
         && !rest.is_empty()
         && rest.len() <= 3
         && rest.iter().all(|p| part(p))
@@ -568,6 +580,42 @@ impl Bucket {
 }
 
 impl Store for Bucket {
+    /// A file of more than one chunk goes up in resumable pieces, so a
+    /// several-GB file is never read into memory whole.
+    fn put_file(&self, name: &str, path: &std::path::Path) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let size = std::fs::metadata(path)
+            .with_context(|| format!("cannot read {}", path.display()))?
+            .len();
+        if size <= CHUNK as u64 {
+            let body = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+            return self.put(name, &body, false).map(|_| ());
+        }
+        let session = self.begin_upload(name, &[])?;
+        let mut file = std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let mut buffer = vec![0u8; CHUNK];
+        let mut offset = 0u64;
+        while offset < size {
+            let mut filled = 0;
+            while filled < CHUNK && offset + (filled as u64) < size {
+                let n = file.read(&mut buffer[filled..])?;
+                ensure!(n > 0, "{} changed while it was being sent", path.display());
+                filled += n;
+            }
+            match self.upload_piece(&session, Some((offset, &buffer[..filled])), size)? {
+                Sent::Done(_) => return Ok(()),
+                Sent::Upto(stored) => {
+                    // A piece the store took only in part is sent again from where it stopped.
+                    ensure!(stored > offset, "Cloud Storage took none of a piece");
+                    offset = stored;
+                    file.seek(SeekFrom::Start(offset))?;
+                }
+                Sent::Gone => bail!("the upload of {name} expired before it finished"),
+            }
+        }
+        Ok(())
+    }
+
     fn put(&self, name: &str, body: &[u8], create_only: bool) -> Result<bool> {
         let timeout = if body.len() > 1024 * 1024 { BULK } else { QUICK };
         let (status, _) = self.send(Ask::Put { name, create_only }, Some(body), None, timeout)?;

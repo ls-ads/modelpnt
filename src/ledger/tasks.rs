@@ -20,13 +20,22 @@ pub struct Worker {
     pub machine_type: String,
     pub hourly_cents: i64,
     pub idle_shutdown_s: i64,
+    /// Null for a plain worker; for an exec host, its owner, purpose,
+    /// delete date and cleanup policy. (docs/exec-hosts.md)
+    pub profile: Value,
 }
 
 impl Worker {
     pub fn summary(&self) -> Value {
         json!({"worker": self.name, "project": self.project, "zone": self.zone, "instance": self.instance,
                "bucket": self.bucket, "prefix": self.prefix, "machine_type": self.machine_type,
-               "hourly_cents": self.hourly_cents, "idle_shutdown_s": self.idle_shutdown_s})
+               "hourly_cents": self.hourly_cents, "idle_shutdown_s": self.idle_shutdown_s,
+               "profile": self.profile})
+    }
+
+    /// Whether this worker is an exec host, which runs one job at a time.
+    pub fn exec_host(&self) -> bool {
+        self.profile["kind"] == "exec-host"
     }
 
     fn from_row(row: &Row) -> rusqlite::Result<Worker> {
@@ -40,6 +49,10 @@ impl Worker {
             machine_type: row.get(6)?,
             hourly_cents: row.get(7)?,
             idle_shutdown_s: row.get(8)?,
+            profile: row
+                .get::<_, Option<String>>(9)?
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or(Value::Null),
         })
     }
 }
@@ -86,7 +99,8 @@ pub struct TaskRow {
     pub submitted_at: f64,
 }
 
-const WORKER_COLUMNS: &str = "name,project,zone,instance,bucket,prefix,machine_type,hourly_cents,idle_shutdown_s";
+const WORKER_COLUMNS: &str =
+    "name,project,zone,instance,bucket,prefix,machine_type,hourly_cents,idle_shutdown_s,profile";
 const TASK_COLUMNS: &str = "task_id,workspace,worker,recipe,params,source_sha256,state,timeout_s,owner,\
                             submitted_at,updated_at,exit_code,duration_s,artifacts";
 
@@ -119,7 +133,7 @@ impl Ledger {
     pub fn add_worker(&self, w: &Worker) -> Result<()> {
         let made = self.db.execute(
             &format!(
-                "INSERT OR IGNORE INTO workers ({WORKER_COLUMNS},created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+                "INSERT OR IGNORE INTO workers ({WORKER_COLUMNS},created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
             ),
             params![
                 w.name,
@@ -131,6 +145,7 @@ impl Ledger {
                 w.machine_type,
                 w.hourly_cents,
                 w.idle_shutdown_s,
+                (!w.profile.is_null()).then(|| w.profile.to_string()),
                 now()
             ],
         )?;
@@ -229,6 +244,52 @@ impl Ledger {
         }
         self.live_task(&t.claim)?
             .ok_or_else(|| anyhow::anyhow!("the task that held this claim ended meanwhile; run it again"))
+    }
+
+    /// Queue a task on an exec host only if nothing else is waiting or
+    /// running there: one heavy job per host. The check and the insert are
+    /// one statement, so two agents asking at once cannot both get the
+    /// host. Returns the task already holding it when refused.
+    /// `replacing` names a task whose stop was just asked for: it no longer
+    /// holds the host, so the new task can be queued behind it.
+    pub fn claim_host(&self, t: &TaskRow, replacing: Option<&str>) -> Result<Option<String>> {
+        let made = self.db.execute(
+            "INSERT INTO tasks (task_id,workspace,worker,recipe,params,source_sha256,claim,state,timeout_s,owner,
+                                submitted_at,updated_at)
+             SELECT ?1,?2,?3,?4,?5,?6,?7,'queued',?8,?9,?10,?10
+             WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE worker=?3 AND state IN ('queued','running')
+                               AND task_id IS NOT ?11)",
+            params![
+                t.task_id,
+                t.workspace,
+                t.worker,
+                t.recipe,
+                t.params.to_string(),
+                t.source_sha256,
+                t.claim,
+                t.timeout_s,
+                t.owner,
+                t.submitted_at,
+                replacing
+            ],
+        )?;
+        if made == 1 {
+            return Ok(None);
+        }
+        self.busy_with(&t.worker)
+    }
+
+    /// The task waiting or running on a worker, if one is.
+    pub fn busy_with(&self, worker: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT task_id FROM tasks WHERE worker=?1 AND state IN ('queued','running')
+                 ORDER BY submitted_at LIMIT 1",
+                [worker],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// The waiting or running task that holds a claim, if one does.
@@ -346,6 +407,33 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// One job per exec host: a second is refused while the first waits
+    /// or runs, whatever the work, and allowed once it has ended.
+    #[test]
+    fn an_exec_host_takes_one_task_at_a_time() {
+        let l = Ledger::in_memory().unwrap();
+        assert_eq!(l.claim_host(&row("t-a", "one"), None).unwrap(), None);
+        assert_eq!(l.claim_host(&row("t-b", "two"), None).unwrap(), Some("t-a".to_string()));
+        // Another worker is not held by it.
+        let elsewhere = TaskRow {
+            worker: "w2".into(),
+            ..row("t-c", "three")
+        };
+        assert_eq!(l.claim_host(&elsewhere, None).unwrap(), None);
+        l.update_task("t-a", "running", None, None, None).unwrap();
+        assert_eq!(l.claim_host(&row("t-b", "two"), None).unwrap(), Some("t-a".to_string()));
+        assert_eq!(l.busy_with("w1").unwrap(), Some("t-a".to_string()));
+        l.update_task("t-a", "failed", Some(1), None, None).unwrap();
+        assert_eq!(l.claim_host(&row("t-b", "two"), None).unwrap(), None);
+        // A replacement names the task it replaces, and only that one.
+        assert_eq!(
+            l.claim_host(&row("t-d", "four"), Some("t-x")).unwrap(),
+            Some("t-b".to_string())
+        );
+        assert_eq!(l.claim_host(&row("t-d", "four"), Some("t-b")).unwrap(), None);
+        assert_eq!(l.tasks(None, None, 10).unwrap().len(), 4);
+    }
+
     #[test]
     fn workers_and_workspaces_are_added_once_and_removed() {
         let l = Ledger::in_memory().unwrap();
@@ -359,8 +447,19 @@ mod tests {
             machine_type: "c2d-highcpu-16".into(),
             hourly_cents: 60,
             idle_shutdown_s: 900,
+            profile: Value::Null,
         };
         l.add_worker(&worker).unwrap();
+        // An exec host's profile comes back as it was recorded.
+        let host = Worker {
+            name: "h1".into(),
+            profile: json!({"kind": "exec-host", "owner": "someone", "delete_at": "2027-01-01T00:00:00Z"}),
+            ..worker.clone()
+        };
+        l.add_worker(&host).unwrap();
+        assert_eq!(l.worker("h1").unwrap(), Some(host.clone()));
+        assert!(host.exec_host() && !worker.exec_host());
+        assert!(l.forget_worker("h1").unwrap());
         assert!(l.add_worker(&worker).is_err());
         assert_eq!(l.worker("w1").unwrap(), Some(worker));
         let space = Workspace {

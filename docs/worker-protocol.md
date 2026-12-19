@@ -160,6 +160,36 @@ and producing task for every artifact listed.
   written but lost something named in `kept`: it is uploaded and its state is `failed`.
 - The decimate script is `runner/decimate_glb.py`, pinned by the runner as the render script is.
 
+## Amendments (draft 4): exec hosts
+
+- A VM whose instance metadata says `mp-profile=exec-host` is an exec host. Its runner accepts one
+  more recipe, `run-command`, and lists it in its heartbeat. Any other runner refuses
+  `run-command`. The profile is read from metadata only: no environment variable sets it.
+- `run-command` params: `command`, 1 to 64 printable words, the first neither starting with `-`
+  nor holding `=`, run without a shell; `outputs`, up to 16 relative folders with forward
+  slashes; `platform`, optional, such as `linux-x86_64`. No other key. A runner of another
+  platform refuses the task.
+- Its `source_sha256` names `sync/trees/<sha256>.json`:
+  `{"protocol":1,"files":[[path,sha256,bytes,executable],...]}`, sorted by path. Each file's
+  bytes are at `sync/files/<sha256>`. The runner checks the list's hash and every path, then
+  applies the difference from the last tree it applied to `/work/<workspace>/tree`. It records
+  the applied tree in `/work/<workspace>/.mp-tree.json`, beside the tree.
+- A missing file is refused with a refusal starting `a synced file is missing from the bucket`.
+  modelpnt then checks every file again on the next run.
+- Before the command, files in the output folders that the tree does not hold are removed. After
+  it, each output file is stored at `sync/files/<sha256>`, and the artifact `outputs.json` lists
+  them: `{protocol, task_id, platform, files: [[path, sha256, bytes]], truncated}`.
+  `toolchain.platform` in `result.json` is the runner's platform, `<system>-<machine>`.
+- The command runs as the user `mpcmd`, through `sudo` and the helper
+  `/usr/local/sbin/mp-run-command`, with only the environment the runner gives it. A firewall
+  rule rejects `mpcmd`'s connections to the metadata server; the runner refuses every command
+  until it has seen that rule work. After each command every `mpcmd` process is killed and the
+  tree is given back to the runner.
+- An exec host checks its queue every second for ten minutes after a task, then every 5 s.
+- The command runs with the cargo environment, `VK_ICD_FILENAMES` set to lavapipe's driver,
+  Blender on `PATH` when it is available, and `MODELPNT_TASK_ID`. `toolchain.blender` is set when
+  Blender was available.
+
 ## What never goes in the bucket
 
 Credentials, tokens, environment dumps, anything from outside the workspace allow-list.

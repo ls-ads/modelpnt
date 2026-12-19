@@ -1,4 +1,6 @@
-//! Read only GPU quotas. Available quota says nothing about live VM inventory.
+//! Read only quotas: GPUs for `quota_google`, and vCPUs and disk for a CPU
+//! host about to be created or started. Available quota says nothing about
+//! live VM inventory.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -14,6 +16,27 @@ pub fn check(settings: &Settings, region: Option<&str>) -> Result<Value> {
     let global = gpu_metrics(&google.call("GET", "?fields=quotas", None)?)?;
     let path = format!("/regions/{region}?fields=quotas,quotaStatusWarning");
     let regional = gpu_metrics(&google.call("GET", &path, None)?)?;
+    Ok(json!({"region": region, "global": global, "regional": regional}))
+}
+
+/// The vCPU and disk quotas a CPU host counts against, in the same shape
+/// as `check`: CPUS_ALL_REGIONS project-wide; CPUS, each family's own
+/// `<FAMILY>_CPUS`, SSD_TOTAL_GB (pd-balanced and pd-ssd) and
+/// DISKS_TOTAL_GB (pd-standard) in the region. Preemptible quotas are left
+/// out: a host runs on demand.
+pub fn host(google: &Google, region: &str) -> Result<Value> {
+    let region = resolve_region(Some(region), None)?;
+    let keep = |metric: &str| {
+        !metric.starts_with("PREEMPTIBLE")
+            && (metric == "CPUS"
+                || metric == "CPUS_ALL_REGIONS"
+                || metric.ends_with("_CPUS")
+                || metric == "SSD_TOTAL_GB"
+                || metric == "DISKS_TOTAL_GB")
+    };
+    let global = metrics(&google.call("GET", "?fields=quotas", None)?, &keep)?;
+    let path = format!("/regions/{region}?fields=quotas,quotaStatusWarning");
+    let regional = metrics(&google.call("GET", &path, None)?, &keep)?;
     Ok(json!({"region": region, "global": global, "regional": regional}))
 }
 
@@ -38,6 +61,10 @@ fn resolve_region<'a>(region: Option<&'a str>, zone: Option<&'a str>) -> Result<
 // A missing metric is unknown. Preserve an explicit zero limit and reject
 // incomplete data rather than inferring a zero usage or exposing raw errors.
 fn gpu_metrics(response: &Value) -> Result<Value> {
+    metrics(response, &|metric| metric.contains("GPU"))
+}
+
+fn metrics(response: &Value, keep: &dyn Fn(&str) -> bool) -> Result<Value> {
     if !response["quotaStatusWarning"].is_null() {
         bail!("Google Cloud could not retrieve regional quotas");
     }
@@ -47,7 +74,7 @@ fn gpu_metrics(response: &Value) -> Result<Value> {
     let mut result = serde_json::Map::new();
     for quota in quotas {
         let metric = quota["metric"].as_str().context("missing quota metric")?;
-        if !metric.contains("GPU") {
+        if !keep(metric) {
             continue;
         }
         if metric.len() > 128
@@ -55,12 +82,12 @@ fn gpu_metrics(response: &Value) -> Result<Value> {
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         {
-            bail!("invalid GPU quota metric");
+            bail!("invalid quota metric");
         }
-        let limit = quota["limit"].as_f64().context("missing GPU quota limit")?;
-        let usage = quota["usage"].as_f64().context("missing GPU quota usage")?;
+        let limit = quota["limit"].as_f64().context("missing quota limit")?;
+        let usage = quota["usage"].as_f64().context("missing quota usage")?;
         if limit < 0.0 || usage < 0.0 || result.contains_key(metric) {
-            bail!("invalid or duplicate GPU quota");
+            bail!("invalid or duplicate quota");
         }
         let remaining = (limit - usage).max(0.0);
         result.insert(
@@ -121,6 +148,47 @@ mod tests {
                 .iter()
                 .all(|(request, body)| request.starts_with("GET ") && body.is_empty())
         );
+    }
+
+    #[test]
+    fn a_host_reads_only_cpu_and_disk_quotas() {
+        let (url, seen) = super::super::tests::stand_in(vec![
+            (
+                "GET",
+                "/projects/my-project?fields=quotas",
+                json!({"quotas": [
+                    {"metric":"CPUS_ALL_REGIONS","limit":32,"usage":32,"owner":"private"},
+                    {"metric":"GPUS_ALL_REGIONS","limit":0,"usage":0}
+                ]}),
+            ),
+            (
+                "GET",
+                "/regions/us-east1?fields=quotas,quotaStatusWarning",
+                json!({"quotas": [
+                    {"metric":"CPUS","limit":24,"usage":0},
+                    {"metric":"C2D_CPUS","limit":32,"usage":32},
+                    {"metric":"PREEMPTIBLE_CPUS","limit":0,"usage":0},
+                    {"metric":"SSD_TOTAL_GB","limit":500,"usage":360},
+                    {"metric":"DISKS_TOTAL_GB","limit":4096,"usage":0},
+                    {"metric":"NVIDIA_L4_GPUS","limit":0,"usage":0}
+                ]}),
+            ),
+        ]);
+        let settings = Settings::from_pairs(&[
+            ("GOOGLE_PROJECT", "my-project"),
+            ("GOOGLE_ACCESS_TOKEN", "token"),
+            ("MODELPNT_GOOGLE_API", &url),
+            ("SSH_KEY_PATH", "/nonexistent/key"),
+        ]);
+        let report = host(&Google::new(&settings).unwrap(), "us-east1").unwrap();
+        assert_eq!(
+            report["global"],
+            json!({"CPUS_ALL_REGIONS":{"limit":32.0,"usage":32.0,"remaining":0.0}})
+        );
+        let regional: Vec<&String> = report["regional"].as_object().unwrap().keys().collect();
+        assert_eq!(regional, ["C2D_CPUS", "CPUS", "DISKS_TOTAL_GB", "SSD_TOTAL_GB"]);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(host(&Google::new(&settings).unwrap(), "../x-1").is_err());
     }
 
     #[test]

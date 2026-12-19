@@ -115,7 +115,7 @@ fn never(name: &str) -> bool {
 
 /// The allow-listed files under `root`, as (relative path, file), sorted
 /// by path bytes so the order never depends on the file system.
-fn collect(root: &Path, patterns: &[String]) -> Result<Vec<(String, PathBuf)>> {
+pub(crate) fn collect(root: &Path, patterns: &[String]) -> Result<Vec<(String, PathBuf)>> {
     let mut found = Vec::new();
     let mut pending = vec![(String::new(), root.to_path_buf())];
     while let Some((prefix, dir)) = pending.pop() {

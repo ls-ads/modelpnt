@@ -2,7 +2,7 @@
 
 A task is one durable unit of work, such as a cargo build, that runs on a persistent Compute Engine VM while you keep working. Modelpnt uploads a snapshot of your source to a Cloud Storage bucket and writes a small manifest beside it. The runner on the VM picks the manifest up, runs a fixed recipe and writes status, log, result and artifacts back to the bucket. Nothing connects to the VM directly. The exchange is specified in [the worker protocol](worker-protocol.md).
 
-Modelpnt does not create the VM or the bucket. Make them once, install the runner, then record the VM as a worker.
+Modelpnt does not create the bucket. For the fixed recipes, make the VM once, install the runner, then record the VM as a worker. To run your own heavy commands, let modelpnt create an [exec host](exec-hosts.md) instead.
 
 ## Setup
 
@@ -26,7 +26,7 @@ The snapshot is a gzip tar with sorted paths, no owners, no times and one file m
 
 ## Run, wait, pull
 
-The recipe is the global `--recipe` flag: `rust-build`, `rust-test`, `rust-clippy`, `render-glb` or `decimate-glb`.
+The recipe is the global `--recipe` flag: `rust-build`, `rust-test`, `rust-clippy`, `render-glb`, `decimate-glb`, or `run-command` on an [exec host](exec-hosts.md).
 
 ```sh
 modelpnt task plan my-game --recipe rust-build --packages game --bin game --profile release
@@ -101,7 +101,7 @@ A file fails, and so does the task, when Blender cannot read or write it or when
 | CLI | MCP | Purpose |
 | --- | --- | --- |
 | workspace add, show, list, plan, remove | add_workspace, show_workspace, list_workspaces, plan_workspace, remove_workspace | Register a source tree and its allow-list |
-| worker add, show, list, remove | add_worker, show_worker, list_workers, remove_worker | Record a VM and its bucket; show reads its status, heartbeat and queue |
+| worker add, show, list, remove | add_worker, show_worker, list_workers, remove_worker | Record a VM and its bucket, or create and delete an exec host; show reads its status, heartbeat and queue |
 | worker start, stop | start_worker, stop_worker | Start or stop the VM |
 | task plan, run | plan_task, run_task | Preview, then upload and queue |
 | task show, list, wait, cancel | show_task, list_tasks, wait_task, cancel_task | Follow a task or ask the worker to stop it |
@@ -113,15 +113,16 @@ Plans, lists, `show_task`, `wait_task`, `show_worker` and `list_artifacts` need 
 
 `add_workspace`, `run_task` and `pull_artifact` need `--allow-content`: they name a local folder, upload from it or write into one. A log tail from `show_task` needs it too, because a build log can echo source. `run_task`, `add_worker`, `remove_worker`, `remove_workspace` and `cancel_task` need the deploy power. `start_worker` and `stop_worker` need the lifecycle power.
 
-`run_task`, `cancel_task`, `start_worker`, `stop_worker` and both removals need `confirm: true`, or `--yes` on the command line.
+`run_task`, `cancel_task`, `start_worker`, `stop_worker` and both removals need `confirm: true`, or `--yes` on the command line. So does `add_worker` with `create: true`; without it, the call returns the plan.
 
 With an MCP compute budget set, `run_task` is refused: a task has no reservation against the budget yet. `cancel_task` and the removals stay available.
 
-Ledger rows and events hold task IDs, names, hashes and states. They hold no token. A manifest carries a recipe name and checked values only, never a command line, an environment or a credential.
+Ledger rows and events hold task IDs, names, hashes and states. They hold no token. A manifest carries a recipe name and checked values only, never an environment or a credential. Only `run-command` carries a command line, which only an exec host accepts.
 
 ## Limits
 
-- Modelpnt does not create, resize or delete the VM, and does not remove a finished task's objects from the bucket.
+- Before it creates or starts an exec host, modelpnt checks the project's vCPU and disk quotas. It does not check them for a plain worker.
+- Modelpnt does not create, resize or delete a plain worker's VM, and does not remove a finished task's objects from the bucket. It creates and deletes only exec hosts.
 - A stopped VM still bills for its disk. A removed worker's VM keeps billing if it is running.
 - Starting or stopping returns once Google accepts the request. `worker show` says where the VM stands.
 - An interrupted task is not rerun automatically.
