@@ -48,7 +48,14 @@ pub fn call(ops: &Ops, tool: &str, args: &Value, reader: For) -> Result<Value> {
     let before = (!op.hints.read_only && !op.dry_run(args))
         .then(|| ops.ledger.last_event_id())
         .transpose()?;
+    // An argument left out that the person has a default for is filled in
+    // here, for both faces, and the result says which were. (defaults)
+    let (args, defaults_used) = crate::defaults::fill(&ops.settings, op, args)?;
+    let args = &args;
     let mut value = route(ops, op, args, reader)?;
+    if !defaults_used.is_empty() && value.is_object() {
+        value["defaults_used"] = json!(defaults_used);
+    }
     if let Some(before) = before {
         let events = ops.ledger.events_after(before)?;
         if !value.is_object() {
@@ -101,10 +108,20 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         "plan_batch" | "run_batch" | "show_batch" | "stop_batch" => {
             crate::batches::call(ops, op.name, args, crate::inputs::time_for(reader))
         }
+        "plan_pipeline" | "run_pipeline" | "show_pipeline" | "stop_pipeline" => {
+            crate::pipelines::call(ops, op.name, args, crate::inputs::time_for(reader))
+        }
+        "list_pipelines" => {
+            let mut listed = page(crate::pipelines::runs(ops)?)?;
+            listed["defined"] = json!(crate::pipelines::definitions(ops));
+            Ok(listed)
+        }
+        "send_input" => crate::pipelines::send_input(ops, args),
         "list_batches" => page(crate::batches::runs(ops)?),
         "list_colabs" => page(crate::colab_jobs::runs(ops)?),
         "list_sessions" => page(crate::colab_sessions::sessions(ops)?),
         "quota_google" => crate::provider::google_quota(&ops.settings, args["region"].as_str()),
+        "list_recipes" if arg("kind") == "batch" => page(ops.batch_recipes()?),
         "list_recipes" => page(items(ops.recipes()?)),
         "list_deployments" => page(items(ops.deployments()?)),
         "show_deployment" => ops.show_deployment(&name),
@@ -379,5 +396,188 @@ mod tests {
         // A cursor past the end is refused, not answered with nothing.
         let far = URL_SAFE_NO_PAD.encode(format!("{q}:9"));
         assert!(page(rows, 2, Some(&far), &q).is_err());
+    }
+
+    const RECIPES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes");
+
+    fn ops(settings: &[(&str, &str)]) -> Ops {
+        crate::colab_jobs::tests::ops(settings)
+    }
+
+    /// Through the dispatcher, as both faces call it: a call that leaves
+    /// out what the person configured gets it, and its result says so.
+    #[test]
+    fn a_result_names_every_default_the_call_was_given() {
+        use crate::defaults::{BUCKET, MAX_LIFE_S, PREFIX_ROOT, RECIPES_DIR, SLOTS};
+        let ops = ops(&[
+            (BUCKET, "bucket-placeholder"),
+            (PREFIX_ROOT, "art"),
+            (RECIPES_DIR, RECIPES),
+            (MAX_LIFE_S, "14400"),
+            (SLOTS, "2"),
+        ]);
+        let plan = call(
+            &ops,
+            "plan_pipeline",
+            &json!({"pipeline": "character", "asset": "stump-01"}),
+            For::Agent,
+        )
+        .unwrap();
+        assert_eq!(plan["plan"]["bucket"], "bucket-placeholder");
+        assert_eq!(plan["plan"]["prefix"], "art/stump-01");
+        assert_eq!(
+            plan["defaults_used"],
+            json!([
+                {"param": "bucket", "value": "bucket-placeholder", "from": "per-user config"},
+                {"param": "prefix", "value": "art/stump-01", "from": "per-user config"},
+            ])
+        );
+        // The plan itself shows what is and is not configured.
+        assert_eq!(plan["defaults"]["set"]["prefix_root"], "art");
+        assert_eq!(plan["defaults"]["unset"][0]["default"], "project");
+        // A session's limits, from the same place.
+        let session = call(&ops, "plan_session", &json!({}), For::Agent).unwrap();
+        assert_eq!(session["plan"]["max_life_s"], 14400);
+        assert_eq!(session["plan"]["slots"], 2);
+        let used: Vec<&str> = session["defaults_used"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["param"].as_str().unwrap())
+            .collect();
+        assert_eq!(used, ["max_life_s", "slots"]);
+        // Given, it wins and nothing is reported.
+        let given = json!({"pipeline": "motion", "bucket": "other-bucket", "prefix": "clips/walk"});
+        let plan = call(&ops, "plan_pipeline", &given, For::Agent).unwrap();
+        assert_eq!(plan["plan"]["bucket"], "other-bucket");
+        assert!(plan.get("defaults_used").is_none());
+        // With no asset and no prefix there is no folder to default to.
+        let error = call(&ops, "plan_pipeline", &json!({"pipeline": "motion"}), For::Agent).unwrap_err();
+        assert!(error.to_string().contains("or `asset`"), "{error}");
+        // Nothing configured: the refusal names the command a person runs.
+        let bare = self::ops(&[(crate::defaults::RECIPES_DIR, RECIPES)]);
+        let error = call(
+            &bare,
+            "plan_pipeline",
+            &json!({"pipeline": "motion", "asset": "walk"}),
+            For::Agent,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("modelpnt config set batch --bucket BUCKET"), "{error}");
+        let error = call(&bare, "plan_session", &json!({}), For::Agent)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--session-max-life-seconds"), "{error}");
+    }
+
+    /// `status` is the call an agent makes first: it must answer from the
+    /// ledger alone, with no key configured, even when the ledger holds
+    /// what would make another operation ask a provider.
+    #[test]
+    fn status_answers_from_the_ledger_alone_and_says_what_to_call() {
+        let ops = ops(&[
+            (crate::defaults::BUCKET, "bucket-placeholder"),
+            (crate::defaults::RECIPES_DIR, RECIPES),
+        ]);
+        let none = call(&ops, "status", &json!({}), For::Agent).unwrap();
+        let work = &none["gpu_work"];
+        assert!(work["session"].is_null());
+        assert!(work["next"]["first"].as_str().unwrap().contains("start_session"));
+        assert!(
+            work["next"]["rigged_asset_from_image"]
+                .as_str()
+                .unwrap()
+                .contains("pipeline=character")
+        );
+        assert_eq!(work["defaults"]["set"]["bucket"], "bucket-placeholder");
+        assert!(work["verified"]["colab"].as_array().unwrap().contains(&json!("unirig")));
+        // A session, a run queued on it, a pipeline, and a batch run past
+        // its delete-by time, as earlier operations recorded them.
+        let later = crate::ledger::now() + 3600.0;
+        let record = |kind: &str, outcome: &str, detail: Value| {
+            ops.ledger.record("mcp:test", None, kind, outcome, detail).unwrap();
+        };
+        record(
+            "start_session",
+            "started",
+            json!({"session_id": "s-0123456789ab", "runtime": "runtimes/modelpnt-x", "stop_at_unix": later,
+                "max_life_s": 7200, "idle_s": 600, "slots": 2}),
+        );
+        record(
+            "run_colab",
+            "started",
+            json!({"colab_id": "c-0123456789ab", "session_id": "s-0123456789ab", "runtime": "runtimes/modelpnt-x",
+                "recipe": "unirig", "prefix": "art/stump-01/3-unirig", "stop_at_unix": later}),
+        );
+        record(
+            "run_pipeline",
+            "started",
+            json!({"pipeline_id": "p-0123456789ab", "pipeline": "character", "target": "colab",
+                "steps": [{"step": 1, "recipe": "trellis2-512", "state": "finished", "run_id": "c-1"}]}),
+        );
+        record(
+            "run_batch",
+            "started",
+            json!({"batch_id": "b-0123456789ab", "recipe": "momask", "pod_id": "pod1", "stop_at_unix": 1.0}),
+        );
+        // The overdue batch run makes the batch list ask RunPod, which
+        // without a key it cannot: status does not.
+        assert!(call(&ops, "list_batches", &json!({}), For::Agent).is_err());
+        let seen = call(&ops, "status", &json!({}), For::Agent).unwrap();
+        let work = &seen["gpu_work"];
+        assert_eq!(work["session"]["session_id"], "s-0123456789ab");
+        assert_eq!(work["session"]["slots"], 2);
+        assert_eq!(work["session_runs_open"][0]["colab_id"], "c-0123456789ab");
+        assert_eq!(work["pipelines"][0]["pipeline_id"], "p-0123456789ab");
+        assert_eq!(work["pipelines"][0]["state"], "running");
+        assert_eq!(work["batches"][0]["batch_id"], "b-0123456789ab");
+        assert!(work["next"]["first"].as_str().unwrap().contains("show_session"));
+        // Reading changed nothing.
+        assert!(seen.get("changed").is_none());
+        assert_eq!(ops.ledger.batch_events().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_batch_recipes_are_listed_with_what_they_take_make_and_where_they_ran() {
+        let ops = ops(&[(crate::defaults::RECIPES_DIR, RECIPES)]);
+        let listed = call(
+            &ops,
+            "list_recipes",
+            &json!({"kind": "batch", "limit": 500}),
+            For::Agent,
+        )
+        .unwrap();
+        let items = listed["items"].as_array().unwrap();
+        let of = |name: &str| {
+            items
+                .iter()
+                .find(|r| r["recipe"] == name)
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        assert_eq!(of("unirig")["takes"], json!([{"kind": "mesh", "file": "mesh.glb"}]));
+        assert_eq!(of("unirig")["product"], json!({"kind": "rig", "file": "rigged.glb"}));
+        assert_eq!(of("unirig")["verified"], json!({"colab": "passed", "runpod": "passed"}));
+        assert_eq!(of("bpt")["verified"], json!({"colab": "failed", "runpod": "not run"}));
+        assert_eq!(of("trellis2-512")["verified"]["runpod"], "unknown");
+        assert_eq!(
+            of("hunyuan3d-21")["verified"],
+            json!({"colab": "not run", "runpod": "not run"})
+        );
+        // Every recipe the record names is one this list has.
+        for name in crate::verified::record().runs.keys() {
+            of(name);
+        }
+        // The endpoint recipes are still the default, paged the same way.
+        let endpoints = call(&ops, "list_recipes", &json!({"limit": 1}), For::Agent).unwrap();
+        assert!(endpoints["items"][0].get("takes").is_none());
+        // The defined pipelines come with the list of pipeline runs.
+        let pipelines = call(&ops, "list_pipelines", &json!({}), For::Agent).unwrap();
+        assert_eq!(pipelines["items"], json!([]));
+        assert_eq!(pipelines["defined"][0]["pipeline"], "character");
+        assert_eq!(
+            pipelines["defined"][0]["steps"],
+            json!(["trellis2-512", "meshanything-v2", "unirig"])
+        );
     }
 }

@@ -150,6 +150,60 @@ class LauncherTest(unittest.TestCase):
                 self.assertNotIn(TOKEN.encode(), path.read_bytes(), path)
         self.assertFalse(any(TOKEN.encode() in data for data in bucket.objects.values()))
 
+    CHECK_MESH = ("import os, pathlib\n"
+                  "inputs = pathlib.Path(os.environ['MODELPNT_INPUT_DIR'])\n"
+                  "data = (inputs / 'mesh.glb').read_bytes()\n"
+                  "(pathlib.Path(os.environ['MODELPNT_OUT_DIR']) / 'retopo.glb').write_bytes(data + b'+retopo')\n")
+
+    def chained(self, **source):
+        link = {"run": "c-0", "prefix": "art/p/1-mesh", "out_name": "out", "file": "candidate.glb", "as": "mesh.glb"}
+        link.update(source)
+        return self.job(self.CHECK_MESH, bucket="b", prefix="art/p/2-retopo", inputs=["mesh.glb"], input_from=link)
+
+    def test_a_step_takes_the_product_of_the_step_before_from_this_machine(self):
+        before = self.run_dir.parent / "c-0" / "out"
+        before.mkdir(parents=True)
+        (before / "candidate.glb").write_bytes(b"local mesh")
+        # The bucket holds an older product: the one on the disk is used.
+        bucket = Bucket({"art/p/1-mesh/out/candidate.glb": b"stale"})
+        self.chained()
+        with mock.patch.object(launcher.urllib.request, "urlopen", bucket):
+            self.assertEqual(launcher.watch(self.run_dir, TOKEN), 0)
+        self.assertEqual(bucket.objects["art/p/2-retopo/out/retopo.glb"], b"local mesh+retopo")
+        # Kept under this step's own inputs, so it can be run again alone.
+        self.assertEqual(bucket.objects["art/p/2-retopo/inputs/mesh.glb"], b"local mesh")
+
+    def test_a_step_fetches_the_product_from_the_bucket_when_that_run_was_elsewhere(self):
+        bucket = Bucket({"art/p/1-mesh/out/candidate.glb": b"bucket mesh"})
+        self.chained()
+        with mock.patch.object(launcher.urllib.request, "urlopen", bucket):
+            self.assertEqual(launcher.watch(self.run_dir, TOKEN), 0)
+        self.assertEqual(bucket.objects["art/p/2-retopo/out/retopo.glb"], b"bucket mesh+retopo")
+        self.assertEqual(bucket.objects["art/p/2-retopo/inputs/mesh.glb"], b"bucket mesh")
+
+    def test_a_step_with_no_product_to_take_fails_and_names_what_is_missing(self):
+        self.chained()
+        with mock.patch.object(launcher.urllib.request, "urlopen", Bucket()):
+            self.assertEqual(launcher.watch(self.run_dir, TOKEN), 1)
+        status = self.status()
+        self.assertEqual((status["state"], status["reason"]),
+                         ("failed", "the step before left no candidate.glb to work on"))
+        # A link that reaches outside the run is refused before anything is read.
+        for bad in ({"as": "../mesh.glb"}, {"file": "../../x"}, {"run": "../c-0"}, {"out_name": ".."}):
+            self.chained(**bad)
+            with mock.patch.object(launcher.urllib.request, "urlopen", Bucket()):
+                self.assertEqual(launcher.watch(self.run_dir, TOKEN), 1)
+            self.assertEqual(self.status()["reason"], "unexpected input name", bad)
+
+    def test_a_cancelled_run_is_stopped_and_ends_interrupted(self):
+        self.job("import os, pathlib, time\n"
+                 "(pathlib.Path(os.environ['MODELPNT_RUN_DIR']) / 'cancel').write_text('')\n"
+                 "time.sleep(120)\n")
+        started = time.time()
+        self.assertEqual(launcher.watch(self.run_dir, ""), 1)
+        self.assertLess(time.time() - started, 30)
+        self.assertEqual((self.status()["state"], self.status()["reason"]), ("interrupted", "cancelled"))
+
     def test_a_missing_input_fails_the_run_with_a_code_not_a_body(self):
         self.job("print('never')\n", bucket="b", prefix="art/p", inputs=["source.png"])
         with mock.patch.object(launcher.urllib.request, "urlopen", Bucket()):

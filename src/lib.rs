@@ -46,6 +46,15 @@
 //! - `inputs` — the pinned files a batch recipe declares, downloaded on this
 //!   machine with the person's Hugging Face key (`huggingface`), checked
 //!   against their pins and put in the run's bucket.
+//! - `defaults` — the per-user names a call may leave out (quota project,
+//!   bucket, prefix root, recipes folder, a session's limits), filled in for
+//!   both faces and reported in the result.
+//! - `verified` — the capability record: which batch recipe has run on
+//!   which platform and what was measured, from `recipes/verified.ini`.
+//! - `pipelines` — batch recipes run as one chain, each step's product
+//!   the next step's input: checked from the recipes' declarations, queued
+//!   whole on a Colab session, or one RunPod Pod a step. Definitions are
+//!   `recipes/pipelines/*.ini`.
 //! - `provider` — the provider interface, and Runpod and Google Cloud behind it.
 //! - `recipe` — what to deploy, pinned.
 //! - `ledger` — SQLite: deployments, events, configs, benchmarks, experiments,
@@ -67,6 +76,7 @@ pub mod colab;
 pub mod colab_jobs;
 pub mod colab_sessions;
 pub mod config;
+pub mod defaults;
 pub mod dispatch;
 pub mod endpoint;
 pub mod experiment;
@@ -83,6 +93,7 @@ pub mod load;
 pub mod machine;
 pub mod mcp;
 pub mod ops;
+pub mod pipelines;
 pub mod provider;
 pub mod recipe;
 mod runpod_balance;
@@ -99,6 +110,7 @@ pub mod text;
 pub mod tooluse;
 pub mod tui;
 pub mod tunnel;
+pub mod verified;
 
 use std::path::Path;
 

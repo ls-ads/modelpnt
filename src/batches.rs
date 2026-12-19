@@ -743,6 +743,13 @@ pub fn runs(ops: &Ops) -> Result<Vec<Value>> {
     Ok(ledger_runs(ops)?.iter().rev().map(Run::summary).collect())
 }
 
+/// Every batch run as the ledger last saw it, newest first. Asks RunPod
+/// nothing at all, so a run may have ended since: for `status`, and for a
+/// pipeline, which reads a step's state before deciding what to ask.
+pub(crate) fn recorded(ops: &Ops) -> Result<Vec<Value>> {
+    Ok(ledger_runs(ops)?.iter().rev().map(Run::summary).collect())
+}
+
 /// What a confirmed run would create and cost. Spends and changes nothing.
 fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job) -> Result<Value> {
     let choice = choose(job, &offers(runpod, job)?)?;

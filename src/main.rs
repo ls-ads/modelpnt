@@ -238,6 +238,9 @@ enum Command {
     /// Stage a batch recipe's pinned Hugging Face files in its bucket; the recipe is --recipe.
     #[command(subcommand)]
     Input(InputCommand),
+    /// Run batch recipes as one chain, each step's product the next step's input.
+    #[command(subcommand)]
+    Pipeline(PipelineCommand),
     /// Register source trees and what of each may be uploaded to a worker.
     #[command(subcommand)]
     Workspace(task_cli::WorkspaceCommand),
@@ -383,7 +386,7 @@ enum Command {
     Deployment(DeploymentCommand),
     /// The recipes: pinned checkpoints, runtimes and compute.
     #[command(subcommand)]
-    Recipe(ListOnly),
+    Recipe(RecipeCommand),
     /// Recent actions from the ledger.
     #[command(subcommand)]
     Event(EventCommand),
@@ -725,11 +728,11 @@ enum GoogleCommand {
 enum ColabCommand {
     Status {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
     },
     Run {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long, conflicts_with = "code_file")]
         code: Option<String>,
         /// Read trusted Python source from this local file.
@@ -755,6 +758,8 @@ enum ColabCommand {
         vram_gb: Option<i64>,
         #[arg(long)]
         exclusive: bool,
+        #[arg(long = "input", num_args = 1..)]
+        inputs: Vec<String>,
         #[arg(long)]
         cache_prefix: Option<String>,
         #[arg(long)]
@@ -762,7 +767,7 @@ enum ColabCommand {
     },
     Show {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
         colab_id: String,
         #[arg(long, default_value_t = 2000)]
@@ -775,7 +780,7 @@ enum ColabCommand {
     List(Page),
     Stop {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
         runtime: String,
         #[arg(long)]
@@ -787,10 +792,10 @@ impl ColabCommand {
     /// `recipe` is the global `--recipe`: for `run`, a batch recipe's file.
     fn arguments(self, recipe: Option<&str>) -> Result<(&'static str, Value)> {
         Ok(match self {
-            Self::Status { project } => ("status_colab", json!({"project":project})),
+            Self::Status { project } => ("status_colab", modelpnt::table::compact(json!({"project":project}))),
             Self::Stop { project, runtime, yes } => (
                 "stop_colab",
-                json!({"project":project, "runtime":runtime, "confirm":yes}),
+                modelpnt::table::compact(json!({"project":project, "runtime":runtime, "confirm":yes})),
             ),
             Self::List(page) => ("list_colabs", page.args()),
             Self::Show {
@@ -818,6 +823,7 @@ impl ColabCommand {
                 renew,
                 vram_gb,
                 exclusive,
+                inputs,
                 cache_prefix,
                 yes,
             } => {
@@ -839,7 +845,7 @@ impl ColabCommand {
                         json!({"project":project, "code":code, "recipe":recipe, "accelerator":accelerator,
                         "highmem":highmem, "detach":detach, "max_run_s":max_run_s, "bucket":bucket,
                         "prefix":prefix, "session_id":session_id, "renew":renew, "vram_gb":vram_gb, "exclusive":exclusive,
-                        "cache_prefix":cache_prefix,
+                        "inputs":inputs, "cache_prefix":cache_prefix,
                         "confirm":yes}),
                     ),
                 )
@@ -853,9 +859,9 @@ impl ColabCommand {
 #[derive(clap::Args)]
 struct BatchSpec {
     #[arg(long)]
-    bucket: String,
+    bucket: Option<String>,
     #[arg(long)]
-    prefix: String,
+    prefix: Option<String>,
     #[arg(long)]
     max_run_s: i64,
     #[arg(long)]
@@ -877,11 +883,11 @@ impl BatchSpec {
 #[derive(clap::Args)]
 struct SessionSpec {
     #[arg(long)]
-    max_life_s: i64,
-    #[arg(long, default_value_t = modelpnt::colab_sessions::IDLE_S)]
-    idle_s: i64,
-    #[arg(long, default_value_t = 1)]
-    slots: i64,
+    max_life_s: Option<i64>,
+    #[arg(long)]
+    idle_s: Option<i64>,
+    #[arg(long)]
+    slots: Option<i64>,
     #[arg(long, default_value_t = modelpnt::colab_sessions::GRACE_S)]
     first_job_grace_s: i64,
     #[arg(long)]
@@ -903,7 +909,7 @@ enum SessionCommand {
     Plan(SessionSpec),
     Start {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[command(flatten)]
         spec: SessionSpec,
         #[arg(long)]
@@ -911,7 +917,7 @@ enum SessionCommand {
     },
     Show {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
         session_id: String,
         #[arg(long)]
@@ -920,7 +926,7 @@ enum SessionCommand {
     List(Page),
     Stop {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
         session_id: String,
         #[arg(long)]
@@ -934,7 +940,9 @@ impl SessionCommand {
             Self::Plan(spec) => ("plan_session", spec.args()),
             Self::Start { project, spec, yes } => {
                 let mut args = spec.args();
-                args["project"] = json!(project);
+                if let Some(project) = project {
+                    args["project"] = json!(project);
+                }
                 args["confirm"] = json!(yes);
                 ("start_session", args)
             }
@@ -944,7 +952,7 @@ impl SessionCommand {
                 upload,
             } => (
                 "show_session",
-                json!({"project": project, "session_id": session_id, "upload": upload}),
+                modelpnt::table::compact(json!({"project": project, "session_id": session_id, "upload": upload})),
             ),
             Self::List(page) => ("list_sessions", page.args()),
             Self::Stop {
@@ -953,7 +961,7 @@ impl SessionCommand {
                 yes,
             } => (
                 "stop_session",
-                json!({"project": project, "session_id": session_id, "confirm": yes}),
+                modelpnt::table::compact(json!({"project": project, "session_id": session_id, "confirm": yes})),
             ),
         }
     }
@@ -1019,10 +1027,10 @@ impl BatchCommand {
 struct InputPlace {
     /// Cloud Storage bucket the run reads its inputs from, without gs://.
     #[arg(long)]
-    bucket: String,
+    bucket: Option<String>,
     /// Path inside the bucket that is the run's folder.
     #[arg(long)]
-    prefix: String,
+    prefix: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1034,6 +1042,20 @@ enum InputCommand {
         #[command(flatten)]
         place: InputPlace,
         /// Confirm the download and upload.
+        #[arg(long)]
+        yes: bool,
+    },
+    Send {
+        #[arg(long)]
+        bucket: Option<String>,
+        #[arg(long)]
+        prefix: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
         #[arg(long)]
         yes: bool,
     },
@@ -1052,6 +1074,136 @@ impl InputCommand {
                 args["confirm"] = json!(yes);
                 ("add_input", args)
             }
+            Self::Send {
+                bucket,
+                prefix,
+                name,
+                path,
+                text,
+                yes,
+            } => (
+                "send_input",
+                modelpnt::table::compact(json!({"bucket": bucket, "prefix": prefix, "name": name, "path": path,
+                    "text": text, "confirm": yes})),
+            ),
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum RecipeCommand {
+    List {
+        #[arg(long, default_value = "endpoint", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::RECIPE_KINDS))]
+        kind: String,
+        #[command(flatten)]
+        page: Page,
+    },
+}
+
+/// A chain of batch recipes: which, where its files go, and on what.
+#[derive(clap::Args)]
+struct PipelineSpec {
+    #[arg(long)]
+    pipeline: Option<String>,
+    #[arg(long = "step", num_args = 1..)]
+    steps: Vec<String>,
+    #[arg(long)]
+    asset: Option<String>,
+    #[arg(long)]
+    bucket: Option<String>,
+    #[arg(long)]
+    prefix: Option<String>,
+    #[arg(long, default_value = "colab", value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::PIPELINE_TARGETS))]
+    target: String,
+    #[arg(long, default_value_t = modelpnt::pipelines::STEP_S)]
+    max_run_s: i64,
+}
+
+impl PipelineSpec {
+    fn args(self) -> Value {
+        modelpnt::table::compact(
+            json!({"pipeline": self.pipeline, "steps": self.steps, "asset": self.asset,
+            "bucket": self.bucket, "prefix": self.prefix, "target": self.target, "max_run_s": self.max_run_s}),
+        )
+    }
+}
+
+#[derive(Subcommand)]
+enum PipelineCommand {
+    Plan(PipelineSpec),
+    Run {
+        #[command(flatten)]
+        spec: PipelineSpec,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        renew: bool,
+        #[arg(long)]
+        fresh: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    Show {
+        #[arg(long)]
+        pipeline_id: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        upload: bool,
+    },
+    List(Page),
+    Stop {
+        #[arg(long)]
+        pipeline_id: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl PipelineCommand {
+    fn arguments(self) -> (&'static str, Value) {
+        match self {
+            Self::Plan(spec) => ("plan_pipeline", spec.args()),
+            Self::Run {
+                spec,
+                project,
+                session_id,
+                renew,
+                fresh,
+                yes,
+            } => {
+                let mut args = spec.args();
+                for (key, value) in [("project", project), ("session_id", session_id)] {
+                    if let Some(value) = value {
+                        args[key] = json!(value);
+                    }
+                }
+                args["renew"] = json!(renew);
+                args["fresh"] = json!(fresh);
+                args["confirm"] = json!(yes);
+                ("run_pipeline", args)
+            }
+            Self::Show {
+                pipeline_id,
+                project,
+                upload,
+            } => (
+                "show_pipeline",
+                modelpnt::table::compact(json!({"pipeline_id": pipeline_id, "project": project, "upload": upload})),
+            ),
+            Self::List(page) => ("list_pipelines", page.args()),
+            Self::Stop {
+                pipeline_id,
+                project,
+                yes,
+            } => (
+                "stop_pipeline",
+                modelpnt::table::compact(json!({"pipeline_id": pipeline_id, "project": project, "confirm": yes})),
+            ),
         }
     }
 }
@@ -1396,6 +1548,7 @@ fn run() -> Result<u8> {
                 | Command::Colab(ColabCommand::Run { .. })
                 | Command::Session(SessionCommand::Start { .. })
                 | Command::Batch(BatchCommand::Run { .. })
+                | Command::Pipeline(PipelineCommand::Run { .. })
                 | Command::Wait { .. }
                 | Command::Fanout { .. }
                 | Command::Cache(CacheCommand::Add { .. })
@@ -1513,6 +1666,10 @@ fn run() -> Result<u8> {
         }
         Command::Input(command) => {
             let (tool, arguments) = command.arguments(args.recipe.as_deref());
+            print(&call(tool, arguments)?)
+        }
+        Command::Pipeline(command) => {
+            let (tool, arguments) = command.arguments();
             print(&call(tool, arguments)?)
         }
         Command::Workspace(command) => {
@@ -1672,7 +1829,11 @@ fn run() -> Result<u8> {
         Command::Deployment(DeploymentCommand::Show(t)) => {
             print(&call("show_deployment", with_name(&t.name, json!({})))?)
         }
-        Command::Recipe(ListOnly::List(page)) => print(&call("list_recipes", page.args())?),
+        Command::Recipe(RecipeCommand::List { kind, page }) => {
+            let mut args = page.args();
+            args["kind"] = json!(kind);
+            print(&call("list_recipes", args)?)
+        }
         Command::Event(EventCommand::List { name, page }) => {
             let mut args = page.args();
             args["name"] = json!(name);

@@ -244,45 +244,57 @@ const JOB_INPUTS: Param = must("inputs", TEXT, "Read-only GCS bucket with the ap
 const JOB_OUTPUTS: Param = must("outputs", TEXT, "Separate GCS bucket for results.");
 const JOB_WORKER: Param = must("worker_sha256", TEXT, "SHA-256 of the authorized worker.");
 const JOB_PAYLOAD: Param = must("payload_sha256", TEXT, "SHA-256 of the expected payload.");
-const COLAB_PROJECT: Param = must("project", TEXT, "Google Cloud project used only for Colab API quota.");
-const INPUT_RECIPE: Param = must("recipe", TEXT, "Path to a batch recipe's recipe.ini.");
-const INPUT_BUCKET: Param = must(
+const COLAB_PROJECT: Param = p(
+    "project",
+    TEXT,
+    "Google Cloud project used only for Colab API quota. Leave it out to use the configured default.",
+);
+const INPUT_RECIPE: Param = must(
+    "recipe",
+    TEXT,
+    "A batch recipe by name, as list_recipes names it, or the path to its recipe.ini.",
+);
+const INPUT_BUCKET: Param = p(
     "bucket",
     TEXT,
-    "Cloud Storage bucket the run reads its inputs from, without gs://.",
+    "Cloud Storage bucket the run reads its inputs from, without gs://. Leave it out to use the configured default.",
 );
-const INPUT_PREFIX: Param = must("prefix", TEXT, "Path inside the bucket that is the run's folder.");
+const INPUT_PREFIX: Param = p(
+    "prefix",
+    TEXT,
+    "Path inside the bucket that is the run's folder. Left out, it is the configured prefix root and the \
+     recipe's name.",
+);
 pub const COLAB_ACCELERATORS: &[&str] = &["A100", "L4", "T4"];
 const SESSION_ID: Param = must("session_id", TEXT, "The session_id start_session returned.");
 /// What a Colab session is: the same for its plan and for its start.
 const SESSION_PARAMS: [Param; 6] = [
-    must(
+    p(
         "max_life_s",
         Kind::Int {
             min: crate::colab_sessions::MIN_LIFE_S,
             max: crate::colab_sessions::MAX_LIFE_S,
         },
-        "Hard limit on how long the runtime exists, in seconds from the call, whatever is queued or running.",
+        "Hard limit on how long the runtime exists, in seconds from the call, whatever is queued or running. \
+         Needed unless a default is configured.",
     ),
-    or(
+    p(
         "idle_s",
         Kind::Int {
             min: crate::colab_sessions::MIN_IDLE_S,
             max: crate::colab_sessions::MAX_IDLE_S,
         },
-        Default::Int(crate::colab_sessions::IDLE_S),
-        "Give the runtime back once nothing has been queued or running this long. Reading status does not \
-         restart it.",
+        "Give the runtime back once nothing has been queued or running this long: the configured default, or \
+         600. Reading status does not restart it.",
     ),
-    or(
+    p(
         "slots",
         Kind::Int {
             min: 1,
             max: crate::colab_sessions::MAX_SLOTS,
         },
-        Default::Int(1),
-        "How many runs may share the card at once. A run starts beside others only when the GPU memory it \
-         declares fits; one marked exclusive, or declaring nothing, runs alone.",
+        "How many runs may share the card at once: the configured default, or 1. A run starts beside others \
+         only when the GPU memory it declares fits; one marked exclusive, or declaring nothing, runs alone.",
     ),
     or(
         "first_job_grace_s",
@@ -306,14 +318,62 @@ const SESSION_PARAMS: [Param; 6] = [
         "What the session is for, in a few plain words: recorded with it. Never a secret.",
     ),
 ];
+const PIPELINE_ID: Param = must("pipeline_id", TEXT, "The pipeline_id run_pipeline returned.");
+pub const PIPELINE_TARGETS: &[&str] = crate::pipelines::TARGETS;
+/// What a pipeline run is: the same for its plan and for the run.
+const PIPELINE_PARAMS: [Param; 7] = [
+    p(
+        "pipeline",
+        TEXT,
+        "A defined chain by name, as list_pipelines names it (character, motion), or the path to its file.",
+    ),
+    p(
+        "steps",
+        Kind::TextList,
+        "Instead of pipeline: your own chain, as batch recipe names in order.",
+    ),
+    p(
+        "asset",
+        TEXT,
+        "A short name for what is being made, such as stump-01. With no prefix given, the chain's folder is \
+         the configured prefix root and this name.",
+    ),
+    p(
+        "bucket",
+        TEXT,
+        "Cloud Storage bucket for every step's files, without gs://. Leave it out to use the configured default.",
+    ),
+    p(
+        "prefix",
+        TEXT,
+        "The chain's folder in the bucket; each step's files go under PREFIX/N-RECIPE/. Left out, it is the \
+         configured prefix root and asset.",
+    ),
+    or(
+        "target",
+        Kind::Choice(PIPELINE_TARGETS),
+        Default::Text("colab"),
+        "Where it runs: colab, on the session that is up, or runpod, one Pod a step.",
+    ),
+    or(
+        "max_run_s",
+        Kind::Int {
+            min: crate::pipelines::MIN_STEP_S,
+            max: crate::pipelines::MAX_STEP_S,
+        },
+        Default::Int(crate::pipelines::STEP_S),
+        "Hard stop for each step, in seconds from its own start.",
+    ),
+];
 const BATCH_ID: Param = must("batch_id", TEXT, "The batch_id run_batch returned.");
 /// What a RunPod batch run is: the same for its plan and for the run.
 const BATCH_PARAMS: [Param; 7] = [
     INPUT_RECIPE,
-    must(
+    p(
         "bucket",
         TEXT,
-        "Cloud Storage bucket the run reads inputs from and uploads outputs to, without gs://.",
+        "Cloud Storage bucket the run reads inputs from and uploads outputs to, without gs://. Leave it out to \
+         use the configured default.",
     ),
     INPUT_PREFIX,
     must(
@@ -433,6 +493,7 @@ const fn acts(destructive: bool, idempotent: bool, open_world: bool) -> Hints {
     }
 }
 
+pub const RECIPE_KINDS: &[&str] = &["endpoint", "batch"];
 pub const PROFILES: &[&str] = &["short", "coding", "document", "concurrency", "tools"];
 pub const REASONING: &[&str] = &["off", "low", "high"];
 
@@ -443,8 +504,10 @@ pub const MCP_ONLY: &[&str] = &["close_tunnel"];
 pub const OPS: &[Op] = &[
     Op {
         name: "status",
-        summary: "Overview from the ledger: deployments as last recorded, latest benchmark, experiment and event. \
-                  No provider call; call this first.",
+        summary: "Call this first, and whenever you arrive without context: what is configured, whether a Colab \
+                  session is up, what is queued or running, recent pipelines and batch runs, which recipes have run \
+                  for real, and what to call next for common intents. All from the ledger: no provider call, so a \
+                  session may have ended since; show_session asks.",
         params: &[],
         powers: &[],
         hints: LOCAL,
@@ -595,22 +658,30 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "status_colab",
-        summary: "Check Colab runtimes and available capacity without allocating a runtime.",
+        summary: "Call before start_session when you need to know what Colab would give: the subscription, the \
+                  runtimes that exist now and the GPU types the account may use. Allocates nothing. Next: \
+                  plan_session.",
         params: &[COLAB_PROJECT],
         powers: &[],
         hints: REMOTE,
     },
     Op {
         name: "run_colab",
-        summary: "Plan Python code or a batch recipe on Colab. Confirm to allocate a runtime and run it: held until \
-                  done and released, or with detach left running until max_run_s for show_colab and stop_colab. \
-                  With session_id the detached run is queued on that session's runtime and nothing is allocated. \
-                  A recipe's pinned files are staged first, as add_input does: when it answers staged false, no \
-                  runtime was allocated; call it again.",
+        summary: "Call to run your own Python, or one batch recipe, on Colab; for a chain of recipes call \
+                  run_pipeline instead. With session_id and detach the run is queued on that session and nothing is \
+                  allocated: the usual way. Without session_id, confirm allocates a runtime for this run alone, held \
+                  until done, or with detach left running until max_run_s. Code reads its inputs in the folder named \
+                  by MODELPNT_INPUT_DIR and anything it writes under MODELPNT_OUT_DIR is uploaded when the run has a \
+                  bucket. A recipe's pinned files are staged first, as add_input does: when it answers staged false, \
+                  nothing was queued or allocated; call it again. Next: show_colab.",
         params: &[
             COLAB_PROJECT,
             p("code", TEXT, "Python source text. Never include secrets."),
-            p("recipe", TEXT, "Path to a batch recipe's recipe.ini, instead of code."),
+            p(
+                "recipe",
+                TEXT,
+                "Instead of code: a batch recipe by name, as list_recipes names it, or the path to its recipe.ini.",
+            ),
             p(
                 "accelerator",
                 Kind::Choice(COLAB_ACCELERATORS),
@@ -640,9 +711,15 @@ pub const OPS: &[Op] = &[
             p(
                 "bucket",
                 TEXT,
-                "Cloud Storage bucket a detached run reads inputs from and uploads outputs to.",
+                "Cloud Storage bucket a detached run reads inputs from and uploads outputs to. Left out, a run \
+                 that names a prefix or a recipe uses the configured default.",
             ),
-            p("prefix", TEXT, "Path inside the bucket that is this run's folder."),
+            p(
+                "prefix",
+                TEXT,
+                "Path inside the bucket that is this run's folder. Left out, a recipe's run uses the configured \
+                 prefix root and the recipe's name.",
+            ),
             p(
                 "session_id",
                 TEXT,
@@ -672,6 +749,12 @@ pub const OPS: &[Op] = &[
                 "With session_id: run alone on the card, whatever the session's slots.",
             ),
             p(
+                "inputs",
+                Kind::TextList,
+                "For code with a bucket: file names under PREFIX/inputs/ to fetch before it starts. The code \
+                 finds them in the folder named by MODELPNT_INPUT_DIR. send_input puts a file there.",
+            ),
+            p(
                 "cache_prefix",
                 TEXT,
                 "A folder of the bucket for a batch recipe's built environment: restored from there instead of \
@@ -689,28 +772,31 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "plan_input",
-        summary: "What add_input would stage for a batch recipe: each pinned file its [fetch] section declares, \
-                  the Hugging Face repository it comes from, whether the bucket already holds it verified, and \
-                  whether a Hugging Face key is configured. Downloads and uploads nothing.",
+        summary: "Call before add_input to see what it would stage for a batch recipe: each pinned file its [fetch] \
+                  section declares, the Hugging Face repository it comes from, whether the bucket already holds it \
+                  verified, and whether a Hugging Face key is configured. Downloads and uploads nothing. Your own \
+                  inputs (an image, a prompt) are not these: send_input puts those.",
         params: &[INPUT_RECIPE, INPUT_BUCKET, INPUT_PREFIX],
         powers: &[],
         hints: REMOTE,
     },
     Op {
         name: "add_input",
-        summary: "Download a batch recipe's pinned files from Hugging Face on this machine with the person's key, \
-                  check each against its pin and put it under the bucket prefix's inputs/. Files already verified \
-                  there are skipped. Works for a bounded time: when it answers done false, call it again and it \
-                  resumes.",
+        summary: "Call only to stage a recipe's pinned files ahead of time: run_colab, run_batch and run_pipeline do \
+                  the same by themselves. Downloads the files from Hugging Face on this machine with the person's \
+                  key, checks each against its pin and puts it under the bucket prefix's inputs/. Files already \
+                  verified there are skipped. Works for a bounded time: when it answers done false, call it again \
+                  and it resumes.",
         params: &[INPUT_RECIPE, INPUT_BUCKET, INPUT_PREFIX, CONFIRM],
         powers: &[Power::Deploy],
         hints: acts(false, true, true),
     },
     Op {
         name: "show_colab",
-        summary: "Read a detached Colab run in one short call: state, stage, GPU, time left and the end of its log, \
-                  or its place in a session's queue. Once the runtime is gone, says how the run ended from the \
-                  bucket. Releases any runtime past its stop time first.",
+        summary: "Call after run_colab with detach to read that run in one short call: state, stage, GPU, time left \
+                  and the end of its log, or its place in a session's queue. Once the runtime is gone, says how the \
+                  run ended from the bucket. Releases any runtime past its stop time first. Next: when state is \
+                  finished, the outputs are under the run's prefix in the bucket.",
         params: &[
             COLAB_PROJECT,
             must("colab_id", TEXT, "The colab_id run_colab returned."),
@@ -755,19 +841,21 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "plan_session",
-        summary: "What start_session would allocate: one A100 runtime, its hard lifetime, its idle window, how it \
-                  is released and that compute units are consumed the whole time it is up, idle time included. \
-                  Allocates and spends nothing.",
+        summary: "Call before start_session to see what it would allocate: one A100 runtime, its hard lifetime, its \
+                  idle window, how it is released and that compute units are consumed the whole time it is up, idle \
+                  time included. Allocates and spends nothing. Next: start_session with the same arguments and \
+                  confirm.",
         params: &SESSION_PARAMS,
         powers: &[],
         hints: LOCAL,
     },
     Op {
         name: "start_session",
-        summary: "Allocate one A100 Colab runtime with a queue that run_colab submits detached runs to by \
-                  session_id, so a recipe's environment is installed once. Runs start in order, one at a time. \
-                  The runtime is given back when the queue has been empty for idle_s and at max_life_s at the \
-                  latest. One session at a time.",
+        summary: "Call once at the start of a stretch of GPU work, when status shows no session: allocates one A100 \
+                  Colab runtime with a queue, so every later run reuses it and a recipe's environment is installed \
+                  once. The runtime is given back when the queue has been empty for idle_s, and at max_life_s at the \
+                  latest; compute units are consumed while it is up. One session at a time. Next: run_pipeline, or \
+                  run_colab with the session_id.",
         params: &[
             COLAB_PROJECT,
             SESSION_PARAMS[0],
@@ -783,9 +871,10 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "show_session",
-        summary: "Read a Colab session in one short call: what is running, what is queued, time left in its idle \
-                  window and its lifetime. Reading does not restart the idle window. Releases a runtime past its \
-                  time first.",
+        summary: "Call to see what a session is doing, or whether it is still there: what is running in each slot, \
+                  what is queued, the card's memory, and the time left in its idle window and its lifetime. Reading \
+                  does not restart the idle window. Releases a runtime past its time first. Next: if it has ended, \
+                  start_session, or pass renew to run_colab or run_pipeline.",
         params: &[
             COLAB_PROJECT,
             SESSION_ID,
@@ -801,45 +890,49 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "list_sessions",
-        summary: "Colab sessions as the ledger last recorded them, newest first. No provider call.",
+        summary: "Call to find a session_id: Colab sessions as the ledger last recorded them, newest first. No \
+                  provider call, so a session listed as up may have ended; show_session asks.",
         params: &[LIMIT, CURSOR],
         powers: &[],
         hints: LOCAL,
     },
     Op {
         name: "stop_session",
-        summary: "Release a Colab session's runtime now. Queued and running work is lost; outputs already in the \
-                  bucket stay.",
+        summary: "Call when the GPU work is done and you do not want to wait for the idle window: releases the \
+                  session's runtime now, which stops the use of compute units. Queued and running work is lost; \
+                  outputs already in the bucket stay.",
         params: &[COLAB_PROJECT, SESSION_ID, CONFIRM],
         powers: &[Power::Deploy],
         hints: acts(true, false, true),
     },
     Op {
         name: "plan_batch",
-        summary: "What run_batch would create for a batch recipe on RunPod: the cheapest GPU type with the \
-                  recipe's memory and stock now, its price, the runner-up, the most the run can cost \
-                  (price times max_run_s), the account balance, the image and which pinned inputs would be \
-                  staged first. Creates and spends nothing.",
+        summary: "Call before run_batch to see what one recipe would cost on RunPod: the cheapest GPU type with the \
+                  recipe's memory and stock now, its price, the runner-up, the most the run can cost (price times \
+                  max_run_s), the account balance, the image and which pinned inputs would be staged first. Creates \
+                  and spends nothing. Next: run_batch with the same arguments and confirm.",
         params: &BATCH_PARAMS,
         powers: &[],
         hints: REMOTE,
     },
     Op {
         name: "run_batch",
-        summary: "Run a batch recipe on a RunPod Pod that ends itself. Stages the recipe's pinned inputs first \
-                  (staged false: no Pod was created; call again), refuses a run that can cost more than the \
-                  account balance or the MCP compute budget, then creates the Pod and starts the run. The Pod \
-                  is terminated when the run ends and its outputs are in the bucket, and at max_run_s at the \
-                  latest. Answers booting when the Pod is still starting: show_batch then starts the run.",
+        summary: "Call to run one batch recipe on a RunPod Pod of its own, when there is no Colab session or the \
+                  work should not wait for one; for a chain call run_pipeline with target runpod. Stages the \
+                  recipe's pinned inputs first (staged false: no Pod was created; call again), refuses a run that \
+                  can cost more than the account balance or the MCP compute budget, then creates the Pod and starts \
+                  the run. The Pod is terminated when the run ends and its outputs are in the bucket, and at \
+                  max_run_s at the latest. Next: show_batch, which also starts a run whose Pod was still booting.",
         params: &RUN_BATCH_PARAMS,
         powers: &[Power::Deploy, Power::Content],
         hints: acts(false, false, true),
     },
     Op {
         name: "show_batch",
-        summary: "Read a RunPod batch run in one short call: state, stage, GPU, time left and the end of its \
-                  log. Starts a run whose Pod was still booting, terminates a Pod whose run has ended, and \
-                  reads how a run ended from its bucket once the Pod is gone.",
+        summary: "Call after run_batch to read that run in one short call: state, stage, GPU, time left and the end \
+                  of its log. Starts a run whose Pod was still booting, terminates a Pod whose run has ended, and \
+                  reads how a run ended from its bucket once the Pod is gone. Next: when state is finished, the \
+                  outputs are under the run's prefix in the bucket.",
         params: &[
             BATCH_ID,
             or(
@@ -865,18 +958,145 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "list_batches",
-        summary: "RunPod batch runs as the ledger last recorded them, newest first. Asks RunPod nothing, except \
-                  to terminate the Pod of a run that is past its delete-by time.",
+        summary: "Call to find a batch_id: RunPod batch runs as the ledger last recorded them, newest first. Asks \
+                  RunPod nothing, except to terminate the Pod of a run that is past its delete-by time.",
         params: &[LIMIT, CURSOR],
         powers: &[],
         hints: REMOTE,
     },
     Op {
         name: "stop_batch",
-        summary: "Terminate a batch run's Pod now. Outputs not yet in the bucket are lost with its disk.",
+        summary: "Call to end a batch run early: terminates its Pod now. Outputs not yet in the bucket are lost with \
+                  its disk.",
         params: &[BATCH_ID, CONFIRM],
         powers: &[Power::Deploy],
         hints: acts(true, true, true),
+    },
+    Op {
+        name: "plan_pipeline",
+        summary: "Call first when you want an asset made by a chain of batch recipes (an image to a mesh to a \
+                  low-poly mesh to a rig; a prompt to a motion clip). Checks that each step's product is what \
+                  the next step takes, and shows each step's recipe, licence and whether it has run for real, \
+                  the most restrictive use of the whole chain, the inputs you must send first and the call that \
+                  sends each, where it would run and how long measured runs took. Asks no provider anything. \
+                  Next: send_input for each input listed, then run_pipeline with the same arguments.",
+        params: &PIPELINE_PARAMS,
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "run_pipeline",
+        summary: "Call after plan_pipeline and send_input to run the chain. On Colab (the default) every step is \
+                  queued on the session that is up, and each starts by itself when the step before finishes: \
+                  no further call is needed, and nothing is allocated; with no session up it refuses and says \
+                  what to call. On RunPod each step is a Pod of its own and this call starts one step: call it \
+                  again with the same arguments when show_pipeline says the next is due. A step that fails \
+                  ends the steps after it. Called again for the same prefix it skips the steps that finished. \
+                  Next: show_pipeline with the pipeline_id.",
+        params: &[
+            PIPELINE_PARAMS[0],
+            PIPELINE_PARAMS[1],
+            PIPELINE_PARAMS[2],
+            PIPELINE_PARAMS[3],
+            PIPELINE_PARAMS[4],
+            PIPELINE_PARAMS[5],
+            PIPELINE_PARAMS[6],
+            COLAB_PROJECT,
+            p(
+                "session_id",
+                TEXT,
+                "The Colab session to queue on. Left out, the one session that is up is used.",
+            ),
+            or(
+                "renew",
+                Kind::Bool,
+                Default::Bool(false),
+                "If the session has ended, start a new one with the same limits and queue on it.",
+            ),
+            or(
+                "fresh",
+                Kind::Bool,
+                Default::Bool(false),
+                "Run every step again, also those an earlier run of this prefix finished.",
+            ),
+            CONFIRM,
+        ],
+        powers: &[Power::Deploy, Power::Content],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "show_pipeline",
+        summary: "Call after run_pipeline, as often as you like, to read the chain in one short call: each step's \
+                  state and run id, the pipeline's state, and when it has finished the final product's path in \
+                  the bucket. On Colab it also hands the session a fresh storage token, which a chain longer \
+                  than about an hour needs. It never creates a Pod: on RunPod, when a step is due, next says to \
+                  call run_pipeline again. When a step failed, next names the call that reads its log.",
+        params: &[
+            PIPELINE_ID,
+            COLAB_PROJECT,
+            or(
+                "upload",
+                Kind::Bool,
+                Default::Bool(false),
+                "RunPod: first copy the running step's outputs to its bucket with a fresh storage token.",
+            ),
+        ],
+        powers: &[],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "list_pipelines",
+        summary: "Call to see which chains are defined, by name, and to find a pipeline_id: pipeline runs as the \
+                  ledger last recorded them, newest first. No provider call. Next: plan_pipeline with a name.",
+        params: &[LIMIT, CURSOR],
+        powers: &[],
+        hints: LOCAL,
+    },
+    Op {
+        name: "stop_pipeline",
+        summary: "Call to end a chain early: the steps still queued are taken off the queue and the running one \
+                  is stopped. Finished steps keep their outputs. On Colab the session stays up; stop_session \
+                  ends it.",
+        params: &[PIPELINE_ID, COLAB_PROJECT, CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(true, true, true),
+    },
+    Op {
+        name: "send_input",
+        summary: "Call before run_pipeline, run_colab or run_batch to put one of your own inputs where the run \
+                  reads it, PREFIX/inputs/NAME in the bucket: a file on the machine modelpnt runs on (an image, \
+                  a mesh), or text given here (a prompt). plan_pipeline lists what a chain needs and the \
+                  arguments for each. At most 64 MiB. Next: run_pipeline.",
+        params: &[
+            p(
+                "bucket",
+                TEXT,
+                "Cloud Storage bucket, without gs://. Leave it out to use the configured default.",
+            ),
+            must(
+                "prefix",
+                TEXT,
+                "The run's folder in the bucket: for a pipeline, the step's own, as plan_pipeline gives it.",
+            ),
+            must(
+                "name",
+                TEXT,
+                "The input's file name, as the recipe reads it: source.png, prompt.txt.",
+            ),
+            p(
+                "path",
+                TEXT,
+                "Path of the file to send, on the machine modelpnt runs on.",
+            ),
+            p(
+                "text",
+                TEXT,
+                "Instead of path: the text to send, such as a motion prompt.",
+            ),
+            CONFIRM,
+        ],
+        powers: &[Power::Deploy, Power::Content],
+        hints: acts(false, true, true),
     },
     Op {
         name: "add_workspace",
@@ -1123,8 +1343,20 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "list_recipes",
-        summary: "The recipes: pinned checkpoints, runtimes and compute.",
-        params: &[LIMIT, CURSOR],
+        summary: "Call to see what can be run. kind endpoint (the default): the recipes that serve a model, with \
+                  pinned checkpoints, runtimes and compute. kind batch: the recipes that run to completion, each \
+                  with what it takes, what it produces, what its output may be used for and where it has finished a \
+                  live run. Next for batch: plan_pipeline.",
+        params: &[
+            or(
+                "kind",
+                Kind::Choice(RECIPE_KINDS),
+                Default::Text("endpoint"),
+                "endpoint: recipes that serve a model. batch: recipes that run to completion.",
+            ),
+            LIMIT,
+            CURSOR,
+        ],
         powers: &[],
         hints: LOCAL,
     },

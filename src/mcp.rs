@@ -223,10 +223,14 @@ fn allowed_under_compute_budget(tool: &str, args: &Value) -> bool {
             // A batch run reserves its own cost; stopping one is cleanup.
             | "run_batch"
             | "stop_batch"
+            | "stop_pipeline"
             | "cancel_task"
             | "remove_worker"
             | "remove_workspace"
     ) || (tool == "fanout" && args["cleanup"] == true)
+        // A pipeline on RunPod starts one batch run a call, which
+        // reserves its own cost; on Colab it has no bounded reservation.
+        || (tool == "run_pipeline" && args["target"] == "runpod")
 }
 
 impl Server {
