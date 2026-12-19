@@ -1,103 +1,59 @@
-"""Hunyuan3D 2.0: one image to one GLB, shape alone or shape and texture,
-under a licence whose restrictions the owner has accepted.
+"""Hunyuan3D 2.0 shape: one image to one untextured GLB, under a licence
+whose restrictions the owner has accepted.
 
-modelpnt starts this inside a Colab runtime (`colab run --recipe`). Every
-pin comes from recipe.ini through the run's job file. The script refuses to
-start until the recipe's `eligible_territory` says `confirmed` (the licence
+modelpnt starts this on a rented GPU as a batch recipe. Every pin comes
+from recipe.ini through the run's job file. The script refuses to start
+until the recipe's `eligible_territory` says `confirmed`: the licence
 does not cover the European Union, the United Kingdom or South Korea, and
-nothing here can check where the person or the runtime is), and while a pin
-it needs is UNVERIFIED.
+nothing here can check where the person or the runtime is. Stages:
 
-Stages: gpu, install, weights, generate, validate, preview, result.
+    gpu       the card and its memory, from nvidia-smi
+    install   Python 3.10 and torch 2.5.1 in the run's own folder (see
+              py_env.py), Hunyuan3D-2 at its pinned commit, and what its
+              shape package (hy3dgen.shapegen) imports
+    weights   hunyuan3d-dit-v2-0/config.yaml and model.fp16.safetensors
+    generate  upstream's Hunyuan3DDiTFlowMatchingPipeline from those files
+    validate, preview, result   as in ../batch_common
+
+The texture model (hunyuan3d-paint-v2-0) is not run: it needs two native
+extensions built against the environment, which nobody has tried.
 """
-from pathlib import Path
-import subprocess
 import sys
 
 import batch
+import hunyuan_shape
+import py_env
 
-URL = "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git"
-TEXTURE_VRAM_GB = 16
-TEXTURE_BUILDS = ("hy3dgen/texgen/custom_rasterizer", "hy3dgen/texgen/differentiable_renderer")
+MODEL = hunyuan_shape.Model(url="https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git", root=".",
+                            module="hy3dgen.shapegen", weights="model.fp16.safetensors")
+EXCLUDED = "the EU, the UK and South Korea, where the licence grants nothing"
+
+
+def needs(_recipe):
+    return hunyuan_shape.needs()
 
 
 def check(recipe):
-    batch.check_territory(recipe, "the EU, the UK and South Korea, where the licence grants nothing")
-    batch.flag(recipe, "texture")
-
-
-def needs(recipe):
-    return ("code", "shape_subfolder", "api") + (("texture_build",) if batch.flag(recipe, "texture") else ())
-
-
-def patterns(recipe):
-    """What to fetch: the shape folder alone, or with texture everything,
-    because the texture model's folders are not something the recipe knows."""
-    return None if batch.flag(recipe, "texture") else [batch.pin(recipe, "shape_subfolder") + "/*"]
-
-
-def stage_gpu(run, _inputs):
-    return batch.stage_gpu(run, min_vram_gb=TEXTURE_VRAM_GB if batch.flag(run.recipe, "texture") else None)
+    hunyuan_shape.check(recipe, EXCLUDED)
 
 
 def stage_install(run, _inputs):
-    recipe = run.recipe
-    batch.checkout("upstream", URL, batch.commit(recipe, "code"))
-    report = batch.install_upstream("upstream")
-    if batch.flag(recipe, "texture"):
-        batch.pin(recipe, "texture_build")
-        for folder in TEXTURE_BUILDS:
-            subprocess.check_call([sys.executable, "setup.py", "install"], cwd=str(Path("upstream") / folder))
-    return report
+    return hunyuan_shape.install(run.recipe, MODEL)
 
 
 def stage_weights(run, _inputs):
-    recipe = run.recipe
-    batch.fetch_snapshot(recipe["checkpoint"], recipe["revision"], patterns=patterns(recipe))
-    return {"patterns": patterns(recipe) or ["everything"]}
+    return hunyuan_shape.weights(run.recipe, MODEL)
 
 
 def stage_generate(run, inputs):
-    import time
-    import torch
-    from PIL import Image
-
-    recipe = run.recipe
-    batch.pin(recipe, "api")
-    sys.path.insert(0, str(Path("upstream").resolve()))
-    from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
-
-    with Image.open(inputs / "source.png") as opened:
-        image = opened.convert("RGBA")
-    torch.cuda.reset_peak_memory_stats()
-    clock = time.perf_counter
-    times, mark = {}, clock()
-    # The hub is offline here: the name resolves to the pinned snapshot.
-    pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-        recipe["checkpoint"], subfolder=batch.pin(recipe, "shape_subfolder"))
-    times["load_s"], mark = round(clock() - mark, 3), clock()
-    mesh = pipeline(
-        image=image, num_inference_steps=batch.number(recipe, "steps", 1, 200),
-        octree_resolution=batch.number(recipe, "octree_resolution", 64, 1024),
-        generator=torch.Generator(device="cuda").manual_seed(batch.number(recipe, "seed", 0, 2**31 - 1)),
-    )[0]
-    times["sample_s"], mark = round(clock() - mark, 3), clock()
-    if batch.flag(recipe, "texture"):
-        from hy3dgen.texgen import Hunyuan3DPaintPipeline
-
-        mesh = Hunyuan3DPaintPipeline.from_pretrained(recipe["checkpoint"])(mesh, image=image)
-        times["texture_s"], mark = round(clock() - mark, 3), clock()
-    mesh.export(str(run.path("candidate.glb")))
-    times["export_s"] = round(clock() - mark, 3)
-    return {"peak_vram_bytes": int(torch.cuda.max_memory_allocated()), "timings": times,
-            "gpu": torch.cuda.get_device_name(0)}
+    return hunyuan_shape.generate(run, inputs, MODEL)
 
 
 SCRIPT = batch.Script(
     __file__, __doc__,
-    {"gpu": stage_gpu, "install": stage_install, "weights": stage_weights, "generate": stage_generate},
-    product="candidate.glb", needs=needs, check=check,
-    extra=lambda recipe: {"textured": batch.flag(recipe, "texture")},
+    {"gpu": py_env.stage_gpu, "install": stage_install, "weights": stage_weights, "generate": stage_generate},
+    product="candidate.glb", needs=needs, check=check, python=py_env.python_for,
+    extra=lambda _recipe: {"textured": False},
 )
 main = SCRIPT.main
 
