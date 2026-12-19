@@ -82,14 +82,31 @@ As `ltx2-i2v`, whose README describes the three measurements (`background`, `cam
 
 ## The measured run
 
-MEASURED-RUN
+One run, on RunPod, 2026-12-19: an NVIDIA L40S (48 GB, Community Cloud, 0.79 USD an hour), the defaults above, and the same first frame and prompt as the `ltx2-i2v` run, so that the two clips compare: a 960 by 960 render of a four-legged animal on white, and a prompt asking for a walk in place with a locked camera and a pure white background.
+
+| | |
+| --- | --- |
+| Restore | about 2,665 s: the runtime fetched the five staged files, 71.1 GB, from the bucket one after another before any stage began, about 27 MB a second |
+| Install | 139 s |
+| Weights | 47 s: the five files hashed against their `[fetch]` digests |
+| Generate | 60 s for the stage; 47 s inside the generating process, of which the two diffusion stages took 14 s and 20 s, each including loading the transformer |
+| Whole run | 2,923 s from the runner's start to its end, nearly all of it the restore; the Pod's boot is on top |
+| Peak memory | 26.5 GB of the card by `nvidia-smi`; 25.9 GB by torch's own count |
+| Clip | 121 frames, 24 a second, 960 by 960, H.264, no audio stream, 0.65 MB; the driving clip is 51 frames at 10 a second |
+| Background | border white share 1.0 on frame 0, 0.9985 at worst (the last frame), 1.0 on average |
+| Camera | centroid drift at most 0.027 of the side, 0.018 at the end; box scale 0.948 to 1.063, 1.063 at the end; the subject never touches the edge |
+| First frame | silhouette IoU 0.996, PSNR 41.3 dB, mean absolute difference 0.004 |
+
+What the frames show: the same animal, recognisably, stepping with its legs alternating and its body dipping slightly with the steps, on a background that stays white with no shadow and no scenery. It stays closer to in place than the `ltx2-i2v` clip: it neither comes forward nor grows by more than about 6 %, where the LTX-2.3 clip grew by about a sixth and put a hoof on the bottom edge. What moves instead is the pose: from about the second second the head and then the shoulders turn toward the viewer, and the clip ends with the face almost frontal and both horns showing, a view the first frame does not have. Fur detail softens on a moving leg, as in the older model. Whether `puppeteer-anim` can fit this clip has not been tried.
+
+The staging on the person's machine took about five and a half hours on a home connection: about 11 MB a second each way, every file downloaded, hashed, then uploaded. One upload call ended with a storage 401; calling `input add` again resumed it.
 
 ## Limits
 
-- **Staging is hours on a home connection**, once per bucket folder.
+- **Staging is hours on a home connection**, once per bucket folder, and the runtime then spends about three quarters of an hour fetching the 71 GB from the bucket before the first stage: allow `--max-run-s 3600` at least.
 - **A video model promises nothing puppeteer-anim needs.** White background, a fixed camera and a subject that stays the same mesh are asked for in the prompt and measured afterwards, not enforced.
 - **Not upstream's default decoder, and not its production pipeline**, as above.
-- **One card.** Nothing smaller than 48 GB has been tried, `quantization = none` has not run, and upstream's offloading modes are not exposed.
+- **One card.** One run on an L40S; nothing smaller than 48 GB has been tried, `quantization = none` has not run, and upstream's offloading modes are not exposed.
 - **Sampling is not bit-reproducible across cards** as far as anyone here has checked: one seed, one run.
 
 **Unverified.** Whether the marker should be on. Everything the install leaves unpinned (`other_pip`). Other cards, sizes and frame counts than the measured run.
