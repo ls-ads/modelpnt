@@ -27,10 +27,15 @@ use crate::{
     storage::{self, Bucket, Store},
 };
 
-pub const RECIPES: &[&str] = &["rust-build", "rust-test", "rust-clippy", "render-glb"];
+pub const RECIPES: &[&str] = &["rust-build", "rust-test", "rust-clippy", "render-glb", "decimate-glb"];
 /// render-glb's whole-number params, each with its lowest and highest
 /// value. The runner applies the defaults: 4 views, 1024 pixels, 32 samples.
 pub const RENDER_RANGES: &[(&str, u64, u64)] = &[("views", 1, 8), ("size", 256, 2048), ("samples", 1, 256)];
+/// decimate-glb's target, one of the two: the triangles each file is
+/// brought down to, or the share of its own triangles it keeps.
+pub const DECIMATE_RANGES: &[(&str, u64, u64)] = &[("faces", 100, 1_000_000), ("percent", 1, 99)];
+/// The recipes that work on the snapshot's `.glb` files and take no packages.
+const GLB_RECIPES: &[&str] = &["render-glb", "decimate-glb"];
 /// The targets a runner builds for. The MSVC target is reserved until the
 /// owner has accepted its SDK's licence terms, so it is not offered.
 pub const TARGETS: &[&str] = &["x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu"];
@@ -186,6 +191,7 @@ fn task_params(recipe: &str, args: &Value) -> Result<Value> {
         "rust-build" => &["packages", "bin", "profile", "target", "features", "jobs"],
         "rust-test" => &["packages", "profile", "features", "jobs", "test_args"],
         "render-glb" => &["views", "size", "samples", "wireframe"],
+        "decimate-glb" => &["faces", "percent"],
         _ => &["packages", "features", "jobs"],
     };
     let mut params = Map::new();
@@ -201,6 +207,8 @@ fn task_params(recipe: &str, args: &Value) -> Result<Value> {
         "size",
         "samples",
         "wireframe",
+        "faces",
+        "percent",
     ] {
         let value = &args[key];
         // An empty list is a flag left out, and so is a switch left off.
@@ -221,11 +229,8 @@ fn task_params(recipe: &str, args: &Value) -> Result<Value> {
             "profile" => value.as_str().is_some_and(profile_name),
             "target" => value.as_str().is_some_and(|t| TARGETS.contains(&t)),
             "wireframe" => value.is_boolean(),
-            "views" | "size" | "samples" => {
-                let (low, high) = RENDER_RANGES
-                    .iter()
-                    .find(|(k, ..)| *k == key)
-                    .map_or((0, 0), |r| (r.1, r.2));
+            "views" | "size" | "samples" | "faces" | "percent" => {
+                let (low, high) = range(key).unwrap_or((0, 0));
                 value.as_u64().is_some_and(|n| (low..=high).contains(&n))
             }
             _ => value.as_u64().is_some_and(|n| n <= 256),
@@ -234,16 +239,27 @@ fn task_params(recipe: &str, args: &Value) -> Result<Value> {
         params.insert(key.to_string(), value.clone());
     }
     ensure!(
-        recipe == "render-glb" || params.contains_key("packages"),
+        GLB_RECIPES.contains(&recipe) || params.contains_key("packages"),
         "`packages` names at least one package"
+    );
+    // A target is one figure: the runner refuses none, and refuses both.
+    ensure!(
+        recipe != "decimate-glb" || params.contains_key("faces") != params.contains_key("percent"),
+        "`decimate-glb` takes exactly one of `faces` and `percent`"
     );
     Ok(Value::Object(params))
 }
 
+/// The lowest and highest value of a bounded whole-number param.
+fn range(key: &str) -> Option<(u64, u64)> {
+    let found = RENDER_RANGES.iter().chain(DECIMATE_RANGES).find(|(k, ..)| *k == key);
+    found.map(|r| (r.1, r.2))
+}
+
 /// What a param's value must be, for the error that refuses one.
 fn rule(key: &str) -> String {
-    match RENDER_RANGES.iter().find(|(k, ..)| *k == key) {
-        Some((_, low, high)) => format!("a whole number from {low} to {high}"),
+    match range(key) {
+        Some((low, high)) => format!("a whole number from {low} to {high}"),
         None if key == "jobs" => "a whole number from 0 to 256".into(),
         None => "names are letters, digits, _ and - and do not start with -".into(),
     }

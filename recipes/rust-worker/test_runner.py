@@ -90,7 +90,8 @@ class FakeLauncher:
         with open(log_path, "ab") as log:
             log.write(self.output.encode())
         if "--python" in argv:
-            return self.render(argv)
+            script = Path(argv[argv.index("--python") + 1]).name
+            return self.decimate(argv) if script == "decimate_glb.py" else self.render(argv)
         for relative in self.produce:
             path = Path(env["CARGO_TARGET_DIR"]) / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -108,6 +109,19 @@ class FakeLauncher:
                 (out / f"{name}-shaded-{view}.png").write_bytes(f"png {name} {view}".encode())
             (out / "facts.json").write_text(json.dumps({"faces": 12, "joints": 0}))
             (out / "stray.png").write_bytes(b"not named after the file")
+        self.processes.append(FakeProcess(self.clock, self.seconds, code))
+        return self.processes[-1]
+
+    def decimate(self, argv):
+        """What decimate_glb.py makes: the smaller file and facts.json. Exit 4 means it was
+        written but lost something; exit 3 means it was not written."""
+        rest = argv[argv.index("--") + 1:]
+        out, name = Path(rest[1]), rest[2]
+        code = self.blender_codes.get(name, 0)
+        if code in (0, 4):
+            (out / f"{name}.glb").write_bytes(f"glTF small {name}".encode())
+            (out / "facts.json").write_text(json.dumps({"kept": {"uvs": code == 0}}))
+            (out / "stray.glb").write_bytes(b"not named after the file")
         self.processes.append(FakeProcess(self.clock, self.seconds, code))
         return self.processes[-1]
 
@@ -485,7 +499,8 @@ class RunnerCase(unittest.TestCase):
                                      "vcpus", "disk_free_gb"})
         self.assertEqual((beat["state"], beat["task_id"], beat["runner_version"], beat["vcpus"],
                           beat["disk_free_gb"]), ("idle", None, "1", 16, 71))
-        self.assertEqual(beat["recipes"], ["render-glb", "rust-build", "rust-clippy", "rust-test"])
+        self.assertEqual(beat["recipes"],
+                         ["decimate-glb", "render-glb", "rust-build", "rust-clippy", "rust-test"])
         # While a task runs the heartbeat names it, at least every 30 s.
         self.queue()
         self.launcher.seconds = 100
@@ -628,6 +643,177 @@ class RenderCase(RunnerCase):
         self.assertEqual(self.launcher.started, [])
         self.assertIn(b"missing system libraries: libXi.so.6",
                       self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+
+
+DECIMATE = Path(__file__).with_name("decimate_glb.py")
+
+
+class DecimateCase(RunnerCase):
+    def queue_decimate(self, files=None, **params):
+        self.storage.objects["mp/runner/decimate_glb.py"] = DECIMATE.read_bytes()
+        return self.queue(archive=snapshot(files or GLBS), recipe="decimate-glb",
+                          params=params or {"faces": 5000})
+
+    def artifact(self, name):
+        return self.storage.objects[f"mp/tasks/{TASK}/artifacts/{name}"]
+
+    def test_the_decimate_script_is_pinned(self):
+        self.assertEqual(hashlib.sha256(DECIMATE.read_bytes()).hexdigest(),
+                         runner.DECIMATE_SCRIPT_SHA256)
+
+    def test_params(self):
+        self.assertEqual(runner.validate_params("decimate-glb", {"faces": 5000}), {"faces": 5000})
+        self.assertEqual(runner.validate_params("decimate-glb", {"percent": 25, "faces": None}),
+                         {"percent": 25})
+        for key, (low, high) in runner.DECIMATE_RANGES.items():
+            for good in (low, high):
+                self.assertEqual(runner.validate_params("decimate-glb", {key: good}), {key: good})
+            for bad in (low - 1, high + 1, 0.5, "10", True):
+                with self.assertRaisesRegex(runner.Refusal, f"{key} must be an integer", msg=bad):
+                    runner.validate_params("decimate-glb", {key: bad})
+        bad = [({}, "exactly one"), ({"faces": 5000, "percent": 25}, "exactly one"),
+               ({"faces": 5000, "views": 4}, "unknown param 'views'"),
+               ({"faces": 5000, "packages": ["game"]}, "unknown param 'packages'"),
+               ({"faces": 5000, "argv": "x"}, "unknown param 'argv'")]
+        for params, pattern in bad:
+            with self.assertRaisesRegex(runner.Refusal, pattern, msg=params):
+                runner.validate_params("decimate-glb", params)
+        with self.assertRaisesRegex(runner.Refusal, "unknown param 'faces'"):
+            runner.validate_params("render-glb", {"faces": 5000})
+
+    def test_happy_path(self):
+        manifest = self.queue_decimate(percent=25)
+        self.assertFalse(self.runner.tick())
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("passed", 0))
+        self.assertEqual(result["toolchain"], {"rustc": None, "cargo": None, "blender": "4.5.18"})
+        self.assertEqual(result["params"], manifest["params"])
+        self.assertEqual(len(self.launcher.started), 3)
+        argv, cwd, env = self.launcher.started[0]
+        home = self.work / "_blender"
+        self.assertEqual(argv, [str(home / "blender-test" / "blender"), "-b", "--factory-startup",
+                                "-noaudio", "--python-exit-code", "3", "--python",
+                                str(home / "decimate_glb.py"), "--", str(cwd / "source.glb"),
+                                str(cwd), "models-rock", "percent", "25"])
+        self.assertEqual(set(env), {"PATH", "HOME", "LANG", "TMPDIR"})
+        # Nothing from the snapshot reaches a command line: a file is copied in as source.glb.
+        self.assertFalse(any("tree (1)" in word for argv, _, _ in self.launcher.started
+                             for word in argv))
+        # The copied-in source and a stray file are not taken for results.
+        self.assertEqual([a["name"] for a in result["artifacts"]],
+                         ["models-rock.glb", "models-rock-2.glb", "tree-1.glb", "decimate.json"])
+        self.assertEqual(self.artifact("tree-1.glb"), b"glTF small tree-1")
+        report = json.loads(self.artifact("decimate.json"))
+        self.assertEqual((report["task_id"], report["blender"], report["params"]),
+                         (TASK, "4.5.18", {"percent": 25}))
+        self.assertEqual(
+            [(f["source"], f["name"], f["state"], f["output"], f["facts"]) for f in report["files"]],
+            [("models-rock.GLB", "models-rock", "passed", "models-rock.glb", {"kept": {"uvs": True}}),
+             ("models/rock.glb", "models-rock-2", "passed", "models-rock-2.glb", {"kept": {"uvs": True}}),
+             ("tree (1).glb", "tree-1", "passed", "tree-1.glb", {"kept": {"uvs": True}})])
+        self.assertIn(b"decimate 3/3: tree (1).glb", self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+        self.assertEqual(list((self.work / "_tmp").iterdir()), [])
+
+    def test_faces_reach_the_command_line_as_a_number(self):
+        self.queue_decimate(files={"a.glb": b"glTF"}, faces=5000)
+        self.runner.tick()
+        self.assertEqual(self.launcher.started[0][0][-2:], ["faces", "5000"])
+
+    def test_one_file_failing_fails_the_task_but_keeps_the_others(self):
+        self.queue_decimate()
+        self.launcher.blender_codes = {"models-rock-2": 3}
+        self.runner.tick()
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("failed", 3))
+        self.assertEqual([a["name"] for a in result["artifacts"]],
+                         ["models-rock.glb", "tree-1.glb", "decimate.json"])
+        report = json.loads(self.artifact("decimate.json"))
+        self.assertEqual([(f["state"], f["output"]) for f in report["files"]],
+                         [("passed", "models-rock.glb"), ("failed", None), ("passed", "tree-1.glb")])
+
+    def test_a_file_that_lost_something_fails_but_is_kept_to_look_at(self):
+        self.queue_decimate()
+        self.launcher.blender_codes = {"tree-1": 4}
+        self.runner.tick()
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("failed", 4))
+        self.assertIn("tree-1.glb", [a["name"] for a in result["artifacts"]])
+        entry = json.loads(self.artifact("decimate.json"))["files"][2]
+        self.assertEqual((entry["state"], entry["output"], entry["facts"]),
+                         ("failed", "tree-1.glb", {"kept": {"uvs": False}}))
+
+    def test_timeout_covers_every_file(self):
+        self.queue_decimate()
+        self.storage.objects[f"mp/queue/{WORKER}/{TASK}.json"] = json.dumps(
+            {**json.loads(self.storage.objects[f"mp/queue/{WORKER}/{TASK}.json"]), "timeout_s": 50}).encode()
+        self.runner.tick()
+        result = self.read("result.json")
+        self.assertEqual((result["state"], result["exit_code"]), ("timed_out", None))
+        self.assertTrue(self.launcher.processes[2].terminated)
+
+    def test_no_glb_is_refused(self):
+        self.queue_decimate(files={"notes.txt": b"x"})
+        self.refused("no .glb file")
+
+    def test_a_decimate_script_off_its_pin_is_not_run(self):
+        self.queue_decimate()
+        self.storage.objects["mp/runner/decimate_glb.py"] += b"\nimport os\n"
+        self.runner.tick()
+        self.assertEqual(self.read("result.json")["state"], "failed")
+        self.assertEqual(self.launcher.started, [])
+        self.assertIn(b"decimate_glb.py in the bucket does not match",
+                      self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+        self.assertFalse((self.work / "_blender" / "decimate_glb.py").exists())
+
+    def test_a_missing_script_fails_the_task_and_leaves_render_alone(self):
+        # A bucket updated with the runner but not the new script: only this recipe fails.
+        self.queue(archive=snapshot(GLBS), recipe="decimate-glb", params={"faces": 5000})
+        self.runner.tick()
+        self.assertEqual(self.read("result.json")["state"], "failed")
+        self.assertIn(b"decimate_glb.py is not in the bucket",
+                      self.storage.objects[f"mp/tasks/{TASK}/log.txt"])
+
+
+class DecimateScriptCase(unittest.TestCase):
+    """The parts of decimate_glb.py that need no Blender, read from its source."""
+
+    def functions(self, *names):
+        import ast
+        tree = ast.parse(DECIMATE.read_text(encoding="utf-8"))
+        wanted = [node for node in tree.body
+                  if isinstance(node, ast.FunctionDef) and node.name in names]
+        self.assertEqual(len(wanted), len(names))
+        scope = {"math": __import__("math"), "JOINT_MOVE": 1e-4, "JOINT_TURN": 0.1}
+        exec(compile(ast.Module(wanted, []), str(DECIMATE), "exec"), scope)
+        return [scope[name] for name in names]
+
+    def test_the_target_never_exceeds_the_file(self):
+        target, = self.functions("target_triangles")
+        self.assertEqual(target("faces", 5000, 49167), 5000)
+        self.assertEqual(target("faces", 5000, 1200), 1200)
+        self.assertEqual(target("percent", 20, 49167), 9834)
+        self.assertEqual(target("percent", 1, 10), 1)
+        self.assertEqual(target("percent", 99, 100), 99)
+
+    def test_what_counts_as_kept(self):
+        kept, = self.functions("kept")
+        before = {"meshes": 1, "meshes_with_uvs": 1, "materials": 1, "textured_materials": 1,
+                  "images": 2, "image_pixels": [16, 16], "joints": 26, "skinned_meshes": 1,
+                  "unweighted_vertices": 0, "animations": 0}
+        still = {"moved": 0.0, "turned_degrees": 0.0}
+        self.assertTrue(all(kept(before, dict(before), still).values()))
+        losses = [("uvs", {"meshes_with_uvs": 0}, still), ("materials", {"textured_materials": 0}, still),
+                  ("images", {"image_pixels": [16, 4]}, still), ("joints", {"joints": 25}, still),
+                  ("joints", {}, None), ("joints", {}, {"moved": 0.01, "turned_degrees": 0.0}),
+                  ("joints", {}, {"moved": 0.0, "turned_degrees": 5.0}),
+                  ("skin", {"unweighted_vertices": 3}, still), ("skin", {"skinned_meshes": 0}, still)]
+        for lost, change, joints in losses:
+            found = kept(before, {**before, **change}, joints)
+            self.assertEqual([key for key, ok in found.items() if not ok], [lost], msg=change)
+        # A file with no rig and no texture has nothing of the kind to lose.
+        bare = {**before, "meshes_with_uvs": 0, "materials": 0, "textured_materials": 0, "images": 0,
+                "image_pixels": [], "joints": 0, "skinned_meshes": 0}
+        self.assertTrue(all(kept(bare, dict(bare), still).values()))
 
 
 class EnsureBlenderCase(unittest.TestCase):

@@ -1,8 +1,8 @@
 # Rust worker
 
-A persistent Compute Engine VM that builds, tests and lints Rust workspaces with warm caches, and renders GLB files to images. It takes task manifests from one Cloud Storage bucket and writes status, logs, results and artifacts back to it. It opens no port, and Modelpnt never needs SSH. This folder holds the VM side only: `runner.py` is the loop, `render_glb.py` is the script Blender runs for `render-glb`, `startup.sh` prepares the machine at every boot. Nothing here creates, starts or stops a VM.
+A persistent Compute Engine VM that builds, tests and lints Rust workspaces with warm caches, renders GLB files to images and lowers their triangle count. It takes task manifests from one Cloud Storage bucket and writes status, logs, results and artifacts back to it. It opens no port, and Modelpnt never needs SSH. This folder holds the VM side only: `runner.py` is the loop, `render_glb.py` and `decimate_glb.py` are the scripts Blender runs for `render-glb` and `decimate-glb`, `startup.sh` prepares the machine at every boot. Nothing here creates, starts or stops a VM.
 
-The runner follows the worker task protocol, version 1. A manifest names a recipe (`rust-build`, `rust-test`, `rust-clippy` or `render-glb`) and validated params. It never carries a command line: every argv is assembled in `runner.py`, values are joined to their flag with `=`, and no shell is involved. An unknown recipe, param or value ends the task with state `refused` and a reason. So do a missing snapshot, a wrong SHA-256, and an archive holding a link, a device, an absolute path or `..`. The `x86_64-pc-windows-msvc` target is refused; `x86_64-pc-windows-gnu` is built with mingw-w64 and its binaries are uploaded with `.exe`.
+The runner follows the worker task protocol, version 1. A manifest names a recipe (`rust-build`, `rust-test`, `rust-clippy`, `render-glb` or `decimate-glb`) and validated params. It never carries a command line: every argv is assembled in `runner.py`, values are joined to their flag with `=`, and no shell is involved. An unknown recipe, param or value ends the task with state `refused` and a reason. So do a missing snapshot, a wrong SHA-256, and an archive holding a link, a device, an absolute path or `..`. The `x86_64-pc-windows-msvc` target is refused; `x86_64-pc-windows-gnu` is built with mingw-w64 and its binaries are uploaded with `.exe`.
 
 ## Metadata attributes
 
@@ -28,7 +28,7 @@ The boot disk holds the system. The data disk (device name `mp-work`) is formatt
 /work/_rustup              toolchains
 /work/_sccache             sccache store, used only when the binary is installed
 /work/_tmp                 downloads and the log of the running task
-/work/_blender             the pinned Blender, unpacked once, and render_glb.py
+/work/_blender             the pinned Blender, unpacked once, and the two Blender scripts
 /opt/mp-runner/runner.py   owned by root, fetched from gs://<bucket>/<prefix>/runner/runner.py at boot
 ~~~
 
@@ -42,12 +42,20 @@ sccache is installed only once `SCCACHE_SHA256` in `startup.sh` holds the checks
 
 `render_glb.py` is fetched by the runner from `gs://BUCKET/mp/runner/render_glb.py` and must match `RENDER_SCRIPT_SHA256` in `runner.py`; `test_runner.py` checks that the pin matches this folder's copy.
 
+## Decimating
+
+`decimate-glb` runs the same Blender once per `.glb` file, with `decimate_glb.py`, and writes a smaller GLB and a report for each. Its one param is the target: `faces` (triangles per file) or `percent` (of the file's own triangles). The script welds the vertices a GLB splits at UV seams, applies Blender's edge-collapse Decimate modifier under any armature, drops the imported per-corner normals for smooth ones, exports, then reads the written file back and measures it as it measured the source. It leaves with 4 when the written file lost its UVs, a material, an image, a joint or the weights of a vertex; the runner uploads that file anyway and marks it failed.
+
+Edge collapse was chosen over the modifier's other modes because it is the one that keeps what matters here: it interpolates UVs and vertex-group weights along each collapsed edge, where un-subdivide and planar dissolve only suit meshes built a particular way. Welding first is what makes it safe. On one textured, rigged test mesh of 49,167 triangles, collapsing the file as imported to 5,000 left the surface in shreds, because its 33,000 seam edges were open; with the weld the same target gave a closed surface, with the texture in place and every vertex still weighted.
+
+`decimate_glb.py` is fetched and pinned as the render script is, by `DECIMATE_SCRIPT_SHA256`. A bucket that holds the new `runner.py` but not this script fails `decimate-glb` tasks only.
+
 ## Updating the runner
 
-The VM fetches `runner.py` at every boot, so an update is an upload and a restart. Upload both Python files, update the startup script and the optional pin, then start the VM (or reset it if it is running a task you do not need):
+The VM fetches `runner.py` at every boot, so an update is an upload and a restart. Upload the three Python files, update the startup script and the optional pin, then start the VM (or reset it if it is running a task you do not need):
 
 ~~~sh
-gcloud storage cp runner.py render_glb.py gs://BUCKET/mp/runner/
+gcloud storage cp runner.py render_glb.py decimate_glb.py gs://BUCKET/mp/runner/
 gcloud compute instances add-metadata build-1 --project=PROJECT --zone=ZONE \
   --metadata=mp-runner-sha256=$(sha256sum runner.py | cut -d' ' -f1) \
   --metadata-from-file=startup-script=startup.sh
@@ -57,7 +65,7 @@ gcloud compute instances start build-1 --project=PROJECT --zone=ZONE
 ## Security posture
 
 - The VM's service account should hold object read and write on this one bucket and nothing else. The instance scope is limited to storage read/write as a second fence.
-- No inbound access is needed: add no firewall rule and no SSH key for it. The VM needs outbound HTTPS for apt, rustup, crates.io, Cloud Storage and, for `render-glb`, Blender's download host or its mirrors.
+- No inbound access is needed: add no firewall rule and no SSH key for it. The VM needs outbound HTTPS for apt, rustup, crates.io, Cloud Storage and, for `render-glb`, Blender's download host or its mirrors; `decimate-glb` needs the same.
 - Cargo runs build scripts and proc macros from the snapshot, so anyone who can write to the bucket can run code as `mp` on this VM, and could also replace `runner.py` there. Keep write access to the bucket as narrow as the right to submit work. `mp-runner-sha256` pins the runner if wanted.
 - The access token comes from the metadata server and is never logged or written to the bucket. Storage failures are reported as a status code only.
 

@@ -172,10 +172,10 @@ impl WorkerCommand {
 }
 
 /// What a task runs. The recipe is the global --recipe flag: rust-build,
-/// rust-test, rust-clippy or render-glb.
+/// rust-test, rust-clippy, render-glb or decimate-glb.
 #[derive(clap::Args)]
 pub struct TaskSpec {
-    /// The registered workspace whose source to build or render.
+    /// The registered workspace whose source to build, render or decimate.
     workspace: String,
     /// Cargo packages to build, test or check. Required by the cargo recipes.
     #[arg(long, num_args = 1..)]
@@ -201,7 +201,7 @@ pub struct TaskSpec {
     /// A worker other than the workspace's own.
     #[arg(long)]
     worker: Option<String>,
-    /// Seconds the cargo step, or all of render-glb's renders, may run before the worker stops it.
+    /// Seconds the cargo step, or all of a GLB recipe's Blender runs, may run before the worker stops it.
     #[arg(long, default_value_t = 1800)]
     timeout_s: i64,
     /// render-glb only: turntable views per file, 1 to 8; the worker's default is 4.
@@ -216,6 +216,12 @@ pub struct TaskSpec {
     /// render-glb only: also render every view with the mesh's edges drawn over it.
     #[arg(long)]
     wireframe: bool,
+    /// decimate-glb only: the triangles to bring each file down to, 100 to 1000000. Give this or --percent.
+    #[arg(long)]
+    faces: Option<i64>,
+    /// decimate-glb only: the share of each file's own triangles to keep, 1 to 99. Give this or --faces.
+    #[arg(long)]
+    percent: Option<i64>,
 }
 
 impl TaskSpec {
@@ -223,7 +229,7 @@ impl TaskSpec {
         let mut args = json!({"workspace": self.workspace, "recipe": recipe, "packages": self.packages,
             "bin": self.bin, "profile": self.profile, "target": self.target, "jobs": self.jobs,
             "worker": self.worker, "timeout_s": self.timeout_s, "views": self.views, "size": self.size,
-            "samples": self.samples, "wireframe": self.wireframe});
+            "samples": self.samples, "wireframe": self.wireframe, "faces": self.faces, "percent": self.percent});
         // A list flag left out is an argument left out.
         if !self.features.is_empty() {
             args["features"] = json!(self.features);

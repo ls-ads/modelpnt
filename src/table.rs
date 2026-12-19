@@ -431,17 +431,18 @@ const WORKSPACE_NAME: Param = must("name", TEXT, "Workspace name: lowercase lett
 const WORKER_NAME: Param = must("name", TEXT, "Worker name: lowercase letters, digits and hyphens.");
 const TASK_ID: Param = must("task_id", TEXT, "The task, as run_task returned it.");
 /// What a task runs, the same for its plan and its run.
-const TASK_SPEC: [Param; 14] = [
+const TASK_SPEC: [Param; 16] = [
     must(
         "workspace",
         TEXT,
-        "The registered workspace whose source to build or render.",
+        "The registered workspace whose source to build, render or decimate.",
     ),
     must(
         "recipe",
         Kind::Choice(crate::tasks::RECIPES),
-        "What the worker runs: a fixed sequence of cargo steps, or render-glb, which renders every .glb \
-         in the snapshot to PNG images on the worker's CPUs.",
+        "What the worker runs: a fixed sequence of cargo steps; render-glb, which renders every .glb \
+         in the snapshot to PNG images on the worker's CPUs; or decimate-glb, which lowers every .glb's \
+         triangle count there, keeping its texture, skeleton and skin weights.",
     ),
     p(
         "packages",
@@ -491,12 +492,25 @@ const TASK_SPEC: [Param; 14] = [
         Kind::Bool,
         "render-glb only: also render every view with the mesh's edges drawn over it.",
     ),
+    p(
+        "faces",
+        Kind::Int {
+            min: 100,
+            max: 1_000_000,
+        },
+        "decimate-glb only: the triangles to bring each file down to. Give this or percent.",
+    ),
+    p(
+        "percent",
+        Kind::Int { min: 1, max: 99 },
+        "decimate-glb only: the share of each file's own triangles to keep. Give this or faces.",
+    ),
 ];
 const TASK_TIMEOUT: Param = or(
     "timeout_s",
     Kind::Int { min: 1, max: 86400 },
     Default::Int(1800),
-    "Seconds the cargo step, or all of render-glb's renders, may run before the worker stops it.",
+    "Seconds the cargo step, or all of a GLB recipe's Blender runs, may run before the worker stops it.",
 );
 
 /// Reads the ledger or the recipes only.
@@ -1259,6 +1273,8 @@ pub const OPS: &[Op] = &[
             TASK_SPEC[11],
             TASK_SPEC[12],
             TASK_SPEC[13],
+            TASK_SPEC[14],
+            TASK_SPEC[15],
             TASK_TIMEOUT,
         ],
         powers: &[],
@@ -1284,6 +1300,8 @@ pub const OPS: &[Op] = &[
             TASK_SPEC[11],
             TASK_SPEC[12],
             TASK_SPEC[13],
+            TASK_SPEC[14],
+            TASK_SPEC[15],
             TASK_TIMEOUT,
             CONFIRM,
         ],

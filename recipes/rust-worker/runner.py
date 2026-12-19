@@ -1,7 +1,8 @@
 """Worker runner: takes task manifests from a Cloud Storage queue and runs fixed recipes.
 
-The recipes are three cargo runs and `render-glb`, which renders the snapshot's GLB files to
-PNG with a pinned, checksummed Blender on the CPU.
+The recipes are three cargo runs and two that work on the snapshot's GLB files with a pinned,
+checksummed Blender on the CPU: `render-glb` renders them to PNG, `decimate-glb` lowers
+their triangle count.
 
 Runs on a persistent Debian 12 VM with Python 3.11 and nothing from pip. It opens no
 port. A manifest never carries a command: every argv is built here from validated values.
@@ -57,10 +58,13 @@ RECIPES = {
     "rust-test": {"packages", "profile", "features", "jobs", "test_args"},
     "rust-clippy": {"packages", "features", "jobs"},
     "render-glb": {"views", "size", "samples", "wireframe"},
+    "decimate-glb": {"faces", "percent"},
 }
 SUBCOMMAND = {"rust-build": "build", "rust-test": "test", "rust-clippy": "clippy"}
 # render-glb: (lowest, highest, default) of each whole-number param.
 RENDER_RANGES = {"views": (1, 8, 4), "size": (256, 2048, 1024), "samples": (1, 256, 32)}
+# decimate-glb: (lowest, highest) of its target, which is exactly one of the two.
+DECIMATE_RANGES = {"faces": (100, 1_000_000), "percent": (1, 99)}
 MAX_GLB_FILES = 64
 
 # Blender is fetched once per version and kept under /work/_blender. The SHA-256 is the one
@@ -73,10 +77,14 @@ BLENDER_URLS = tuple(f"{host}/release/Blender4.5/{BLENDER_ARCHIVE}" for host in 
     "https://download.blender.org",
     "https://ftp.nluug.nl/pub/graphics/blender",
     "https://mirrors.ocf.berkeley.edu/blender"))
-# The script Blender runs travels beside runner.py in the bucket. It is pinned here, so a
-# runner pinned by mp-runner-sha256 pins its render script too. test_runner.py checks it.
+# The scripts Blender runs travel beside runner.py in the bucket. They are pinned here, so a
+# runner pinned by mp-runner-sha256 pins its scripts too. test_runner.py checks the pins.
 RENDER_SCRIPT = "render_glb.py"
 RENDER_SCRIPT_SHA256 = "c653ab69cdbaf67fe17b0f921caffcb7a4508e491aa0b5fc45acfef34e04eecb"
+DECIMATE_SCRIPT = "decimate_glb.py"
+DECIMATE_SCRIPT_SHA256 = "e15c7f1b5e41fff3c39e8a99e648eb628d21087df574f3f6c9f3a795a4d1e46a"
+GLB_SCRIPTS = {"render-glb": (RENDER_SCRIPT, RENDER_SCRIPT_SHA256),
+               "decimate-glb": (DECIMATE_SCRIPT, DECIMATE_SCRIPT_SHA256)}
 IMAGE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,100}\.png")
 MANIFEST_KEYS = {"protocol", "task_id", "workspace", "recipe", "source_sha256", "params",
                  "timeout_s", "submitted_at", "owner"}
@@ -132,6 +140,8 @@ def validate_params(recipe, params):
         raise Refusal(f"unknown param {unknown[0][:64]!r} for {recipe}")
     if recipe == "render-glb":
         return validate_render(params)
+    if recipe == "decimate-glb":
+        return validate_decimate(params)
     # A null optional param means "not given": typed submitters often write absent fields that way.
     clean = {"packages": _names(params, "packages", required=True),
              "features": _names(params, "features")}
@@ -177,6 +187,28 @@ def validate_render(params):
         raise Refusal("param wireframe must be true or false")
     clean["wireframe"] = bool(wireframe)
     return clean
+
+
+def validate_decimate(params):
+    """decimate-glb's params: one bounded whole-number target, `faces` or `percent`."""
+    clean = {}
+    for key, (low, high) in DECIMATE_RANGES.items():
+        value = params.get(key)
+        if value is None:
+            continue
+        if not (_is_int(value) and low <= value <= high):
+            raise Refusal(f"param {key} must be an integer from {low} to {high}")
+        clean[key] = value
+    if len(clean) != 1:
+        raise Refusal("decimate-glb takes exactly one of the params faces and percent")
+    return clean
+
+
+def decimate_argv(blender, script, source, out_dir, name, params):
+    """Blender's whole command line for one file, built as `render_argv` builds its own."""
+    (mode, value), = params.items()
+    return [str(blender), "-b", "--factory-startup", "-noaudio", "--python-exit-code", "3",
+            "--python", str(script), "--", str(source), str(out_dir), name, mode, str(value)]
 
 
 def render_argv(blender, script, source, out_dir, name, params):
@@ -780,8 +812,8 @@ class Runner:
 
     def execute(self, manifest, src, log_path, started):
         self.timeout_s = manifest["timeout_s"]
-        if manifest["recipe"] == "render-glb":
-            return self.execute_render(manifest, src, log_path, started)
+        if manifest["recipe"] in GLB_SCRIPTS:
+            return self.execute_glb(manifest, src, log_path, started)
         task_id, recipe, params = manifest["task_id"], manifest["recipe"], manifest["params"]
         target_dir = self.work / manifest["workspace"] / "target"
         warm = target_dir.is_dir() and any(target_dir.iterdir())
@@ -839,7 +871,7 @@ class Runner:
         self.storage.upload(self.key("tasks", task_id, "artifacts", name), path)
         return {"name": name, "sha256": digest, "bytes": path.stat().st_size}
 
-    # ------------------------------------------------------------ render-glb
+    # ------------------------------------------------------------ render-glb, decimate-glb
 
     def render_env(self):
         """Blender's whole environment. Nothing is inherited from the runner."""
@@ -847,23 +879,28 @@ class Runner:
                 "HOME": os.environ.get("HOME", str(self.work)), "LANG": "C.UTF-8",
                 "TMPDIR": str(self.tmp)}
 
-    def render_script(self, home):
-        """The render script from beside runner.py in the bucket, checked against its pin."""
-        path = home / RENDER_SCRIPT
+    def glb_script(self, home, recipe):
+        """A recipe's Blender script from beside runner.py in the bucket, checked against its pin."""
+        name, pin = GLB_SCRIPTS[recipe]
+        path = home / name
         home.mkdir(parents=True, exist_ok=True)
-        if not self.storage.download(self.key("runner", RENDER_SCRIPT), path):
-            raise RenderSetupError(f"{RENDER_SCRIPT} is not in the bucket beside runner.py")
-        if file_sha256(path) != RENDER_SCRIPT_SHA256:
+        if not self.storage.download(self.key("runner", name), path):
+            raise RenderSetupError(f"{name} is not in the bucket beside runner.py")
+        if file_sha256(path) != pin:
             path.unlink(missing_ok=True)
-            raise RenderSetupError(f"{RENDER_SCRIPT} in the bucket does not match the runner's pin")
+            raise RenderSetupError(f"{name} in the bucket does not match the runner's pin")
         return path
 
     def missing_libraries(self, blender, env):
         _, output = self.launcher.capture(["ldd", str(blender)], blender.parent, env)
         return sorted({line.split()[0] for line in output.splitlines() if "not found" in line})
 
-    def execute_render(self, manifest, src, log_path, started):
+    def execute_glb(self, manifest, src, log_path, started):
+        """One Blender run per .glb file. A file that fails fails the task; what the other
+        files gave is still uploaded, with a report naming every file."""
         task_id, params = manifest["task_id"], manifest["params"]
+        decimating = manifest["recipe"] == "decimate-glb"
+        verb, make_argv = ("decimate", decimate_argv) if decimating else ("render", render_argv)
         files = find_glbs(src)
         toolchain = {"rustc": None, "cargo": None, "blender": None}
         failed = ({"state": "failed", "exit_code": None}, {"toolchain": toolchain})
@@ -874,7 +911,7 @@ class Runner:
         home, env = self.work / "_blender", self.render_env()
         try:
             blender = self.host.blender(home, lambda message: self.note(log_path, message))
-            script = self.render_script(home)
+            script = self.glb_script(home, manifest["recipe"])
         except RenderSetupError as error:
             self.note(log_path, str(error))
             return failed
@@ -895,19 +932,27 @@ class Runner:
                 folder.mkdir(parents=True)
                 source = folder / "source.glb"
                 shutil.copyfile(src / relative, source)
-                step = f"render {index}/{len(files)}"
+                step = f"{verb} {index}/{len(files)}"
                 self.status(task_id, "running", step, started, 0)
                 self.note(log_path, f"{step}: {relative}")
-                process = self.launcher.start(render_argv(blender, script, source, folder, stem, params),
+                process = self.launcher.start(make_argv(blender, script, source, folder, stem, params),
                                               folder, env, log_path)
                 state, exit_code = self.supervise(process, task_id, step, started, log_path, deadline)
                 entry = {"source": relative, "name": stem, "exit_code": exit_code,
-                         "facts": read_facts(folder / "facts.json"), "images": []}
-                for image in sorted(folder.glob("*.png")):
-                    if IMAGE_NAME.fullmatch(image.name) and image.name.startswith(stem + "-"):
-                        artifacts.append(self.upload_artifact(task_id, image.name, image))
-                        entry["images"].append(image.name)
-                entry["state"] = "passed" if exit_code == 0 and entry["images"] else "failed"
+                         "facts": read_facts(folder / "facts.json")}
+                # Only files named after this one are taken, whatever else Blender left there.
+                made = ([folder / (stem + ".glb")] if decimating else
+                        [image for image in sorted(folder.glob("*.png"))
+                         if IMAGE_NAME.fullmatch(image.name) and image.name.startswith(stem + "-")])
+                made = [path for path in made if path.is_file() and path.stat().st_size]
+                for path in made:
+                    artifacts.append(self.upload_artifact(task_id, path.name, path))
+                if decimating:
+                    # A file that lost something is still uploaded, marked failed, to be looked at.
+                    entry["output"] = made[0].name if made else None
+                else:
+                    entry["images"] = [path.name for path in made]
+                entry["state"] = "passed" if exit_code == 0 and made else "failed"
                 entries.append(entry)
                 if state:
                     break
@@ -920,10 +965,10 @@ class Runner:
             exit_code = (bad[0]["exit_code"] or 1) if bad else 0
         report = {"protocol": PROTOCOL, "task_id": task_id, "blender": toolchain["blender"],
                   "params": params, "files": entries}
-        path = self.tmp / (task_id + ".render.json")
+        path = self.tmp / (task_id + f".{verb}.json")
         path.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
         try:
-            artifacts.append(self.upload_artifact(task_id, "render.json", path))
+            artifacts.append(self.upload_artifact(task_id, f"{verb}.json", path))
         finally:
             path.unlink(missing_ok=True)
         return {"state": state, "exit_code": exit_code}, {"toolchain": toolchain, "artifacts": artifacts}
