@@ -44,7 +44,7 @@ class StableAudio3Test(anim_cases.Runs, unittest.TestCase):
         self.assertEqual(recipe["produces"], self.PRODUCES)
         self.assertIn("runtime", recipe["unverified"])
         # What was not read is said, not passed over.
-        for name in ("model_card", "gemma_terms", "acceptable_use", "other_variants"):
+        for name in ("gemma_terms", "acceptable_use", "other_variants", "flash_attention"):
             self.assertIn(name, recipe["unverified"])
         # No Hugging Face token is in the recipe, and no code here asks for one.
         text = (HERE / "recipe.ini").read_text(encoding="utf-8")

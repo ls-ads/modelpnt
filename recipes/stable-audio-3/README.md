@@ -1,6 +1,6 @@
 # stable-audio-3
 
-Stability AI's Stable Audio 3 Small SFX as a sound-design step: a file of short descriptions goes in, and one stereo sound effect per line comes out, or several takes of each. A `kind = batch` recipe, `owner-accepted`, and gated: the person accepts the terms on the model page once, and modelpnt stages the weights from their machine. The facts come from upstream's code at the pinned commit, the licence files, the public base model's card and the Hugging Face file lists, all read on 2026-12-19. **It has not run** (see [No run yet](#no-run-yet)). **The gated repository's own model card was not read** (it needs the person's key), and what follows says where that matters.
+Stability AI's Stable Audio 3 Small SFX as a sound-design step: a file of short descriptions goes in, and one stereo sound effect per line comes out, or several takes of each. A `kind = batch` recipe, `owner-accepted`, and gated: the person accepts the terms on the model page once, and modelpnt stages the weights from their machine. The facts come from upstream's code at the pinned commit, the licence files, the public base model's card and the Hugging Face file lists, all read on 2026-12-19, and from the RunPod run under [The measured run](#the-measured-run). The gated repository's model card was read at the pinned revision once access was granted.
 
 | | |
 | --- | --- |
@@ -22,7 +22,7 @@ Stability AI released three Stable Audio 3 models with open weights, each a gate
 | `small-music` | `stabilityai/stable-audio-3-small-music` | music only | 120 s | the same |
 | `medium` | `stabilityai/stable-audio-3-medium` | music and sound effects | 380 s | a CUDA GPU, 5 to 6.5 GB, and Flash Attention 2 |
 
-The figures are upstream's README. This recipe runs `small-sfx` and has no `variant` param. The other two are not a switch: each is another gated repository whose files would be staged whether or not a run used them (9.2 GB for Medium's checkpoint), and Medium also needs a Flash Attention wheel built for the pinned torch and Python. Each would be a recipe of its own, written from this one. Whether Medium makes better sound effects than Small SFX is not something read anywhere: upstream calls Medium "High Quality" and Small SFX "Lightweight sound effects-only inference", and neither was compared here.
+The figures are upstream's README. This recipe runs `small-sfx` and has no `variant` param. The other two are not a switch: each is another gated repository whose files would be staged whether or not a run used them (9.2 GB for Medium's checkpoint), and Medium also needs a Flash Attention wheel built for the pinned torch and Python. Each would be a recipe of its own, written from this one. Whether Medium makes better sound effects than Small SFX is not something read anywhere: upstream's README calls Medium "High Quality" and Small SFX "Lightweight sound effects-only inference", the Small SFX model card says nothing of intended use, limits or the other models, and neither was compared here.
 
 There are also `-base` repositories (ungated, not post-trained, 50 steps at guidance 7, meant for fine-tuning) and `stabilityai/stable-audio-3-optimized` (TensorRT, ONNX, MLX and TFLite builds). Neither is used.
 
@@ -66,7 +66,7 @@ modelpnt --recipe "$R" batch run  --bucket BUCKET --prefix sfx/pack-01 --max-run
 `sfx_generate.py` calls upstream's `StableAudioModel` as upstream's own `stable-audio` command does. It is not that command, for two reasons: the command takes prompts as arguments, where a process list shows them, and it loads the model once per call, where this loads it once for the whole file.
 
 - The model is loaded with upstream's defaults: half precision on a GPU.
-- Each line and take is one call of `generate` with `steps` (8) and `guidance` (classifier-free guidance scale 1.0, which is none): upstream's defaults for the post-trained models. The sampler is upstream's default for the model's objective and is not chosen here.
+- Each line and take is one call of `generate` with `steps` (8) and `guidance` (classifier-free guidance scale 1.0, which is none): upstream's defaults for the post-trained models, and what the model card's own example uses. The sampler is upstream's default for the model's objective and is not chosen here.
 - `seconds` is the length of every sound, 1 to 120. Upstream samples the length asked for plus six seconds of headroom and cuts the result to length.
 - Take K of a line is sampled from `seed + K - 1`. The same line with the same seed and length gives the same request wherever it stands in the file; upstream's own default is a random seed.
 - `variations` is the number of takes of each line, 1 to 8.
@@ -75,7 +75,7 @@ The sounds are written as 16-bit PCM WAV, stereo, at the model's own 44.1 kHz. U
 
 **Prompts.** `prompt.txt` is read by the generating process. No line of it is put on a command line, in `settings.json`, in a result or in a log; `sounds.json` knows a sound by its line number. If upstream fails on a line, its traceback is printed with every prompt replaced by `<line N>`.
 
-**Writing prompts.** Nothing was read from upstream about how to phrase a sound-effect prompt beyond the base card's one example, a plain description of the sound. Say what makes the sound, on what, where, and how many times.
+**Writing prompts.** Nothing was read from upstream about how to phrase a sound-effect prompt beyond the model card's one example, a plain description of the sound ("chugging train coming into station with horn"). Say what makes the sound, on what, where, and how many times.
 
 ## What it checks
 
@@ -85,21 +85,54 @@ The sounds are written as 16-bit PCM WAV, stereo, at the model's own 44.1 kHz. U
 
 **Nothing here listens.** None of this says a sound is the one its line describes, or that it is good. A person has to play them.
 
-## No run yet
+## The measured run
 
-On 2026-12-19 `modelpnt input plan` answered, for all nine files: "access to the gated repository stabilityai/stable-audio-3-small-sfx has not been granted to this key". Accepting the terms is the account holder's act, so nothing was staged, no Pod was started and nothing was spent. What exists is the recipe, its pins and its tests:
+One run, on 2026-12-19: RunPod batch `b-c8a15caa2901`, Community Cloud, an NVIDIA GeForce RTX 3070 (8 GB) at 0.13 US dollars an hour. Eight lines of text, five seconds each, one take, every param at its default. It finished at the first attempt.
 
-- `sfx_generate.py` is written from upstream's code at the pinned commit (`StableAudioModel.from_pretrained`, `generate`) and has never been run against it (`upstream_calls` in `recipe.ini`).
-- Whether upstream finds the staged snapshot through its offline cache, as other recipes' staged snapshots are found, is untested for this library.
-- No time, memory figure or sound exists. `vram` and `runtime` in `recipe.ini` say so.
+| Stage | Seconds |
+| --- | --- |
+| install (Python 3.10.18, torch 2.7.1+cu128, the checkout, the pinned packages) | 150.5 |
+| weights (nine staged files checked against their pins and copied into the cache) | 3.5 |
+| generate, the whole stage | 20.4 |
+| of which: loading the model | 9.0 |
+| of which: the eight sounds | 3.9 |
 
-Once access is granted, the five commands under [Gates](#gates) are the first run.
+The first sound took 1.17 s and each of the other seven 0.38 to 0.39 s: text encoding, eight sampling steps and decoding. The run was over about six minutes after the request, and the account balance fell by 0.011 US dollars.
+
+Peak memory: 2.27 GB allocated by torch, and 2.51 GB on the whole card as nvidia-smi sampled it.
+
+Every file is 5.0 s, 44,100 Hz, two channels, 16 bits. `checks.ok` was true: none silent, none clipped through, eight distinct files.
+
+| Sound | Peak dBFS | RMS dBFS | Digital silence | At full scale | Active | Centroid Hz | Flatness | Channel correlation |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `01-1` | -10.4 | -27.1 | 8.0% | 0 | 81% | 2590 | 0.011 | 1.00 |
+| `02-1` | 0.0 | -26.7 | 9.0% | 0.03% | 55% | 713 | 0.001 | 1.00 |
+| `03-1` | -14.1 | -45.1 | 6.1% | 0 | 12% | 454 | 0.002 | 1.00 |
+| `04-1` | -13.8 | -29.2 | 13.2% | 0 | 68% | 91 | 0.000 | 1.00 |
+| `05-1` | 0.0 | -26.5 | 11.5% | 0.007% | 39% | 5435 | 0.151 | 1.00 |
+| `06-1` | -4.7 | -28.4 | 0.1% | 0 | 99% | 2768 | 0.006 | 1.00 |
+| `07-1` | -18.5 | -40.4 | 15.2% | 0 | 16% | 1504 | 0.000 | 1.00 |
+| `08-1` | -1.7 | -26.0 | 7.2% | 0 | 76% | 503 | 0.001 | 0.95 |
+
+What the numbers and `preview.png` show, and no more than that:
+
+- The eight sounds are eight different shapes in time and frequency, and none is flat noise. One is a set of gliding harmonics that stops abruptly; one a broadband onset with a decaying tail; one a row of eight short transients; one two bursts below 200 Hz; one a few bright broadband bursts; one two groups of rapid bursts over a steady low band; one a single short tonal onset that rings out; one a long low rumble.
+- **Seven of the eight are the same signal in both channels** (correlation 1.00): stereo files, mono sound. Only the last has any width.
+- Two sounds reach full scale and a few of their samples sit there (at most 0.03%). Upstream clamps; nothing here normalises.
+- Levels differ by about 18 dB between the quietest and the loudest sound. A game would level them.
+- The line that asked for four of something came back with eight transients on the sheet. Counting is not something this run suggests the model does.
+
+**Nobody listened.** Whether any of these is the sound its line asked for, or is good, is not known.
+
+The log reports that Flash Attention is not installed and that upstream therefore turns off its variable-length attention path. Upstream requires Flash Attention for Medium only; what its absence changes in this model's output was not compared (`flash_attention` in `recipe.ini`).
+
+Staging before the run took about 23 minutes on a home connection: 3.5 GB down from Hugging Face and up to the bucket. The first `input add` ended with "Cloud Storage HTTP 401" after about fifteen minutes with the largest file already stored; the same command again finished the rest.
 
 ## Not verified
 
-- The model card of the gated repository, and so any limit, recommended setting or use restriction stated only there.
 - Stability AI's Acceptable Use Policy and Google's Gemma Prohibited Use Policy.
 - Whether any sound matches its description: no person or model listened.
-- Everything a run would show: the install, the offline load, every length, take count and card.
+- Sounds longer than five seconds, more than one take, guidance above 1, and any card but the RTX 3070 of the measured run.
+- What the missing Flash Attention changes, if anything.
 - `small-music` and `medium`, which are not in this recipe.
 - The packages the pinned ones depend on in turn resolve at install time (`other_pip`).
