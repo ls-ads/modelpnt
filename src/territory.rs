@@ -5,6 +5,8 @@
 //! under one carries `eligible_territory` in its params; a run of it is
 //! placed with those territories ruled out, and where it ran is recorded.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Result, ensure};
 
 /// The recipe param that marks a licence with excluded territories.
@@ -23,6 +25,26 @@ pub const EXCLUDED: &[&str] = &[
 
 pub fn excluded(country: &str) -> bool {
     EXCLUDED.contains(&country)
+}
+
+/// The recipe param that names countries its licence excludes beyond
+/// `EXCLUDED`, as ISO codes separated by commas: a licence that also
+/// grants nothing in the United States says `also_excluded = US`.
+pub const ALSO: &str = "also_excluded";
+
+/// The countries a recipe's params add to `EXCLUDED`. Only a recipe that
+/// carries the gate may add any: without it nothing would be ruled out,
+/// and the line would read as a protection that is not there.
+pub fn also_excluded(params: &BTreeMap<String, String>) -> Result<Vec<String>> {
+    let Some(text) = params.get(ALSO) else {
+        return Ok(Vec::new());
+    };
+    let list = countries(text)?;
+    ensure!(
+        !list.is_empty() && params.contains_key(GATE),
+        "a recipe's `{ALSO}` names at least one country and goes with `{GATE}`"
+    );
+    Ok(list)
 }
 
 /// The country of a RunPod data center, from its id. RunPod's catalog
@@ -90,6 +112,21 @@ mod tests {
         for country in ["US", "CA", "IS", "NO", "CH", "JP", "AU", "IN", ""] {
             assert!(!excluded(country), "{country}");
         }
+    }
+
+    #[test]
+    fn a_recipe_may_exclude_more_countries_only_beside_the_gate() {
+        let params = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        assert!(also_excluded(&params(&[(GATE, "unconfirmed")])).unwrap().is_empty());
+        assert!(also_excluded(&params(&[])).unwrap().is_empty());
+        let more = params(&[(GATE, "unconfirmed"), (ALSO, "us, CA")]);
+        assert_eq!(also_excluded(&more).unwrap(), ["CA", "US"]);
+        // Without the gate, empty, or not codes: refused, never ignored.
+        assert!(also_excluded(&params(&[(ALSO, "US")])).is_err());
+        assert!(also_excluded(&params(&[(GATE, "unconfirmed"), (ALSO, "")])).is_err());
+        assert!(also_excluded(&params(&[(GATE, "unconfirmed"), (ALSO, "USA")])).is_err());
     }
 
     #[test]

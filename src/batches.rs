@@ -119,6 +119,8 @@ struct Job {
     /// The only countries the Pod may be placed in, when the caller named
     /// any. A recipe under a territorial licence is constrained without it.
     countries: Vec<String>,
+    /// Countries the recipe's own licence excludes beyond the shared list.
+    also_excluded: Vec<String>,
 }
 
 fn job(args: &Value) -> Result<Job> {
@@ -150,7 +152,10 @@ fn job(args: &Value) -> Result<Job> {
         "a run's scripts are .py files, none named launcher.py"
     );
     let countries = territory::countries(text("countries").unwrap_or_default())?;
-    if let Some(barred) = countries.iter().find(|country| territory::excluded(country))
+    let also_excluded = territory::also_excluded(&recipe.params)?;
+    if let Some(barred) = countries
+        .iter()
+        .find(|country| territory::excluded(country) || also_excluded.contains(country))
         && recipe.params.contains_key(territory::GATE)
     {
         bail!(
@@ -168,6 +173,7 @@ fn job(args: &Value) -> Result<Job> {
         gpu: text("gpu").map(str::to_string),
         secure: args["secure"] == true,
         countries,
+        also_excluded,
     })
 }
 
@@ -194,19 +200,34 @@ impl Job {
         self.gated() || !self.countries.is_empty()
     }
 
+    /// Whether the recipe's licence excludes this country: the shared
+    /// list, and whatever the recipe adds to it.
+    fn excludes(&self, country: &str) -> bool {
+        self.gated() && (territory::excluded(country) || self.also_excluded.iter().any(|c| c == country))
+    }
+
+    /// Every country the recipe's licence excludes.
+    fn excluded_countries(&self) -> Vec<&str> {
+        let more = self.also_excluded.iter().map(String::as_str);
+        territory::EXCLUDED.iter().copied().chain(more).collect()
+    }
+
     /// Whether a run may be placed in this country.
     fn admits(&self, country: &str) -> bool {
-        (self.countries.is_empty() || self.countries.iter().any(|c| c == country))
-            && !(self.gated() && territory::excluded(country))
+        (self.countries.is_empty() || self.countries.iter().any(|c| c == country)) && !self.excludes(country)
     }
 
     /// Why placement is restricted, for a plan and the ledger.
     fn placement_reason(&self) -> String {
         let mut why = Vec::new();
         if self.gated() {
+            let more = match self.also_excluded.as_slice() {
+                [] => String::new(),
+                list => format!(", nor in {}", list.join(", ")),
+            };
             why.push(format!(
                 "recipe {} is under a licence that grants nothing in the European Union, the United Kingdom or \
-                 South Korea, so those are ruled out",
+                 South Korea{more}, so those are ruled out",
                 self.recipe.name
             ));
         }
@@ -428,7 +449,7 @@ fn location(job: &Job, data_center: Option<&str>) -> Value {
         "provider": "runpod",
         "data_center": data_center,
         "country": country.clone().unwrap_or_else(|| "unknown".into()),
-        "excluded": country.as_deref().map(|country| job.gated() && territory::excluded(country)),
+        "excluded": country.as_deref().map(|country| job.excludes(country)),
         "constrained": job.constrained(),
     })
 }
@@ -448,7 +469,7 @@ fn placement(job: &Job, gpu: &GpuType, unconstrained: Option<&GpuType>) -> Value
     json!({
         "constrained": true, "why": job.placement_reason(),
         "cloud": gpu.cloud, "data_centers": data_centers, "countries": countries,
-        "excluded_countries": if job.gated() { json!(territory::EXCLUDED) } else { Value::Null },
+        "excluded_countries": if job.gated() { json!(job.excluded_countries()) } else { Value::Null },
         "unconstrained": unconstrained.map(offer),
         "extra_usd_per_hour": extra.map(cents_near),
         "extra_max_cost_usd": extra.map(|extra| cents_near(max_cost_usd(extra, job.max_run_s))),
