@@ -211,7 +211,7 @@ modelpnt batch show --batch-id B --log-bytes 4000 --json
 gcloud storage cat gs://BUCKET/playtest/build-42/out/report.json
 ```
 
-With the MCP tools alone the same is `send_input` for each of the two files, then `plan_batch`, `run_batch` and `show_batch` with the same recipe path and prefix. A build made by a task is fetched with `modelpnt artifact pull TASK_ID --dir DIR`. Use a new prefix for each build: a rerun on the same prefix runs the program again on a new Pod and replaces that prefix's report. `MODELPNT_STORAGE_TOKEN` must be set for `run` and `show`.
+With the MCP tools alone the same is `send_input` for each of the two files, then `plan_batch`, `run_batch` and `show_batch` with the same recipe path and prefix. When `run_batch` answers `booting`, the run has not started: call `show_batch` about once a minute until it says `running`, or the Pod ends itself unused at `start_by`. A build made by a task is fetched with `modelpnt artifact pull TASK_ID --dir DIR`. Use a new prefix for each build: a rerun on the same prefix runs the program again on a new Pod and replaces that prefix's report. `MODELPNT_STORAGE_TOKEN` must be set for `run` and `show`.
 
 Read `report.json` first: `result` (`passed` or `failed`), `exit_code`, `timed_out`, `adapter` (what the program logged it drew with), `on_nvidia_gpu`, `peak_gpu_util_pct`, `peak_gpu_memory_mib`, `frames` and `fps`. `on_nvidia_gpu` is about what the program drew with, and comes only from the adapter it logged:
 

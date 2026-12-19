@@ -9,7 +9,9 @@
 //!
 //! 1. The Pod's own command (its PID 1) waits for the launcher's release
 //!    file or the delete-by time, then exits; the Pod was created to be
-//!    terminated when that command exits. No credential is involved.
+//!    terminated when that command exits. No credential is involved. The
+//!    same command gives up when no run was started on the Pod by its
+//!    start-by time, so a Pod nobody came back to does not idle to the limit.
 //! 2. RunPod stops the Pod at the same time by its own clock (`stopAt`).
 //! 3. Every later `batch` command terminates a Pod that is past its time.
 //!
@@ -18,6 +20,12 @@
 //! in the bucket. A storage token reaches the Pod on the standard input of
 //! one SSH command: never in the Pod's environment, its command, the
 //! provider's API, the ledger, a result or an error.
+//!
+//! That is why a Pod cannot start its own run: the token has to be handed
+//! over by a call from this machine once the Pod answers. `run_batch` does
+//! it when the Pod boots within the call's time; otherwise the run is
+//! `booting` and the next `show_batch` does it. Ending needs no call: the
+//! Pod ends itself, and a read only brings the ledger up to date.
 
 use std::time::{Duration, Instant};
 
@@ -55,9 +63,15 @@ pub const MAX_RUN_S: i64 = 43_200;
 const RUN_ROOT: &str = "/root/modelpnt";
 /// The container disk when the recipe gives no `runpod_disk_gb`.
 const DEFAULT_DISK_GB: u32 = 80;
-/// How long a Pod may take to answer over SSH before it is given up: an
-/// image of this size is pulled in a few minutes. Short in tests.
-const BOOT_LIMIT_S: f64 = if cfg!(test) { 2.0 } else { 1200.0 };
+/// How long after the request a Pod may wait for its run to be started:
+/// an image of this size is pulled in a few minutes. The Pod's own command
+/// holds this, so it is the most a Pod nobody came back to can idle.
+const START_LIMIT_S: i64 = 1200;
+/// How long a Pod may take to answer over SSH before this machine gives it
+/// up: the same time. Short in tests.
+const BOOT_LIMIT_S: f64 = if cfg!(test) { 2.0 } else { START_LIMIT_S as f64 };
+/// Why a run that was never started has no Pod any more.
+const NEVER_STARTED: &str = "the Pod ended before the run was started on it: nothing called show_batch in time to                              start the run, so the Pod ended itself at its start-by time, or RunPod took it back";
 /// Said in a plan, so the wait is no surprise.
 const BOOT_NOTE: &str = "a host that does not hold the image pulls several GB before the container starts, \
      which can take many minutes on Community Cloud; boot counts against max_run_s, and a Pod that has not \
@@ -532,15 +546,21 @@ fn pod_name(recipe: &str, batch_id: &str, stop_at: f64) -> String {
 /// The Pod's command, its PID 1. It starts the image's own services (SSH
 /// among them), then waits for the launcher's release file or the delete-by
 /// time, whichever comes first, and exits: RunPod terminates the Pod then.
-/// It holds the time and a path, and no secret.
-fn pod_command(batch_id: &str, stop_at: f64) -> Vec<String> {
+/// It also exits at the start-by time if the run's folder is not there yet:
+/// the folder is the first thing a start makes, so its absence means no
+/// call came back to start the run, and the Pod would only idle.
+/// It holds the times and two paths, and no secret.
+fn pod_command(batch_id: &str, start_by: f64, stop_at: f64) -> Vec<String> {
     vec![
         "/bin/bash".into(),
         "-c".into(),
         format!(
             "if [ -x /start.sh ]; then /start.sh & fi; \
-             until [ -e '{release}' ] || [ \"$(date +%s)\" -ge {stop} ]; do sleep 5; done; exit 0",
+             until [ -e '{release}' ] || [ \"$(date +%s)\" -ge {stop} ] || \
+             {{ [ \"$(date +%s)\" -ge {start} ] && [ ! -d '{dir}' ]; }}; do sleep 5; done; exit 0",
             release = release_file(batch_id),
+            dir = run_dir(batch_id),
+            start = start_by as i64,
             stop = stop_at as i64
         ),
     ]
@@ -933,6 +953,8 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
     // run's allowance and never extend it.
     let stop_at = (now() + job.max_run_s as f64).floor();
     let stop_text = rfc3339(stop_at);
+    // A Pod whose run nobody starts gives up here, well before the limit.
+    let start_by = stop_at.min((now() + START_LIMIT_S as f64).floor());
     let name = pod_name(&job.recipe.name, &batch_id, stop_at);
     let most = max_cost_usd(gpu.usd_per_hour, job.max_run_s);
     let mut run = Run {
@@ -943,6 +965,7 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
             "sha256": job.digest(), "output_use": job.recipe.output_use,
             "bucket": job.bucket, "prefix": job.prefix, "output_folder": job.recipe.output_folder(),
             "max_run_s": job.max_run_s, "stop_at_unix": stop_at, "stop_at": stop_text,
+            "start_by_unix": start_by, "start_by": rfc3339(start_by),
             "work_stop_at_unix": stop_at - upload_grace_s(job.max_run_s) as f64,
             "gpu": gpu.id, "cloud": gpu.cloud, "usd_per_hour": gpu.usd_per_hour,
             "max_cost_usd": cents_up(most), "image": IMAGE, "disk_gb": job.disk_gb(),
@@ -972,7 +995,7 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
         cloud: gpu.cloud.clone(),
         disk_gb: job.disk_gb(),
         stop_at: stop_text.clone(),
-        command: pod_command(&batch_id, stop_at),
+        command: pod_command(&batch_id, start_by, stop_at),
         public_key,
         data_centers: data_centers.clone(),
         graphics: job.recipe.graphics,
@@ -1059,16 +1082,18 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
             "batch_id": batch_id, "pod_id": pod.id, "pod_name": name, "state": "running",
             "gpu": offer(&gpu), "max_cost_usd": cents_up(most), "stop_at": stop_text,
             "max_run_s": job.max_run_s, "output_folder": job.recipe.output_folder(), "inputs": staged,
-            "next": "show_batch reads progress; the Pod is terminated when the run ends, and at stop_at at the latest",
+            "next": "nothing more is needed for the run to finish: the Pod ends itself once the run has ended and \
+                     its outputs are stored, and at stop_at at the latest. show_batch reads progress; the ledger \
+                     says running until a show_batch sees the end",
         })),
         // An agent's call is short and a Pod takes minutes to pull its
         // image: the next show_batch starts the run on it.
         Ok(Some(waiting)) if time.as_secs_f64() < BOOT_LIMIT_S => Ok(json!({
             "batch_id": batch_id, "pod_id": pod.id, "pod_name": name, "state": "booting", "boot": waiting,
             "gpu": offer(&gpu), "max_cost_usd": cents_up(most), "stop_at": stop_text,
+            "start_by": rfc3339(start_by),
             "max_run_s": job.max_run_s, "inputs": staged,
-            "next": "the Pod is still starting: call show_batch, which starts the run once the Pod answers; \
-                     the Pod is terminated at stop_at at the latest",
+            "next": booting_next(&run),
         })),
         // Not started and not going to be: the Pod is removed, like any
         // run that failed to start.
@@ -1093,6 +1118,19 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
             }
         }
     }
+}
+
+/// What a caller must do about a run that is `booting`, and what happens
+/// if it does nothing. Said in full because the run does not start itself.
+fn booting_next(run: &Run) -> String {
+    format!(
+        "NOT STARTED YET: the Pod exists and bills, and no work runs on it until you call show_batch with this \
+         batch_id. Call it about once a minute until state is running; the call that finds the Pod answering \
+         starts the run (the storage token can only be handed over from this machine). If nothing calls \
+         show_batch, the Pod ends itself at {} with no work done, having billed until then; the run is then \
+         recorded as failed by the next show_batch",
+        run.text("start_by")
+    )
 }
 
 /// The recipe a booting run was started from, unchanged since.
@@ -1138,8 +1176,14 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
         Err(error) => return Err(error.context(format!("cannot read Pod {pod_id} of batch {batch_id}"))),
     };
     let Some(pod) = pod else {
+        // A run that was never started left nothing in the bucket to say
+        // how it ended, so the reason is said here.
+        let never_started = run.outcome == "booting";
         remove_pods(ops, runpod, &mut run)?;
-        let stored = close(ops, &mut run, "interrupted")?;
+        let stored = close(ops, &mut run, if never_started { "failed" } else { "interrupted" })?;
+        if never_started && stored.is_null() {
+            run.note(ops, None, json!({"reason": NEVER_STARTED}))?;
+        }
         let mut result = run.summary();
         for key in ["stage", "exit_code", "reason"] {
             if !stored[key].is_null() {
@@ -1170,7 +1214,7 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
                 result["pod_status"] = json!(pod.status);
                 result["boot"] = json!(waiting);
                 result["boot_s"] = json!((now() - run.time).round());
-                result["next"] = json!("the Pod is still starting: call show_batch again");
+                result["next"] = json!(booting_next(&run));
             }
             return Ok(result);
         }
@@ -1182,10 +1226,29 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
         colab_jobs::launcher_line(&printed)?;
     }
     let words = [args["log_bytes"].as_i64().unwrap_or(2000).to_string(), output];
-    let seen = outside
-        .python(&pod, "", &colab_jobs::ask(&dir, "--status", &words, false))
-        .and_then(|printed| colab_jobs::launcher_line(&printed))
-        .with_context(|| format!("cannot read batch {batch_id} on Pod {pod_id}"))?;
+    let read = || {
+        outside
+            .python(&pod, "", &colab_jobs::ask(&dir, "--status", &words, false))
+            .and_then(|printed| colab_jobs::launcher_line(&printed))
+            .with_context(|| format!("cannot read batch {batch_id} on Pod {pod_id}"))
+    };
+    let mut seen = read()?;
+    let unstored = |seen: &Value| {
+        outcome_of(seen["state"].as_str().unwrap_or_default()).is_some() && seen["storage"]["state"] != "ok"
+    };
+    // Ended with outputs still on the Pod: the usual cause is a run that
+    // outlived its token, and until they are stored the Pod waits, billing,
+    // for its delete-by time. So this read sends a fresh token unasked,
+    // once. If that cannot be done, the result says what is left to do.
+    if unstored(&seen)
+        && args["upload"] != true
+        && let Ok(token) = fresh(true)
+        && outside
+            .python(&pod, &token, &colab_jobs::ask(&dir, "--upload", &[], true))
+            .is_ok()
+    {
+        seen = read()?;
+    }
     let state = seen["state"].as_str().unwrap_or_default().to_string();
     let stored = seen["storage"]["state"] == "ok";
     if let Some(outcome) = outcome_of(&state)
@@ -1209,8 +1272,9 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
     }
     if ended && !stored {
         result["next"] = json!(format!(
-            "the outputs are not all in the bucket: show_batch with upload sends a fresh token; \
-             the Pod and its disk are removed at {} whether or not they are",
+            "the outputs are not all in the bucket, and sending a fresh token did not store them: check the \
+             storage token and call show_batch with upload; the Pod bills until then, and it and its disk are \
+             removed at {} whether or not the outputs are stored",
             run.text("stop_at")
         ));
     }

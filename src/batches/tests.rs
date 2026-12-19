@@ -553,7 +553,7 @@ fn the_storage_token_reaches_the_pod_on_standard_input_and_nothing_else() {
         started.to_string(),
         shown.to_string(),
         format!("{:?}", runs(&world.ops).unwrap()),
-        pod_command("b-0123456789ab", 0.0).join(" "),
+        pod_command("b-0123456789ab", 0.0, 0.0).join(" "),
         STUB.to_string(),
     ] {
         assert!(!text.contains("SENTINEL"), "{text}");
@@ -672,6 +672,20 @@ fn the_pod_is_named_for_its_owner_run_and_delete_by_time_and_ends_itself() {
         "{command}"
     );
     assert!(command.ends_with("exit 0"));
+    // Nor does it idle to the limit when nobody comes back to start the
+    // run: with no run folder at the start-by time, it exits as well.
+    let start_by = detail["start_by_unix"].as_f64().unwrap();
+    assert!((before + 1199.0..=now() + 1200.0).contains(&start_by), "{start_by}");
+    assert!(
+        command.contains(&format!(
+            "{{ [ \"$(date +%s)\" -ge {} ] && [ ! -d '/root/modelpnt/{batch_id}' ]; }}",
+            start_by as i64
+        )),
+        "{command}"
+    );
+    // A run shorter than the start limit has only its own limit.
+    let short = pod_command("b-x", 500.0_f64.min(1200.0), 500.0);
+    assert!(short[2].contains("-ge 500 ] && [ ! -d"), "{short:?}");
     // One GPU, container disk only, the pinned image, nothing else.
     assert_eq!(pod["gpu"], json!({"id": RTX4090, "count": 1}));
     assert_eq!(
@@ -723,10 +737,13 @@ fn show_reads_a_run_and_terminates_the_pod_once_it_ended_with_its_outputs_stored
     // Ended, but an upload failed: the Pod stays for a fresh token.
     *world.fake.status.borrow_mut() =
         json!({"state": "finished", "exit_code": 0, "storage": {"state": "failed", "code": 401}});
+    // The read sends a fresh token unasked, once; here that did not help.
     let shown = world.show(batch_id, json!({})).unwrap();
     assert_eq!(shown["state"], "finished");
     assert!(shown["next"].as_str().unwrap().contains("upload"));
     assert_eq!(world.pods().len(), 1);
+    let uploads = world.fake.programs("'--upload'");
+    assert_eq!((uploads.len(), uploads[0].0.as_str()), (1, TOKEN));
     // Stored: the Pod is terminated here too, not left to end itself.
     world.fake.status.borrow_mut()["storage"] = json!({"state": "ok", "uploaded": 4});
     let shown = world.show(batch_id, json!({"upload": true})).unwrap();
@@ -838,7 +855,14 @@ fn a_pod_still_booting_is_left_to_boot_and_started_by_a_later_show() {
     world.fake.ssh_up.set(false);
     let started = world.run(json!({})).unwrap();
     assert_eq!(started["state"], "booting");
-    assert!(started["next"].as_str().unwrap().contains("show_batch"));
+    // What to do, and what happens otherwise, in so many words.
+    let next = started["next"].as_str().unwrap();
+    let start_by = started["start_by"].as_str().unwrap();
+    assert!(
+        next.starts_with("NOT STARTED YET") && next.contains("call show_batch"),
+        "{next}"
+    );
+    assert!(next.contains(&format!("the Pod ends itself at {start_by}")), "{next}");
     assert_eq!(world.pods().len(), 1);
     let batch_id = &started["batch_id"];
     let shown = world.show(batch_id, json!({})).unwrap();
@@ -875,6 +899,21 @@ fn a_pod_still_booting_is_left_to_boot_and_started_by_a_later_show() {
     let shown = silent.show(&started["batch_id"], json!({})).unwrap();
     assert_eq!((&shown["state"], &shown["pod"]), (&json!("failed"), &json!("gone")));
     assert!(silent.pods().is_empty());
+    // Nobody came back in time and the Pod ended itself: the next read
+    // says so, and the run is a failure, not an interruption of work.
+    let left = self::world();
+    left.fake.ssh_up.set(false);
+    let started = left.run(json!({})).unwrap();
+    left.account.lock().unwrap().pods.clear();
+    let shown = left.show(&started["batch_id"], json!({})).unwrap();
+    assert_eq!((&shown["state"], &shown["pod"]), (&json!("failed"), &json!("gone")));
+    assert!(
+        shown["reason"]
+            .as_str()
+            .unwrap()
+            .contains("ended before the run was started")
+    );
+    assert!(left.fake.calls.borrow().is_empty());
 }
 
 #[test]

@@ -981,7 +981,9 @@ pub const OPS: &[Op] = &[
                   recipe's pinned inputs first (staged false: no Pod was created; call again), refuses a run that \
                   can cost more than the account balance or the MCP compute budget, then creates the Pod and starts \
                   the run. The Pod is terminated when the run ends and its outputs are in the bucket, and at \
-                  max_run_s at the latest. Next: show_batch, which also starts a run whose Pod was still booting.",
+                  max_run_s at the latest. Next: when state is booting the run has NOT started: call show_batch until \
+                  it is running, or the Pod ends itself unused 20 minutes after the request. A running run needs \
+                  no further call to finish and end its Pod.",
         params: &RUN_BATCH_PARAMS,
         powers: &[Power::Deploy, Power::Content],
         hints: acts(false, false, true),
@@ -989,7 +991,8 @@ pub const OPS: &[Op] = &[
     Op {
         name: "show_batch",
         summary: "Call after run_batch to read that run in one short call: state, stage, GPU, time left and the end \
-                  of its log. Starts a run whose Pod was still booting, terminates a Pod whose run has ended, and \
+                  of its log. Starts a run whose Pod was still booting (only this call can), sends a fresh storage \
+                  token to a run that ended with outputs not yet stored, terminates a Pod whose run has ended, and \
                   reads how a run ended from its bucket once the Pod is gone. Next: when state is finished, the \
                   outputs are under the run's prefix in the bucket.",
         params: &[
