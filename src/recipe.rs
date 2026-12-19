@@ -1673,6 +1673,7 @@ mod tests {
                 "hi3d-refine",
                 "hunyuan3d-2",
                 "hunyuan3d-21",
+                "hunyuanvideo-15-i2v",
                 "hy-motion-1",
                 "idol",
                 "lingbot-map",
