@@ -701,7 +701,7 @@ fn a_pipeline_that_needs_colab_says_how_to_give_the_project() {
 #[test]
 fn sending_an_input_puts_a_file_or_text_under_the_runs_inputs_and_records_only_where() {
     let world = World::new();
-    let prompt = "a zombie shuffles forward, dragging one leg";
+    let prompt = "a tired figure shuffles forward, dragging one leg";
     let sent = send_input(
         &world.ops,
         &json!({"bucket": BUCKET, "prefix": "art/walk/1-momask", "name": "prompt.txt", "text": prompt}),
@@ -717,7 +717,7 @@ fn sending_an_input_puts_a_file_or_text_under_the_runs_inputs_and_records_only_w
     );
     // The prompt is the caller's own text: it is in no record.
     let events = world.ops.ledger.events(None, 10).unwrap();
-    assert!(!json!(events).to_string().contains("zombie"));
+    assert!(!json!(events).to_string().contains("shuffles"));
     assert!(json!(events).to_string().contains("send_input"));
     // A file on this machine.
     let file = std::env::temp_dir().join(format!("modelpnt-send-{}.png", std::process::id()));
