@@ -72,6 +72,9 @@ pub trait Machine {
     fn create(&self, payload: &Value) -> Result<()>;
     /// Delete the VM and the disks that go with it: an exec host only.
     fn delete(&self) -> Result<()>;
+    /// The vCPU and disk quotas of the VM's project and region, read
+    /// before an exec host is created or started.
+    fn quota(&self) -> Result<Value>;
 }
 
 impl Machine for NamedVm {
@@ -86,6 +89,9 @@ impl Machine for NamedVm {
     }
     fn delete(&self) -> Result<()> {
         NamedVm::delete(self)
+    }
+    fn quota(&self) -> Result<Value> {
+        NamedVm::quota(self)
     }
 }
 
@@ -226,7 +232,7 @@ fn task_params(recipe: &str, args: &Value) -> Result<Value> {
         ensure!(args["wireframe"] != true, "`{recipe}` takes no `wireframe`");
         return exec_host::params(args);
     }
-    for key in ["command", "outputs"] {
+    for key in ["command", "outputs", "platform"] {
         ensure!(
             !given(key),
             "`{recipe}` takes no `{key}`: only {} does",
@@ -499,10 +505,27 @@ fn add_worker(ops: &Ops, args: &Value, with_remote: WithRemote) -> Result<Value>
             "metadata_keys": payload["metadata"]["items"].as_array().into_iter().flatten()
                 .map(|i| i["key"].clone()).collect::<Vec<_>>(),
         });
+        // The quotas are read before anything is made: a create Google
+        // refuses half way can leave a disk behind.
+        let mut room = Ok(Value::Null);
+        with_remote(&worker, &mut |remote| {
+            room = host_room(ops, &worker, remote.vm, disk_gb);
+            Ok(())
+        })?;
         if args["confirm"] != true {
-            return Ok(json!({"dry_run": true, "would_create": plan,
-                             "next": "the same call with confirm: true (--yes) creates the VM and records it"}));
+            let mut planned = json!({"dry_run": true, "would_create": plan,
+                                     "next": "the same call with confirm: true (--yes) creates the VM and records it"});
+            match &room {
+                Ok(checked) => planned["quota"] = checked.clone(),
+                Err(no_room) => {
+                    planned["fits"] = json!(false);
+                    planned["quota_problem"] = json!(format!("{no_room:#}"));
+                    planned["next"] = json!("make room as quota_problem says, then plan again");
+                }
+            }
+            return Ok(planned);
         }
+        room?;
         let mut created = Ok(());
         with_remote(&worker, &mut |remote| {
             // The runner goes first: the VM fetches it at its first boot.
@@ -655,6 +678,9 @@ fn switch_worker(ops: &Ops, tool: &str, worker: &Worker, remote: &Remote) -> Res
         Action::Stop
     };
     let before = remote.vm.status()?;
+    if action == Action::Start && worker.exec_host() && !up(&before) {
+        host_room(ops, worker, remote.vm, 0)?;
+    }
     let detail = json!({"worker": worker.name, "instance_status": before});
     ops.ledger.record(&ops.actor, None, tool, "requested", detail)?;
     remote.vm.request(action)?;
@@ -662,6 +688,32 @@ fn switch_worker(ops: &Ops, tool: &str, worker: &Worker, remote: &Remote) -> Res
         json!({"worker": worker.name, "requested": action.word(), "instance_status_before": before,
               "next": "worker show"}),
     )
+}
+
+fn up(status: &str) -> bool {
+    matches!(status, "RUNNING" | "PROVISIONING" | "STAGING")
+}
+
+fn region_of(zone: &str) -> &str {
+    zone.rsplit_once('-').map(|(r, _)| r).unwrap_or(zone)
+}
+
+/// Whether an exec host fits in its project's vCPU and disk quotas, as
+/// Google reports them now, before it is created (`disk_gb` > 0) or
+/// started. A refusal names the quota and what to stop or raise.
+fn host_room(ops: &Ops, worker: &Worker, vm: &dyn Machine, disk_gb: i64) -> Result<Value> {
+    let neighbours: Vec<Worker> = ops
+        .ledger
+        .workers()?
+        .into_iter()
+        .filter(|w| {
+            w.name != worker.name && w.project == worker.project && region_of(&w.zone) == region_of(&worker.zone)
+        })
+        .collect();
+    let quota = vm
+        .quota()
+        .context("the project's vCPU and disk quotas could not be read, so nothing was created or started")?;
+    exec_host::room(&quota, &worker.machine_type, disk_gb, &neighbours)
 }
 
 /// Start the worker's VM unless it is running or on its way up. A worker
@@ -673,7 +725,7 @@ fn ensure_running(ops: &Ops, worker: &str, remote: &Remote, why: &str) -> Value 
         Ok(status) => status,
         Err(e) => return json!({"worker_status": "unknown", "worker_problem": said(&e)}),
     };
-    if matches!(status.as_str(), "RUNNING" | "PROVISIONING" | "STAGING") {
+    if up(&status) {
         return json!({"worker_status": status, "worker_started": false});
     }
     let detail = json!({"worker": worker, "instance_status": status, "for": why});
@@ -792,6 +844,14 @@ fn run_task(ops: &Ops, p: &Prepared, remote: &Remote, replacing: Option<&str>) -
     // The source goes first: it is named by its content, so writing it
     // twice, or for a task that turns out to be queued already, harms
     // nothing, and no manifest ever names source that is not there.
+    // A stopped exec host is started for the run: if its quota has no room,
+    // say so now rather than queue a run that cannot start.
+    if p.worker.exec_host()
+        && let Ok(status) = remote.vm.status()
+        && !up(&status)
+    {
+        host_room(ops, &p.worker, remote.vm, 0).context("the run was not queued")?;
+    }
     let (source_sha256, uploaded, files, sync) = if p.recipe == exec_host::RECIPE {
         // Only what changed since the last sync is sent. (exec_host)
         let synced = exec_host::push(
@@ -1058,6 +1118,10 @@ fn refresh(ops: &Ops, task_id: &str, remote: &Remote) -> Result<Value> {
     shown["done"] = json!(terminal(&state) || state == UNSENT);
     if shown["recipe"] == exec_host::RECIPE && result.is_some() {
         shown["outputs_at"] = json!(format!("tasks/{task_id}/artifacts/outputs.json"));
+        // Where the outputs were made: the same asset built elsewhere can differ.
+        if let Some(platform) = result.as_ref().and_then(|r| r["toolchain"]["platform"].as_str()) {
+            shown["platform"] = clean(&json!(platform), 40);
+        }
         shown["next"] = json!("pull_artifact brings the log's artifacts and the named output folders here");
     }
     if state == "queued" {

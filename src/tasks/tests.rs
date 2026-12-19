@@ -10,6 +10,24 @@ struct Vm {
     asked: RefCell<Vec<&'static str>>,
     /// The payload of a create, when one was asked for.
     created: RefCell<Option<Value>>,
+    /// What the project's quotas look like, as `NamedVm::quota` returns them.
+    quota: RefCell<Value>,
+}
+
+/// Room for one more small host: 32 vCPUs and 500 GB of SSD, part used.
+fn roomy() -> Value {
+    json!({"region": "us-central1",
+           "global": {"CPUS_ALL_REGIONS": {"limit": 32.0, "usage": 16.0, "remaining": 16.0}},
+           "regional": {"C2D_CPUS": {"limit": 24.0, "usage": 0.0, "remaining": 24.0},
+                        "CPUS": {"limit": 24.0, "usage": 16.0, "remaining": 8.0},
+                        "SSD_TOTAL_GB": {"limit": 500.0, "usage": 360.0, "remaining": 140.0}}})
+}
+
+/// Two 16-vCPU workers already use the project's 32 vCPUs.
+fn full() -> Value {
+    let mut quota = roomy();
+    quota["global"]["CPUS_ALL_REGIONS"] = json!({"limit": 32.0, "usage": 32.0, "remaining": 0.0});
+    quota
 }
 
 impl Vm {
@@ -18,6 +36,7 @@ impl Vm {
             status: RefCell::new(status),
             asked: RefCell::new(Vec::new()),
             created: RefCell::new(None),
+            quota: RefCell::new(roomy()),
         }
     }
 }
@@ -42,6 +61,9 @@ impl Machine for Vm {
     fn delete(&self) -> Result<()> {
         self.asked.borrow_mut().push("delete");
         Ok(())
+    }
+    fn quota(&self) -> Result<Value> {
+        Ok(self.quota.borrow().clone())
     }
 }
 
@@ -968,9 +990,12 @@ fn an_exec_host_is_planned_then_created_with_its_runner_and_recorded() {
     let plan = add_worker(&ops, &args, &with(&store, &vm)).unwrap();
     assert_eq!(plan["dry_run"], true);
     let would = &plan["would_create"];
-    assert_eq!(would["machine_type"], "n2d-standard-16");
-    assert_eq!(would["hourly_cents"], 68);
-    assert_eq!(would["most_cents_if_never_idle"], 68 * 24 * 14);
+    assert_eq!(would["machine_type"], "c2d-standard-8");
+    assert_eq!(would["hourly_cents"], 37);
+    assert_eq!(would["most_cents_if_never_idle"], 37 * 24 * 14);
+    assert_eq!(would["disk_gb"], 90);
+    assert_eq!(plan["quota"]["checked"]["SSD_TOTAL_GB"]["need"], 120);
+    assert_eq!(plan["quota"]["checked"]["C2D_CPUS"]["need"], 8);
     assert!(vm.created.borrow().is_none() && store.names().is_empty());
     assert!(ops.ledger.worker("heavy-1").unwrap().is_none());
     assert!(crate::table::find("add_worker").unwrap().dry_run(&args));
@@ -1000,8 +1025,8 @@ fn an_exec_host_is_planned_then_created_with_its_runner_and_recorded() {
     // Adopting a VM the person made records the profile; deleting it is theirs.
     let mut adopted = host_args();
     adopted["name"] = json!("adopted");
-    adopted["machine_type"] = json!("n2d-standard-16");
-    adopted["hourly_cents"] = json!(68);
+    adopted["machine_type"] = json!("c2d-standard-8");
+    adopted["hourly_cents"] = json!(37);
     let shown = add_worker(&ops, &adopted, &with(&store, &vm)).unwrap();
     assert_eq!(shown["profile"]["cleanup"], "person-removes");
     let refused = remove_worker(
@@ -1166,4 +1191,103 @@ fn only_a_created_idle_exec_host_is_deleted_with_its_record() {
     assert_eq!(removed["vm_deleted"], true);
     assert!(vm.asked.borrow().contains(&"delete"));
     assert!(ops.ledger.worker("heavy-1").unwrap().is_none());
+}
+
+#[test]
+fn a_host_is_created_or_started_only_when_the_quota_has_room() {
+    let ops = ops();
+    let (store, vm) = (Memory::default(), Vm::new("TERMINATED"));
+    // Two 16-vCPU workers recorded in the same project and region.
+    for name in ["build-1", "build-2"] {
+        let mut args = worker_args();
+        args["name"] = json!(name);
+        args["instance"] = json!(name);
+        args["project"] = json!("my-project");
+        args["zone"] = json!("us-central1-b");
+        args["machine_type"] = json!("c2d-highcpu-16");
+        call(&ops, "add_worker", &args).unwrap();
+    }
+    *vm.quota.borrow_mut() = full();
+    let mut args = host_args();
+    args["create"] = json!(true);
+    // The plan says why, and names what to stop.
+    let plan = add_worker(&ops, &args, &with(&store, &vm)).unwrap();
+    assert_eq!(plan["fits"], false);
+    let problem = plan["quota_problem"].as_str().unwrap();
+    for part in [
+        "CPUS_ALL_REGIONS",
+        "needs 8 vCPUs",
+        "0 of 32",
+        "worker stop",
+        "build-1 (c2d-highcpu-16, 16 vCPUs)",
+        "build-2",
+    ] {
+        assert!(problem.contains(part), "{part}: {problem}");
+    }
+    // Confirmed, it is refused before anything is uploaded, recorded or created.
+    args["confirm"] = json!(true);
+    let refused = add_worker(&ops, &args, &with(&store, &vm)).unwrap_err();
+    assert!(format!("{refused:#}").contains("CPUS_ALL_REGIONS"));
+    assert!(vm.created.borrow().is_none() && store.names().is_empty());
+    assert!(ops.ledger.worker("heavy-1").unwrap().is_none());
+    // Too little SSD quota for the disks: the plan says so too.
+    let mut no_disk = roomy();
+    no_disk["regional"]["SSD_TOTAL_GB"] = json!({"limit": 500.0, "usage": 480.0, "remaining": 20.0});
+    *vm.quota.borrow_mut() = no_disk;
+    args["confirm"] = json!(false);
+    let plan = add_worker(&ops, &args, &with(&store, &vm)).unwrap();
+    assert!(plan["quota_problem"].as_str().unwrap().contains("SSD_TOTAL_GB"));
+    assert!(plan["quota_problem"].as_str().unwrap().contains("disk_gb"));
+    // With room it is made; once the quota fills, a stopped host is not started.
+    *vm.quota.borrow_mut() = roomy();
+    args["confirm"] = json!(true);
+    add_worker(&ops, &args, &with(&store, &vm)).unwrap();
+    *vm.quota.borrow_mut() = full();
+    let worker = ops.ledger.worker("heavy-1").unwrap().unwrap();
+    let remote = Remote { store: &store, vm: &vm };
+    let refused = switch_worker(&ops, "start_worker", &worker, &remote).unwrap_err();
+    assert!(format!("{refused:#}").contains("CPUS_ALL_REGIONS"));
+    assert!(!vm.asked.borrow().contains(&"start"));
+    // ... and a run that would start it is not queued.
+    let tree = Tree::new("exec-quota");
+    tree.file("Cargo.toml", "[workspace]\n");
+    call(
+        &ops,
+        "add_workspace",
+        &json!({"name": "my-game", "root": tree.0.to_str().unwrap(), "worker": "heavy-1", "patterns": ["**"]}),
+    )
+    .unwrap();
+    let refused = run(&ops, &command_args(&["make"]), &store, &vm).unwrap_err();
+    assert!(format!("{refused:#}").contains("the run was not queued"), "{refused:#}");
+    assert!(store.names().iter().all(|n| !n.starts_with("queue/")));
+    // Stopping a host needs no room.
+    assert!(switch_worker(&ops, "stop_worker", &worker, &remote).is_ok());
+}
+
+#[test]
+fn a_run_states_its_platform_and_the_outputs_record_where_they_were_made() {
+    let tree = Tree::new("exec-platform");
+    let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+    let ops = host_registered(&tree, &store, &vm);
+    let mut args = command_args(&["blender", "-b"]);
+    args["platform"] = json!("linux-x86_64");
+    let id = run_id(&ops, &args, &store, &vm);
+    let manifest = store.json(&format!("queue/heavy-1/{id}.json"));
+    assert_eq!(manifest["params"]["platform"], "linux-x86_64");
+    for bad in ["Linux", "x86_64", "linux x86", "linux-x86_64;rm"] {
+        let mut wrong = command_args(&["blender"]);
+        wrong["platform"] = json!(bad);
+        assert!(prepare(&ops, &wrong).is_err(), "{bad}");
+    }
+    let mut elsewhere = build_args();
+    elsewhere["platform"] = json!("linux-x86_64");
+    assert!(task_params("rust-build", &elsewhere).is_err());
+    store.set(
+        &format!("tasks/{id}/result.json"),
+        &json!({"protocol": 1, "task_id": id, "state": "passed", "exit_code": 0,
+                "toolchain": {"rustc": null, "cargo": null, "blender": "4.5.18", "platform": "linux-x86_64"},
+                "artifacts": []}),
+    );
+    let shown = refresh(&ops, &id, &Remote { store: &store, vm: &vm }).unwrap();
+    assert_eq!(shown["platform"], "linux-x86_64");
 }

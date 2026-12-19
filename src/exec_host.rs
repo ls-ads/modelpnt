@@ -20,7 +20,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -31,18 +31,22 @@ pub const PROFILE: &str = "exec-host";
 /// The one recipe that carries a command line, accepted only by a runner
 /// on a VM provisioned with this profile.
 pub const RECIPE: &str = "run-command";
-/// 16 vCPUs and 64 GB: a Rust game's release build links in that memory
-/// with every core busy, and Blender's CPU renderer uses all the cores.
-/// N2D is general purpose, widely stocked and cheaper per core than N2.
-pub const DEFAULT_MACHINE_TYPE: &str = "n2d-standard-16";
-/// n2d-standard-16 on demand in us-central1, rounded up to a cent: 16 vCPU
-/// at $0.027489 and 64 GB at $0.003684 an hour, from Compute Engine's
-/// published price list. Other regions and machine types need their own.
-pub const DEFAULT_HOURLY_CENTS: i64 = 68;
-/// The data disk at /work: a game's target folder in two profiles, the
-/// cargo registry, Blender, and a few GB of untracked assets, with room.
-pub const DEFAULT_DISK_GB: i64 = 200;
-const BOOT_DISK_GB: i64 = 30;
+/// 8 vCPUs and 32 GB, as a trial host had: a game's first debug build took
+/// under ten minutes and a 300-frame lavapipe capture about 75 s. Eight
+/// vCPUs also leave room in a small default quota beside other workers.
+pub const DEFAULT_MACHINE_TYPE: &str = "c2d-standard-8";
+/// c2d-standard-8 on demand, $0.363192 an hour on Compute Engine's
+/// compute-optimized price page, rounded up to a cent. Other regions and
+/// machine types need their own figure.
+pub const DEFAULT_HOURLY_CENTS: i64 = 37;
+/// The data disk at /work. With the 30 GB boot disk this is the 120 GB of
+/// pd-balanced a trial used (a debug target folder of 9 GB, Blender, a
+/// few GB of untracked data, with room), and it counts against a region's
+/// SSD_TOTAL_GB quota, often 500 GB.
+pub const DEFAULT_DISK_GB: i64 = 90;
+pub const BOOT_DISK_GB: i64 = 30;
+/// The network tag every exec host carries.
+pub const NETWORK_TAG: &str = "modelpnt-exec-host";
 pub const DEFAULT_LIFETIME_DAYS: i64 = 14;
 pub const MOST_LIFETIME_DAYS: i64 = 90;
 /// The one startup script every worker boots with; the profile's toolset
@@ -89,6 +93,16 @@ pub fn profile(args: &Value, created: bool, now: f64) -> Result<Value> {
         "an exec host records `owner` and `purpose`, each 1 to 63 lowercase letters, digits, - and _, \
          starting with a letter: they become the VM's labels"
     );
+    let subnetwork = args["subnetwork"].as_str();
+    ensure!(
+        subnetwork.is_none_or(|s| {
+            (1..=63).contains(&s.len())
+                && s.as_bytes()[0].is_ascii_lowercase()
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        }),
+        "`subnetwork` is the name of a subnetwork in the zone's region"
+    );
     let days = args["lifetime_days"].as_i64().unwrap_or(DEFAULT_LIFETIME_DAYS);
     ensure!(
         (1..=MOST_LIFETIME_DAYS).contains(&days),
@@ -101,7 +115,7 @@ pub fn profile(args: &Value, created: bool, now: f64) -> Result<Value> {
     Ok(
         json!({"kind": PROFILE, "owner": owner, "purpose": purpose, "lifetime_days": days,
               "delete_at": delete_at, "cleanup": cleanup, "created": created,
-              "disk_gb": args["disk_gb"].as_i64().unwrap_or(DEFAULT_DISK_GB)}),
+              "disk_gb": args["disk_gb"].as_i64().unwrap_or(DEFAULT_DISK_GB), "subnetwork": subnetwork}),
     )
 }
 
@@ -126,6 +140,18 @@ pub fn payload(worker: &ledger::Worker, service_account: &str, profile: &Value) 
         .context("the profile has no delete date")?;
     let day = &delete_at[..10];
     let item = |key: &str, value: String| json!({"key": key, "value": value});
+    // An external address for apt, rustup, crates.io and Blender's download
+    // host. No firewall rule is added and no port is opened: the host is
+    // reached only through the bucket. A project without the default
+    // network names a subnetwork of the zone's region.
+    let nat = json!([{"type": "ONE_TO_ONE_NAT", "name": "External NAT"}]);
+    let network = match profile["subnetwork"].as_str() {
+        Some(name) => {
+            let region = zone.rsplit_once('-').map(|(r, _)| r).unwrap_or(zone);
+            json!({"subnetwork": format!("regions/{region}/subnetworks/{name}"), "accessConfigs": nat})
+        }
+        None => json!({"network": "global/networks/default", "accessConfigs": nat}),
+    };
     Ok(json!({
         "name": worker.instance,
         "machineType": format!("zones/{zone}/machineTypes/{}", worker.machine_type),
@@ -146,10 +172,11 @@ pub fn payload(worker: &ledger::Worker, service_account: &str, profile: &Value) 
                 "diskName": format!("{}-work", worker.instance), "diskSizeGb": disk_gb.to_string(),
                 "diskType": format!("zones/{zone}/diskTypes/pd-balanced")}},
         ],
-        // An external address for apt, rustup, crates.io and Blender's
-        // download host; no firewall rule is added and no port is opened.
-        "networkInterfaces": [{"network": "global/networks/default",
-                               "accessConfigs": [{"type": "ONE_TO_ONE_NAT", "name": "External NAT"}]}],
+        "networkInterfaces": [network],
+        // Opens nothing: the host is reached only through the bucket. A
+        // person who wants a shell for a look can aim an SSH-through-IAP
+        // firewall rule at this tag alone. (docs/exec-hosts.md)
+        "tags": {"items": [NETWORK_TAG]},
         "serviceAccounts": [{"email": service_account, "scopes": [STORAGE_SCOPE]}],
         "labels": {
             "managed-by": "modelpnt", "modelpnt-profile": PROFILE,
@@ -169,6 +196,86 @@ pub fn payload(worker: &ledger::Worker, service_account: &str, profile: &Value) 
             item("startup-script", STARTUP_SCRIPT.to_string()),
         ]},
     }))
+}
+
+/// The vCPUs of a predefined or custom machine type: the number after
+/// `standard`, `highcpu`, `highmem` or `custom`, as in `c2d-standard-8` or
+/// `n2d-custom-8-32768`. None for a name that does not say.
+pub fn vcpus(machine_type: &str) -> Option<i64> {
+    let parts: Vec<&str> = machine_type.split('-').collect();
+    let at = parts
+        .iter()
+        .position(|p| ["standard", "highcpu", "highmem", "custom"].contains(p))?;
+    parts.get(at + 1)?.parse().ok().filter(|n| *n > 0)
+}
+
+/// The regional quota a machine type's vCPUs count against: a family with
+/// its own (N2D_CPUS, C2D_CPUS, ...) when the region lists one, else CPUS.
+fn cpu_metric(machine_type: &str, regional: &Value) -> String {
+    let family = machine_type.split('-').next().unwrap_or_default().to_ascii_uppercase();
+    let own = format!("{family}_CPUS");
+    if regional.get(&own).is_some() {
+        own
+    } else {
+        "CPUS".to_string()
+    }
+}
+
+/// Whether a host fits in its project's quotas before it is created
+/// (`disk_gb` > 0: its pd-balanced disks count against SSD_TOTAL_GB) or
+/// started (`disk_gb` 0: its disks already exist). A refusal names the
+/// quota, what is free, the recorded workers that use the same vCPUs and
+/// what to do, so nothing is created or started only to fail half way.
+/// A quota Google does not list is reported as unknown, not as room.
+pub fn room(quota: &Value, machine_type: &str, disk_gb: i64, neighbours: &[ledger::Worker]) -> Result<Value> {
+    let need = vcpus(machine_type)
+        .with_context(|| format!("cannot tell how many vCPUs `{machine_type}` has, so its quota cannot be checked"))?;
+    let region = quota["region"].as_str().unwrap_or("the region");
+    let mut wanted = vec![
+        ("global", "CPUS_ALL_REGIONS".to_string(), need),
+        ("regional", cpu_metric(machine_type, &quota["regional"]), need),
+    ];
+    if disk_gb > 0 {
+        wanted.push(("regional", "SSD_TOTAL_GB".to_string(), disk_gb + BOOT_DISK_GB));
+    }
+    let mut checked = serde_json::Map::new();
+    let mut unknown = Vec::new();
+    for (scope, metric, need) in wanted {
+        let Some(free) = quota[scope][&metric]["remaining"].as_f64() else {
+            unknown.push(metric);
+            continue;
+        };
+        let limit = quota[scope][&metric]["limit"].as_f64().unwrap_or_default();
+        if free < need as f64 {
+            let what = if metric.ends_with("_GB") { "GB" } else { "vCPUs" };
+            let others: Vec<String> = neighbours
+                .iter()
+                .map(|w| match vcpus(&w.machine_type) {
+                    Some(n) => format!("{} ({}, {n} vCPUs)", w.name, w.machine_type),
+                    None => format!("{} ({})", w.name, w.machine_type),
+                })
+                .collect();
+            let using = if others.is_empty() {
+                String::new()
+            } else {
+                format!(" Recorded workers in this project and region: {}.", others.join(", "))
+            };
+            let fix = if what == "GB" {
+                format!(
+                    "Choose a smaller `disk_gb`, delete a disk you no longer need, or ask for more {metric}                      in the console's Quotas page."
+                )
+            } else {
+                format!(
+                    "Stop a VM that uses them (`worker stop NAME --yes`), or ask for more {metric} in the                      console's Quotas page."
+                )
+            };
+            bail!(
+                "no room in {region}: this host needs {need} {what} of {metric}, and {free} of {limit} are free.                  {fix}{using}"
+            );
+        }
+        checked.insert(metric, json!({"need": need, "free": free, "limit": limit}));
+    }
+    Ok(json!({"region": region, "checked": checked, "unknown": unknown}))
 }
 
 /// Put this build's runner and its scripts where a new host fetches them.
@@ -211,6 +318,21 @@ pub fn relative_path(s: &str) -> bool {
         })
 }
 
+/// The platform every exec host is today: the runner reports its own, and refuses a
+/// run that asks for another.
+pub const PLATFORM: &str = "linux-x86_64";
+
+/// `<system>-<machine>` in lowercase, as the runner names its own.
+fn platform_name(s: &str) -> bool {
+    s.len() <= 40
+        && s.split_once('-').is_some_and(|(os, cpu)| {
+            !os.is_empty()
+                && !cpu.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
+        })
+}
+
 /// A run's params, as the runner checks them: the command as an argument
 /// list (no shell) and the folders to bring back.
 pub fn params(args: &Value) -> Result<Value> {
@@ -227,9 +349,11 @@ pub fn params(args: &Value) -> Result<Value> {
         "`command` is the program and its arguments, 1 to {MOST_ARGS} words"
     );
     ensure!(
-        words.iter().all(|w| argument(w)) && !words[0].starts_with('-'),
+        // The host starts it with `env -i`, where a first word holding `=`
+        // would be read as a variable.
+        words.iter().all(|w| argument(w)) && !words[0].starts_with('-') && !words[0].contains('='),
         "each word of `command` is printable text without line breaks, up to {MOST_ARG_CHARS} characters, \
-         and the first is a program"
+         and the first is a program (no leading - and no =)"
     );
     let outputs: Vec<&str> = args["outputs"]
         .as_array()
@@ -244,6 +368,13 @@ pub fn params(args: &Value) -> Result<Value> {
     let mut params = json!({"command": words});
     if !outputs.is_empty() {
         params["outputs"] = json!(outputs);
+    }
+    if let Some(platform) = args["platform"].as_str() {
+        ensure!(
+            platform_name(platform),
+            "`platform` is an operating system and a processor, such as linux-x86_64"
+        );
+        params["platform"] = json!(platform);
     }
     Ok(params)
 }
@@ -589,7 +720,8 @@ pub fn pull_outputs(listing: &Value, dir: &Path, store: &dyn Store) -> Result<Va
         bytes += file.bytes;
     }
     Ok(
-        json!({"files": files.len(), "pulled": pulled, "present": present, "bytes_pulled": bytes,
+        json!({"files": files.len(), "platform": listing["platform"].as_str().filter(|p| platform_name(p)),
+               "pulled": pulled, "present": present, "bytes_pulled": bytes,
               "refused": refused}),
     )
 }

@@ -101,7 +101,7 @@ pub struct AddWorker {
     /// Folder in the bucket.
     #[arg(long, default_value = "mp")]
     prefix: String,
-    /// The VM's machine type; an exec host created here defaults to n2d-standard-16.
+    /// The VM's machine type; an exec host created here defaults to c2d-standard-8.
     #[arg(long)]
     machine_type: Option<String>,
     /// What the VM costs an hour while running, in US cents.
@@ -131,6 +131,9 @@ pub struct AddWorker {
     /// Exec hosts created here: the account the VM runs as.
     #[arg(long)]
     service_account: Option<String>,
+    /// Exec hosts created here: a subnetwork of the zone's region, when the project has no default network.
+    #[arg(long)]
+    subnetwork: Option<String>,
     /// Confirm the creation and its spend.
     #[arg(long)]
     yes: bool,
@@ -195,12 +198,14 @@ impl WorkerCommand {
                     lifetime_days,
                     disk_gb,
                     service_account,
+                    subnetwork,
                     yes,
                 } = *add;
                 let mut args = json!({"name": name, "project": project, "zone": zone, "instance": instance,
                        "bucket": bucket, "prefix": prefix, "machine_type": machine_type,
                        "hourly_cents": hourly_cents, "idle_shutdown_s": idle_shutdown_s, "profile": profile,
-                       "owner": owner, "purpose": purpose, "service_account": service_account});
+                       "owner": owner, "purpose": purpose, "service_account": service_account,
+                       "subnetwork": subnetwork});
                 // The profile's own values only with the profile, so a plain
                 // worker's call is what it always was.
                 if args["profile"] == modelpnt::exec_host::PROFILE {
@@ -282,6 +287,9 @@ pub struct TaskSpec {
     /// run-command only: folders under the workspace root to bring back.
     #[arg(long, num_args = 1..)]
     outputs: Vec<String>,
+    /// run-command only: the platform the run must happen on, such as linux-x86_64; recorded with the outputs.
+    #[arg(long)]
+    platform: Option<String>,
     /// run-command only: the program and its arguments, after `--`; no shell.
     #[arg(last = true)]
     command: Vec<String>,
@@ -305,6 +313,9 @@ impl TaskSpec {
         }
         if !self.command.is_empty() {
             args["command"] = json!(self.command);
+        }
+        if let Some(platform) = self.platform {
+            args["platform"] = json!(platform);
         }
         args
     }

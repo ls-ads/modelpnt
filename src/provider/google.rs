@@ -401,6 +401,7 @@ pub struct NamedVm {
     google: Google,
     at: String,
     name: String,
+    region: String,
 }
 
 impl NamedVm {
@@ -410,7 +411,13 @@ impl NamedVm {
             google: Google::in_project(settings, project)?,
             at,
             name: name.to_string(),
+            region: zone.rsplit_once('-').map(|(r, _)| r).unwrap_or(zone).to_string(),
         })
+    }
+
+    /// The vCPU and disk quotas of this VM's project and region.
+    pub fn quota(&self) -> Result<Value> {
+        quota::host(&self.google, &self.region)
     }
 
     /// Compute Engine's own status word, such as RUNNING or TERMINATED.

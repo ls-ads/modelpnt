@@ -454,7 +454,7 @@ const WORKSPACE_NAME: Param = must("name", TEXT, "Workspace name: lowercase lett
 const WORKER_NAME: Param = must("name", TEXT, "Worker name: lowercase letters, digits and hyphens.");
 const TASK_ID: Param = must("task_id", TEXT, "The task, as run_task returned it.");
 /// What a task runs, the same for its plan and its run.
-const TASK_SPEC: [Param; 18] = [
+const TASK_SPEC: [Param; 19] = [
     must(
         "workspace",
         TEXT,
@@ -539,6 +539,13 @@ const TASK_SPEC: [Param; 18] = [
         "outputs",
         Kind::TextList,
         "run-command only: folders under the workspace root to bring back, with forward slashes.",
+    ),
+    p(
+        "platform",
+        TEXT,
+        "run-command only: the platform the run must happen on, such as linux-x86_64; a host of another \
+         platform refuses it. Blender and other tools can write different bytes on different platforms, so \
+         an asset built on one should always be built there. The host's platform is recorded with the outputs.",
     ),
 ];
 const TASK_TIMEOUT: Param = or(
@@ -1248,13 +1255,13 @@ pub const OPS: &[Op] = &[
             p(
                 "machine_type",
                 TEXT,
-                "The VM's machine type. Required unless creating an exec host, whose default is n2d-standard-16.",
+                "The VM's machine type. Required unless creating an exec host, whose default is c2d-standard-8.",
             ),
             p(
                 "hourly_cents",
                 Kind::Int { min: 0, max: 1_000_000 },
                 "What the VM costs an hour while running, in US cents; plans estimate from it. Required unless \
-                 creating an exec host on the default machine type (68).",
+                 creating an exec host on the default machine type (37).",
             ),
             or(
                 "idle_shutdown_s",
@@ -1294,6 +1301,12 @@ pub const OPS: &[Op] = &[
                 Kind::Int { min: 50, max: 4000 },
                 Default::Int(crate::exec_host::DEFAULT_DISK_GB),
                 "Exec hosts created here: the data disk at /work, in GB.",
+            ),
+            p(
+                "subnetwork",
+                TEXT,
+                "Exec hosts created here: a subnetwork of the zone's region, for a project without the default \
+                 network.",
             ),
             p(
                 "service_account",
@@ -1377,6 +1390,7 @@ pub const OPS: &[Op] = &[
             TASK_SPEC[15],
             TASK_SPEC[16],
             TASK_SPEC[17],
+            TASK_SPEC[18],
             TASK_TIMEOUT,
         ],
         powers: &[],
@@ -1406,6 +1420,7 @@ pub const OPS: &[Op] = &[
             TASK_SPEC[15],
             TASK_SPEC[16],
             TASK_SPEC[17],
+            TASK_SPEC[18],
             TASK_TIMEOUT,
             p(
                 "replace_task_id",

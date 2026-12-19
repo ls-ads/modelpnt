@@ -57,14 +57,16 @@ fn a_new_host_is_deleted_at_its_date_and_holds_nothing_secret() {
     w.profile = profile(&host_args(), true, NOW).unwrap();
     let body = payload(&w, ACCOUNT, &w.profile).unwrap();
     assert_eq!(body["name"], "heavy-1");
-    assert_eq!(body["machineType"], "zones/us-central1-a/machineTypes/n2d-standard-16");
+    assert_eq!(body["machineType"], "zones/us-central1-a/machineTypes/c2d-standard-8");
     assert_eq!(body["scheduling"]["terminationTime"], "2026-12-28T20:15:00Z");
     assert_eq!(body["scheduling"]["instanceTerminationAction"], "DELETE");
     // Both disks go with the VM: nothing is left billing after the date.
     let disks = body["disks"].as_array().unwrap();
     assert!(disks.iter().all(|d| d["autoDelete"] == true));
     assert_eq!(disks[1]["deviceName"], "mp-work");
-    assert_eq!(disks[1]["initializeParams"]["diskSizeGb"], "200");
+    assert_eq!(disks[1]["initializeParams"]["diskSizeGb"], "90");
+    assert_eq!(body["networkInterfaces"][0]["network"], "global/networks/default");
+    assert_eq!(body["tags"], json!({"items": ["modelpnt-exec-host"]}));
     assert_eq!(
         body["serviceAccounts"],
         json!([{"email": ACCOUNT, "scopes": [STORAGE_SCOPE]}])
@@ -139,6 +141,7 @@ fn a_command_is_a_list_of_words_and_outputs_are_folders_under_the_root() {
         json!({"command": []}),
         json!({"command": "cargo build"}),
         json!({"command": ["-x"]}),
+        json!({"command": ["FOO=bar", "x"]}),
         json!({"command": ["a\nb"]}),
         json!({"command": ["cargo", 3]}),
         json!({"command": [long]}),
@@ -294,4 +297,119 @@ fn outputs_come_back_by_path_and_only_when_they_differ() {
     assert!(pull_outputs(&list, &dir.0, &store).is_err());
     let left: Vec<_> = fs::read_dir(dir.0.join("captures")).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_project_without_the_default_network_names_a_subnetwork() {
+    let mut w = worker();
+    let mut args = host_args();
+    args["subnetwork"] = json!("workers-east");
+    w.zone = "us-east1-b".into();
+    w.profile = profile(&args, true, NOW).unwrap();
+    let body = payload(&w, ACCOUNT, &w.profile).unwrap();
+    assert_eq!(
+        body["networkInterfaces"],
+        json!([{"subnetwork": "regions/us-east1/subnetworks/workers-east",
+                "accessConfigs": [{"type": "ONE_TO_ONE_NAT", "name": "External NAT"}]}])
+    );
+    for bad in ["Bad", "a/b", "../x", ""] {
+        args["subnetwork"] = json!(bad);
+        assert!(profile(&args, true, NOW).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn vcpus_are_read_from_the_machine_type() {
+    assert_eq!(vcpus("c2d-standard-8"), Some(8));
+    assert_eq!(vcpus("c2d-highcpu-16"), Some(16));
+    assert_eq!(vcpus("n2d-custom-8-32768"), Some(8));
+    assert_eq!(vcpus("e2-medium"), None);
+}
+
+fn quota(cpus_free: f64, family_free: Option<f64>, ssd_free: f64) -> Value {
+    let mut regional = json!({"CPUS": {"limit": 24.0, "usage": 0.0, "remaining": 24.0},
+                              "SSD_TOTAL_GB": {"limit": 500.0, "usage": 500.0 - ssd_free, "remaining": ssd_free}});
+    if let Some(free) = family_free {
+        regional["C2D_CPUS"] = json!({"limit": 32.0, "usage": 32.0 - free, "remaining": free});
+    }
+    json!({"region": "us-east1", "regional": regional,
+           "global": {"CPUS_ALL_REGIONS": {"limit": 32.0, "usage": 32.0 - cpus_free, "remaining": cpus_free}}})
+}
+
+#[test]
+fn a_host_fits_only_where_every_quota_it_uses_has_room() {
+    let mut busy = worker();
+    busy.name = "build-1".into();
+    busy.machine_type = "c2d-highcpu-16".into();
+    let fits = room(&quota(16.0, Some(16.0), 140.0), "c2d-standard-8", 90, &[]).unwrap();
+    assert_eq!(fits["checked"]["C2D_CPUS"]["need"], 8);
+    assert_eq!(fits["checked"]["SSD_TOTAL_GB"]["need"], 120);
+    // The project-wide vCPUs are gone: two 16-vCPU workers hold all 32.
+    let full = room(
+        &quota(0.0, Some(16.0), 140.0),
+        "c2d-standard-8",
+        90,
+        std::slice::from_ref(&busy),
+    )
+    .unwrap_err()
+    .to_string();
+    for part in [
+        "no room in us-east1",
+        "8 vCPUs of CPUS_ALL_REGIONS",
+        "0 of 32",
+        "worker stop",
+        "build-1",
+    ] {
+        assert!(full.contains(part), "{part}: {full}");
+    }
+    // The family's own regional quota.
+    assert!(
+        room(&quota(16.0, Some(4.0), 140.0), "c2d-standard-8", 90, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("C2D_CPUS")
+    );
+    // Without a family quota listed, CPUS counts.
+    let plain = room(&quota(16.0, None, 140.0), "c2d-standard-8", 90, &[]).unwrap();
+    assert_eq!(plain["checked"]["CPUS"]["need"], 8);
+    // The disks: 90 + 30 GB of SSD quota on create, none on a start.
+    let disk = room(&quota(16.0, Some(16.0), 100.0), "c2d-standard-8", 90, &[])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        disk.contains("120 GB of SSD_TOTAL_GB") && disk.contains("disk_gb"),
+        "{disk}"
+    );
+    assert!(room(&quota(16.0, Some(16.0), 100.0), "c2d-standard-8", 0, &[]).is_ok());
+    // A quota Google does not list is unknown, not room and not a refusal.
+    let unknown = room(
+        &json!({"region": "us-east1", "global": {}, "regional": {}}),
+        "c2d-standard-8",
+        90,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(unknown["unknown"], json!(["CPUS_ALL_REGIONS", "CPUS", "SSD_TOTAL_GB"]));
+    assert!(room(&quota(16.0, None, 140.0), "e2-medium", 0, &[]).is_err());
+}
+
+#[test]
+fn a_run_names_its_platform_and_the_pull_reports_it() {
+    assert_eq!(
+        params(&json!({"command": ["blender"], "platform": "linux-x86_64"})).unwrap()["platform"],
+        "linux-x86_64"
+    );
+    for bad in ["Linux-x86_64", "linux", "-x86", "linux-x86 64"] {
+        assert!(
+            params(&json!({"command": ["blender"], "platform": bad})).is_err(),
+            "{bad}"
+        );
+    }
+    let store = Memory::default();
+    let mut list = listing(json!([]));
+    list["platform"] = json!("linux-x86_64");
+    let dir = Tree::new("exec-platform-pull");
+    assert_eq!(pull_outputs(&list, &dir.0, &store).unwrap()["platform"], "linux-x86_64");
+    list["platform"] = json!("BAD PLATFORM");
+    assert!(pull_outputs(&list, &dir.0, &store).unwrap()["platform"].is_null());
 }
