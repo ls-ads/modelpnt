@@ -36,13 +36,15 @@ LIBRARIES = ("libEGL.so.1", "libGL.so.1", "libgomp.so.1", "libX11.so.6", "libXre
 
 
 UNLISTED = ("scipy",)
+# Package -> pin, for what upstream's requirements.txt leaves open-ended.
+HELD = {"diffusers": "diffusers", "transformers": "transformers", "bpy": "bpy", "numpy": "numpy"}
 # What the command executes: demo.py, the Blender helper it starts, and
 # the modules upstream's source imports only inside functions.
 IMPORTS = ("demo", "bpy_server", "src.server.bpy_server", "scipy", "open3d", "flash_attn", "bottle", "requests")
 
 
 def needs(_recipe):
-    return ("code", "python", "torch", "torchvision", "torchaudio", "qwen_repo", "qwen")
+    return ("code", "python", "torch", "torchvision", "torchaudio", "qwen_repo", "qwen", *HELD.values())
 
 
 def check(recipe):
@@ -64,6 +66,10 @@ def stage_install(run, _inputs):
     py_env.make_venv(recipe)
     py_env.install_torch(recipe, extra=("torchvision", "torchaudio"))
     batch.checkout("upstream", URL, batch.commit(recipe, "code"))
+    # Upstream's requirements.txt gives lower bounds only. Left to float,
+    # the second live run got diffusers 0.43 and transformers 5, and
+    # upstream's code no longer imported.
+    py_env.constrain(recipe, HELD)
     py_env.pip("-r", "requirements.txt", cwd="upstream")
     # Upstream's code imports these and its requirements.txt does not list
     # them: the first live run stopped in generate for want of scipy.

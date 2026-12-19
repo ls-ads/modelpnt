@@ -47,6 +47,8 @@ class MoMaskTest(anim_cases.Runs, unittest.TestCase):
         source = (HERE / "run.py").read_text(encoding="utf-8")
         self.assertNotIn('"-r", "requirements.txt"', source)
         self.assertIn('py_env.import_check(("gen_t2m",), cwd="upstream")', source)
+        # torch 1.12 must not inherit the allocator option newer torch takes.
+        self.assertLess(source.index("py_env.fit_allocator(recipe)"), source.index("anim.run_commands("))
 
     def test_one_bvh_is_chosen_and_an_archive_cannot_write_outside_its_folder(self):
         with tempfile.TemporaryDirectory() as folder:

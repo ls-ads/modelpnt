@@ -254,6 +254,27 @@ def install_torch(recipe, extra=(), call=subprocess.check_call):
     return wanted
 
 
+def constrain(recipe, packages):
+    """Hold more packages at their pins for every later install, as
+    {package: pin name}. Upstream requirement files that give only a
+    lower bound float to whatever is newest on the day of the run, and
+    a library two majors on no longer has what upstream imports."""
+    lines = [f"{package}=={pin(recipe, name, VERSION)}" for package, name in packages.items()]
+    with (Path.cwd() / "env-constraints.txt").open("a", encoding="utf-8") as file:
+        file.write("\n".join(lines) + "\n")
+    return lines
+
+
+def fit_allocator(recipe, environment=os.environ):
+    """The entry script asks every recipe's torch for expandable memory
+    segments. torch before 2.0 does not know the option and refuses to
+    start CUDA at all, so for such a pin the setting is taken away from
+    this stage and the commands it starts."""
+    if int(pin(recipe, "torch", VERSION).split(".")[0]) < 2:
+        return environment.pop("PYTORCH_CUDA_ALLOC_CONF", None) is not None
+    return False
+
+
 def file_name(recipe, name):
     """The file a URL pin names."""
     return urllib.parse.unquote(pin(recipe, name, URL).rsplit("/", 1)[1])

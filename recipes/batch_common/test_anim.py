@@ -313,6 +313,29 @@ class EnvironmentTest(Folder):
             py_env.import_check(("json", "no_such_module_here"), run=here)
         self.assertIn("no_such_module_here (ModuleNotFoundError", str(refused.exception))
 
+    def test_an_old_torch_is_not_handed_an_allocator_option_it_refuses(self):
+        old = {"pins": {"torch": "1.12.0"}}
+        environment = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "OTHER": "kept"}
+        self.assertTrue(py_env.fit_allocator(old, environment))
+        self.assertEqual(environment, {"OTHER": "kept"})
+        self.assertFalse(py_env.fit_allocator(old, environment))
+        for version in ("2.3.0", "2.5.1", "2.6.0", "2.7.0"):
+            environment = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
+            self.assertFalse(py_env.fit_allocator({"pins": {"torch": version}}, environment))
+            self.assertIn("PYTORCH_CUDA_ALLOC_CONF", environment)
+
+    def test_open_ended_requirements_are_held_at_pins_for_every_later_install(self):
+        import os
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.root)
+        (self.root / "env-constraints.txt").write_text("torch==2.7.0\n")
+        recipe = {"pins": {"diffusers": "0.37.1", "transformers": "4.57.6"}}
+        py_env.constrain(recipe, {"diffusers": "diffusers", "transformers": "transformers"})
+        self.assertEqual((self.root / "env-constraints.txt").read_text(),
+                         "torch==2.7.0\ndiffusers==0.37.1\ntransformers==4.57.6\n")
+        with self.assertRaises(ValueError):
+            py_env.constrain({"pins": {"diffusers": ">=0.35.0"}}, {"diffusers": "diffusers"})
+
     def test_nothing_here_names_a_token(self):
         for name in ("py_env.py", "anim.py"):
             source = (HERE / name).read_text(encoding="utf-8")

@@ -141,6 +141,9 @@ def stage_generate(run, inputs):
     import numpy
 
     recipe = run.recipe
+    # torch 1.12 refuses to start CUDA with the allocator option the
+    # shared entry script sets: the second live run stopped there.
+    py_env.fit_allocator(recipe)
     prompt = anim.read_prompt(inputs / "prompt.txt")
     upstream = Path("upstream").resolve()
     prompt_file = (Path.cwd() / "motion" / "prompt.txt").resolve()
