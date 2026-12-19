@@ -11,7 +11,8 @@ none of its own. Stages, in order:
               image the environment is already there and is used when it
               is shown to be this recipe's: see prebuilt.py
     weights   the pinned checkpoints, and the person's DINOv3 copy, checked
-    generate  image -> mesh -> textured GLB
+    generate  image -> mesh -> textured GLB; with largest_piece_only,
+              stray pieces are dropped first: see mesh_pieces.py
     validate  geometry read back from the GLB
     preview   two turntable frames, or the reason there are none
     result    result.json
@@ -88,6 +89,17 @@ def stop_after(recipe):
     if value not in ("none", "install"):
         raise ValueError("recipe param `stop_after` is none or install")
     return value
+
+
+def largest_piece_only(recipe):
+    """Whether every connected piece of the mesh but its largest is
+    dropped before the GLB is written (mesh_pieces.py). Off unless the
+    recipe's [params] say true: a recipe that does not name it makes what
+    it always made."""
+    value = recipe["params"].get("largest_piece_only", "false")
+    if value not in ("true", "false"):
+        raise ValueError("recipe param `largest_piece_only` is true or false")
+    return value == "true"
 
 
 def revisions(recipe):
@@ -200,7 +212,9 @@ def load_pipeline(recipe):
 
 
 def make_glb(recipe, pipeline, o_voxel, image, target):
-    """One image to one textured GLB at `target`. Returns the timings."""
+    """One image to one textured GLB at `target`. Returns the timings, and
+    the record of the pieces dropped when the recipe asks for the largest
+    only (None when it does not)."""
     import time
 
     clock = time.perf_counter
@@ -215,9 +229,18 @@ def make_glb(recipe, pipeline, o_voxel, image, target):
         texture_size=number(recipe, "texture_size", 256, 8192),
         remesh=True, remesh_band=1, remesh_project=0, verbose=True,
     )
+    pieces = None
+    if largest_piece_only(recipe):
+        import mesh_pieces
+
+        # Before the file is written, on the mesh as it will be written:
+        # nothing is read back and re-encoded, so the texture is untouched.
+        if not hasattr(glb, "update_faces"):
+            raise RuntimeError(f"largest_piece_only needs one mesh to filter, and upstream returned {type(glb).__name__}")
+        pieces = mesh_pieces.keep_largest(glb)
     glb.export(str(target), extension_webp=False)
     times["export_s"] = round(clock() - mark, 3)
-    return times
+    return times, pieces
 
 
 def generate_many(run, inputs, form):
@@ -242,12 +265,14 @@ def generate_many(run, inputs, form):
             raise RuntimeError("the pipeline was not loaded: no time was left for it when the stage began")
         torch.cuda.reset_peak_memory_stats()
         try:
-            times = make_glb(recipe, loaded[0], loaded[1], image, folder / "candidate.glb")
+            times, pieces = make_glb(recipe, loaded[0], loaded[1], image, folder / "candidate.glb")
             peak = int(torch.cuda.max_memory_allocated())
         finally:
             # What one item leaves on the card is not the next one's to carry.
             torch.cuda.empty_cache()
         report = stages.validate_glb(folder / "candidate.glb")
+        if pieces:
+            report["pieces"] = pieces
         stages.write_json(folder / "validation.json", report)
         return {"peak_vram_bytes": peak, "timings": times, "validation": report}
 
@@ -266,9 +291,13 @@ def stage_generate(run, inputs):
     torch.cuda.reset_peak_memory_stats()
     pipeline, o_voxel, load_s = load_pipeline(recipe)
     times = {"load_s": load_s}
-    times.update(make_glb(recipe, pipeline, o_voxel, image, run.path("candidate.glb")))
-    return {"peak_vram_bytes": int(torch.cuda.max_memory_allocated()), "timings": times,
+    made, pieces = make_glb(recipe, pipeline, o_voxel, image, run.path("candidate.glb"))
+    times.update(made)
+    info = {"peak_vram_bytes": int(torch.cuda.max_memory_allocated()), "timings": times,
             "gpu": torch.cuda.get_device_name(0)}
+    if pieces:
+        info["pieces"] = pieces
+    return info
 
 
 def frames(run):
@@ -405,6 +434,9 @@ def orchestrate(run, inputs, child=child):
 
     def validate():
         report = child("validate")
+        # What generate dropped, beside the geometry of what is left.
+        if made.get("pieces"):
+            report["pieces"] = made["pieces"]
         stages.write_json(run.out / report_name, report)
         return report
 

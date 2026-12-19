@@ -1783,6 +1783,7 @@ mod tests {
                     "trellis_env.py",
                     "many.py",
                     "prebuilt.py",
+                    "mesh_pieces.py",
                 ]
             } else {
                 &["run.py", "stages.py", "batch.py", "py_env.py", "hunyuan_shape.py"]

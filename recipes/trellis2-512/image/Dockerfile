@@ -37,7 +37,8 @@ ARG WORK=/opt/modelpnt/prebuilt/${RECIPE}
 COPY recipes/${RECIPE}/recipe.ini recipes/${RECIPE}/run.py ${SRC}/${RECIPE}/
 COPY recipes/batch_common/stages.py recipes/batch_common/pinned_env.py \
      recipes/batch_common/trellis_env.py recipes/batch_common/many.py \
-     recipes/batch_common/prebuilt.py ${SRC}/batch_common/
+     recipes/batch_common/prebuilt.py recipes/batch_common/mesh_pieces.py \
+     ${SRC}/batch_common/
 
 # What a build machine must be told that a Pod finds out for itself:
 #

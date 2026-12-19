@@ -318,7 +318,7 @@ Not done: `batch plan` and `pipeline plan` do not open the archive, so a refused
 
 `result.json` records the recipe, licence, licence URL, output use, restriction, gated repositories, what the recipe produces, every revision used, the params, per-stage seconds and whether each was skipped, the GPU name, peak GPU memory from `torch.cuda.max_memory_allocated`, Python and torch versions, each output's size and SHA-256, the geometry check and the preview report.
 
-The geometry check reads the GLB back: header, vertex and face counts, bounds, watertightness and degenerate faces. Without trimesh it reports the header and says the rest was skipped. The preview tries pyrender over EGL, then an untextured matplotlib silhouette. If neither runs it writes no image and lists the reasons.
+The geometry check reads the GLB back: header, vertex and face counts, bounds, watertightness and degenerate faces. Without trimesh it reports the header and says the rest was skipped. With TRELLIS.2's `largest_piece_only = true` every piece of the mesh but the one with the most surface area is dropped before the GLB is written, and `validation.json` says under `pieces` how many there were and what share of the triangles went ([why the largest only](../recipes/trellis2-512/README.md#keeping-only-the-largest-piece)). The preview tries pyrender over EGL, then an untextured matplotlib silhouette. If neither runs it writes no image and lists the reasons.
 
 ## Quarantine
 

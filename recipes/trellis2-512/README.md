@@ -67,6 +67,12 @@ Stage `items.tar` in place of `source.png` and one run makes every picture in it
 
 See [many items in one run](../../docs/cloud-art.md#many-items-in-one-run).
 
+## Keeping only the largest piece
+
+TRELLIS.2 sometimes leaves stray geometry beside its subject: a flat plate, a sliver under a belly. Set `largest_piece_only = true` in `[params]` and every connected piece of the mesh but the one with the most surface area is dropped before the GLB is written (`../batch_common/mesh_pieces.py`). Pieces are found on positions, so a texture seam does not split a piece, and pieces that touch at a single point are one. The mesh's vertices, UVs, normals, material and texture are filtered, never rewritten. `validation.json` then says under `pieces` how many pieces there were, how many were removed, and what share of the triangles and of the surface went; in the many-items form each item's own `validation.json` does.
+
+Only the largest is kept, not every piece above some share of it: a stray plate can carry more area than a real part, so no threshold would be dependable. The cost is that a subject honestly made of separate pieces (eyes set into a head, a sword beside its owner) loses all but its largest: leave the option off for such a subject, and read `pieces` when it is on. Off by default; a recipe that does not name it makes what it always made, and turning it on makes the meshes again. Tested on small synthetic meshes (two cubes apart, a cube with a stray quad, a seamed textured mesh written to GLB and read back); unproven on real TRELLIS.2 output until a live run.
+
 Pins come from an earlier private worker script, this repository's earlier worker and upstream's `setup.sh` at the pinned commit.
 
 Tests: `python -B -m unittest discover -s recipes/trellis2-512`
