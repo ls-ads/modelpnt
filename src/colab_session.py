@@ -1,5 +1,6 @@
-"""A session: one Colab runtime that runs queued jobs one after another, so
-the environment the first job built is still on the disk for the next.
+"""A session: one Colab runtime that runs queued jobs, so the environment
+the first job built is still on the disk for the next, and several jobs
+that fit on the card together can share it.
 
     modelpnt_session.py DIR                    supervise the queue (detached)
     modelpnt_session.py DIR --enqueue RUN_DIR  add a run to the queue
@@ -7,15 +8,36 @@ the environment the first job built is still on the disk for the next.
     modelpnt_session.py DIR --status           print one JSON line
 
 The session folder holds session.json (who started it, for what, until
-when; no secrets), status.json, a queue folder with one numbered file per
-waiting run, and a done folder. Each run has its own folder, laid out as
-for any detached run; the supervisor runs them with launcher.py's `watch`,
-in the order they were queued.
+when, how many slots; no secrets), status.json, and three folders with one
+numbered file per run: `queue` for those waiting, `running`, and `done`.
+Each run has its own folder, laid out as for any detached run; the
+supervisor runs each with launcher.py's `watch`.
+
+Which run starts next (see `fits` and `admit`):
+
+- at most `slots` runs at once, one by default;
+- a run says how much GPU memory it needs (`vram_gb` in its job.json); one
+  that does not say, or is marked `exclusive`, runs alone;
+- a run starts beside others only if its need fits in the card's total
+  memory less what the running ones declared and a margin, and also in what
+  nvidia-smi says is free now, so a run that takes more than it declared
+  holds the next one back instead of crashing it;
+- two runs that build in the same work folder, which is two runs of one
+  recipe, never overlap;
+- runs start in the order they were queued, except that a later run may go
+  ahead of one that does not fit yet. A run passed over `MAX_SKIPS` times
+  is passed over no more: nothing behind it starts until it has.
+
+Queueing a run never waits for the supervisor: `--enqueue` writes a file
+and returns. It can be repeated for the same run and queues it once.
 
 The runtime exists only while there is work, or inside the idle window
 the person chose, and never past its hard lifetime:
 
-- an empty queue for `idle_s` ends the session;
+- nothing queued or running for `idle_s` ends the session. Before the
+  first run has been queued the window starts `first_job_grace_s` after the
+  session did, so a first job whose inputs are still being staged does not
+  find the session gone;
 - `max_life_s` after it started, or at the recorded stop time if that is
   earlier, the session ends whatever is running;
 - either way the supervisor asks Colab to take the runtime back
@@ -44,6 +66,11 @@ import launcher
 
 PIPE = "token.pipe"
 POLL_S = 5
+# GPU memory left unpromised when runs share the card: what the driver and
+# each process's own context take is in nobody's declared need.
+MARGIN_MIB = 2048
+# How often a waiting run may be passed over by later ones that fit.
+MAX_SKIPS = 3
 
 
 class Tokens:
@@ -106,22 +133,92 @@ def waiting(folder):
     return sorted((Path(folder) / "queue").glob("*.json"))
 
 
+def need_mib(item):
+    """The GPU memory a run declared, or None for one that runs alone:
+    marked exclusive, or with no figure to go by."""
+    need = item.get("vram_gb")
+    if item.get("exclusive") or not isinstance(need, (int, float)) or need <= 0:
+        return None
+    return int(need * 1024)
+
+
+def fits(item, running, slots, card):
+    """Whether a queued run may start beside the running ones. `card` is
+    what nvidia-smi says now, or None when it says nothing."""
+    if len(running) >= slots:
+        return False
+    if not running:
+        # The whole card: there is nothing better to wait for.
+        return True
+    need = need_mib(item)
+    if need is None or any(need_mib(other) is None for other in running):
+        return False
+    if item.get("work_dir") and any(other.get("work_dir") == item["work_dir"] for other in running):
+        return False
+    if not card:
+        # Memory that cannot be read cannot be shared out.
+        return False
+    declared = sum(need_mib(other) for other in running)
+    free_now = card["memory_total_mib"] - card["memory_used_mib"]
+    return need + MARGIN_MIB <= min(card["memory_total_mib"] - declared, free_now)
+
+
+def admit(queued, running, slots, card, skipped):
+    """The index of the queued run to start now, or None. First come,
+    first served; a later run may pass one that does not fit yet, until
+    that one has been passed `MAX_SKIPS` times."""
+    for index, (name, item) in enumerate(queued):
+        if fits(item, running, slots, card):
+            return index
+        if skipped.get(name, 0) >= MAX_SKIPS:
+            return None
+    return None
+
+
+def entry_of(run):
+    """What a queue entry says of a run, read once from its job.json."""
+    job = launcher.read_json(Path(run) / "job.json", {}) or {}
+    return {"vram_gb": job.get("vram_gb"), "exclusive": bool(job.get("exclusive")), "work_dir": job.get("work_dir")}
+
+
+def position(folder, name):
+    """A run's place among those still waiting, itself included; 0 once it
+    has started."""
+    names = [p.name for p in waiting(folder)]
+    return names.index(name) + 1 if name in names else 0
+
+
 def enqueue(folder, run, token="", clock=time.time, deliver=deliver):
-    """Put a run at the end of the queue. The entry's number is taken by
-    creating its file, so two callers cannot take the same place. Refused
-    once the session has ended: nothing would ever run it."""
+    """Put a run at the end of the queue, and return at once: nothing here
+    waits for the supervisor or for a running job. The entry's number is
+    taken by creating its file, so two callers cannot take the same place.
+    A run is queued once however often this is called for it, so a caller
+    that never saw the answer can ask again. Refused once the session has
+    ended: nothing would ever run it."""
     folder, run = Path(folder), Path(run)
     status = launcher.read_json(folder / "status.json", {}) or {}
     if status.get("state") in (None, "released") or not launcher.alive(status.get("pid")):
         return {"queued": False, "state": status.get("state") or "missing", "reason": "the session has ended"}
     deliver(folder, token)
+    try:
+        # Whoever makes this file queues the run; anyone later finds it.
+        claim = open(run / "queued.json", "x", encoding="utf-8")
+    except FileExistsError:
+        for _ in range(50):
+            name = (launcher.read_json(run / "queued.json", {}) or {}).get("entry")
+            if name:
+                break
+            time.sleep(0.1)
+        return {"queued": True, "already": True, "queue_position": position(folder, name),
+                "state": status.get("state")}
     queue = folder / "queue"
     number = max([int(p.stem) for p in queue.glob("*.json")] + [int(status.get("taken", 0))]) + 1
+    item = dict(entry_of(run), run=str(run), run_id=run.name, queued_unix=clock())
     while True:
         entry = queue / f"{number:06d}.json"
         try:
             with open(entry, "x", encoding="utf-8") as file:
-                json.dump({"run": str(run), "run_id": run.name, "queued_unix": clock()}, file)
+                json.dump(item, file)
             break
         except FileExistsError:
             number += 1
@@ -129,11 +226,12 @@ def enqueue(folder, run, token="", clock=time.time, deliver=deliver):
         "state": "queued", "run_id": run.name, "queued_unix": clock(), "queue_dir": str(queue),
         "queue_entry": entry.name, "storage": {"state": "off", "uploaded": 0, "restored": 0},
     })
-    return {"queued": True, "queue_position": len([p for p in waiting(folder) if p.name <= entry.name]),
-            "state": status.get("state")}
+    with claim:
+        json.dump({"entry": entry.name}, claim)
+    return {"queued": True, "queue_position": position(folder, entry.name), "state": status.get("state")}
 
 
-def report(folder, clock=time.time):
+def report(folder, clock=time.time, gpu=launcher.gpu):
     """What `show_session` reads. Reading it changes nothing."""
     folder = Path(folder)
     info = launcher.read_json(folder / "session.json", {}) or {}
@@ -143,9 +241,26 @@ def report(folder, clock=time.time):
         # The supervisor is gone without having ended the session.
         state = "interrupted"
     now = clock()
+    running = status.get("running", []) if state not in ("released", "interrupted") else []
+    slots = [{"slot": number, "state": "free"} for number in range(1, int(info.get("slots", 1)) + 1)]
+    for item in running:
+        stage = (launcher.read_json(Path(item["run"]) / "status.json", {}) or {}).get("stage", "")
+        slots[item["slot"] - 1] = {
+            "slot": item["slot"], "state": item.get("state", "running"), "run_id": item["run_id"],
+            "vram_gb": item.get("vram_gb"), "exclusive": need_mib(item) is None, "stage": stage,
+            "elapsed_s": int(now - item.get("started_unix", now)),
+        }
+    skipped = status.get("skipped", {})
+    queued = [(p.name, launcher.read_json(p, {}) or {}) for p in waiting(folder)]
     result = {
         "state": state, "session_id": info.get("session_id", ""), "current": status.get("current", ""),
-        "queued": [(launcher.read_json(p, {}) or {}).get("run_id", "") for p in waiting(folder)],
+        "queued": [item.get("run_id", "") for _, item in queued],
+        "waiting": [{"run_id": item.get("run_id", ""), "vram_gb": item.get("vram_gb"),
+                     "exclusive": need_mib(item) is None, "passed_over": skipped.get(name, 0)}
+                    for name, item in queued],
+        "slots": slots, "gpu": gpu(),
+        "vram_declared_gb": sum(item.get("vram_gb") or 0 for item in running if need_mib(item) is not None),
+        "vram_margin_gb": MARGIN_MIB // 1024,
         "done": status.get("done", []), "reason": status.get("reason"),
         "life_remaining_s": max(0, int(status.get("life_end_unix", now) - now)),
         "token_age_s": int(now - status["token_unix"]) if status.get("token_unix") else None,
@@ -178,13 +293,24 @@ def fail(run, reason, clock=time.time):
     })
 
 
+class Started:
+    """What `spawn` returns: a job on a thread of its own."""
+
+    def __init__(self, work):
+        self.thread = threading.Thread(target=work, daemon=True)
+        self.thread.start()
+
+    def is_alive(self):
+        return self.thread.is_alive()
+
+
 def supervise(folder, token="", clock=time.time, sleep=time.sleep, watch=launcher.watch, ask=launcher.unassign,
-              tokens=None, refused=token_refused, timer=threading.Timer):
+              tokens=None, refused=token_refused, timer=threading.Timer, spawn=Started, gpu=launcher.gpu):
     """Run the queue until the idle window or the lifetime ends, then give
     the runtime back. Returns why it ended."""
     folder = Path(folder)
     info = launcher.read_json(folder / "session.json")
-    for name in ("queue", "done"):
+    for name in ("queue", "running", "done"):
         (folder / name).mkdir(parents=True, exist_ok=True)
     started = clock()
     # Whichever comes first: the time modelpnt recorded, or the lifetime
@@ -192,22 +318,31 @@ def supervise(folder, token="", clock=time.time, sleep=time.sleep, watch=launche
     life_end = min(info["stop_at_unix"], started + info["max_life_s"])
     # Work stops this long before the end, so the last upload fits.
     work_end = life_end - min(300, max(30, info["max_life_s"] // 20))
-    idle_s, poll_s = info["idle_s"], info.get("poll_s", POLL_S)
+    idle_s, poll_s, slots = info["idle_s"], info.get("poll_s", POLL_S), max(1, int(info.get("slots", 1)))
     tokens = tokens or Tokens(token, folder, clock)
+    # Until a first run is queued the idle window starts after the grace:
+    # its inputs may still be on their way to the bucket.
     status = {"state": "idle", "pid": os.getpid(), "started_unix": started, "life_end_unix": life_end,
-              "idle_since_unix": started, "current": "", "done": [], "taken": 0}
+              "idle_since_unix": started + info.get("first_job_grace_s", 0), "current": "", "done": [], "taken": 0,
+              "running": [], "skipped": {}}
+    running = []  # one dict per started run: its entry, and what is shown of it
+    token_dead = [False]
+    lock = threading.Lock()
 
     def save(**changes):
-        tokens.drain()
-        status.update(changes, updated_unix=clock(), token_unix=tokens.arrived or None)
-        launcher.write_json(folder / "status.json", status)
+        with lock:
+            shown = [{k: v for k, v in item.items() if k not in ("handle", "entry")} for item in running]
+            current = shown[0]["run_id"] if shown else ""
+            status.update(changes, running=shown, current=current, updated_unix=clock(),
+                          token_unix=tokens.arrived or None)
+            launcher.write_json(folder / "status.json", status)
 
     def release(reason):
         for entry in waiting(folder):
             item = launcher.read_json(entry, {}) or {}
             fail(item.get("run", folder / "lost"), f"the session ended ({reason}) before this run started", clock)
             entry.unlink(missing_ok=True)
-        save(state="released", reason=reason, current="", ended_unix=clock())
+        save(state="released", reason=reason, ended_unix=clock())
         save(release=ask())
         return reason
 
@@ -217,64 +352,101 @@ def supervise(folder, token="", clock=time.time, sleep=time.sleep, watch=launche
         release("lifetime")
         os._exit(0)
 
+    def work(item, job):
+        """One run, from its turn to its end, on a thread of its own."""
+        run = Path(item["run"])
+        try:
+            if clock() >= work_end:
+                fail(run, "the session's lifetime ended before this run started", clock)
+            elif refused(job, tokens) and not wait_for_token(job, tokens, idle_s, token_dead, item, save, refused,
+                                                           clock, sleep, poll_s, life_end):
+                fail(run, "the bucket refused the storage token and no fresh one arrived in the idle window", clock)
+            else:
+                item["state"] = "running"
+                watch(run, tokens, limit=work_end)
+        except Exception as error:  # noqa: BLE001 - one run's failure is not the session's
+            fail(run, f"the launcher failed ({type(error).__name__})", clock)
+        finally:
+            item["ended"] = True
+
+    def reap():
+        for item in [item for item in running if item.get("ended") and not item["handle"].is_alive()]:
+            running.remove(item)
+            item["entry"].replace(folder / "done" / item["entry"].name)
+            save(done=status["done"] + [item["run_id"]], idle_since_unix=clock())
+
+    def begin(entry, item, job):
+        moved = folder / "running" / entry.name
+        entry.replace(moved)
+        free = min(set(range(1, slots + 1)) - {other["slot"] for other in running})
+        item = dict(item, slot=free, state="starting", started_unix=clock(), entry=moved)
+        running.append(item)
+        save(state="busy", taken=max(status["taken"], int(entry.stem)))
+        item["handle"] = spawn(lambda: work(item, job))
+
     guard = timer(max(0, life_end - clock()), past_life)
     guard.daemon = True
     guard.start()
     save()
-    token_dead = False
     try:
         while True:
-            now = clock()
-            if now >= life_end:
+            tokens.drain()
+            if clock() >= life_end:
                 return release("lifetime")
-            queue = waiting(folder)
-            if not queue:
-                if now - status["idle_since_unix"] >= idle_s:
-                    return release("idle")
-                save(state="idle", current="")
-                sleep(poll_s)
-                continue
-            entry = queue[0]
-            item = launcher.read_json(entry, {}) or {}
-            run = Path(item.get("run", ""))
-            job = launcher.read_json(run / "job.json")
-            # The entry's number is taken for good, done or not.
-            taken = int(entry.stem)
-            if not isinstance(job, dict):
-                entry.unlink(missing_ok=True)
-                save(taken=taken)
-                continue
-            save(state="busy", current=run.name, taken=taken)
-            if now >= work_end:
-                fail(run, "the session's lifetime ended before this run started", clock)
-            elif refused(job, tokens) and not wait_for_token(job, tokens, idle_s, token_dead, save, refused, clock, sleep,
-                                                           poll_s, life_end):
-                token_dead = True
-                fail(run, "the bucket refused the storage token and no fresh one arrived in the idle window", clock)
+            reap()
+            while len(running) < slots:
+                queued = []
+                for entry in waiting(folder):
+                    item = launcher.read_json(entry, {}) or {}
+                    job = launcher.read_json(Path(item.get("run", "")) / "job.json")
+                    if isinstance(job, dict):
+                        queued.append((entry, item, job))
+                    else:
+                        # Nothing to run: its number is taken for good all the same.
+                        entry.unlink(missing_ok=True)
+                        save(taken=max(status["taken"], int(entry.stem)))
+                # The card is read only when a run might start beside another.
+                card = gpu() if running and queued and slots > 1 else None
+                choice = admit([(entry.name, item) for entry, item, _ in queued], running, slots, card,
+                               status["skipped"])
+                if choice is None:
+                    break
+                for entry, _, _ in queued[:choice]:
+                    status["skipped"][entry.name] = status["skipped"].get(entry.name, 0) + 1
+                status["skipped"].pop(queued[choice][0].name, None)
+                begin(*queued[choice])
+                reap()
+            if running or waiting(folder):
+                waiting_for_token = running and all(item.get("state") == "needs_token" for item in running)
+                save(state="needs_token" if waiting_for_token else "busy")
+            elif clock() - status["idle_since_unix"] >= idle_s:
+                return release("idle")
             else:
-                token_dead = False
-                watch(run, tokens, tick=tokens.drain, limit=work_end)
-            entry.replace(folder / "done" / entry.name)
-            save(state="idle", current="", done=status["done"] + [run.name], idle_since_unix=clock())
+                save(state="idle")
+            sleep(poll_s)
     finally:
         guard.cancel()
 
 
-def wait_for_token(job, tokens, idle_s, token_dead, save, refused, clock, sleep, poll_s, life_end):
+def wait_for_token(job, tokens, idle_s, token_dead, item, save, refused, clock, sleep, poll_s, life_end):
     """Wait for a token the bucket accepts, at most the idle window and
     never past the lifetime. Once one wait has run out, later runs do not
     wait again until a fresh token has arrived."""
     seen = tokens.arrived
-    if token_dead:
+    if token_dead[0]:
         return False
     until = min(clock() + idle_s, life_end)
     while clock() < until:
+        item["state"] = "needs_token"
         save(state="needs_token")
+        tokens.drain()
         if tokens.arrived != seen:
             if not refused(job, tokens):
+                token_dead[0] = False
                 return True
             seen = tokens.arrived
         sleep(poll_s)
+    token_dead[0] = True
     return False
 
 
@@ -292,7 +464,9 @@ def main(argv):
         print(json.dumps({"delivered": deliver(folder, token)}))
         return 0
     supervise(folder, token)
-    return 0
+    # Whatever a run's thread is still in the middle of, the session is over.
+    sys.stdout.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":

@@ -1,10 +1,12 @@
 """python -B -m unittest discover -s recipes/batch_common"""
 import json
+import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stages  # noqa: E402
@@ -101,6 +103,62 @@ class StagesTest(unittest.TestCase):
         run.stage("make", lambda: (run.out / "a.bin").write_bytes(b"1") and None, outputs=["a.bin"],
                   local=[work / "env"], key="k", shared=True)
         self.assertFalse((work / stages.LOCAL_MARKERS / "make.json").exists())
+
+    def test_an_environment_is_built_while_holding_the_machines_install_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder) / "work"
+            events, now = [], [1000.0]
+
+            class Held:
+                def __init__(self, path):
+                    events.append(("asked", path))
+
+                def __enter__(self):
+                    now[0] += 40  # another run's build had it
+                    events.append("held")
+
+                def __exit__(self, *_):
+                    events.append("let go")
+
+            def build():
+                events.append("build")
+                (work / "env").mkdir(parents=True)
+
+            def run_in(name):
+                run = self.shared_run(name, work)
+                run.clock, run.lock = (lambda: now[0]), "/w/.install.lock"
+                return run
+
+            with mock.patch.object(stages, "held", Held):
+                run = run_in("out-a")
+                run.stage("install", build, local=[work / "env"], key="k", shared=True)
+                self.assertEqual(events, [("asked", "/w/.install.lock"), "held", "build", "let go"])
+                self.assertEqual(stages.stage_summary(run.stages["install"])["waited_s"], 40)
+                # A stage that builds nothing shared takes no lock.
+                events.clear()
+                (run.out / "made.txt").write_text("x")
+                run.stage("generate", lambda: events.append("generate"), outputs=["made.txt"], key="k")
+                self.assertEqual(events, ["generate"])
+                # Built by whoever held the lock meanwhile: found, not built again.
+                events.clear()
+                other = run_in("out-b")
+                first_look = other.proven
+                looks = []
+
+                def proven(stage, key="", shared=False):
+                    looks.append(1)
+                    return first_look(stage, key, shared) if len(looks) > 1 else None
+
+                other.proven = proven
+                other.stage("install", build, local=[work / "env"], key="k", shared=True)
+                self.assertEqual(events, [("asked", "/w/.install.lock"), "held", "let go"])
+                self.assertTrue(other.stages["install"]["skipped"])
+        # The real lock holds nothing when no path is named, and is a file lock where there is one.
+        with stages.held(""):
+            pass
+        with tempfile.TemporaryDirectory() as folder:
+            with stages.held(str(Path(folder) / "locks" / "install.lock")) as lock:
+                self.assertEqual(lock.file is not None, os.name == "posix")
 
     def test_an_environment_is_restored_from_the_cache_or_built_and_stored(self):
         work = self.root / "work"

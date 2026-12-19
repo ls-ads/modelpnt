@@ -155,11 +155,21 @@ def check_quarantine(job):
         raise ValueError("unexpected output folder")
 
 
-def gce_zone(opener=urllib.request.urlopen):
-    """The zone of the Google machine this runs on, from the machine's own
-    metadata server, or None anywhere else. Nothing outside the machine is
-    asked, and a machine with no such server just says nothing."""
-    url = "http://metadata.google.internal/computeMetadata/v1/instance/zone"
+def metadata_hosts(environ=os.environ):
+    """Where a Google machine's own metadata server may answer: its name,
+    which a Colab runtime did not resolve when it was tried; the host
+    Google's client libraries are pointed at by GCE_METADATA_HOST, when
+    the image sets it; and the server's fixed link-local address. All
+    three are the machine's own: nothing outside it is asked."""
+    named = environ.get("GCE_METADATA_HOST", "")
+    hosts = ["metadata.google.internal", "169.254.169.254"]
+    if re.fullmatch(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?", named) and named not in hosts:
+        hosts.insert(1, named)
+    return hosts
+
+
+def zone_from(host, opener):
+    url = f"http://{host}/computeMetadata/v1/instance/zone"
     try:
         request = urllib.request.Request(url, headers={"Metadata-Flavor": "Google"})
         with opener(request, timeout=3) as answer:
@@ -169,6 +179,26 @@ def gce_zone(opener=urllib.request.urlopen):
         return zone if re.fullmatch(r"[a-z]+-[a-z]+[0-9]+-[a-z]", zone) else None
     except (OSError, ValueError):
         return None
+
+
+def gce_zone(opener=urllib.request.urlopen, hosts=None):
+    """The zone of the Google machine this runs on, from the machine's own
+    metadata server, or None anywhere else. A machine with no such server
+    just says nothing; an answer that is not a zone is not believed."""
+    for host in hosts or metadata_hosts():
+        zone = zone_from(host, opener)
+        if zone:
+            return zone
+    return None
+
+
+def machine_maker(path="/sys/class/dmi/id/product_name"):
+    """What the machine's firmware calls it, such as `Google Compute
+    Engine`: who runs it, never where. Empty when it cannot be read."""
+    try:
+        return Path(path).read_text(encoding="ascii", errors="replace").strip()[:80]
+    except OSError:
+        return ""
 
 
 def runtime_location(job, zone=None):
@@ -185,7 +215,15 @@ def runtime_location(job, zone=None):
         return dict(given, source="modelpnt")
     found = (zone or gce_zone)()
     if not found:
-        return {"state": "unknown", "country": "unknown", "excluded": None, "source": "none"}
+        # Said plainly, with what was tried, so a reader can see that the
+        # place was looked for on the machine and not found. No service
+        # outside the machine is asked where it is.
+        unknown = {"state": "unknown", "country": "unknown", "excluded": None, "source": "none",
+                   "tried": [f"metadata server at {host}" for host in metadata_hosts()]}
+        maker = machine_maker()
+        if maker:
+            unknown["machine"] = maker
+        return unknown
     region = found.rsplit("-", 1)[0]
     return {
         "provider": "google", "zone": found, "region": region, "source": "gce-metadata",
@@ -378,12 +416,20 @@ def watch(run, token, tick=None, limit=None):
         import modelpnt_env_cache
         cache = modelpnt_env_cache.Service(run / "cache", Store(job["bucket"], job["cache_prefix"], token), job, token)
         environment["MODELPNT_CACHE_DIR"] = str(cache.folder)
+    if job.get("session_id") and job.get("work_dir"):
+        # Runs of different recipes may share the machine: their install
+        # stages take turns on this lock (batch_common/stages.py), because
+        # native builds fill every core and the disk, while the stages that
+        # use the GPU overlap.
+        environment["MODELPNT_INSTALL_LOCK"] = str(Path(job["work_dir"]).parent / ".install.lock")
     with (run / "workload.log").open("ab") as log:
         workload = start(
             [sys.executable, "-u", str(run / job["entry"])], cwd=work, env=environment,
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
         )
         save(state="running", workload_pid=workload.pid)
+        if job.get("session_id"):
+            be_nice(workload.pid)
         uploaded_after = None
         while True:
             if tick:
@@ -404,6 +450,15 @@ def watch(run, token, tick=None, limit=None):
                 return end("finished" if code == 0 else "failed", stage=current_stage(out), exit_code=code)
             save(stage=current_stage(out))
             time.sleep(job.get("poll_s", 5))
+
+
+def be_nice(group):
+    """Lower a session workload's CPU priority a little, so the short
+    calls that queue a run or read a status are answered while it builds."""
+    try:
+        os.setpriority(os.PRIO_PGRP, group, 5)
+    except (AttributeError, OSError):
+        pass
 
 
 def alive(pid):

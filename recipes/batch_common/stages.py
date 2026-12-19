@@ -25,6 +25,33 @@ LOCAL_MARKERS = ".modelpnt-stages"
 # restore half done cannot be built over, so that wait is the run's own.
 SAVE_WAIT_S = 1800
 RESTORE_WAIT_S = 6 * 3600
+# Where several runs share one machine the launcher names a lock file here,
+# and a stage that builds an environment holds it while it works.
+INSTALL_LOCK = "MODELPNT_INSTALL_LOCK"
+
+
+class held:
+    """Hold a lock file for a block, waiting for whoever has it. Without a
+    path, or where the system has no such lock, it holds nothing. The lock
+    is the system's own, so a run that dies lets go of it."""
+
+    def __init__(self, path):
+        self.path, self.file = path, None
+
+    def __enter__(self):
+        try:
+            import fcntl
+        except ImportError:
+            return self
+        if self.path:
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            self.file = open(self.path, "a")
+            fcntl.flock(self.file, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_):
+        if self.file:
+            self.file.close()
 
 
 def sha256(path):
@@ -126,6 +153,7 @@ class Run:
         # Where the stages build: the process's own folder unless told.
         self.work = Path(work) if work else Path.cwd()
         self.cache = cache
+        self.lock = os.environ.get(INSTALL_LOCK, "")
         self.private = self.recipe["output_use"] == "private-study"
         # The folder is chosen by modelpnt. A private-study recipe that
         # finds itself anywhere else stops before writing anything.
@@ -212,8 +240,25 @@ class Run:
             self.stages[stage] = {"seconds": marker["seconds"], "skipped": True, "info": marker.get("info", {})}
             return self.stages[stage]["info"]
         write_json(self.out / "progress.json", {"stage": stage, "started_unix": self.clock()})
+        if not shared:
+            return self._run(stage, work, outputs, local, key, [], False)
+        # One environment is built at a time on a machine that several runs
+        # share. The time spent waiting is the run's own.
+        asked = self.clock()
+        with held(self.lock):
+            waited = round(self.clock() - asked, 3)
+            # Whoever held the lock may have built this very environment.
+            marker = self.proven(stage, key, shared)
+            if marker:
+                self.stages[stage] = {"seconds": marker["seconds"], "skipped": True, "info": marker.get("info", {})}
+            else:
+                self._run(stage, work, outputs, local, key, list(cache), True)
+        if waited >= 1:
+            self.stages[stage]["waited_s"] = waited
+        return self.stages[stage]["info"]
+
+    def _run(self, stage, work, outputs, local, key, cache, shared):
         started = self.clock()
-        cache = list(cache) if shared else []
         cached = self._restored(stage, key, cache, local) if cache else None
         info = cached["info"] if cached else (work() or {})
         seconds = round(self.clock() - started, 3)
@@ -291,7 +336,7 @@ def stage_summary(stage):
     """What result.json says of a stage: how long, and whether it ran here,
     was skipped as proven or was restored from the environment cache."""
     summary = {"seconds": stage["seconds"], "skipped": stage["skipped"]}
-    summary.update({name: stage[name] for name in ("restored", "cache") if name in stage})
+    summary.update({name: stage[name] for name in ("restored", "cache", "waited_s") if name in stage})
     return summary
 
 
