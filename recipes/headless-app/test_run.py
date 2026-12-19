@@ -64,6 +64,16 @@ class HeadlessAppTest(unittest.TestCase):
         done = mock.patch.object(recipe_run, "GRAPHICS_DONE", self.root / "graphics-done")
         done.start()
         self.addCleanup(done.stop)
+        for name, value in (("EGL_ICD", self.root / "icd.d" / "nvidia_egl_icd.json"),
+                            ("EGL_VENDOR", self.root / "egl_vendor.d" / "10_nvidia.json"),
+                            ("NEW_LOADER", self.root / "loader")):
+            patch = mock.patch.object(recipe_run, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        # No test reaches Ubuntu's archive.
+        loader = mock.patch.object(recipe_run, "newer_loader", return_value=(None, {"error": "stand-in"}))
+        loader.start()
+        self.addCleanup(loader.stop)
         # A test that forgets its stand-in fails here, not on the network.
         for target, name in ((socket, "socket"), (socket, "create_connection"), (subprocess, "Popen"),
                              (subprocess, "run")):
@@ -178,6 +188,56 @@ class HeadlessAppTest(unittest.TestCase):
         self.assertNotIn("libnvidia-tls.so", diagnosis["companions_missing"])
         self.assertEqual(diagnosis["unresolved"], ["libnvidia-gpucomp.so.595.99 => not found"])
         self.assertIn(("vulkaninfo", "error,warn,driver"), calls)
+
+    def test_the_egl_manifest_reaches_the_card_and_the_program_gets_its_environment(self):
+        libs = self.root / "lib"
+        libs.mkdir()
+        for name in ("libGLX_nvidia.so.0", "libEGL_nvidia.so.0", "libnvidia-glcore.so.595"):
+            (libs / name).write_bytes(b"")
+        calls = []
+
+        def run(command, **options):
+            env = options.get("env") or {}
+            calls.append(command[:2])
+            if command[0] == "vulkaninfo" and env.get("VK_DRIVER_FILES"):
+                return subprocess.CompletedProcess(command, 0, stdout="deviceName = NVIDIA GeForce RTX 3070\n")
+            if command[0] == "vulkaninfo":
+                return subprocess.CompletedProcess(command, 1, stdout=(
+                    "ERROR: loader_scanned_icd_add: Could not get 'vkCreateInstance' via "
+                    "'vk_icdGetInstanceProcAddr' for ICD libGLX_nvidia.so.0\n"))
+            return subprocess.CompletedProcess(command, 0, stdout="")
+
+        facts = recipe_run.stage_graphics(self.run_dir(), run=run, icd_folders=(str(self.root / "icd"),),
+                                          lib_folders=(str(libs),))
+        self.assertEqual(facts["repaired_by"], "egl-icd")
+        self.assertTrue(facts["nvidia_listed"])
+        self.assertIsNone(facts["fallback"])
+        self.assertIn("vk_icdGetInstanceProcAddr", facts["attempts"][0]["loader_errors"][0])
+        manifest = json.loads(recipe_run.EGL_ICD.read_text())
+        self.assertEqual(manifest["ICD"]["library_path"], "libEGL_nvidia.so.0")
+        self.assertTrue(recipe_run.EGL_VENDOR.is_file())
+        self.assertEqual(facts["vulkan_env"]["VK_DRIVER_FILES"], str(recipe_run.EGL_ICD))
+        self.assertNotIn("mesa-vulkan-drivers", json.dumps(calls))
+        recipe_run.newer_loader.assert_not_called()
+        # The program is started with that environment, the caller's own on top.
+        self.stage_inputs(dict(SETTINGS, env={"RUST_LOG": "warn"}))
+        started = []
+
+        def start(command, **options):
+            started.append(options["env"])
+            return FakeProcess([BEVY_LOG])
+
+        with mock.patch.object(sys, "stdout", io.StringIO()):
+            recipe_run.stage_run(self.run_dir(), self.inputs, self.pinned_job(), sample=lambda: None, start=start)
+        self.assertEqual(started[0]["VK_DRIVER_FILES"], str(recipe_run.EGL_ICD))
+        self.assertEqual(started[0]["RUST_LOG"], "warn")
+
+    def test_the_newest_loader_package_is_picked_from_the_pool_page(self):
+        page = ('<a href="libvulkan1_1.3.275.0-1build1_amd64.deb">x</a>'
+                '<a href="libvulkan1_1.4.321.0-1_amd64.deb">x</a><a href="libvulkan1_1.4.321.0-1_arm64.deb">x</a>'
+                '<a href="libvulkan-dev_1.4.321.0-1_amd64.deb">x</a>')
+        self.assertEqual(recipe_run.newest_loader_deb(page), "libvulkan1_1.4.321.0-1_amd64.deb")
+        self.assertIsNone(recipe_run.newest_loader_deb("nothing"))
 
     def test_the_log_says_which_adapter_drew_and_how_fast(self):
         found = recipe_run.read_log(BEVY_LOG)
