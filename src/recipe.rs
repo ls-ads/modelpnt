@@ -279,6 +279,7 @@ pub const PRODUCES: &[&str] = &[
     "motion",
     "playtest",
     "video",
+    "audio",
 ];
 /// What one of a batch recipe's input files is to it, so a pipeline can hand
 /// it an earlier step's product without reading the script. `frames` is an
@@ -291,7 +292,7 @@ pub const TAKES: &[&str] = &["image", "mesh", "rig", "prompt", "video", "frames"
 /// of the same word only: a `mesh` a `mesh`, a `rig` a `rig`.
 /// A `report` is measurements of a run, which no later step takes.
 pub const PRODUCT_KINDS: &[&str] = &[
-    "mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report", "video",
+    "mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report", "video", "audio",
 ];
 
 /// The product kind that goes with each of `PRODUCES`: the three mesh-making
@@ -1869,6 +1870,7 @@ mod tests {
                 "minimax-h3-i2v",
                 "mirohand",
                 "momask",
+                "moss-soundeffect-v2",
                 "obs-splat",
                 "pixal3d",
                 "puppeteer",
