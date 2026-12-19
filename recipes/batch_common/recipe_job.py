@@ -18,6 +18,18 @@ def fetch(parser):
     return sorted(files, key=lambda item: item["input"])
 
 
+def many(batch):
+    """The many-items form as modelpnt's summary gives it: the archive
+    staged in place of the one input of its kind, and the archive of
+    products. None for a recipe that states neither."""
+    if "many_takes" not in batch:
+        return None
+    ports = dict(word.split() for word in words(batch["takes"]))
+    (kind, file), (made, archive) = batch["many_takes"].split(), batch["many_product"].split()
+    return {"takes": {"kind": kind, "file": file, "replaces": ports[kind]},
+            "product": {"kind": made, "file": archive, "of": batch["product"].split()[1]}}
+
+
 def job(recipe_dir, colab_id="c-test"):
     parser = configparser.ConfigParser(delimiters=("=",), comment_prefixes=(";", "#"), interpolation=None)
     parser.optionxform = str
@@ -39,5 +51,6 @@ def job(recipe_dir, colab_id="c-test"):
             "produces": batch.get("produces", "object-mesh"), "gated": words(batch["gated"]),
             "pins": pins, "params": params, "fetch": fetch(parser), "unverified": unverified,
             "shared_from": batch.get("shared_from"),
+            "many": many(batch),
         },
     }

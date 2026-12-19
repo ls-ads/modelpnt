@@ -19,6 +19,12 @@
 //! (colab_session.py), and its launcher takes the product as its input
 //! (colab_launcher.py). No client call is needed in between.
 //!
+//! With `many` the chain is of the recipes' many-items forms: the caller
+//! stages one archive of named files, each step works through every item
+//! in one run, and the archive of one step's products is the next step's
+//! input (`BatchRecipe::many_form`). The steps, their folders and their
+//! runs are the same; only the files that pass between them differ.
+//!
 //! On RunPod each step is a Pod of its own, and a Pod costs money, so one
 //! is only ever created by `run_pipeline`, which asks for the powers and
 //! the confirmation a spend needs. `show_pipeline` says when the next step
@@ -277,8 +283,11 @@ fn asked(ops: &Ops, args: &Value) -> Result<(String, Vec<Step>)> {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
+    let many = args["many"] == true;
     let load = |path: String| -> Result<(BatchRecipe, String)> {
         let (recipe, _) = recipe::load_batch(&path).with_context(|| format!("step `{path}`"))?;
+        // The chain is checked and fed as the form it will run in.
+        let recipe = if many { recipe.many_form()? } else { recipe };
         Ok((recipe, path))
     };
     let (name, recipes) = match (args["pipeline"].as_str().filter(|s| !s.is_empty()), listed.is_empty()) {
@@ -480,6 +489,7 @@ fn plan(ops: &Ops, args: &Value) -> Result<Value> {
         "dry_run": true,
         "plan": {
             "pipeline": name, "pipeline_id": place.id(), "bucket": place.bucket, "prefix": place.prefix,
+            "many": args["many"] == true,
             "steps": shown,
             "use": roll_up(&steps),
             "you_stage": caller_inputs(&place, &steps),
@@ -726,10 +736,13 @@ fn begin(ops: &Ops, args: &Value, name: &str, place: &Place, steps: &[Step]) -> 
     let call = json!({
         "pipeline": args["pipeline"], "steps": args["steps"], "bucket": place.bucket, "prefix": place.prefix,
         "target": target, "max_run_s": step_time(args), "confirm": true,
+        "many": if args["many"] == true { json!(true) } else { Value::Null },
+        "secure": if args["secure"] == true { json!(true) } else { Value::Null },
     });
     Ok(json!({
         "pipeline_id": place.id(), "pipeline": name, "target": target,
         "bucket": place.bucket, "prefix": place.prefix, "max_run_s": step_time(args),
+        "many": args["many"] == true,
         "steps": shown, "output_use": roll_up(steps)["output_use"],
         "restrictions": roll_up(steps)["restrictions"],
         "final_product": place.product(steps),
@@ -873,7 +886,7 @@ fn run_on_runpod(
         let started = (outside.batch)(
             "run_batch",
             &json!({"recipe": step.path, "bucket": place.bucket, "prefix": place.step(step),
-                "max_run_s": step_time(args), "confirm": true}),
+                "max_run_s": step_time(args), "secure": args["secure"] == true, "confirm": true}),
         )?;
         if started["staged"] == false {
             return Ok(

@@ -204,12 +204,13 @@ class Script(batch.Script):
                  repeated in result.json
     """
 
-    def __init__(self, file, doc, bodies, product, needs, check=None, extra=None, python=None, licensed=None):
+    def __init__(self, file, doc, bodies, product, needs, check=None, extra=None, python=None, licensed=None,
+                 many=None):
         self.licensed = dict(licensed or {})
         self.more = extra
         self.run = None
         super().__init__(file, doc, bodies, product, needs, mesh=False, check=check, extra=self.facts,
-                         python=python)
+                         python=python, many=many)
 
     def facts(self, recipe):
         found = dict(self.more(recipe)) if self.more else {}

@@ -321,7 +321,7 @@ const SESSION_PARAMS: [Param; 6] = [
 const PIPELINE_ID: Param = must("pipeline_id", TEXT, "The pipeline_id run_pipeline returned.");
 pub const PIPELINE_TARGETS: &[&str] = crate::pipelines::TARGETS;
 /// What a pipeline run is: the same for its plan and for the run.
-const PIPELINE_PARAMS: [Param; 7] = [
+const PIPELINE_PARAMS: [Param; 9] = [
     p(
         "pipeline",
         TEXT,
@@ -363,6 +363,22 @@ const PIPELINE_PARAMS: [Param; 7] = [
         },
         Default::Int(crate::pipelines::STEP_S),
         "Hard stop for each step, in seconds from its own start.",
+    ),
+    or(
+        "many",
+        Kind::Bool,
+        Default::Bool(false),
+        "Run the chain in the recipes' many-items form: you send one archive of named files (items.tar of \
+         NAME.png for an image step) instead of one file, every step works through all of them in one run, and \
+         the final product is an archive. Every step's recipe must have that form. Give each step enough \
+         max_run_s for all the items.",
+    ),
+    or(
+        "secure",
+        Kind::Bool,
+        Default::Bool(false),
+        "On RunPod, take each step's Pod from Secure Cloud only, as run_batch does with secure: for when \
+         Community Cloud has no Pod to give. The price is higher. Ignored on Colab.",
     ),
 ];
 const BATCH_ID: Param = must("batch_id", TEXT, "The batch_id run_batch returned.");
@@ -1044,6 +1060,8 @@ pub const OPS: &[Op] = &[
             PIPELINE_PARAMS[4],
             PIPELINE_PARAMS[5],
             PIPELINE_PARAMS[6],
+            PIPELINE_PARAMS[7],
+            PIPELINE_PARAMS[8],
             COLAB_PROJECT,
             p(
                 "session_id",
