@@ -1457,11 +1457,11 @@ mod tests {
             assert!(unverified.iter().any(|k| k == "runtime"), "{name}: {unverified:?}");
             assert!(recipe.pins.values().all(|v| !v.is_empty()), "{name}");
             let names: Vec<&str> = scripts.iter().map(|(n, _)| n.as_str()).collect();
-            // TRELLIS.2 also carries the helper that builds its own Python environment.
+            // Each also carries the helpers that build its own Python environment.
             let expected: &[&str] = if name == "trellis2-512" {
                 &["run.py", "stages.py", "pinned_env.py", "trellis_env.py"]
             } else {
-                &["run.py", "stages.py"]
+                &["run.py", "stages.py", "batch.py", "py_env.py", "hunyuan_shape.py"]
             };
             assert_eq!(names, expected, "{name}");
             assert!(scripts[1].1.contains(PRIVATE_MARK), "the shared stages know the mark");
