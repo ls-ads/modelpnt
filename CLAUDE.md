@@ -35,6 +35,11 @@ requirements.
   environment or `--env-file`; tests use throwaway values.
 - Nothing secret goes into the ledger, a configuration, an event, a log line
   or an error message. Provider error bodies are reduced to a safe code.
+- Agents and credentials stay on the person's machine; only heavy work goes
+  to a remote host. modelpnt never installs or runs an agent CLI on a worker,
+  Pod or VM, and never copies, syncs, tunnels or relays an API key, login or
+  token to one. A local agent sends heavy commands (builds, renders, captures,
+  model runs) to a host and gets outputs and logs back.
 
 ## Commands
 

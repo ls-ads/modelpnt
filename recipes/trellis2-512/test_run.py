@@ -321,8 +321,12 @@ class TrellisTest(unittest.TestCase):
         for name, value in self.recipe["pins"].items():
             if "UNVERIFIED" not in value and len(value) >= 5:
                 self.assertNotIn(value, dockerfile, name)
-        # The recipe states no image until one has been built and its digest read.
-        self.assertNotIn("\nrunpod_image", (HERE / "recipe.ini").read_text(encoding="utf-8"))
+        # An image the recipe names is one a build pushed: pinned by digest,
+        # never by a tag alone.
+        named = [line for line in (HERE / "recipe.ini").read_text(encoding="utf-8").splitlines()
+                 if line.startswith("runpod_image")]
+        for line in named:
+            self.assertRegex(line, r"^runpod_image = \S+/\S+@sha256:[0-9a-f]{64}$")
 
     def test_stopping_after_install_never_looks_like_a_model_run(self):
         self.assertEqual(recipe_run.stop_after(self.recipe), "none")

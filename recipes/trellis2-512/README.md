@@ -41,9 +41,9 @@ On a fresh RunPod Pod the install stage is most of a run: 1098 s of the live run
 
 A run on the image uses its environment only when the marker the build left (`/opt/modelpnt/prebuilt/trellis2-512/.modelpnt-prebuilt.json`) names this recipe and exactly its current pins, the built folders are there and the environment's own version check passes. On anything else it installs as usual and `result.json` says why under `image.fallback`. So after a pin changes, the image is simply not used until it is rebuilt.
 
-The recipe names no image yet, because none has been built. Two steps make it use one:
+The recipe names the image built from commit 29b28bf. A run on RunPod starts from it and skips the install stage when the image's recorded pins match the recipe's; it has not yet run on a Pod, so whether pulling it is faster than installing is unmeasured. To rebuild it:
 
-1. In the repository's Actions tab, run **Recipe images** by hand with `recipe` = `trellis2-512` and `dockerfile` = `image/Dockerfile` (`tag` is not used for this kind). It pushes `ghcr.io/OWNER/REPO-trellis2-512:SHORTCOMMIT` and prints in its summary the line to paste, `runpod_image = ghcr.io/...@sha256:...`. The first time, the new package is private: set it public once in its package settings, or a Pod cannot pull it.
+1. In the repository's Actions tab, run **Recipe images** by hand with `recipe` = `trellis2-512` and `dockerfile` = `image/Dockerfile` (`tag` is not used for this kind). It pushes `ghcr.io/OWNER/REPO-trellis2-512:SHORTCOMMIT` and prints in its summary the line to paste, `runpod_image = ghcr.io/...@sha256:...`. The new package may be private: if a Pod cannot pull it anonymously, set it public once in its package settings. The first build, from commit 29b28bf, took 32 minutes on a standard runner (about 22 of them the install stage, giving a 7.4 GB environment) and was pullable anonymously without any change.
 2. Paste that line under `[batch]` in `recipe.ini` and commit. `batch plan` then shows the image and `prebuilt_image: true`.
 
 After any change to `[pins]` or to how the install stage builds, run step 1 again and paste the new digest. A run given the old image installs as before and says so.
