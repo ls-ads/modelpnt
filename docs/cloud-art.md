@@ -39,6 +39,8 @@ dino/model.safetensors = facebook/dinov3-vitl16-pretrain-lvd1689m ea8dc2863c51be
 
 The input is one of `[batch] inputs`. The revision is a full 40-digit commit. The pin is `sha256:` with the file's SHA-256 (what Hugging Face lists for a large file), `blob:` with its Git blob id (what it lists for a small one), or both. A line with a branch name, a path that leaves the repository, no pin, or a value that starts with `UNVERIFIED` is refused when the recipe is read. Public weights can be declared the same way. A recipe without the section has its inputs staged by hand.
 
+An optional `[batch] shared_from = FILE` names one of the recipe's own JSON inputs. That file's `shared` object may then name further inputs that are staged under other prefixes of the same bucket, each with the SHA-256 its bytes must have: `"shared": {"data.tar.gz": {"prefix": "playtest/data-3f2a", "sha256": "..."}}`. The launcher reads each from `PREFIX/inputs/NAME`, in place, and ends the run before the entry script starts when one is missing or has other bytes. A name the recipe already lists under `inputs` cannot be replaced this way, and nothing outside an `inputs/` folder of the run's bucket can be named. `headless-app` uses it for a data archive that many builds share; a recipe without the line reads its own prefix only.
+
 Deploy, fanout, cache and the other endpoint operations refuse a batch recipe in one line. `colab run --recipe` refuses an endpoint recipe the same way. Batch recipes load by path only. None is compiled in until it has run for real.
 
 ## Before spending

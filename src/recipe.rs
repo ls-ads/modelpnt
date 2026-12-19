@@ -383,6 +383,12 @@ pub struct BatchRecipe {
     /// graphics libraries (Vulkan, OpenGL) as well as its compute ones, for
     /// a program that draws. False when the recipe does not say.
     pub graphics: bool,
+    /// `[batch] shared_from`: the one JSON input whose `shared` object may
+    /// name further inputs staged under other prefixes of the same bucket,
+    /// each with its SHA-256, so a large file is uploaded once and read by
+    /// many runs (`fetch_shared` in colab_launcher.py). None when the
+    /// recipe does not say, and then a run reads its own prefix only.
+    pub shared_from: Option<String>,
 }
 
 /// One file a batch recipe lets modelpnt download for the person: where it
@@ -658,6 +664,12 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
                 .ok_or_else(|| anyhow!("[batch] `runpod_disk_gb` is a number of GB, 10 to 2000"))?,
         ),
     };
+    let shared_from = body.get("shared_from").cloned();
+    if let Some(name) = &shared_from
+        && !(inputs.contains(name) && name.ends_with(".json"))
+    {
+        bail!("[batch] `shared_from` is one of `inputs`, a .json file");
+    }
     Ok(BatchRecipe {
         name: field(head, "name", "recipe")?,
         title: head.get("title").cloned().unwrap_or_default(),
@@ -686,6 +698,7 @@ pub fn parse_batch(text: &str) -> Result<BatchRecipe> {
         runpod_gpus: body.get("runpod_gpus").map(|value| words(value)).unwrap_or_default(),
         runpod_disk_gb,
         graphics: body.get("graphics").is_some_and(|v| v == "true"),
+        shared_from,
     })
 }
 
@@ -784,6 +797,7 @@ impl BatchRecipe {
             "gated": self.gated, "pins": self.pins, "params": self.params,
             "fetch": self.fetch.iter().map(Fetch::summary).collect::<Vec<_>>(),
             "unverified": self.unverified(),
+            "shared_from": self.shared_from,
         })
     }
 }
@@ -1133,6 +1147,24 @@ mod tests {
                 .graphics
         );
         assert!(parse_batch(&(BATCH.to_string() + "runpod_disk_gb = 5\n")).is_err());
+    }
+
+    /// Only a JSON file the recipe already takes may name inputs kept
+    /// under other prefixes, and the launcher is told which one.
+    #[test]
+    fn a_batch_recipe_may_name_the_input_that_lists_shared_files() {
+        let plain = parse_batch(BATCH).unwrap();
+        assert!(plain.shared_from.is_none() && plain.summary()["shared_from"].is_null());
+        let two = BATCH.replace("inputs = source.png", "inputs = source.png, run.json");
+        let shared = parse_batch(&(two.clone() + "shared_from = run.json\n")).unwrap();
+        assert_eq!(shared.summary()["shared_from"], "run.json");
+        for bad in ["other.json", "source.png"] {
+            let error = parse_batch(&format!("{two}shared_from = {bad}\n")).unwrap_err();
+            assert!(
+                error.to_string().contains("`shared_from` is one of `inputs`"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

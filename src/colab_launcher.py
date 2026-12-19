@@ -30,6 +30,11 @@ that time, or `linger_s` after the run ended with its outputs stored. See
 `unassign`. A run queued in a session (modelpnt_session.py) is started by
 the session's supervisor, which owns the runtime's release.
 
+A recipe may name one of its JSON inputs as `shared_from`. That file's
+`shared` object then names further inputs kept under other prefixes of the
+same bucket, each with the SHA-256 its bytes must have, so a large file
+that many runs read is uploaded once. See `fetch_shared`.
+
 A job may name `work_dir`, a folder that outlives the run so a later run of
 the same recipe finds what was installed there, and `cache_prefix`, a
 folder of the bucket where a built environment is kept between runtimes
@@ -277,15 +282,91 @@ def link_input(store, job, run):
     return name
 
 
-def pull(store, job, run):
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        while chunk := source.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# A prefix as modelpnt itself accepts one: plain parts, none hidden.
+SHARED_PREFIX = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*")
+MAX_SHARED = 8
+
+
+def shared_inputs(job, run):
+    """The inputs a run reads from other prefixes of its bucket, as
+    (name, prefix, sha256). The recipe says which of its JSON inputs may
+    name them (`shared_from`); that file's `shared` object maps an input's
+    name to the prefix it is staged under and the SHA-256 it must have:
+
+        "shared": {"data.tar.gz": {"prefix": "playtest/data-3f2a", "sha256": "3f2a..."}}
+
+    Each is read from PREFIX/inputs/NAME, the one folder callers stage
+    inputs in, so the file can name nothing else in the bucket: no run's
+    outputs, no other folder. A name the recipe already declares cannot be
+    replaced this way. Anything else than this shape is refused."""
+    source = (job.get("recipe") or {}).get("shared_from")
+    if not source:
+        return []
+    described = read_json(run / "inputs" / source)
+    wanted = described.get("shared") if isinstance(described, dict) else None
+    if wanted is None:
+        return []
+    if not isinstance(wanted, dict) or len(wanted) > MAX_SHARED:
+        raise ValueError(f"`shared` in {source} maps at most {MAX_SHARED} input names to a prefix and a sha256")
+    found = []
+    for name, entry in sorted(wanted.items()):
+        if not inside(name) or name in job.get("inputs", []):
+            raise ValueError("unexpected shared input name")
+        if not isinstance(entry, dict) or set(entry) != {"prefix", "sha256"}:
+            raise ValueError(f"shared input {name} needs `prefix` and `sha256`, and nothing else")
+        prefix, digest = entry["prefix"], entry["sha256"]
+        if not isinstance(prefix, str) or len(prefix) > 200 or not SHARED_PREFIX.fullmatch(prefix):
+            raise ValueError(f"shared input {name}: prefix is a path of plain names")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"shared input {name}: sha256 is 64 lower-case hex digits")
+        found.append((name, prefix, digest))
+    return found
+
+
+def fetch_shared(store, job, run):
+    """Fetch each shared input and hold it to its SHA-256. One that is not
+    there, or is not the bytes run.json promised, ends the run before the
+    entry script starts, and the wrong bytes are not left behind. Nothing
+    is copied into this run's own prefix: reading it in place is the
+    point. Returns what was fetched, for the record."""
+    fetched = []
+    for name, prefix, digest in shared_inputs(job, run):
+        target = run / "inputs" / name
+        try:
+            Store(store.bucket, prefix, store.token).fetch(f"inputs/{name}", target)
+        except StoreError as error:
+            if error.code == 404:
+                raise ValueError(f"no shared input {name} under the prefix its run names") from None
+            raise
+        if file_sha256(target) != digest:
+            target.unlink()
+            raise ValueError(f"wrong SHA-256 for shared input {name}")
+        fetched.append({"name": name, "prefix": prefix, "sha256": digest, "bytes": target.stat().st_size})
+    return fetched
+
+
+def pull(store, job, run, storage=None):
     """Fetch the declared inputs, and whatever an earlier run of this
-    prefix already uploaded, so finished stages can be proven and skipped."""
+    prefix already uploaded, so finished stages can be proven and skipped.
+    `storage`, the run's storage record, is told which shared inputs came
+    from elsewhere in the bucket."""
     linked = link_input(store, job, run)
     for name in job.get("inputs", []):
         if not inside(name):
             raise ValueError("unexpected input name")
         if name != linked:
             store.fetch(f"inputs/{name}", run / "inputs" / name)
+    shared = fetch_shared(store, job, run)
+    if shared and storage is not None:
+        storage["shared"] = shared
     restored = 0
     for name, _size in store.names(job["out_name"]):
         if inside(name):
@@ -429,7 +510,7 @@ def watch(run, token, tick=None, limit=None):
         check_quarantine(job)
         if job.get("bucket") and bearer(token):
             store = Store(job["bucket"], job["prefix"], token)
-            storage["restored"] = pull(store, job, run)
+            storage["restored"] = pull(store, job, run, storage)
             storage["state"] = "ok"
         elif job.get("inputs"):
             raise ValueError("inputs need a bucket and a storage token")
