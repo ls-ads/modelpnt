@@ -279,6 +279,7 @@ pub const PRODUCES: &[&str] = &[
     "motion",
     "playtest",
     "video",
+    "audio",
 ];
 /// What one of a batch recipe's input files is to it, so a pipeline can hand
 /// it an earlier step's product without reading the script. `frames` is an
@@ -291,7 +292,7 @@ pub const TAKES: &[&str] = &["image", "mesh", "rig", "prompt", "video", "frames"
 /// of the same word only: a `mesh` a `mesh`, a `rig` a `rig`.
 /// A `report` is measurements of a run, which no later step takes.
 pub const PRODUCT_KINDS: &[&str] = &[
-    "mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report", "video",
+    "mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report", "video", "audio",
 ];
 
 /// The product kind that goes with each of `PRODUCES`: the three mesh-making
@@ -1601,6 +1602,18 @@ mod tests {
             if recipe.produces == "retopology" {
                 continue;
             }
+            // Stable Audio's gated weights are its own checkpoint, pinned
+            // the same way; the recipe's own tests hold each file.
+            if recipe.name == "stable-audio-3" {
+                assert!(
+                    recipe
+                        .fetch
+                        .iter()
+                        .all(|f| f.repo == recipe.checkpoint && f.revision == recipe.revision)
+                );
+                assert!(recipe.gated.contains(&recipe.checkpoint) && recipe.gated.len() == 1);
+                continue;
+            }
             // The three DINOv3 files, from the repository and commit the
             // recipe already pins by name.
             let inputs: Vec<&str> = recipe.fetch.iter().map(|f| f.input.as_str()).collect();
@@ -1627,7 +1640,14 @@ mod tests {
         declaring.sort();
         assert_eq!(
             declaring,
-            ["bpt", "meshanything", "meshanything-v2", "pixal3d", "trellis2-512"]
+            [
+                "bpt",
+                "meshanything",
+                "meshanything-v2",
+                "pixal3d",
+                "stable-audio-3",
+                "trellis2-512"
+            ]
         );
     }
 
@@ -1874,6 +1894,7 @@ mod tests {
                 "puppeteer",
                 "puppeteer-anim",
                 "skintokens",
+                "stable-audio-3",
                 "stable-fast-3d",
                 "stable-point-aware-3d",
                 "trellis2-512",
