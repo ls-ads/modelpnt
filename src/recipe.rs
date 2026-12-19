@@ -265,7 +265,8 @@ pub const OUTPUT_USES: &[&str] = &["releasable", "owner-accepted", "private-stud
 /// `retopology` is a low-poly mesh rebuilt from a dense one: it takes
 /// another recipe's mesh, where `refiner` takes a mesh and its image.
 /// `playtest` runs the caller's own program and reports on the run: it has
-/// no model, so its `checkpoint` and `revision` are `none`.
+/// no model, so its `checkpoint` and `revision` are `none`. `video` is a
+/// clip, which a step that follows a video takes as its `video` input.
 pub const PRODUCES: &[&str] = &[
     "object-mesh",
     "refiner",
@@ -277,6 +278,7 @@ pub const PRODUCES: &[&str] = &[
     "rig",
     "motion",
     "playtest",
+    "video",
 ];
 /// What one of a batch recipe's input files is to it, so a pipeline can hand
 /// it an earlier step's product without reading the script. `frames` is an
@@ -288,7 +290,9 @@ pub const TAKES: &[&str] = &["image", "mesh", "rig", "prompt", "video", "frames"
 /// The kinds of primary output file. A product fills a later step's input
 /// of the same word only: a `mesh` a `mesh`, a `rig` a `rig`.
 /// A `report` is measurements of a run, which no later step takes.
-pub const PRODUCT_KINDS: &[&str] = &["mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report"];
+pub const PRODUCT_KINDS: &[&str] = &[
+    "mesh", "rig", "motion", "splat", "scene", "hair", "hands", "report", "video",
+];
 
 /// The product kind that goes with each of `PRODUCES`: the three mesh-making
 /// sorts of recipe all hand on a mesh, and the rest are named alike.
@@ -1675,6 +1679,7 @@ mod tests {
                 "mdm",
                 "meshanything",
                 "meshanything-v2",
+                "minimax-h3-i2v",
                 "mirohand",
                 "momask",
                 "pixal3d",

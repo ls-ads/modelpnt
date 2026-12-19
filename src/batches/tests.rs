@@ -17,6 +17,8 @@ const TOKEN: &str = "ya29.SENTINEL-storage-token";
 const PLAIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/stable-point-aware-3d/recipe.ini");
 /// One whose licence excludes territories: 10 GB.
 const HUNYUAN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/hunyuan3d-21/recipe.ini");
+/// One whose licence excludes the United States as well: 80 GB.
+const US_EXCLUDED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/minimax-h3-i2v/recipe.ini");
 const PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStandInPublicKeyStandInPublicKeyStandIn";
 const RTX4090: &str = "NVIDIA GeForce RTX 4090";
 
@@ -1104,6 +1106,39 @@ fn an_unconstrained_run_says_its_place_is_not_chosen_and_records_what_runpod_rep
         (&Value::Null, &json!("unknown"))
     );
     assert!(location["excluded"].is_null());
+}
+
+/// A licence may exclude more than the shared list: this recipe's adds the
+/// United States, so the owner's own country is as barred as the Union.
+#[test]
+fn a_recipe_may_rule_out_further_countries_of_its_own() {
+    let wider = |extra: Value| {
+        let mut args = args(extra);
+        args["recipe"] = json!(US_EXCLUDED);
+        job(&args)
+    };
+    let work = wider(json!({})).unwrap();
+    assert_eq!(work.also_excluded, ["US"]);
+    for country in ["US", "FR", "GB", "KR"] {
+        assert!(work.excludes(country) && !work.admits(country), "{country}");
+    }
+    for country in ["CA", "JP", "IS"] {
+        assert!(!work.excludes(country) && work.admits(country), "{country}");
+    }
+    assert!(work.excluded_countries().contains(&"US") && work.excluded_countries().len() == 30);
+    assert!(work.placement_reason().contains("South Korea, nor in US"));
+    // A Pod found in Texas is recorded as in an excluded country, which
+    // is what stops the launcher before the entry script.
+    assert_eq!(location(&work, Some("US-TX-3"))["excluded"], true);
+    assert_eq!(location(&work, Some("CA-MTL-1"))["excluded"], false);
+    // Asking for the United States outright is refused before RunPod is asked.
+    let error = wider(json!({"countries": "US"})).err().unwrap().to_string();
+    assert!(error.contains("grants nothing in US"), "{error}");
+    // The shared list alone leaves the United States open, as before.
+    let mut tencent = args(json!({"countries": "US"}));
+    tencent["recipe"] = json!(HUNYUAN);
+    let tencent = job(&tencent).unwrap();
+    assert!(tencent.also_excluded.is_empty() && tencent.admits("US"));
 }
 
 #[test]
