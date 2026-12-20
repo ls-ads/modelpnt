@@ -868,6 +868,10 @@ impl ColabCommand {
 #[derive(clap::Args)]
 struct BatchSpec {
     #[arg(long)]
+    local_dir: Option<String>,
+    #[arg(long)]
+    expect_hourly: Option<String>,
+    #[arg(long)]
     bucket: Option<String>,
     #[arg(long)]
     prefix: Option<String>,
@@ -883,8 +887,10 @@ struct BatchSpec {
 
 impl BatchSpec {
     fn args(self, recipe: Option<&str>) -> Value {
-        modelpnt::table::compact(json!({"recipe": recipe, "bucket": self.bucket, "prefix": self.prefix,
-            "max_run_s": self.max_run_s, "gpu": self.gpu, "secure": self.secure, "countries": self.countries}))
+        modelpnt::table::compact(
+            json!({"local_dir": self.local_dir, "expect_hourly": self.expect_hourly,"recipe": recipe, "bucket": self.bucket, "prefix": self.prefix,
+            "max_run_s": self.max_run_s, "gpu": self.gpu, "secure": self.secure, "countries": self.countries}),
+        )
     }
 }
 

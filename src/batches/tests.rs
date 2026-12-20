@@ -217,7 +217,9 @@ impl Outside for Fake {
     fn python(&self, _: &Instance, token: &str, program: &str) -> Result<String> {
         ensure!(self.ssh_up.get(), "ssh: connection refused");
         self.calls.borrow_mut().push((token.to_string(), program.to_string()));
-        Ok(if program.contains("'--status'") {
+        Ok(if program.contains("b64encode(block)") {
+            json!({"data":"YWJj","size":3,"digest": if self.status.borrow()["corrupt"] == true {"bad".to_string()} else {format!("{:x}",Sha256::digest(b"abc"))}}).to_string()
+        } else if program.contains("'--status'") {
             match self.launched.get() {
                 true => self.status.borrow().to_string(),
                 false => String::new(),
@@ -1513,3 +1515,47 @@ fn recipe_environment_images_are_built_by_hand_by_the_one_recipe_images_workflow
 
 /// RunPod sessions, on the same stand-ins.
 mod sessions;
+
+#[test]
+fn local_launch_and_collection_use_no_bucket_or_token_even_after_boot() {
+    let world = world_as("cli:script", &[(STORAGE_TOKEN, "")]);
+    let dir = crate::folders::sandbox().unwrap().join(colab_jobs::request_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let args = json!({"local_dir":dir,"recipe":concat!(env!("CARGO_MANIFEST_DIR"),"/recipes/grog3d/recipe.ini"),
+        "gpu":"NVIDIA A40","bucket":null,"prefix":null,"expect_hourly":"0.40"});
+    assert!(world.run(args.clone()).is_err());
+    for name in ["view-0.png", "view-1.png"] {
+        std::fs::write(dir.join(name), [0, 255]).unwrap();
+    }
+    let mut changed = args.clone();
+    changed["expect_hourly"] = json!("0.41");
+    assert!(world.run(changed).unwrap_err().to_string().contains("price changed"));
+    assert!(world.created().is_empty());
+    world.fake.ssh_up.set(false);
+    let start = world.run(args).unwrap();
+    assert_eq!(start["state"], "booting");
+    let id = &start["batch_id"];
+    world.fake.ssh_up.set(true);
+    assert_eq!(world.show(id, json!({})).unwrap()["state"], "running");
+    assert!(world.show(id, json!({"upload":true})).is_err());
+    *world.fake.status.borrow_mut() = json!({"state":"finished","storage":{"state":"local"},"corrupt":true});
+    assert!(world.show(id, json!({})).unwrap_err().to_string().contains("SHA-256"));
+    assert!(!dir.join(id.as_str().unwrap()).exists());
+    assert_eq!(world.pods().len(), 1);
+    world.fake.status.borrow_mut()["corrupt"] = json!(false);
+    let end = world.show(id, json!({})).unwrap();
+    assert_eq!(end["state"], "finished");
+    assert!(world.pods().is_empty());
+    assert_eq!(
+        std::fs::read(dir.join(id.as_str().unwrap()).join("scene.tar")).unwrap(),
+        b"abc"
+    );
+    assert!(
+        world
+            .fake
+            .calls
+            .borrow()
+            .iter()
+            .all(|(token, p)| token.is_empty() && !p.contains(TOKEN) && !p.contains("'--upload'"))
+    );
+}

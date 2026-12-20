@@ -687,7 +687,18 @@ def watch(run, token, tick=None, limit=None):
         write_json(out / "runtime_location.json", location)
         save()
         check_quarantine(job)
-        if job.get("bucket") and bearer(token):
+        if job.get("local_transfer"):
+            if token or job.get("bucket") or job.get("release_file"):
+                raise ValueError("local transfer requires an isolated job")
+            packed = run / "modelpnt_inputs.json"
+            data = read_json(packed)
+            for name in job["inputs"]:
+                if not inside(name) or Path(name).name != name:
+                    raise ValueError("unexpected local input name")
+                (run / "inputs" / name).write_bytes(base64.b64decode(data[name], validate=True))
+            packed.unlink()
+            storage.update(state="local", restored=len(data))
+        elif job.get("bucket") and bearer(token):
             store = Store(job["bucket"], job["prefix"], token)
 
             def restoring(facts):

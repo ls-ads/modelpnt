@@ -130,6 +130,8 @@ impl Outside for Live<'_> {
 /// One run, worked out from the arguments before anything is asked of
 /// RunPod.
 struct Job {
+    local: Option<local::Transfer>,
+    expect_hourly: Option<f64>,
     recipe: BatchRecipe,
     /// The recipe file as it was named, so a later call can start the run.
     recipe_path: String,
@@ -153,12 +155,28 @@ fn job(args: &Value) -> Result<Job> {
     let recipe_path = text("recipe").context("a batch run needs a batch recipe: give its recipe.ini")?;
     let (recipe, scripts) = recipe::load_batch(recipe_path)?;
     let (bucket, prefix) = (text("bucket").unwrap_or_default(), text("prefix").unwrap_or_default());
+    let local = args
+        .get("local_dir")
+        .filter(|v| !v.is_null())
+        .map(|dir| {
+            ensure!(
+                bucket.is_empty() && prefix.is_empty(),
+                "local transfer cannot use a bucket or prefix"
+            );
+            local::Transfer::read(dir.as_str().context("expected local directory")?, &recipe)
+        })
+        .transpose()?;
+    let expect_hourly = text("expect_hourly").map(str::parse::<f64>).transpose()?;
     ensure!(
-        storage::bucket_name(bucket),
+        expect_hourly.is_none_or(|p| p.is_finite() && p > 0.),
+        "expected a positive hourly price"
+    );
+    ensure!(
+        local.is_some() || storage::bucket_name(bucket),
         "bucket is a Cloud Storage bucket name, without gs://"
     );
     ensure!(
-        storage::prefix_name(prefix),
+        local.is_some() || storage::prefix_name(prefix),
         "prefix is a path of plain names, such as art/stump-01"
     );
     let max_run_s = args["max_run_s"]
@@ -189,6 +207,8 @@ fn job(args: &Value) -> Result<Job> {
         );
     }
     Ok(Job {
+        local,
+        expect_hourly,
         recipe,
         recipe_path: recipe_path.to_string(),
         scripts,
@@ -206,6 +226,10 @@ impl Job {
     /// What identifies the scripts, so a later call can tell they changed.
     fn digest(&self) -> String {
         let mut hash = Sha256::new();
+        if let Some(local) = &self.local {
+            hash.update(local.packed.as_bytes());
+            hash.update(self.recipe.summary().to_string());
+        }
         for (name, text) in &self.scripts {
             hash.update(name.as_bytes());
             hash.update([0]);
@@ -668,8 +692,14 @@ fn job_file(detail: &Value, recipe: &BatchRecipe, entry: &str) -> Value {
         file["prebuilt_image"] = detail["image"].clone();
         file["work_dir"] = json!(format!("{PREBUILT_ROOT}/{}", recipe.name));
     }
+    if detail["local_dir"].is_string() {
+        file["local_transfer"] = json!(true);
+        file["release_file"] = Value::Null;
+    }
     file
 }
+
+mod local;
 
 /// One run as the ledger knows it: what its latest record says.
 struct Run {
@@ -718,6 +748,7 @@ impl Run {
             "gpu": self.detail["gpu"], "cloud": self.detail["cloud"],
             "usd_per_hour": self.detail["usd_per_hour"], "max_cost_usd": self.detail["max_cost_usd"],
             "recipe": self.detail["recipe"], "output_use": self.detail["output_use"],
+            "local_dir": self.detail["local_dir"], "results": self.detail["results"],
             "bucket": self.detail["bucket"], "prefix": self.detail["prefix"],
             "output_folder": self.detail["output_folder"], "reason": self.detail["reason"],
             "location": self.detail["location"],
@@ -811,6 +842,9 @@ fn remove_pods(ops: &Ops, runpod: &Runpod, run: &mut Run) -> Result<Vec<String>>
 /// upload. Only what the launcher is known to report is kept. None when
 /// the bucket cannot be read or holds no such file.
 fn stored_end(ops: &Ops, run: &Run) -> Option<Value> {
+    if run.detail["local_dir"].is_string() {
+        return None;
+    }
     let bucket = storage::Bucket::new(&ops.settings, run.text("bucket"), run.text("prefix")).ok()?;
     let status = bucket.run_status(run.text("output_folder")).ok()??;
     // An earlier run of the same prefix leaves its own status behind.
@@ -933,10 +967,11 @@ fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job) -> Result<
         "pod_name": pod_name(&job.recipe.name, "b-RUN", stop_at),
         "bucket": job.bucket, "prefix": job.prefix,
         "output_folder": job.recipe.output_folder(),
+        "local_dir": job.local.as_ref().map(|l| &l.root),
         "inputs": job.staging_plan(ops),
         "sha256": job.digest(),
-        "lifetime": "the Pod is terminated when the run ends and its outputs are stored, and at max_run_s from the \
-                     request at the latest: by its own command, by RunPod's stop time, and by the next batch command",
+        "lifetime": if job.local.is_some() { local::NEXT } else { "the Pod is terminated when the run ends and its outputs are stored, and at max_run_s from the \
+                     request at the latest: by its own command, by RunPod's stop time, and by the next batch command" },
     }))
 }
 
@@ -971,6 +1006,10 @@ fn start_on(outside: &dyn Outside, run: &Run, pod: &Instance, token: &str, job: 
             job_file(&run.detail, &job.recipe, &job.scripts[0].0).to_string(),
         ),
     ];
+    if let Some(local) = &job.local {
+        ensure!(token.is_empty(), "local transfer never sends storage credentials");
+        files.push(("modelpnt_inputs.json".into(), local.packed.clone()));
+    }
     files.extend(job.scripts.iter().cloned());
     let printed = outside
         .python(pod, token, &colab_jobs::bootstrap(&dir, &files))
@@ -1020,11 +1059,19 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
     let asked = Instant::now();
     // Everything that can be refused before a Pod exists is refused first.
     let survey = job.survey(ops)?;
-    let token = required_token(ops)?;
+    let token = if job.local.is_some() {
+        String::new()
+    } else {
+        required_token(ops)?
+    };
     // A Pod that cannot be reached over SSH bills until it is given up.
     let public_key = outside.public_key()?;
     if let Some(busy) = ledger_runs(ops)?.iter().find(|run| {
-        run.open() && !run.pod_gone() && run.text("bucket") == job.bucket && run.text("prefix") == job.prefix
+        run.open()
+            && !run.pod_gone()
+            && run.detail["local_dir"] == json!(job.local.as_ref().map(|l| &l.root))
+            && run.text("bucket") == job.bucket
+            && run.text("prefix") == job.prefix
     }) {
         bail!(
             "batch {} is already running for gs://{}/{}: see batch show, or batch stop it first",
@@ -1035,6 +1082,13 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
     }
     let choice = choose(job, &offers(runpod, job)?)?;
     let gpu = choice.chosen;
+    if let Some(price) = job.expect_hourly {
+        ensure!(
+            gpu.usd_per_hour == price,
+            "GPU price changed to {} USD/hour; re-plan before running",
+            gpu.usd_per_hour
+        );
+    }
     let (data_centers, countries) = sites(job, &gpu);
     let balance = outside
         .balance_usd()
@@ -1068,6 +1122,7 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
         time: now(),
         detail: json!({
             "batch_id": batch_id, "pod_name": name, "recipe": job.recipe.name, "recipe_path": job.recipe_path,
+            "local_dir": job.local.as_ref().map(|l| &l.root), "local_outputs": job.recipe.outputs,
             "sha256": job.digest(), "output_use": job.recipe.output_use,
             "bucket": job.bucket, "prefix": job.prefix, "output_folder": job.recipe.output_folder(),
             "max_run_s": job.max_run_s, "stop_at_unix": stop_at, "stop_at": stop_text,
@@ -1159,6 +1214,12 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
         // word for the list is "preferred", so its answer is checked, and
         // a Pod anywhere else, or nowhere it will name, is terminated.
         .and_then(|()| {
+            if let Some(price) = job.expect_hourly {
+                ensure!(
+                    pod.cost_per_hr == Some(price),
+                    "created Pod did not confirm the expected hourly price"
+                );
+            }
             let landed = pod.data_center.as_deref().unwrap_or_default();
             ensure!(
                 !job.constrained() || data_centers.iter().any(|id| id == landed),
@@ -1189,9 +1250,9 @@ fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Durat
             "batch_id": batch_id, "pod_id": pod.id, "pod_name": name, "state": "running",
             "gpu": offer(&gpu), "max_cost_usd": cents_up(most), "stop_at": stop_text,
             "max_run_s": job.max_run_s, "output_folder": job.recipe.output_folder(), "inputs": staged,
-            "next": "nothing more is needed for the run to finish: the Pod ends itself once the run has ended and \
+            "next": if job.local.is_some() {local::NEXT} else { "nothing more is needed for the run to finish: the Pod ends itself once the run has ended and \
                      its outputs are stored, and at stop_at at the latest. show_batch reads progress; the ledger \
-                     says running until a show_batch sees the end",
+                     says running until a show_batch sees the end" },
         })),
         // An agent's call is short and a Pod takes minutes to pull its
         // image: the next show_batch starts the run on it.
@@ -1244,7 +1305,7 @@ fn booting_next(run: &Run) -> String {
 fn reload(run: &Run) -> Result<Job> {
     let job = job(&json!({
         "recipe": run.text("recipe_path"), "bucket": run.text("bucket"), "prefix": run.text("prefix"),
-        "max_run_s": run.detail["max_run_s"],
+        "max_run_s": run.detail["max_run_s"], "local_dir": run.detail["local_dir"],
     }))?;
     ensure!(
         job.digest() == run.text("sha256"),
@@ -1256,6 +1317,11 @@ fn reload(run: &Run) -> Result<Job> {
 
 fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Result<Value> {
     let mut run = find_run(ops, args["batch_id"].as_str().unwrap_or_default())?;
+    let local = run.detail["local_dir"].is_string();
+    if local {
+        ensure!(!ops.actor.starts_with("mcp"), "local transfers require the CLI");
+        ensure!(args["upload"] != true, "local transfers do not use bucket uploads");
+    }
     let output = args["output"].as_str().unwrap_or_default().to_string();
     ensure!(
         output.is_empty() || colab_jobs::plain_path(&output),
@@ -1297,6 +1363,9 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
                 result[key] = stored[key].clone();
             }
         }
+        if local {
+            return Ok(result);
+        }
         result["results"] = json!(format!(
             "gs://{}/{}/{}/",
             run.text("bucket"),
@@ -1307,7 +1376,13 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
     };
     // A long run outlives the token it started with, so an upload asked
     // for here is made with a token minted now; so is a late start.
-    let fresh = |needed: bool| -> Result<String> { if needed { required_token(ops) } else { Ok(String::new()) } };
+    let fresh = |needed: bool| -> Result<String> {
+        if needed && !local {
+            required_token(ops)
+        } else {
+            Ok(String::new())
+        }
+    };
     if run.outcome == "booting" {
         let job = reload(&run)?;
         if let Some(waiting) = start_on(outside, &run, &pod, &fresh(true)?, &job)? {
@@ -1340,6 +1415,24 @@ fn show(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, args: &Value) -> Resu
             .with_context(|| format!("cannot read batch {batch_id} on Pod {pod_id}"))
     };
     let mut seen = read()?;
+    if local {
+        let mut result = run.summary();
+        if let Some(outcome) = outcome_of(seen["state"].as_str().unwrap_or_default()) {
+            let path = local::collect(outside, &pod, &run, outcome == "ok")?;
+            run.note(ops, Some(outcome), json!({"results":path}))?;
+            remove_pods(ops, runpod, &mut run)?;
+            run.note(ops, None, json!({"pod":"gone"}))?;
+            result = run.summary();
+        } else {
+            result["next"] = json!(local::NEXT);
+        }
+        for key in REPORTED {
+            if !seen[*key].is_null() {
+                result[*key] = seen[*key].clone();
+            }
+        }
+        return Ok(result);
+    }
     let unstored = |seen: &Value| {
         outcome_of(seen["state"].as_str().unwrap_or_default()).is_some() && seen["storage"]["state"] != "ok"
     };
@@ -1430,6 +1523,10 @@ fn stop(ops: &Ops, runpod: &Runpod, args: &Value) -> Result<Value> {
 /// the Pod before it must answer: short for an agent, long for a person.
 pub fn call(ops: &Ops, tool: &str, args: &Value, time: Duration) -> Result<Value> {
     // Everything that can be refused without the network is refused first.
+    ensure!(
+        !ops.actor.starts_with("mcp") || args.get("local_dir").is_none(),
+        "local transfers require the CLI"
+    );
     let work = match tool {
         "plan_batch" | "run_batch" => Some(job(args)?),
         "show_batch" | "stop_batch" => {

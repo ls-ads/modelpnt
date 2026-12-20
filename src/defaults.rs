@@ -203,6 +203,7 @@ fn takes(op: &Op, args: &Value, param: &str) -> Option<bool> {
             wanted.then_some(false)
         }
         "bucket" if op.name == "send_input" => Some(true),
+        "bucket" | "prefix" if matches!(op.name, "plan_batch" | "run_batch") && given("local_dir") => None,
         "bucket" | "prefix" if PLACE_OPS.contains(&op.name) => Some(true),
         "max_life_s" if SESSION_OPS.contains(&op.name) => Some(true),
         "idle_s" | "slots" if SESSION_OPS.contains(&op.name) => Some(false),

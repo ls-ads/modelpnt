@@ -133,6 +133,25 @@ For a recipe with `eligible_territory`, a readable zone in any `europe-*` region
 
 At the stop time, or 600 seconds after the work ended with its outputs stored, the launcher asks Colab to take the runtime back, with the request Colab's own `google.colab.runtime.unassign()` makes. One live session's runtime was gone at its idle deadline with no delete recorded, so the request appears to work; that is one observation. If the runtime is still there afterwards, `colab show` gives the answer it got as `self_release`. modelpnt is not running in between calls, so the second line is the next call: `colab status`, `colab show`, `colab run` and the session commands release every modelpnt runtime past its stop time before they do anything else. `colab list` reads the ledger only and marks such a run overdue. Nothing keeps a runtime alive: no pings, no hidden activity. How long Colab leaves an idle runtime made through this API is not something this project has measured.
 
+## Local files on RunPod
+
+For small inputs, the CLI can transfer files over SSH without a bucket or storage token.
+Put only the recipe's declared inputs in a local directory. Plan before running.
+
+```sh
+modelpnt batch plan --recipe recipes/grog3d/recipe.ini --local-dir ./pair --max-run-s 3600
+```
+
+Use the same arguments for `batch run` after approval. Add `--gpu` with the approved GPU ID and
+`--expect-hourly` with the exact quoted USD hourly rate to refuse a changed price.
+Keep calling `batch show --batch-id ID`. On completion it downloads the declared outputs
+and status over SSH, verifies SHA-256, publishes them under `./pair/ID/` and removes the Pod.
+A failed workload returns status only. Retry a failed transfer with the same show command.
+**Until collection the Pod bills. At the hard stop any uncollected files are lost.**
+Local mode supports flat regular input files totalling up to 32 MiB and flat outputs up to
+4 GiB each. Recipes with staged or shared inputs or private-study quarantine require bucket mode.
+The bucket mode below sends a storage token to the Pod and is unsuitable when credentials must stay local.
+
 ## On RunPod
 
 The same recipes, launcher, bucket layout and `result.json` run on a RunPod Pod with `batch` in place of `colab`. Nothing in a recipe's folder changes. What differs is who ends the machine: a batch Pod ends itself.

@@ -96,6 +96,17 @@ class LauncherTest(unittest.TestCase):
     def status(self):
         return json.loads((self.run_dir / "status.json").read_text())
 
+    def test_local_transfer_restores_binary_inputs_without_storage(self):
+        self.job("from pathlib import Path\nassert Path('../inputs/view.png').read_bytes() == bytes([0, 255])",
+                 local_transfer=True, inputs=["view.png"])
+        packed = self.run_dir / "modelpnt_inputs.json"
+        packed.write_text('{"view.png":"AP8="}')
+        with mock.patch.object(launcher, "Store", side_effect=AssertionError("storage")):
+            self.assertEqual(launcher.watch(self.run_dir, ""), 0)
+        self.assertFalse(packed.exists())
+        self.assertEqual(self.status()["storage"]["state"], "local")
+        self.assertEqual(launcher.watch(self.run_dir, TOKEN), 1)
+
     def test_a_workload_runs_to_its_end_and_its_log_is_kept(self):
         self.job("import os, pathlib\n"
                  "out = pathlib.Path(os.environ['MODELPNT_OUT_DIR'])\n"

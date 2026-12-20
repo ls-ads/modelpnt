@@ -390,7 +390,7 @@ const PIPELINE_PARAMS: [Param; 10] = [
 ];
 const BATCH_ID: Param = must("batch_id", TEXT, "The batch_id run_batch returned.");
 /// What a RunPod batch run is: the same for its plan and for the run.
-const BATCH_PARAMS: [Param; 7] = [
+const BATCH_PARAMS: [Param; 9] = [
     INPUT_RECIPE,
     p(
         "bucket",
@@ -426,8 +426,18 @@ const BATCH_PARAMS: [Param; 7] = [
          them, since a Community Cloud host's country cannot be chosen. A recipe whose licence excludes \
          territories is kept out of those without this.",
     ),
+    p(
+        "local_dir",
+        TEXT,
+        "CLI only. Send declared inputs from this directory over SSH without storage credentials. Poll batch show to collect results here before the deadline.",
+    ),
+    p(
+        "expect_hourly",
+        TEXT,
+        "Require this exact GPU price in USD per hour before starting.",
+    ),
 ];
-const RUN_BATCH_PARAMS: [Param; 8] = [
+const RUN_BATCH_PARAMS: [Param; 10] = [
     BATCH_PARAMS[0],
     BATCH_PARAMS[1],
     BATCH_PARAMS[2],
@@ -435,6 +445,8 @@ const RUN_BATCH_PARAMS: [Param; 8] = [
     BATCH_PARAMS[4],
     BATCH_PARAMS[5],
     BATCH_PARAMS[6],
+    BATCH_PARAMS[7],
+    BATCH_PARAMS[8],
     CONFIRM,
 ];
 const PODSESSION_ID: Param = must("session_id", TEXT, "The session_id start_podsession returned.");
