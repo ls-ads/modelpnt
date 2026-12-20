@@ -174,3 +174,27 @@ Read `weight_transfers` on the session for the source, skipped or failed
 routes, bytes, digest and elapsed seconds. The measurement includes
 authorization and any failed paths. Use a separate prefix for each
 test. Stop the session after the test. No inference job is required.
+
+### Measure only the Hub download
+
+Use `--hf-probe` with `--direct-weights --ssh-files` for a disposable
+transfer test. It uses the standard RunPod PyTorch image and checks
+that the pinned Hub file has a usable download link before allocation.
+The Pod receives a fresh URL through SSH stdin. The checkpoint comes
+only from a Hugging Face download host. No Cloud Storage or SSH file
+fallback is permitted, and no inference pipeline starts.
+
+    modelpnt podsession plan --recipe recipes/trellis2-512/recipe.ini --bucket BUCKET --prefix art/hf-test --ssh-files --direct-weights --hf-probe --secure --gpu "NVIDIA GeForce RTX 4090" --max-life-s 2700 --idle-s 60 --first-job-grace-s 0
+
+For an approved test use the same arguments with `podsession start`,
+`--expect-hourly` and the quoted rate, and confirm the start. The
+session requests termination immediately after the measurement. If the
+caller returns during boot, continue with `podsession show` as directed.
+Check that the Pod was removed. The test allows up to 35 minutes for
+boot, subject to the session deadline, and 270 seconds for the HTTPS GET.
+
+The transfer record reports decimal MB/s. Its elapsed time includes
+connection setup, writing the file, checking SHA-256 and publishing the
+verified file. The session's elapsed time also includes allocation,
+boot, SSH and removal. Multiplying the session seconds by the hourly
+rate and dividing by 3600 gives an estimate of GPU charges.

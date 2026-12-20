@@ -452,7 +452,7 @@ const RUN_BATCH_PARAMS: [Param; 10] = [
 const PODSESSION_ID: Param = must("session_id", TEXT, "The session_id start_podsession returned.");
 const PODJOB_ID: Param = must("job_id", TEXT, "The job_id run_podjob returned.");
 /// What a RunPod session is: the same for its plan and for its start.
-const PODSESSION_PARAMS: [Param; 14] = [
+const PODSESSION_PARAMS: [Param; 15] = [
     INPUT_RECIPE,
     INPUT_BUCKET,
     p(
@@ -530,8 +530,13 @@ const PODSESSION_PARAMS: [Param; 14] = [
         TEXT,
         "Require this exact GPU price in USD per hour before starting.",
     ),
+    p(
+        "hf_probe",
+        Kind::Bool,
+        "Measure only a direct Hugging Face checkpoint download on the base image, then terminate. No storage fallback or inference.",
+    ),
 ];
-const START_PODSESSION_PARAMS: [Param; 15] = [
+const START_PODSESSION_PARAMS: [Param; 16] = [
     PODSESSION_PARAMS[0],
     PODSESSION_PARAMS[1],
     PODSESSION_PARAMS[2],
@@ -546,6 +551,7 @@ const START_PODSESSION_PARAMS: [Param; 15] = [
     PODSESSION_PARAMS[11],
     PODSESSION_PARAMS[12],
     PODSESSION_PARAMS[13],
+    PODSESSION_PARAMS[14],
     CONFIRM,
 ];
 /// The states `list_tasks` filters by: the worker's, and `unsent` for a

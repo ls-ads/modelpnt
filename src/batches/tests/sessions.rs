@@ -627,3 +627,14 @@ fn direct_weights_require_resident_ssh_and_recheck_the_hourly_price() {
     assert!(error.to_string().contains("price changed"));
     assert!(world.created().is_empty());
 }
+
+#[test]
+fn hf_probe_requires_direct_and_uses_the_standard_image() {
+    let recipe = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/trellis2-512/recipe.ini");
+    let mut args = session_args(json!({"recipe":recipe,"ssh_files":true,"hf_probe":true}));
+    assert!(spec(&args).is_err());
+    args["direct_weights"] = json!(true);
+    let probe = spec(&args).unwrap();
+    assert_eq!(probe.job.image(), crate::batches::IMAGE);
+    assert_eq!(probe.boot_limit(), 2100.);
+}

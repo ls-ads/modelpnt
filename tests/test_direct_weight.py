@@ -89,3 +89,14 @@ class Direct(unittest.TestCase):
                     mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 runpy.run_path(direct_weight.__file__, init_globals={"_mp_token": request}, run_name="__main__")
             self.assertEqual(stdout.getvalue().strip(), "failed" if broken else self.sha)
+
+    def test_probe_returns_measurement_without_link(self):
+        conn = Connection(self.data)
+        self.req["probe"] = True
+        result = direct_weight.fetch(self.req, lambda *a, **k: conn)
+        self.assertNotIn("signature", result)
+        report = json.loads(result)
+        self.assertEqual(report["sha256"], self.sha)
+        self.assertEqual(report["bytes"], len(self.data))
+        self.assertGreaterEqual(report["elapsed_s"], report["body_s"])
+        self.assertGreater(report["body_s"], 0)

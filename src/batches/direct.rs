@@ -138,9 +138,98 @@ impl Weight<'_> {
     }
 }
 
+/// A probe exercises the same Hub redirect and receiver as a regular run.
+/// It never feeds a failed attempt into the fallback selector.
+pub(super) fn probe_file(job: &Job) -> Result<&crate::recipe::Fetch> {
+    let mut pinned = job.recipe.fetch.iter().filter(|f| f.sha256.is_some());
+    let file = pinned.next().context("no pinned checkpoint")?;
+    ensure!(pinned.next().is_none(), "probe expects one SHA-256 checkpoint");
+    Ok(file)
+}
+
+pub(super) fn probe_size(ops: &Ops, job: &Job) -> Result<u64> {
+    let file = probe_file(job)?;
+    let hub = crate::huggingface::Hub::new(&ops.settings)?;
+    let size = hub.size(file)?.context("Hub did not confirm the size")?;
+    ensure!((1..=64_u64 << 30).contains(&size), "invalid checkpoint size");
+    // Check delegation before spending. Never store the signed URL.
+    hub.download_link(file)?;
+    Ok(size)
+}
+
+fn measurement(reply: &str, size: u64, sha: &str) -> Result<Value> {
+    if let Some(code) = reply.trim().strip_prefix("http-").and_then(|s| s.parse::<u16>().ok()) {
+        anyhow::bail!("Hub download host returned HTTP {code}");
+    }
+    let receipt: Value = serde_json::from_str(reply).map_err(|_| anyhow::anyhow!("no verified Hub receipt"))?;
+    let elapsed = receipt["elapsed_s"].as_f64().unwrap_or_default();
+    let body = receipt["body_s"].as_f64().unwrap_or_default();
+    ensure!(
+        receipt["sha256"] == sha && receipt["bytes"] == size && body > 0. && body <= elapsed && elapsed <= 270.,
+        "invalid Hub receipt"
+    );
+    Ok(
+        json!({"source":"huggingface","bytes":size,"sha256":sha,"elapsed_s":elapsed,
+        "body_s":body,"mb_per_s":size as f64 / 1e6 / elapsed,"fallback_from":[]}),
+    )
+}
+
+pub(super) fn probe(
+    ops: &Ops,
+    outside: &dyn Outside,
+    pod: &Instance,
+    job: &Job,
+    dir: &str,
+    size: u64,
+) -> Result<Value> {
+    let file = probe_file(job)?;
+    let sha = file.sha256.as_deref().context("missing pin")?;
+    let link = crate::huggingface::Hub::new(&ops.settings)?.download_link(file)?;
+    let host = link
+        .strip_prefix("https://")
+        .and_then(|s| s.split_once('/'))
+        .map(|(host, _)| host)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)))
+        .context("invalid Hub delivery host")?;
+    ensure!(
+        host.ends_with(".hf.co") || host.ends_with(".huggingface.co"),
+        "unexpected delivery host"
+    );
+    let request = json!({"probe":true, "grant":{"url":link}, "size":size, "sha":sha,
+        "path":format!("{dir}/probe.bin"), "seconds":270});
+    let reply = outside.python(pod, &request.to_string(), RECEIVER)?;
+    let mut report = measurement(&reply, size, sha)?;
+    report["host"] = json!(host);
+    Ok(json!({(file.input.clone()): report}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_accepts_only_a_verified_timed_receipt() {
+        let reply = json!({"bytes":12000000, "sha256":"pin","elapsed_s":2.0,"body_s":1.8});
+        let result = measurement(&reply.to_string(), 12000000, "pin").unwrap();
+        assert_eq!(result["mb_per_s"], 6.0);
+        assert_eq!(result["source"], "huggingface");
+        for (key, value) in [
+            ("sha256", json!("wrong")),
+            ("bytes", json!(1)),
+            ("body_s", json!(0)),
+            ("elapsed_s", json!(1.0)),
+        ] {
+            let mut bad = reply.clone();
+            bad[key] = value;
+            assert!(measurement(&bad.to_string(), 12000000, "pin").is_err());
+        }
+        assert!(
+            !measurement("private", 1, "pin")
+                .unwrap_err()
+                .to_string()
+                .contains("private")
+        );
+    }
 
     #[test]
     fn fallback_stops_at_first_success_and_never_retries() {

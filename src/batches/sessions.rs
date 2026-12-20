@@ -110,9 +110,10 @@ impl Buckets for LiveBuckets<'_> {
 pub(crate) struct Spec {
     ssh_files: bool,
     direct_weights: bool,
+    hf_probe: bool,
     /// The recipe, the GPU choice and the weights prefix, as a batch run of
     /// the same recipe would have them, with the lifetime as its limit.
-    job: Job,
+    pub(super) job: Job,
     /// The session's own folder: its record, and each job's under jobs/.
     prefix: String,
     idle_s: i64,
@@ -173,6 +174,14 @@ impl Spec {
         }
     }
 
+    pub(super) fn boot_limit(&self) -> f64 {
+        if self.hf_probe {
+            (self.max_life_s() - 300).min(2100) as f64
+        } else {
+            BOOT_LIMIT_S
+        }
+    }
+
     fn max_life_s(&self) -> i64 {
         self.job.max_run_s
     }
@@ -205,7 +214,7 @@ pub(crate) fn spec(args: &Value) -> Result<Spec> {
         (MIN_LIFE_S..=MAX_LIFE_S).contains(&max_life_s),
         "max_life_s is {MIN_LIFE_S} to {MAX_LIFE_S}"
     );
-    let job = batch_job(&json!({
+    let mut job = batch_job(&json!({
         "recipe": args["recipe"], "bucket": args["bucket"], "prefix": weights_prefix,
         "expect_hourly":args["expect_hourly"], "max_run_s": max_life_s, "gpu": args["gpu"], "secure": args["secure"], "countries": args["countries"],
     }))?;
@@ -254,7 +263,14 @@ pub(crate) fn spec(args: &Value) -> Result<Spec> {
         !direct_weights || (ssh_files && resident(&job.recipe)),
         "direct weights require a resident TRELLIS SSH session"
     );
+    let hf_probe = args["hf_probe"] == true;
+    if hf_probe {
+        ensure!(direct_weights, "HF probe requires direct weights and SSH files");
+        super::direct::probe_file(&job)?;
+        job.recipe.runpod_image = None;
+    }
     Ok(Spec {
+        hf_probe,
         direct_weights,
         ssh_files,
         job,
@@ -319,6 +335,7 @@ impl Record {
     fn session_summary(&self) -> Value {
         let mut shown = json!({"state": self.state(), "requested": rfc3339(self.time), "overdue": self.overdue()});
         for key in [
+            "hf_probe",
             "direct_weights",
             "weight_transfers",
             "ssh_files",
@@ -745,6 +762,17 @@ pub(super) fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, spec: &Spe
     let balance = outside.balance_usd().ok();
     let (ready_s, job_s) = measured(ops, &job.recipe.name)?;
     let per_hour = gpu.usd_per_hour;
+    if spec.hf_probe {
+        let file = super::direct::probe_file(job)?;
+        let size = super::direct::probe_size(ops, job)?;
+        return Ok(
+            json!({"hf_probe":true, "gpu":offer(gpu), "image":job.image(), "disk_gb":job.disk_gb(),
+            "max_life_s":spec.max_life_s(), "usd_per_hour":per_hour,"max_cost_usd":cents_up(most),
+            "balance_usd":balance, "source":"huggingface", "input":file.input, "bytes":size,
+            "sha256":file.sha256, "fallback":false, "boot_limit_s":spec.boot_limit(),
+            "note":"A temporary Hub URL goes via SSH stdin. Verify one file, then terminate without inference."}),
+        );
+    }
     let mut staging = job.staging_plan(ops);
     if spec.direct_weights
         && let Some(details) = staging.as_mut().filter(|v| v.is_object())
@@ -807,7 +835,7 @@ fn reload(session: &Record) -> Result<Spec> {
         "recipe": detail["recipe_path"], "bucket": detail["bucket"], "prefix": detail["prefix"],
         "weights_prefix": detail["weights_prefix"], "max_life_s": detail["max_life_s"],
         "idle_s": detail["idle_s"], "first_job_grace_s": detail["first_job_grace_s"],
-        "purpose": detail["purpose"], "ssh_files":detail["ssh_files"], "direct_weights":detail["direct_weights"],
+        "hf_probe":detail["hf_probe"], "purpose": detail["purpose"], "ssh_files":detail["ssh_files"], "direct_weights":detail["direct_weights"],
     }))?;
     ensure!(
         spec.job.digest() == session.text("sha256"),
@@ -819,6 +847,16 @@ fn reload(session: &Record) -> Result<Spec> {
 
 /// Start the supervisor on a Pod that answers, unless it is there already.
 /// Ok(Some(why)) means the Pod does not answer over SSH yet.
+fn finish_probe(ops: &Ops, runpod: &Runpod, session: &mut Record) -> Result<Value> {
+    let ids = remove_pods(ops, runpod, session)?;
+    let elapsed = now() - session.time;
+    session.note(ops, Some("ok"), json!({"pod":"gone","elapsed_s":elapsed}))?;
+    Ok(json!({"session_id":session.text("session_id"),"state":"finished",
+        "terminated":ids, "pod_id":session.text("pod_id"), "probe_ready_s":session.detail["probe_ready_s"],
+        "elapsed_s":elapsed,"usd_per_hour":session.detail["usd_per_hour"],
+        "weight_transfers":session.detail["weight_transfers"]}))
+}
+
 fn start_on(
     ops: &Ops,
     outside: &dyn Outside,
@@ -835,6 +873,17 @@ fn start_on(
         )));
     }
     let dir = run_dir(session.text("session_id"));
+    if spec.hf_probe {
+        if !matches!(outside.python(pod, "", "print('ready')"),Ok(s) if s.trim()=="ready") {
+            return Ok(Some("waiting for SSH and Python".into()));
+        }
+        let ready = now();
+        let size = session.detail["probe_size"].as_u64().context("missing probe size")?;
+        let receipt = super::direct::probe(ops, outside, pod, &spec.job, &dir, size)?;
+        session.detail["probe_ready_s"] = json!(ready - session.time);
+        session.detail["weight_transfers"] = receipt;
+        return Ok(None);
+    }
     let seen = match outside.python(pod, "", &status_program(&dir)) {
         Ok(seen) => seen,
         Err(error) => return Ok(Some(format!("the container is up but not reachable: {error:#}"))),
@@ -935,7 +984,8 @@ pub(super) fn start(
 ) -> Result<Value> {
     let asked = Instant::now();
     let job = &spec.job;
-    let survey = job.survey(ops)?;
+    let probe_size = spec.hf_probe.then(|| super::direct::probe_size(ops, job)).transpose()?;
+    let survey = if spec.hf_probe { None } else { job.survey(ops)? };
     let token = if spec.ssh_files {
         String::new()
     } else {
@@ -975,7 +1025,7 @@ pub(super) fn start(
     // A direct receiver has the SHA-256 pin and needs only the staged size.
     // Avoid downloading and hashing the entire file locally unless SSH wins.
     let mut direct_sizes = json!({});
-    if spec.ssh_files && !job.recipe.fetch.is_empty() {
+    if !spec.hf_probe && spec.ssh_files && !job.recipe.fetch.is_empty() {
         let bucket = LiveBuckets(ops).at(&job.bucket, &job.prefix)?;
         for weight in &job.recipe.fetch {
             if spec.direct_weights
@@ -1000,7 +1050,15 @@ pub(super) fn start(
     );
     let stop_at = (now() + spec.max_life_s() as f64).floor();
     let stop_text = rfc3339(stop_at);
-    let start_by = stop_at.min((now() + START_LIMIT_S as f64).floor());
+    let start_by = stop_at.min(
+        (now()
+            + if spec.hf_probe {
+                spec.boot_limit()
+            } else {
+                START_LIMIT_S as f64
+            })
+        .floor(),
+    );
     let name = named("session", &job.recipe.name, &session_id, stop_at);
     let most = max_cost_usd(gpu.usd_per_hour, spec.max_life_s());
     let mut session = Record {
@@ -1011,7 +1069,7 @@ pub(super) fn start(
             "session_id": session_id, "pod_name": name, "recipe": job.recipe.name, "recipe_path": job.recipe_path,
             "sha256": job.digest(), "output_use": job.recipe.output_use, "owner": ops.actor,
             "purpose": spec.purpose, "bucket": job.bucket, "prefix": spec.prefix, "weights_prefix": job.prefix,
-            "ssh_files": spec.ssh_files, "direct_weights":spec.direct_weights, "direct_sizes":direct_sizes, "record_prefix": record_prefix,
+            "ssh_files": spec.ssh_files, "direct_weights":spec.direct_weights, "hf_probe":spec.hf_probe, "probe_size":probe_size, "direct_sizes":direct_sizes, "record_prefix": record_prefix,
             "output_folder": job.recipe.output_folder(),
             "max_life_s": spec.max_life_s(), "idle_s": spec.idle_s, "first_job_grace_s": spec.grace_s,
             "stop_at_unix": stop_at, "stop_at": stop_text, "start_by_unix": start_by, "start_by": rfc3339(start_by),
@@ -1117,12 +1175,14 @@ pub(super) fn start(
         let until = Instant::now()
             + time
                 .saturating_sub(asked.elapsed())
-                .min(Duration::from_secs_f64(BOOT_LIMIT_S));
+                .min(Duration::from_secs_f64(spec.boot_limit()));
         loop {
             interrupt::check()?;
             let seen = runpod.instance(&pod.id)?;
             let Some(waiting) = start_on(ops, outside, &mut session, &seen, &token, spec)? else {
-                session.note(ops, Some("started"), json!({"started_unix": now()}))?;
+                if !spec.hf_probe {
+                    session.note(ops, Some("started"), json!({"started_unix": now()}))?;
+                }
                 return Ok(None);
             };
             if Instant::now() >= until {
@@ -1140,6 +1200,7 @@ pub(super) fn start(
         })
     };
     match started {
+        Ok(None) if spec.hf_probe => finish_probe(ops, runpod, &mut session),
         Ok(None) => {
             let mut result = shown("running");
             result["activity"] = json!("preparing");
@@ -1150,7 +1211,7 @@ pub(super) fn start(
             );
             Ok(result)
         }
-        Ok(Some(waiting)) if time.as_secs_f64() < BOOT_LIMIT_S => {
+        Ok(Some(waiting)) if time.as_secs_f64() < spec.boot_limit() => {
             let mut result = shown("booting");
             result["boot"] = json!(waiting);
             result["next"] = json!(booting_next(&session));
@@ -1269,6 +1330,16 @@ pub(super) fn show(
             "a bucket session requires a storage token"
         );
         let boot = start_on(ops, outside, &mut session, &pod, &token, &spec);
+        if spec.hf_probe {
+            match &boot {
+                Ok(None) => return finish_probe(ops, runpod, &mut session),
+                Err(_) => {
+                    remove_pods(ops, runpod, &session)?;
+                    session.note(ops, Some("failed"), json!({"pod":"gone"}))?;
+                }
+                _ => {}
+            }
+        }
         if let Err(error) = &boot
             && let Some(reason) = error.downcast_ref::<PrepareFailure>()
         {
@@ -1278,7 +1349,7 @@ pub(super) fn show(
             return with_jobs(ops, &session);
         }
         if let Some(waiting) = boot? {
-            if now() - session.time > BOOT_LIMIT_S {
+            if now() - session.time > spec.boot_limit() {
                 remove_pods(ops, runpod, &session)?;
                 let reason = format!("the Pod did not answer over SSH in time: {waiting}");
                 session.note(ops, Some("failed"), json!({"pod": "gone", "reason": reason}))?;

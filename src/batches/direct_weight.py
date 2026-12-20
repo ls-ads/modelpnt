@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 
@@ -25,10 +26,12 @@ def fetch(request, connect=http.client.HTTPSConnection):
     conn = connect(host, timeout=20)
     part = None
     try:
+        started = time.monotonic()
         conn.request("GET", url.path + ("?" + url.query if url.query else ""), headers=headers)
         response = conn.getresponse()
         if response.status != 200:
-            return "failed"
+            return f"http-{response.status}" if request.get("probe") else "failed"
+        body_start = time.monotonic()
         left = request["size"]
         if int(response.getheader("Content-Length", left)) != left:
             return "failed"
@@ -45,6 +48,10 @@ def fetch(request, connect=http.client.HTTPSConnection):
             if response.read(1) or digest.hexdigest() != request["sha"]:
                 return "failed"
         os.replace(part, target)
+        if request.get("probe"):
+            end = time.monotonic()
+            return json.dumps(dict(sha256=digest.hexdigest(), bytes=request["size"],
+                                   elapsed_s=end-started, body_s=end-body_start))
         return digest.hexdigest()
     finally:
         if part is not None:

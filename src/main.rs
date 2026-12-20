@@ -1040,6 +1040,9 @@ impl BatchCommand {
 /// What a RunPod session is, for its plan and its start.
 #[derive(clap::Args)]
 struct PodSessionSpec {
+    /// Benchmark only the pinned Hugging Face weight on the standard image, then terminate.
+    #[arg(long)]
+    hf_probe: bool,
     /// On resident SSH sessions try pinned HTTPS weight downloads first.
     #[arg(long)]
     direct_weights: bool,
@@ -1073,7 +1076,7 @@ struct PodSessionSpec {
 impl PodSessionSpec {
     fn args(self, recipe: Option<&str>) -> Value {
         modelpnt::table::compact(json!({"recipe": recipe, "bucket": self.bucket, "prefix": self.prefix,
-            "direct_weights":self.direct_weights.then_some(true), "expect_hourly":self.expect_hourly,
+            "hf_probe":self.hf_probe.then_some(true), "direct_weights":self.direct_weights.then_some(true), "expect_hourly":self.expect_hourly,
             "ssh_files":self.ssh_files.then_some(true),"weights_prefix": self.weights_prefix, "max_life_s": self.max_life_s, "idle_s": self.idle_s,
             "first_job_grace_s": self.first_job_grace_s, "gpu": self.gpu, "secure": self.secure,
             "countries": self.countries, "purpose": self.purpose}))
