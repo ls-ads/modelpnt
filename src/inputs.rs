@@ -251,6 +251,14 @@ impl Survey {
         self.files.iter().any(|(_, held, _)| *held != Held::Verified)
     }
 
+    /// A remote receiver still checks the exact bytes against the recipe.
+    pub(crate) fn verified_size(&self, name: &str) -> Option<u64> {
+        self.files
+            .iter()
+            .find(|(file, held, _)| file.input == name && *held == Held::Verified)
+            .and_then(|(_, _, size)| *size)
+    }
+
     /// Each declared file, where it comes from and what the bucket holds.
     fn listing(&self) -> Vec<Value> {
         self.files
@@ -901,6 +909,26 @@ pub(crate) mod tests {
             model,
             config,
         }
+    }
+
+    #[test]
+    fn direct_download_sizes_require_matching_staged_metadata() {
+        let w = world("direct-size", None, false);
+        let prefix = "art/stump-01";
+        let inspect = || look(&w.ops.settings, &w.recipe, "art-bucket", prefix).unwrap();
+        let input = "w/model.bin";
+        assert_eq!(inspect().verified_size(input), None);
+        w.store
+            .lock()
+            .unwrap()
+            .stage("art/stump-01/inputs/w/model.bin", &w.model, &[]);
+        assert_eq!(inspect().verified_size(input), None);
+        let file = w.recipe.fetch.iter().find(|f| f.input == input).unwrap();
+        mark_verified(&w.store, prefix, file, &w.model);
+        assert_eq!(inspect().verified_size(input), Some(w.model.len() as u64));
+        assert_eq!(inspect().verified_size("missing"), None);
+        assert!(w.hf_seen.lock().unwrap().is_empty());
+        assert!(w.cdn_seen.lock().unwrap().is_empty());
     }
 
     impl World {

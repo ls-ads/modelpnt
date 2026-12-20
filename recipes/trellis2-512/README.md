@@ -149,9 +149,9 @@ and again on the allocated Pod. A mismatched allocation is removed.
     modelpnt podsession plan --recipe recipes/trellis2-512/recipe.ini --bucket BUCKET --prefix art/transfer-test --weights-prefix art/staged --ssh-files --direct-weights --max-life-s 1200 --idle-s 60 --first-job-grace-s 0
 
 Direct mode requires a verified staged copy under the weights prefix.
-It refuses to stage missing files automatically. Keep the verified local
-cache for SSH fallback. A cold cache may still download to this machine
-before allocation. Tiny files and Git blob pins continue to use SSH.
+It refuses to stage missing files automatically. Direct transfers use the staged
+size and recipe digest. Only SSH fallback verifies the local cache and
+may fetch an uncached weight to this machine during the session. Tiny files and Git blob pins continue to use SSH.
 For files of at least 8 MiB with a SHA-256 pin, the order is:
 
 1. The local Hub client requests a download link at the pinned revision.

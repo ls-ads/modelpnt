@@ -99,6 +99,11 @@ impl Weight<'_> {
             let remaining = (self.stop - now()).floor();
             ensure!(remaining >= 1., "weight transfer deadline reached");
             if route == "ssh" {
+                // On fallback verify the local copy before sending any bytes.
+                let bucket = crate::storage::Bucket::new(&ops.settings, &job.bucket, &job.prefix)?;
+                super::sessions::cache_weight(&bucket, self.file)?;
+                let remaining = (self.stop - now()).floor();
+                ensure!(remaining >= 1., "weight transfer deadline reached");
                 outside.send(
                     pod,
                     self.path,

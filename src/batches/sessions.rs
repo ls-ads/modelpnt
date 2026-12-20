@@ -846,8 +846,10 @@ fn start_on(
         ensure!(token.is_empty(), "SSH file sessions do not take a token");
         for weight in &spec.job.recipe.fetch {
             let path = weight_path(weight)?;
-            let (size, sha) = verify_weight(&path, weight)?;
-            if spec.direct_weights && weight.sha256.is_some() && size >= 8 * 1024 * 1024 {
+            if spec.direct_weights
+                && let Some(sha) = weight.sha256.as_deref()
+                && let Some(size) = session.detail["direct_sizes"][&weight.input].as_u64()
+            {
                 let stop = session.detail["work_stop_at_unix"]
                     .as_f64()
                     .context("missing session work deadline")?
@@ -856,7 +858,7 @@ fn start_on(
                     file: weight,
                     path: &path,
                     size,
-                    sha: &sha,
+                    sha,
                     remote: &format!("{dir}/weights/{}", weight.input),
                     stop,
                 };
@@ -864,6 +866,7 @@ fn start_on(
                 session.detail["weight_transfers"][&weight.input] = facts;
                 continue;
             }
+            let (size, sha) = verify_weight(&path, weight)?;
             let timeout = if resident(&spec.job.recipe) {
                 let stop = session.detail["work_stop_at_unix"]
                     .as_f64()
@@ -969,9 +972,21 @@ pub(super) fn start(
             }));
         }
     }
+    // A direct receiver has the SHA-256 pin and needs only the staged size.
+    // Avoid downloading and hashing the entire file locally unless SSH wins.
+    let mut direct_sizes = json!({});
     if spec.ssh_files && !job.recipe.fetch.is_empty() {
         let bucket = LiveBuckets(ops).at(&job.bucket, &job.prefix)?;
         for weight in &job.recipe.fetch {
+            if spec.direct_weights
+                && weight.sha256.is_some()
+                && weight.blob.is_none()
+                && let Some(size) = survey.as_ref().and_then(|s| s.verified_size(&weight.input))
+                && (8 * 1024 * 1024..=64_u64 << 30).contains(&size)
+            {
+                direct_sizes[&weight.input] = json!(size);
+                continue;
+            }
             cache_weight(bucket.as_ref(), weight)?;
         }
     }
@@ -996,7 +1011,7 @@ pub(super) fn start(
             "session_id": session_id, "pod_name": name, "recipe": job.recipe.name, "recipe_path": job.recipe_path,
             "sha256": job.digest(), "output_use": job.recipe.output_use, "owner": ops.actor,
             "purpose": spec.purpose, "bucket": job.bucket, "prefix": spec.prefix, "weights_prefix": job.prefix,
-            "ssh_files": spec.ssh_files, "direct_weights":spec.direct_weights, "record_prefix": record_prefix,
+            "ssh_files": spec.ssh_files, "direct_weights":spec.direct_weights, "direct_sizes":direct_sizes, "record_prefix": record_prefix,
             "output_folder": job.recipe.output_folder(),
             "max_life_s": spec.max_life_s(), "idle_s": spec.idle_s, "first_job_grace_s": spec.grace_s,
             "stop_at_unix": stop_at, "stop_at": stop_text, "start_by_unix": start_by, "start_by": rfc3339(start_by),
