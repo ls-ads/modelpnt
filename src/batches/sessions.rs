@@ -872,7 +872,9 @@ pub(super) fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, spec: &Spe
         },
         "least_cost_usd": ready_s.zip(job_s).map(|(ready, one)| at(ready + one + spec.idle_s as f64)),
         "weights": spec.weights(), "weights_prefix": job.prefix,
-        "native_pack": pack.map(|(_, bytes, sha)|json!({"bytes":bytes,"sha256":sha,"source":"ssh"})),
+        "native_pack": pack.map(|(_, bytes, sha)|json!({"bytes":bytes,"sha256":sha,
+            "source":if spec.direct_weights {"gcs_then_ssh"} else {"ssh"},
+            "staged_input":spec.direct_weights.then(||super::direct::pack_name(&sha))})),
         "job_inputs": spec.job_inputs(),
         "worker_base_image":spec.worker_base_image,"worker_https":spec.worker_https, "job_params": job.recipe.params, "resident":resident(&job.recipe),
         "weight_transfer_reserve_s":resident(&job.recipe).then(|| transfer_reserve(spec.max_life_s())),
@@ -972,19 +974,24 @@ fn start_on(
             let end = session.detail["work_stop_at_unix"]
                 .as_f64()
                 .context("missing session work deadline")?;
-            let timeout = weight_timeout(spec.max_life_s(), end - now())?;
-            let transfer = Instant::now();
-            outside.send(
-                pod,
-                &path,
-                &format!("{dir}/weights/native-pack.zip"),
-                bytes,
-                &sha,
-                timeout,
-            )?;
-            session.detail["weight_transfers"]["native-pack.zip"] = json!({
-                "source":"ssh","bytes":bytes,"sha256":sha,"elapsed_s":transfer.elapsed().as_secs_f64()
-            });
+            let remote = format!("{dir}/weights/native-pack.zip");
+            let facts = if spec.direct_weights {
+                super::direct::Weight {
+                    file: None,
+                    path: &path,
+                    remote: &remote,
+                    size: bytes,
+                    sha: &sha,
+                    stop: end - transfer_reserve(spec.max_life_s()) as f64,
+                }
+                .send(ops, outside, pod, &spec.job)?
+            } else {
+                let timeout = weight_timeout(spec.max_life_s(), end - now())?;
+                let transfer = Instant::now();
+                outside.send(pod, &path, &remote, bytes, &sha, timeout)?;
+                json!({"source":"ssh","bytes":bytes,"sha256":sha,"elapsed_s":transfer.elapsed().as_secs_f64()})
+            };
+            session.detail["weight_transfers"]["native-pack.zip"] = facts;
         }
         for weight in &spec.job.recipe.fetch {
             let path = weight_path(weight)?;
@@ -997,7 +1004,7 @@ fn start_on(
                     .context("missing session work deadline")?
                     - transfer_reserve(spec.max_life_s()) as f64;
                 let transfer = super::direct::Weight {
-                    file: weight,
+                    file: Some(weight),
                     path: &path,
                     size,
                     sha,

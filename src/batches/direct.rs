@@ -9,7 +9,8 @@ use std::{
 };
 
 pub(super) struct Weight<'a> {
-    pub file: &'a crate::recipe::Fetch,
+    /// None is a private native pack. Its only remote source is a digest-named object.
+    pub file: Option<&'a crate::recipe::Fetch>,
     pub path: &'a Path,
     pub remote: &'a str,
     pub sha: &'a str,
@@ -71,9 +72,16 @@ fn gcs(ops: &Ops, job: &Job, input: &str) -> Result<Value> {
     )
 }
 
-fn routes(mut attempt: impl FnMut(&str) -> Result<bool>) -> Result<(&'static str, Vec<&'static str>)> {
+pub(super) fn pack_name(sha: &str) -> String {
+    format!("native/{sha}.zip")
+}
+
+fn routes(hub: bool, mut attempt: impl FnMut(&str) -> Result<bool>) -> Result<(&'static str, Vec<&'static str>)> {
     let mut missed = Vec::new();
     for route in ["huggingface", "gcs", "ssh"] {
+        if route == "huggingface" && !hub {
+            continue;
+        }
         crate::interrupt::check()?;
         if attempt(route)? {
             return Ok((route, missed));
@@ -86,22 +94,28 @@ fn routes(mut attempt: impl FnMut(&str) -> Result<bool>) -> Result<(&'static str
 impl Weight<'_> {
     fn grant(&self, ops: &Ops, job: &Job, route: &str) -> Result<Value> {
         if route == "gcs" {
-            gcs(ops, job, &self.file.input)
+            match self.file {
+                Some(file) => gcs(ops, job, &file.input),
+                None => gcs(ops, job, &pack_name(self.sha)),
+            }
         } else {
-            let link = crate::huggingface::Hub::new(&ops.settings)?.download_link(self.file)?;
+            let link = crate::huggingface::Hub::new(&ops.settings)?
+                .download_link(self.file.context("private packs never use the Hub")?)?;
             Ok(json!({"url":link}))
         }
     }
 
     pub(super) fn send(&self, ops: &Ops, outside: &dyn Outside, pod: &Instance, job: &Job) -> Result<Value> {
         let started = Instant::now();
-        let (route, missed) = routes(|route| {
+        let (route, missed) = routes(self.file.is_some(), |route| {
             let remaining = (self.stop - now()).floor();
             ensure!(remaining >= 1., "weight transfer deadline reached");
             if route == "ssh" {
                 // On fallback verify the local copy before sending any bytes.
-                let bucket = crate::storage::Bucket::new(&ops.settings, &job.bucket, &job.prefix)?;
-                super::sessions::cache_weight(&bucket, self.file)?;
+                if let Some(file) = self.file {
+                    let bucket = crate::storage::Bucket::new(&ops.settings, &job.bucket, &job.prefix)?;
+                    super::sessions::cache_weight(&bucket, file)?;
+                }
                 let remaining = (self.stop - now()).floor();
                 ensure!(remaining >= 1., "weight transfer deadline reached");
                 outside.send(
@@ -235,7 +249,7 @@ mod tests {
     fn fallback_stops_at_first_success_and_never_retries() {
         for (index, expected) in ["huggingface", "gcs", "ssh"].iter().enumerate() {
             let mut seen = Vec::new();
-            let (actual, missed) = routes(|route| {
+            let (actual, missed) = routes(true, |route| {
                 seen.push(route.to_owned());
                 Ok(route == *expected)
             })
@@ -244,7 +258,24 @@ mod tests {
             assert_eq!(seen, ["huggingface", "gcs", "ssh"][..=index]);
             assert_eq!(missed, seen[..index]);
         }
-        assert!(routes(|_| Ok(false)).is_err());
+        assert!(routes(true, |_| Ok(false)).is_err());
+    }
+
+    #[test]
+    fn private_packs_skip_the_hub_and_never_retry() {
+        assert_eq!(pack_name("abc"), "native/abc.zip");
+        for choice in ["gcs", "ssh"] {
+            let mut seen = Vec::new();
+            let (used, missed) = routes(false, |route| {
+                seen.push(route.to_owned());
+                Ok(choice == route)
+            })
+            .unwrap();
+            assert_eq!(used, choice);
+            assert_eq!(seen[0], "gcs");
+            assert_eq!(missed, seen[..seen.len() - 1]);
+            assert_eq!(seen.len(), if choice == "gcs" { 1 } else { 2 });
+        }
     }
 
     #[test]

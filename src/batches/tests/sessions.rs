@@ -725,6 +725,12 @@ fn native_pack_checks_before_rental_and_sends_over_ssh_once() {
     std::fs::write(&pack, b"verified wheel pack").unwrap();
     let preview = plan(&world.ops, &world.runpod, &pod, &pilot).unwrap();
     assert_eq!(preview["native_pack"]["sha256"], sha);
+    assert_eq!(preview["native_pack"]["source"], "ssh");
+    let mut direct = args.clone();
+    direct["direct_weights"] = json!(true);
+    let plan_direct = plan(&world.ops, &world.runpod, &pod, &spec(&direct).unwrap()).unwrap();
+    assert_eq!(plan_direct["native_pack"]["source"], "gcs_then_ssh");
+    assert_eq!(plan_direct["native_pack"]["staged_input"], format!("native/{sha}.zip"));
     let result = start(&world.ops, &world.runpod, &pod, &pilot, Duration::ZERO).unwrap();
     assert_eq!(result["state"], "running");
     assert_eq!(pod.sent("/weights/native-pack.zip").len(), 1);

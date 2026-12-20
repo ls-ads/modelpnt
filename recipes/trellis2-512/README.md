@@ -231,19 +231,46 @@ modelpnt --recipe target/trellis-native/SHA256/recipe.ini podsession plan --gpu 
 ~~~
 
 Replace uppercase placeholders. Use the existing verified weights prefix.
-The CLI checks the pack before rental and sends it once into the preparation
-folder via SSH. The installer checks the outer digest, inventory, wheel hashes,
+The CLI checks the local pack before rental. With --direct-weights, it tries one
+private read of the staged input native/SHA256.zip, then falls back to SSH
+if the object or its delegated read is unavailable. The download must match
+both byte length and SHA-256. The Hub is never queried for this archive.
+Without --direct-weights, the archive travels over SSH. No archive upload
+happens automatically.
+
+To opt into the storage cache, verify that the bucket is private and permits
+the intended use. Use the weights prefix in the session plan. For a private
+archive up to 64 MiB the staging command is as follows. Replace SHA256 with
+the trusted lowercase digest. Storage and transfer costs are separate from
+the GPU cap. Only run the confirmed upload after reviewing the plan.
+
+~~~text
+modelpnt input send --bucket BUCKET --prefix WEIGHTS_PREFIX --name native/SHA256.zip --path PATH_TO_PRIVATE_ARCHIVE --yes
+~~~
+
+The remote receives a short-lived read capability for that one object.
+The session record retains the route, duration, size and digest. The installer checks the outer digest, inventory, wheel hashes,
 pins, exact GPU, driver, CUDA, CPython, torch, platform and ABI. Incompatible
 bundles fail without switching to a source build. Restore skips the CUDA
 toolkit download and wheel compilation. It still installs Python, torch,
-other dependencies and the pinned TRELLIS source. Runtime JIT requirements,
-live transfer time and output equivalence remain unverified. Review the
-receipt and first validated GLB before relying on this path.
+other dependencies and the pinned TRELLIS source. Review the receipt and first validated GLB before relying on this path.
+Performance and output equivalence across hosts remain unverified.
 
 The first isolated 4090 build completed and passed both GPU checks. Its
 54,297,800-byte bundle transferred to another 4090 over SSH in 16.84 s.
 During restore, pip processed all six local wheels and then tried to resolve
 o-voxel's direct Git dependency on CuMesh. The Pod disappeared before a
 final diagnosis or GLB. Local installs now use --no-deps --no-index to
-prevent transitive Git downloads. The revised path still needs a live
-restore and a quality comparison. No startup speedup is established.
+prevent transitive Git downloads. The corrected installer restored the native wheels in 11.71 seconds.
+Preparation took 300 seconds, including 190.881 seconds for installation,
+21.109 seconds for weights and 79.186 seconds to load the model.
+SSH transfer of the archive took a separate 756.61 seconds on that host.
+Two research jobs with the same synthetic cutout and seed returned verified
+textured GLBs of 692 and 654 triangles. The raw geometry checks reported
+non-watertight meshes. Exact position welding found no boundary or
+nonmanifold edges. The fallback previews show shape only.
+
+A separate session verified the same archive from private storage in 11.27
+seconds and the 1.21 GB checkpoint from the Hub in 6.00 seconds. The host
+stopped answering during preparation and was removed. This validates the
+transfer only. These single-host measurements are not startup guarantees.
