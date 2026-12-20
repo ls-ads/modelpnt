@@ -99,8 +99,9 @@ class LauncherTest(unittest.TestCase):
     def test_local_transfer_restores_binary_inputs_without_storage(self):
         self.job("from pathlib import Path\nassert Path('../inputs/view.png').read_bytes() == bytes([0, 255])",
                  local_transfer=True, inputs=["view.png"])
-        packed = self.run_dir / "modelpnt_inputs.json"
-        packed.write_text('{"view.png":"AP8="}')
+        packed = self.run_dir.with_name("c-1.inputs") / "view.png"
+        packed.parent.mkdir()
+        packed.write_bytes(bytes([0, 255]))
         with mock.patch.object(launcher, "Store", side_effect=AssertionError("storage")):
             self.assertEqual(launcher.watch(self.run_dir, ""), 0)
         self.assertFalse(packed.exists())

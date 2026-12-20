@@ -1041,6 +1041,8 @@ impl BatchCommand {
 #[derive(clap::Args)]
 struct PodSessionSpec {
     #[arg(long)]
+    ssh_files: bool,
+    #[arg(long)]
     bucket: Option<String>,
     #[arg(long)]
     prefix: Option<String>,
@@ -1065,7 +1067,7 @@ struct PodSessionSpec {
 impl PodSessionSpec {
     fn args(self, recipe: Option<&str>) -> Value {
         modelpnt::table::compact(json!({"recipe": recipe, "bucket": self.bucket, "prefix": self.prefix,
-            "weights_prefix": self.weights_prefix, "max_life_s": self.max_life_s, "idle_s": self.idle_s,
+            "ssh_files":self.ssh_files.then_some(true),"weights_prefix": self.weights_prefix, "max_life_s": self.max_life_s, "idle_s": self.idle_s,
             "first_job_grace_s": self.first_job_grace_s, "gpu": self.gpu, "secure": self.secure,
             "countries": self.countries, "purpose": self.purpose}))
     }

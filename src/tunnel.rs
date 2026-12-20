@@ -201,7 +201,26 @@ pub fn run_on(
     input: &str,
     timeout: std::time::Duration,
 ) -> Result<String> {
-    use std::io::{Read, Write};
+    stream_on(
+        ops,
+        provider,
+        instance,
+        command,
+        std::io::Cursor::new(input.as_bytes().to_vec()),
+        timeout,
+    )
+}
+
+/// Feed binary data directly to a fixed command on the pinned SSH host.
+pub(crate) fn stream_on(
+    ops: &Ops,
+    provider: &dyn crate::provider::Provider,
+    instance: &crate::provider::Instance,
+    command: &str,
+    mut input: impl std::io::Read + Send + 'static,
+    timeout: std::time::Duration,
+) -> Result<String> {
+    use std::io::Read;
     let (pinned, _, _) = pinned(ops, provider, instance)?;
     let mut child = crate::child::ssh(ssh_program())
         .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"])
@@ -222,8 +241,7 @@ pub fn run_on(
         stderr.read_to_string(&mut text).ok();
         text
     });
-    let input = input.to_string();
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()).is_ok());
+    let writer = std::thread::spawn(move || std::io::copy(&mut input, &mut stdin).is_ok());
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
         stdout.read_to_string(&mut text).map(|_| text)

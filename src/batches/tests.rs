@@ -214,6 +214,13 @@ impl Outside for Fake {
         }
     }
 
+    fn send(&self, _: &Instance, path: &std::path::Path, remote: &str, size: u64, sha: &str) -> Result<()> {
+        let bytes = std::fs::read(path)?;
+        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(sha, format!("{:x}", Sha256::digest(bytes)));
+        self.calls.borrow_mut().push((String::new(), remote.to_owned()));
+        Ok(())
+    }
     fn python(&self, _: &Instance, token: &str, program: &str) -> Result<String> {
         ensure!(self.ssh_up.get(), "ssh: connection refused");
         self.calls.borrow_mut().push((token.to_string(), program.to_string()));

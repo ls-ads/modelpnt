@@ -9,10 +9,10 @@ pub(super) const NEXT: &str =
 
 pub(super) struct Transfer {
     pub root: PathBuf,
-    pub packed: String,
+    pub manifest: Value,
 }
 
-fn flat(name: &str) -> Result<()> {
+pub(super) fn flat(name: &str) -> Result<()> {
     ensure!(
         colab_jobs::plain_path(name)
             && !name.contains('/')
@@ -48,19 +48,16 @@ impl Transfer {
             remaining = remaining
                 .checked_sub(bytes.len() as u64)
                 .context("local inputs exceed 32 MiB")?;
-            files[name] = json!(STANDARD.encode(bytes));
+            files[name] = json!({"size":bytes.len(),"sha":format!("{:x}",Sha256::digest(bytes))});
         }
-        Ok(Self {
-            root,
-            packed: files.to_string(),
-        })
+        Ok(Self { root, manifest: files })
     }
 }
 
 // Each SSH reply is bounded to one block. Compare a whole-file digest
 // before publishing, including after a retry of an interrupted collection.
 const BLOCK: u64 = 8 * 1024 * 1024;
-fn pull(outside: &dyn Outside, pod: &Instance, path: &str, target: &std::path::Path) -> Result<()> {
+pub(super) fn pull(outside: &dyn Outside, pod: &Instance, path: &str, target: &std::path::Path) -> Result<()> {
     let mut file = fs::File::create_new(target)?;
     let mut hash = Sha256::new();
     let mut offset = 0u64;
@@ -121,4 +118,40 @@ pub(super) fn collect(outside: &dyn Outside, pod: &Instance, run: &Run, success:
     ensure!(!result.exists(), "batch destination already exists");
     fs::rename(stage, &result)?;
     Ok(result)
+}
+
+// Never embed the payload in Python source. Read exactly the declared
+// length so the receiver can acknowledge without waiting for SSH EOF.
+pub(super) fn receive(remote: &str, size: u64, sha: &str) -> Result<String> {
+    ensure!(
+        remote.starts_with(super::RUN_ROOT)
+            && colab_jobs::plain_path(remote.trim_start_matches('/'))
+            && sha.len() == 64
+            && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid remote transfer destination or digest"
+    );
+    let code = format!(
+        r#"import hashlib, os, pathlib, sys
+path = pathlib.Path('{remote}')
+path.parent.mkdir(parents=True, exist_ok=True)
+tmp = path.with_name(path.name + '.partial')
+h = hashlib.sha256()
+left = {size}
+with tmp.open('wb') as f:
+    while left:
+        block = sys.stdin.buffer.read(min(left, 1048576))
+        if not block:
+            raise EOFError()
+        f.write(block)
+        h.update(block)
+        left -= len(block)
+if h.hexdigest() != '{sha}':
+    raise ValueError('digest mismatch')
+os.replace(tmp, path)
+print(h.hexdigest())"#
+    );
+    Ok(format!(
+        "python3 -c 'import base64;exec(base64.b64decode(\"{}\"))'",
+        STANDARD.encode(code)
+    ))
 }

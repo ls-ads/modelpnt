@@ -103,6 +103,7 @@ pub(crate) trait Outside {
     /// Run Python on the Pod over SSH and return what it printed. `token`
     /// travels on standard input, ahead of the program.
     fn python(&self, pod: &Instance, token: &str, program: &str) -> Result<String>;
+    fn send(&self, pod: &Instance, path: &std::path::Path, remote: &str, size: u64, sha: &str) -> Result<()>;
 }
 
 struct Live<'a> {
@@ -111,6 +112,19 @@ struct Live<'a> {
 }
 
 impl Outside for Live<'_> {
+    fn send(&self, pod: &Instance, path: &std::path::Path, remote: &str, size: u64, sha: &str) -> Result<()> {
+        let command = local::receive(remote, size, sha)?;
+        let ack = crate::tunnel::stream_on(
+            self.ops,
+            self.runpod,
+            pod,
+            &command,
+            std::fs::File::open(path)?,
+            Duration::from_secs(900),
+        )?;
+        ensure!(ack.trim() == sha, "SSH file transfer was not verified");
+        Ok(())
+    }
     fn balance_usd(&self) -> Result<f64> {
         crate::runpod_balance::check(&self.ops.settings)?["balance_usd"]
             .as_f64()
@@ -227,7 +241,7 @@ impl Job {
     fn digest(&self) -> String {
         let mut hash = Sha256::new();
         if let Some(local) = &self.local {
-            hash.update(local.packed.as_bytes());
+            hash.update(local.manifest.to_string());
             hash.update(self.recipe.summary().to_string());
         }
         for (name, text) in &self.scripts {
@@ -1008,7 +1022,16 @@ fn start_on(outside: &dyn Outside, run: &Run, pod: &Instance, token: &str, job: 
     ];
     if let Some(local) = &job.local {
         ensure!(token.is_empty(), "local transfer never sends storage credentials");
-        files.push(("modelpnt_inputs.json".into(), local.packed.clone()));
+        for name in &job.recipe.inputs {
+            let info = &local.manifest[name];
+            outside.send(
+                pod,
+                &local.root.join(name),
+                &format!("{dir}.inputs/{name}"),
+                info["size"].as_u64().context("missing input size")?,
+                info["sha"].as_str().context("missing input digest")?,
+            )?;
+        }
     }
     files.extend(job.scripts.iter().cloned());
     let printed = outside

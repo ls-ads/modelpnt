@@ -138,7 +138,7 @@ impl Sha1 {
 
 /// What a file on disk hashes to: its size, its SHA-256 and, when asked,
 /// its Git blob id (SHA-1 of `blob <size>\0` and the bytes).
-fn digests(path: &PathBuf, with_blob: bool) -> Result<(u64, String, Option<String>)> {
+pub(crate) fn digests(path: &PathBuf, with_blob: bool) -> Result<(u64, String, Option<String>)> {
     let mut source = File::open(path).context("cannot read the downloaded file")?;
     let size = source.metadata().context("cannot read the downloaded file")?.len();
     let mut sha256 = Sha256::new();

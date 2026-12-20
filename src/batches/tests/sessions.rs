@@ -52,27 +52,34 @@ impl Outside for Pod {
         Ok(PUBLIC_KEY.into())
     }
 
+    fn send(&self, _: &Instance, path: &std::path::Path, remote: &str, size: u64, sha: &str) -> Result<()> {
+        let bytes = std::fs::read(path)?;
+        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(sha, format!("{:x}", Sha256::digest(bytes)));
+        self.calls.borrow_mut().push((String::new(), remote.to_owned()));
+        Ok(())
+    }
     fn python(&self, _: &Instance, token: &str, program: &str) -> Result<String> {
         self.calls.borrow_mut().push((token.to_string(), program.to_string()));
-        Ok(
-            if program.contains("launcher.py', ") && program.contains("'--status'") {
-                self.job_status.borrow().to_string()
-            } else if program.contains("'--upload'") {
-                json!({"state": "ok"}).to_string()
-            } else if program.contains("'--status'") {
-                match self.started.get() {
-                    true => self.status.borrow().to_string(),
-                    false => json!({"state": "missing"}).to_string(),
-                }
-            } else if program.contains("'--job'") {
-                json!({"queued": true, "queue_position": 1}).to_string()
-            } else if program.contains("'--token'") {
-                json!({"delivered": true}).to_string()
-            } else {
-                self.started.set(true);
-                json!({"supervisor_pid": 5, "ready": true}).to_string()
-            },
-        )
+        Ok(if program.contains("b64encode(block)") {
+            json!({"data":"YWJj","size":3,"digest":format!("{:x}",Sha256::digest(b"abc"))}).to_string()
+        } else if program.contains("launcher.py', ") && program.contains("'--status'") {
+            self.job_status.borrow().to_string()
+        } else if program.contains("'--upload'") {
+            json!({"state": "ok"}).to_string()
+        } else if program.contains("'--status'") {
+            match self.started.get() {
+                true => self.status.borrow().to_string(),
+                false => json!({"state": "missing"}).to_string(),
+            }
+        } else if program.contains("'--job'") {
+            json!({"queued": true, "queue_position": 1}).to_string()
+        } else if program.contains("'--token'") {
+            json!({"delivered": true}).to_string()
+        } else {
+            self.started.set(true);
+            json!({"supervisor_pid": 5, "ready": true}).to_string()
+        })
     }
 }
 
@@ -453,4 +460,61 @@ fn a_stop_and_an_overdue_session_both_leave_no_pod() {
         .map(|s| s.state().to_string())
         .collect();
     assert_eq!(states, ["stopped", "deadline"]);
+}
+
+#[test]
+fn ssh_files_keep_tokens_local_through_session_job_and_collection() {
+    let world = world();
+    let pod = Pod::new();
+    let buckets = Memories::default();
+    let spec = spec(&session_args(json!({"ssh_files":true}))).unwrap();
+    let quote = plan(&world.ops, &world.runpod, &pod, &spec).unwrap();
+    assert_eq!(quote["ssh_files"], true);
+    assert!(quote["token"].as_str().unwrap().contains("No storage credentials"));
+    let start = start(&world.ops, &world.runpod, &pod, &spec, Duration::ZERO).unwrap();
+    let sid = &start["session_id"];
+    let session = show(&world.ops, &world.runpod, &pod, &buckets, &json!({"session_id":sid})).unwrap();
+    assert_eq!(session["ssh_files"], true);
+    let (_dir, inputs) = job_files();
+    let req = json!({"session_id":sid,"inputs":inputs});
+    let job = run_job(&world.ops, &world.runpod, &pod, &buckets, &req).unwrap();
+    assert_eq!(pod.sent(".inputs/").len(), 2);
+    *pod.job_status.borrow_mut() = json!({"state":"finished","exit_code":0,"storage":{"state":"local"}});
+    let result = wait_job(
+        &world.ops,
+        &world.runpod,
+        &pod,
+        &buckets,
+        &json!({"job_id":job["job_id"]}),
+    )
+    .unwrap();
+    assert_eq!(result["storage"]["transfer"], "ssh");
+    let dir = tempfile_dir::Dir::new();
+    pull_job(&world.ops, &buckets, &json!({"job_id":job["job_id"],"dir":dir.path()})).unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join(job["job_id"].as_str().unwrap()).join("candidate.glb")).unwrap(),
+        b"abc"
+    );
+    assert!(pod.calls.borrow().iter().all(|(token, program)| token.is_empty()
+        && !program.contains(TOKEN)
+        && !program.contains("'--token'")
+        && !program.contains("'--upload'")));
+}
+
+#[test]
+fn ssh_weights_are_checked_before_upload() {
+    let bucket = Memory::default();
+    let body = colab_jobs::request_id();
+    let file = crate::recipe::Fetch {
+        input: "weights/model.bin".into(),
+        repo: "sample/weights".into(),
+        revision: "a".repeat(40),
+        path: "model.bin".into(),
+        sha256: Some(format!("{:x}", Sha256::digest(body.as_bytes()))),
+        blob: None,
+    };
+    bucket.put("inputs/weights/model.bin", b"wrong", false).unwrap();
+    assert!(crate::batches::sessions::cache_weight(&bucket, &file).is_err());
+    bucket.put("inputs/weights/model.bin", body.as_bytes(), false).unwrap();
+    crate::batches::sessions::cache_weight(&bucket, &file).unwrap();
 }

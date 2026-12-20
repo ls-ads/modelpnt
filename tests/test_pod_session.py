@@ -65,6 +65,24 @@ class PodSessionTest(unittest.TestCase):
         options.setdefault("record", self.record)
         return pod.supervise(self.dir, TOKEN, clock=self.clock, sleep=self.clock.sleep, **options)
 
+    def test_ssh_weights_prepare_without_a_store_or_token(self):
+        info = pod.read(self.dir)
+        info.update(ssh_files=True, bucket="")
+        launcher.write_json(self.dir / "session.json", info)
+        path = self.dir / "weights/w/model.bin"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"weights")
+
+        def run_queue(folder, clock, sleep, ask, tokens):
+            self.assertFalse(tokens())
+            return ask()
+
+        result = pod.supervise(self.dir, "", clock=self.clock, sleep=self.clock.sleep,
+                               store=mock.Mock(side_effect=AssertionError("bucket")),
+                               prepare=lambda *args: {}, run_queue=run_queue)
+        self.assertIn("record local", result)
+        self.assertEqual(pod.report(self.dir)["prepare"]["restore"]["bytes"], 7)
+
     def test_the_weights_are_fetched_once_the_recipe_prepares_and_then_the_queue_runs(self):
         fetched, steps = [], []
 

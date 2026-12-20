@@ -119,6 +119,8 @@ def upload_record(folder, info, tokens, store=launcher.Store):
     """Put the session's status and logs in the bucket, under its own
     prefix's out/, where a reader finds how it ended once the Pod is gone.
     A refused token loses only the record, never the outcome."""
+    if info.get("ssh_files"):
+        return "local"
     folder = Path(folder)
     out = folder / "record"
     out.mkdir(exist_ok=True)
@@ -175,10 +177,16 @@ def supervise(folder, token="", clock=time.time, sleep=time.sleep, fetch=launche
     status(state="preparing", started_unix=started, done=[], running=[], current="", taken=0)
     try:
         tokens.drain()
-        bucket = store(info["bucket"], info["weights_prefix"], tokens)
-        wanted = weights_wanted(folder, info, bucket)
         note(folder, step="weights")
-        facts = fetch(bucket, wanted, lambda progress: note(folder, restore=progress))
+        if info.get("ssh_files"):
+            if token or info.get("bucket"):
+                raise ValueError("SSH file sessions require an isolated launcher")
+            sizes = [(folder / "weights" / name).stat().st_size for name in info["weights"]]
+            facts = {"files": len(sizes), "bytes": sum(sizes), "transfer": "ssh"}
+        else:
+            bucket = store(info["bucket"], info["weights_prefix"], tokens)
+            wanted = weights_wanted(folder, info, bucket)
+            facts = fetch(bucket, wanted, lambda progress: note(folder, restore=progress))
         note(folder, restore=facts, restore_done_unix=clock())
         note(folder, step="prepare")
         prepared = prepare(folder, info, work_end)

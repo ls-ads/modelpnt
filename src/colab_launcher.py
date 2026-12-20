@@ -690,14 +690,12 @@ def watch(run, token, tick=None, limit=None):
         if job.get("local_transfer"):
             if token or job.get("bucket") or job.get("release_file"):
                 raise ValueError("local transfer requires an isolated job")
-            packed = run / "modelpnt_inputs.json"
-            data = read_json(packed)
+            source = run.with_name(run.name + ".inputs")
             for name in job["inputs"]:
                 if not inside(name) or Path(name).name != name:
                     raise ValueError("unexpected local input name")
-                (run / "inputs" / name).write_bytes(base64.b64decode(data[name], validate=True))
-            packed.unlink()
-            storage.update(state="local", restored=len(data))
+                os.replace(source / name, run / "inputs" / name)
+            storage.update(state="local", restored=len(job["inputs"]))
         elif job.get("bucket") and bearer(token):
             store = Store(job["bucket"], job["prefix"], token)
 

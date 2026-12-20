@@ -108,6 +108,7 @@ impl Buckets for LiveBuckets<'_> {
 
 /// A session as asked for, before anything is asked of RunPod.
 pub(crate) struct Spec {
+    ssh_files: bool,
     /// The recipe, the GPU choice and the weights prefix, as a batch run of
     /// the same recipe would have them, with the lifetime as its limit.
     job: Job,
@@ -176,7 +177,23 @@ pub(crate) fn spec(args: &Value) -> Result<Spec> {
         purpose.chars().count() <= 200 && !purpose.chars().any(char::is_control),
         "purpose is one line of at most 200 characters"
     );
+    let ssh_files = args["ssh_files"] == true;
+    if ssh_files {
+        ensure!(
+            !job.recipe.private() && job.recipe.shared_from.is_none(),
+            "SSH files require a non-quarantined recipe without shared inputs"
+        );
+        for name in job.recipe.outputs.iter().chain(
+            job.recipe
+                .inputs
+                .iter()
+                .filter(|n| !job.recipe.fetch.iter().any(|f| &f.input == *n)),
+        ) {
+            super::local::flat(name)?;
+        }
+    }
     Ok(Spec {
+        ssh_files,
         job,
         prefix: prefix.to_string(),
         idle_s,
@@ -239,6 +256,7 @@ impl Record {
     fn session_summary(&self) -> Value {
         let mut shown = json!({"state": self.state(), "requested": rfc3339(self.time), "overdue": self.overdue()});
         for key in [
+            "ssh_files",
             "session_id",
             "pod_id",
             "pod_name",
@@ -276,6 +294,8 @@ impl Record {
     fn job_summary(&self) -> Value {
         let mut shown = json!({"state": self.state(), "queued": rfc3339(self.time)});
         for key in [
+            "ssh_files",
+            "result_dir",
             "job_id",
             "session_id",
             "recipe",
@@ -616,7 +636,7 @@ fn session_file(detail: &Value, spec: &Spec) -> Value {
         // Work stops ahead of the Pod, so the record reaches the bucket.
         "stop_at_unix": detail["work_stop_at_unix"], "poll_s": 5, "slots": 1,
         "first_job_grace_s": spec.grace_s, "purpose": spec.purpose,
-        "bucket": spec.job.bucket, "prefix": detail["record_prefix"], "weights_prefix": spec.job.prefix,
+        "ssh_files":spec.ssh_files, "bucket": if spec.ssh_files {""} else {&spec.job.bucket}, "prefix": detail["record_prefix"], "weights_prefix": spec.job.prefix,
         "entry": spec.job.scripts[0].0, "weights": spec.weights(), "recipe": spec.job.recipe.summary(),
     })
 }
@@ -685,7 +705,8 @@ pub(super) fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, spec: &Spe
         "volume": "none: the staged files are fetched to the container disk, which ends with the Pod",
         "bucket": job.bucket, "prefix": spec.prefix,
         "pod_name": named("session", &job.recipe.name, "ps-ID", now() + spec.max_life_s() as f64),
-        "token": TOKEN_NOTE,
+        "ssh_files":spec.ssh_files,
+        "token": if spec.ssh_files {"No storage credentials on the Pod. This machine verifies staged weights before creation and streams files over SSH. Use podjob wait before idle shutdown to save outputs locally."}else{TOKEN_NOTE},
         "sha256": job.digest(),
         "lifetime": "the Pod ends itself idle_s after its last job ends (first_job_grace_s more before the first), \
                      when its preparation fails, and at max_life_s from the request at the latest: by its own \
@@ -700,7 +721,7 @@ fn reload(session: &Record) -> Result<Spec> {
         "recipe": detail["recipe_path"], "bucket": detail["bucket"], "prefix": detail["prefix"],
         "weights_prefix": detail["weights_prefix"], "max_life_s": detail["max_life_s"],
         "idle_s": detail["idle_s"], "first_job_grace_s": detail["first_job_grace_s"],
-        "purpose": detail["purpose"],
+        "purpose": detail["purpose"], "ssh_files":detail["ssh_files"],
     }))?;
     ensure!(
         spec.job.digest() == session.text("sha256"),
@@ -734,6 +755,14 @@ fn start_on(
     if colab_jobs::launcher_line(&seen).is_ok_and(|status| status["state"] != "missing") {
         return Ok(None);
     }
+    if spec.ssh_files {
+        ensure!(token.is_empty(), "SSH file sessions do not take a token");
+        for weight in &spec.job.recipe.fetch {
+            let path = weight_path(weight)?;
+            let (size, sha) = verify_weight(&path, weight)?;
+            outside.send(pod, &path, &format!("{dir}/weights/{}", weight.input), size, &sha)?;
+        }
+    }
     let printed = outside
         .python(pod, token, &start_program(&dir, &session_files(&session.detail, spec)))
         .context("the session's files could not be copied to the Pod")?;
@@ -764,7 +793,11 @@ pub(super) fn start(
     let asked = Instant::now();
     let job = &spec.job;
     let survey = job.survey(ops)?;
-    let token = required_token(ops)?;
+    let token = if spec.ssh_files {
+        String::new()
+    } else {
+        required_token(ops)?
+    };
     let public_key = outside.public_key()?;
     let choice = choose(job, &offers(runpod, job)?)?;
     let gpu = choice.chosen;
@@ -783,6 +816,12 @@ pub(super) fn start(
                 "next": "no Pod was created: call start_podsession again with the same arguments; staging \
                          resumes and the session starts once every staged file is verified",
             }));
+        }
+    }
+    if spec.ssh_files && !job.recipe.fetch.is_empty() {
+        let bucket = LiveBuckets(ops).at(&job.bucket, &job.prefix)?;
+        for weight in &job.recipe.fetch {
+            cache_weight(bucket.as_ref(), weight)?;
         }
     }
     let session_id = format!("ps-{}", &colab_jobs::request_id().replace('-', "")[..12]);
@@ -806,7 +845,7 @@ pub(super) fn start(
             "session_id": session_id, "pod_name": name, "recipe": job.recipe.name, "recipe_path": job.recipe_path,
             "sha256": job.digest(), "output_use": job.recipe.output_use, "owner": ops.actor,
             "purpose": spec.purpose, "bucket": job.bucket, "prefix": spec.prefix, "weights_prefix": job.prefix,
-            "record_prefix": record_prefix,
+            "ssh_files": spec.ssh_files, "record_prefix": record_prefix,
             "output_folder": job.recipe.output_folder(),
             "max_life_s": spec.max_life_s(), "idle_s": spec.idle_s, "first_job_grace_s": spec.grace_s,
             "stop_at_unix": stop_at, "stop_at": stop_text, "start_by_unix": start_by, "start_by": rfc3339(start_by),
@@ -1039,10 +1078,19 @@ pub(super) fn show(
         }
         return with_jobs(ops, &session);
     };
-    let token = colab_jobs::storage_token(ops)?.unwrap_or_default();
+    let ssh_files = session.detail["ssh_files"] == true;
+    let token = if ssh_files {
+        String::new()
+    } else {
+        colab_jobs::storage_token(ops)?.unwrap_or_default()
+    };
     if session.outcome == "booting" {
         let spec = reload(&session)?;
-        if let Some(waiting) = start_on(outside, &session, &pod, &required_token(ops)?, &spec)? {
+        ensure!(
+            ssh_files || !token.is_empty(),
+            "a bucket session requires a storage token"
+        );
+        if let Some(waiting) = start_on(outside, &session, &pod, &token, &spec)? {
             if now() - session.time > BOOT_LIMIT_S {
                 remove_pods(ops, runpod, &session)?;
                 let reason = format!("the Pod did not answer over SSH in time: {waiting}");
@@ -1112,7 +1160,9 @@ pub(super) fn show(
     if let Some(log) = seen["prepare_log"].as_str() {
         result["prepare_log"] = json!(log);
     }
-    if token.is_empty() {
+    if ssh_files {
+        result["next"] = json!("Use podjob wait for each job to collect its outputs over SSH before idle shutdown.");
+    } else if token.is_empty() {
         result["next"] = json!(format!(
             "no storage token is configured here, so none was sent: a queue that outlives the one it has \
              waits for one. Configure {} and call show_podsession",
@@ -1224,7 +1274,11 @@ pub(super) fn run_job(
         "session {} is about to reach its lifetime: start another",
         session.text("session_id")
     );
-    let token = required_token(ops)?;
+    let token = if spec.ssh_files {
+        String::new()
+    } else {
+        required_token(ops)?
+    };
     let pod = live_pod(runpod, &session)?.with_context(|| {
         format!(
             "session {}'s Pod is gone: see show_podsession",
@@ -1245,7 +1299,7 @@ pub(super) fn run_job(
         time: now(),
         detail: json!({
             "job_id": job_id, "session_id": session.text("session_id"), "recipe": spec.job.recipe.name,
-            "bucket": bucket, "prefix": prefix, "output_folder": output_folder,
+            "ssh_files":spec.ssh_files,"outputs":spec.job.recipe.outputs,"bucket": bucket, "prefix": prefix, "output_folder": output_folder,
             "output_use": spec.job.recipe.output_use,
             // Only the names: what an input holds is the caller's own.
             "inputs": wanted, "params": params.iter().map(|(n, v)| (n.clone(), json!(v))).collect::<serde_json::Map<_, _>>(),
@@ -1253,21 +1307,40 @@ pub(super) fn run_job(
         }),
     };
     job.note(ops, None, json!({}))?;
-    let store = buckets.at(&bucket, &prefix)?;
-    for (name, path) in &inputs {
-        store
-            .put_file(&format!("inputs/{name}"), std::path::Path::new(path))
-            .with_context(|| format!("{name} could not be sent to the bucket"))?;
-    }
     let dir = run_dir(session.text("session_id"));
     let run = format!("{dir}/jobs/{job_id}");
+    if spec.ssh_files {
+        for (name, path) in &inputs {
+            let path = std::path::PathBuf::from(path);
+            ensure!(
+                path.symlink_metadata()?.is_file()
+                    && !path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(".env"),
+                "unsafe input file"
+            );
+            let (size, sha, _) = crate::inputs::digests(&path, false)?;
+            outside.send(&pod, &path, &format!("{run}.inputs/{name}"), size, &sha)?;
+        }
+    } else {
+        let store = buckets.at(&bucket, &prefix)?;
+        for (name, path) in &inputs {
+            store
+                .put_file(&format!("inputs/{name}"), std::path::Path::new(path))
+                .with_context(|| format!("{name} could not be sent to the bucket"))?;
+        }
+    }
     let file = json!({
+        "local_transfer":spec.ssh_files,
         "run_id": job_id, "colab_id": job_id, "entry": spec.job.scripts[0].0,
         // The session's own stop. max_run_s counts from the job's turn (the
         // launcher's start), not from now: a job queued while the session
         // prepares, or behind another, keeps its whole allowance.
         "stop_at_unix": work_stop, "max_run_s": max_run_s,
-        "out_name": output_folder, "bucket": bucket, "prefix": prefix,
+        "out_name": output_folder, "bucket": if spec.ssh_files {""} else {&bucket}, "prefix": prefix,
         "inputs": wanted, "output_use": spec.job.recipe.output_use, "recipe": summary,
         "session_id": session.text("session_id"), "session_dir": dir, "work_dir": format!("{dir}/work"),
         "runtime_location": session.detail["location"], "exclusive": true,
@@ -1338,7 +1411,27 @@ pub(super) fn show_job(
     let ended = colab_jobs::ended_as(&state).map(str::to_string);
     // Ended with its outputs still on the Pod, usually for a token that ran
     // out: one fresh token, once.
-    if ended.is_some()
+    if session.detail["ssh_files"] == true {
+        if ended.is_some() {
+            // The bucket's output namespace is deliberately read-only to
+            // this client. Publish a local result only after every hash matches.
+            let cache = crate::folders::data_dir()
+                .context("missing data directory")?
+                .join("ssh-results")
+                .join(colab_jobs::request_id());
+            std::fs::create_dir_all(&cache)?;
+            let folder = job.text("output_folder");
+            if state == "finished" {
+                let names: Vec<String> = serde_json::from_value(job.detail["outputs"].clone())?;
+                for name in names {
+                    super::local::flat(&name)?;
+                    super::local::pull(outside, &pod, &format!("{run}/{folder}/{name}"), &cache.join(name))?;
+                }
+            }
+            seen["storage"] = json!({"state":"ok","transfer":"ssh"});
+            job.detail["result_dir"] = json!(cache);
+        }
+    } else if ended.is_some()
         && seen["storage"]["state"] != "ok"
         && let Ok(Some(token)) = colab_jobs::storage_token(ops)
         && outside
@@ -1397,9 +1490,26 @@ pub(super) fn pull_job(ops: &Ops, buckets: &dyn Buckets, args: &Value) -> Result
         .filter(|s| !s.is_empty())
         .context("give dir, a folder on this machine")?;
     let folder = job.text("output_folder").to_string();
-    let store = buckets.at(job.text("bucket"), job.text("prefix"))?;
     let target = std::path::Path::new(dir).join(job.text("job_id"));
     let mut files = Vec::new();
+    if job.detail["ssh_files"] == true {
+        ensure!(
+            job.state() == "finished" && job.detail["result_dir"].is_string(),
+            "no collected results for this job; wait for completion first"
+        );
+        let cache = std::path::Path::new(job.text("result_dir"));
+        let names: Vec<String> = serde_json::from_value(job.detail["outputs"].clone())?;
+        std::fs::create_dir_all(&target)?;
+        for name in names {
+            super::local::flat(&name)?;
+            let mut source = std::fs::File::open(cache.join(&name))?;
+            let mut dest = std::fs::File::create_new(target.join(&name))?;
+            let bytes = std::io::copy(&mut source, &mut dest)?;
+            files.push(json!({"name":name,"bytes":bytes}));
+        }
+        return Ok(json!({"job_id":job.text("job_id"),"state":job.state(),"dir":target,"files":files}));
+    }
+    let store = buckets.at(job.text("bucket"), job.text("prefix"))?;
     for name in store.list(&folder)? {
         // Every name a listing gives back is one of the folder's plain parts.
         let Some(relative) = name.strip_prefix(&format!("{folder}/")) else {
@@ -1459,4 +1569,53 @@ pub fn call(ops: &Ops, tool: &str, args: &Value, time: std::time::Duration) -> R
         result["ended_overdue"] = json!(swept);
     }
     Ok(result)
+}
+
+// A staged object is only a source of bytes. Check the recipe pin before
+// billing, then recheck when a later show resumes a booting session.
+fn weight_path(file: &crate::recipe::Fetch) -> Result<std::path::PathBuf> {
+    let root = crate::folders::data_dir()
+        .context("missing data directory")?
+        .join("ssh-weights");
+    std::fs::create_dir_all(&root)?;
+    let key = file
+        .sha256
+        .as_ref()
+        .or(file.blob.as_ref())
+        .context("missing weight pin")?;
+    ensure!(key.bytes().all(|b| b.is_ascii_hexdigit()), "invalid weight pin");
+    Ok(root.join(key))
+}
+
+fn verify_weight(path: &std::path::PathBuf, file: &crate::recipe::Fetch) -> Result<(u64, String)> {
+    let (size, sha, blob) = crate::inputs::digests(path, file.blob.is_some())?;
+    ensure!(
+        file.sha256.as_ref().is_none_or(|pin| pin == &sha) && file.blob == blob,
+        "staged weight failed its pin"
+    );
+    Ok((size, sha))
+}
+
+pub(super) fn cache_weight(store: &dyn Store, file: &crate::recipe::Fetch) -> Result<()> {
+    let path = weight_path(file)?;
+    if path.is_file() {
+        return verify_weight(&path, file).map(|_| ());
+    }
+    let part = path.with_extension(colab_jobs::request_id());
+    let save = || -> Result<()> {
+        let mut target = std::fs::File::create_new(&part)?;
+        ensure!(
+            store.download(&format!("inputs/{}", file.input), 64 << 30, &mut target)?,
+            "staged weight missing"
+        );
+        drop(target);
+        verify_weight(&part, file)?;
+        std::fs::rename(&part, &path)?;
+        Ok(())
+    };
+    let result = save();
+    if result.is_err() {
+        let _ = std::fs::remove_file(part);
+    }
+    result
 }

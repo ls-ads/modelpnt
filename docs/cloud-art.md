@@ -152,6 +152,21 @@ Local mode supports flat regular input files totalling up to 32 MiB and flat out
 4 GiB each. Recipes with staged or shared inputs or private-study quarantine require bucket mode.
 The bucket mode below sends a storage token to the Pod and is unsuitable when credentials must stay local.
 
+## Sessions with local credentials
+
+Use `modelpnt podsession plan --ssh-files --recipe recipes/trellis2-512/recipe.ini --prefix art/session-01 --max-life-s 3600 --idle-s 600`.
+Use the same flag on an approved start. The CLI verifies staged weights on this
+machine before renting and caches them under `ssh-weights` in the data folder.
+Allow time for the local connection to upload them over SSH. Only the named
+files go to the Pod. The CLI retains all bucket access. Jobs inherit this mode.
+
+Call `modelpnt podjob wait --job-id ID` until each job ends. A wait or show that
+sees completion saves the declared files in the local data folder under `ssh-results`.
+Use `podjob pull` as usual afterward. Idle and lifetime limits still apply during
+collection. If the Pod ends first, uncollected jobs and supervisor logs are lost.
+This path has not run live. A previous inline batch upload timed out at 300 seconds.
+Binary inputs now stream separately with a length and SHA-256 check.
+
 ## On RunPod
 
 The same recipes, launcher, bucket layout and `result.json` run on a RunPod Pod with `batch` in place of `colab`. Nothing in a recipe's folder changes. What differs is who ends the machine: a batch Pod ends itself.
