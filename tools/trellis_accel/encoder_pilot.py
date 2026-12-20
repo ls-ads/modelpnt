@@ -323,6 +323,8 @@ class Probe:
                     scores = [gate(facts[k], source_ms, facts["median_ms"]) for k in ("sample", "flipped")]
                     facts["gate"] = next((s for s in scores if s != "pass"), "pass")
                     facts["phase"] = "done"
+                    if getattr(self, "matrix", False) and facts["gate"] in ("latency", "pass"):
+                        self.runners[name] = runner
                     if self.enable and facts["gate"] == "pass" and facts["median_ms"] < best:
                         best = facts["median_ms"]
                         self.data["selected"] = name
@@ -338,3 +340,34 @@ class Probe:
                     torch.cuda.empty_cache()
         self.data.update(status="compare_only" if not self.enable else
                          ("enabled" if self.cached else "no_candidate_passed"), phase="done")
+
+
+class Matrix(Probe):
+    """One warm-up, then fixed, counterbalanced blocks. Isolated research only."""
+    order = ("torch", "onnx", "trt", "torch")
+
+    def __init__(self, encoder):
+        super().__init__(encoder, "trt-fp32", False)
+        self.matrix = True
+        self.runners = {}
+
+    def __call__(self, pixels):
+        import torch
+        if not self.count:
+            value = super().__call__(pixels)
+            self.data.update(matrix_index=0, selected="torch", status="warmup")
+            return value
+        if tuple(pixels.shape) != INPUT or pixels.device != self.device or pixels.dtype != torch.float32:
+            raise ValueError("matrix input mismatch")
+        block, offset = divmod(self.count - 1, 4)
+        name = self.order[(block + offset) % 4]
+        runner = self.original if name == "torch" else self.runners.get(name)
+        if runner is None:
+            raise RuntimeError("matrix candidate failed numerical qualification")
+        self.data.update(matrix_index=self.count, selected=name, status="research_matrix")
+        self.count += 1
+        result = runner(pixels.contiguous())
+        if (tuple(result.shape) != OUTPUT or result.dtype != torch.float32 or result.device != self.device
+                or not torch.isfinite(result).all().item()):
+            raise ValueError("invalid matrix output")
+        return result

@@ -106,3 +106,8 @@ Secrets live in the OS credential store and never reach output, the ledger, a co
 ## Licence
 
 GPL-3.0-only.
+
+## Compare performance and output quality
+
+Check static exports from any generator with the [mesh evaluator](tools/eval3d/README.md).
+The [TRELLIS example](tools/trellis_accel/README.md#measure-generated-meshes) compares three encoder backends.

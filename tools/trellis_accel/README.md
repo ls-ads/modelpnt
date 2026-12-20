@@ -115,3 +115,67 @@ before a session start. Inspect the job log through modelpnt colab show.
 A DINO_SYNTHETIC record indicates a completed probe. Check each candidate's
 status, gate and phase separately. Numerical or timing measurements from
 this test cannot establish trained-checkpoint or RTX 4090 performance.
+
+## Measure generated meshes
+
+The research matrix feeds actual encoder outputs into the rest of the
+PyTorch pipeline. Only this profile retains a slower backend for quality
+testing. It still requires numerical parity on the warm-up and its flip.
+A failed candidate stops the trial. Use a fresh session with no other jobs.
+
+Use Python 3.12 and the CLI from this checkout. See the
+[recipe](../../recipes/trellis2-512/README.md) for DINOv3 access, private
+storage and usage restrictions. Replace uppercase placeholders. POSIX shell:
+
+~~~sh
+cargo build --locked -j 3
+python -m pip install -r tools/eval3d/requirements.txt
+python -B tools/trellis_accel/fixtures.py target/cases
+python -B tools/trellis_accel/generate.py --backend trt-fp32 --matrix
+exe=target/debug/modelpnt
+recipe=target/trellis-accel/trt-fp32-matrix/recipe.ini
+db=target/quality.sqlite
+mp() { "$exe" --db "$db" --recipe "$recipe" "$@"; }
+mp input plan --bucket BUCKET --prefix WEIGHTS
+~~~
+
+If missing, review costs before staging via
+`mp input add --bucket BUCKET --prefix WEIGHTS --yes`. Verify with input plan.
+The trial used the digest-pinned prebuilt image.
+
+~~~sh
+session() {
+  mp podsession "$@" --secure --gpu "NVIDIA RTX A5000" --ssh-files --direct-weights --worker-https --bucket BUCKET --prefix UNIQUE --weights-prefix WEIGHTS --max-life-s 3600 --idle-s 300
+}
+session plan
+~~~
+
+After approval only, use the quoted price and returned session ID. Repeat
+show until ready. Supervise the session, check remaining time and stop on
+any failure. Do not resume or retry within this session.
+
+~~~sh
+session start --expect-hourly PRICE --yes
+mp podsession show --session-id ID
+python -B tools/trellis_accel/matrix.py --exe "$exe" --db "$db" --recipe "$recipe" --session ID --inputs target/cases --out target/results --yes
+mp podsession stop --session-id ID --yes
+mp podsession list
+python -B -m tools.trellis_accel.report target/results target/cases > target/report.json
+~~~
+
+The session runs one unscored warm-up and 16 jobs at seed 42, 700 target
+triangles and 512 px textures. Each case rotates the order of PyTorch, ONNX,
+TensorRT and a second PyTorch call by one slot. The runner checks backend,
+input hash and sequence. Keep raw logs private. The [evaluator](../eval3d/README.md)
+compares to the procedural reference, then to the first PyTorch mesh for
+that case with fixed axes. The report excludes job IDs and private paths.
+
+Render an orthographic overlap chart from the verified meshes and scores:
+
+~~~sh
+python -B -m tools.trellis_accel.figure target/results target/cases target/report.json target/overlap.png
+~~~
+
+Colors compare projected occupancy in the XY and ZY planes. The displayed
+mean also includes XZ. These masks assess geometry alone. The receipt
+checks embedded PNG counts and texture size, not material fidelity.

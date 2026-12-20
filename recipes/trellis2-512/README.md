@@ -38,8 +38,8 @@ Unverified: that the native extensions compile in this environment, the CPython 
 ## RunPod sessions
 
 Use the matching modelpnt binary and this recipe together. The resident
-pipeline has only been tested offline with simulated inference. Live CUDA
-reuse, time saved, peak VRAM and mesh quality at the low target are unverified.
+pipeline completed live CUDA jobs. See the L40 measurements below and
+the [runtime matrix](../../tools/trellis_accel/README.md#measure-generated-meshes).
 
 Start with a quote. Supply the bucket and prefix that hold the pinned files.
 

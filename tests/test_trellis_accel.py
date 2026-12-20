@@ -136,6 +136,17 @@ class TrialTests(unittest.TestCase):
         self.assertIn("'trt-fp32', False", code)
         self.assertIn("interpreter(), 'trt-fp32'", code)
 
+    def test_matrix_requires_explicit_comparison_and_balances_jobs(self):
+        from tools.trellis_accel.matrix import schedule
+        for kwargs in (dict(enable=True, backend="trt-fp32"), dict(backend="trt")):
+            with self.assertRaises(ValueError):
+                generate.generate(root=self.root, matrix=True, **kwargs)
+        path = generate.generate("trt-fp32", root=self.root, matrix=True)
+        self.assertIn("encoder_pilot.Matrix(", (path.parent / "run.py").read_text("utf8"))
+        self.assertEqual(len(list(schedule())), 17)
+        for i, _, runtime in list(schedule())[1:]:
+            self.assertEqual(runtime, pilot.Matrix.order[((i-1)//4+(i-1)%4)%4])
+
     def test_numeric_and_speed_gates(self):
         good = dict(relative_rmse=0.002, cosine=0.99999, max_abs=0.05)
         self.assertEqual(pilot.gate(good, 10, 9), "pass")

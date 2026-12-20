@@ -89,3 +89,10 @@ Reading this table:
 On RunPod the driver's own Vulkan manifest (GLX) does not start without an X server; the recipe offers an EGL manifest instead, and with it a game build drew on an RTX 3070 at 84.5 fps. If no NVIDIA device can be reached the program draws on the CPU through Mesa's lavapipe, and `report.json` says so (`on_nvidia_gpu: false`; `null` when the program logged no adapter at all).
 
 `run.json` may list several `runs`, executed one after another on one Pod with a log, GPU samples, collected files and a report entry each, so short captures share one Pod start. It may also name a `data.tar.gz` staged once under another prefix of the same bucket, by prefix and SHA-256 (`shared`), so the data a program reads is not uploaded with every build. A matrix of four runs with such an archive ran on a RunPod RTX 3070 from two prefixes and a rerun; see the recipe's README.
+
+## Benchmark standard
+
+Follow the [modelpnt benchmark protocol](../tools/eval3d/README.md#benchmark-protocol-for-recipe-authors)
+for new model comparisons. Include a representative workload, a native
+repeat, per-output quality, backend evidence and cold and warm timings.
+Report unsupported backends explicitly.

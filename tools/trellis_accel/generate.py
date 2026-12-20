@@ -33,7 +33,9 @@ def instrument(text, backend, enable):
     return text
 
 
-def generate(backend="trt", enable=False, native_pack=None, pack=None, root=TARGET, ada=None):
+def generate(backend="trt", enable=False, native_pack=None, pack=None, root=TARGET, ada=None, matrix=False):
+    if matrix and (enable or backend != "trt-fp32"):
+        raise ValueError("matrix requires trt-fp32 comparison mode")
     if backend not in ("onnx", "trt", "trt-fp32") or type(enable) is not bool:
         raise ValueError("unknown backend or mode")
     native = runpy.run_path(str(SOURCE / "native_recipe.py"))
@@ -66,9 +68,14 @@ def generate(backend="trt", enable=False, native_pack=None, pack=None, root=TARG
             recipe["params"].update(native_gpu=ada, native_driver_policy="cuda124", native_install="parallel")
         scripts.append(SOURCE / "trellis_pack.py")
     batch["support"] = ", ".join(p.name for p in scripts)
-    mode = "enable" if enable else "compare"
+    mode = "matrix" if matrix else "enable" if enable else "compare"
     recipe["recipe"]["title"] = f"TRELLIS.2 private encoder trial {backend} {mode}"
     text = instrument((SOURCE / "run.py").read_text("utf-8"), backend, enable)
+    if matrix:
+        original = "encoder_pilot.Probe(pipeline.image_cond_model, 'trt-fp32', False)"
+        if text.count(original) != 1:
+            raise ValueError("matrix hook changed")
+        text = text.replace(original, "encoder_pilot.Matrix(pipeline.image_cond_model)")
     folder = root / f"{backend}-{mode}"
     folder.mkdir(parents=True, exist_ok=False)
     for source in scripts:
@@ -84,6 +91,7 @@ def generate(backend="trt", enable=False, native_pack=None, pack=None, root=TARG
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("trt", "onnx", "trt-fp32"), default="trt")
+    parser.add_argument("--matrix", action="store_true", help="research only, cycle numerically qualified backends")
     parser.add_argument("--enable", action="store_true", help="use a candidate only after the gates pass")
     parser.add_argument("--native-pack", help="trusted SHA-256 of a compatible private archive")
     parser.add_argument("--pack", type=Path)

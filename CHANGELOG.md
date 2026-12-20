@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added [offline 3D evaluation](tools/eval3d/README.md) and a
+  [runtime matrix](tools/trellis_accel/README.md#measure-generated-meshes)
+  with a PyTorch repeat and explicit ONNX and TensorRT FP32 selection.
+
 ### Added
 
 - A `run-command` task on an exec host may name its Blender version
