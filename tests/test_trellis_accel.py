@@ -1,0 +1,111 @@
+"""Offline tests for the optional encoder pilot, without CUDA, network or model weights."""
+import configparser
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tools.trellis_accel import generate, encoder_pilot as pilot
+
+
+class TrialTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def test_generated_recipe_keeps_prebuilt_and_shared_pins(self):
+        source = generate.SOURCE / "recipe.ini"
+        original = source.read_bytes()
+        base = configparser.ConfigParser(interpolation=None)
+        base.read(source, encoding="utf-8")
+        path = generate.generate(root=self.root)
+        self.assertEqual(path.parent.name, "trt-compare")
+        recipe = configparser.ConfigParser(interpolation=None)
+        recipe.read(path, encoding="utf-8")
+        self.assertEqual(base["pins"], recipe["pins"])
+        self.assertEqual(base["fetch"], recipe["fetch"])
+        for key in ("outputs", "entry", "runpod_image", "inputs"):
+            self.assertEqual(base["batch"][key], recipe["batch"][key])
+        for name in recipe["batch"]["support"].split(", "):
+            self.assertTrue((path.parent / name).is_file())
+        text = (path.parent / "run.py").read_text(encoding="utf-8")
+        compile(text, "run.py", "exec")
+        self.assertIn("image_cond_model, 'trt', False", text)
+        self.assertIn("times['encoder']", text)
+        self.assertEqual(original, source.read_bytes())
+        with self.assertRaises(FileExistsError):
+            generate.generate(root=self.root)
+
+    def test_private_pack_needs_independent_digest_and_stock_image(self):
+        pack = self.root / "native-pack.zip"
+        pack.write_bytes(b"synthetic fixture")
+        sha = hashlib.sha256(pack.read_bytes()).hexdigest()
+        with self.assertRaises(ValueError):
+            generate.generate("onnx", True, "0"*64, pack, self.root)
+        path = generate.generate("onnx", True, sha, pack, self.root)
+        self.assertEqual(path.parent.name, "onnx-enable")
+        recipe = configparser.ConfigParser(interpolation=None)
+        recipe.read(path, encoding="utf-8")
+        self.assertNotIn("runpod_image", recipe["batch"])
+        self.assertEqual(recipe["pins"]["native_pack"], sha)
+        self.assertIn("trellis_pack.py", recipe["batch"]["support"])
+        self.assertEqual((path.parent / pack.name).read_bytes(), pack.read_bytes())
+        self.assertIn("image_cond_model, 'onnx', True", (path.parent / "run.py").read_text("utf-8"))
+
+    def test_unknown_mode_or_changed_hook_refused(self):
+        with self.assertRaises(ValueError):
+            generate.generate("injected", root=self.root)
+        with self.assertRaises(ValueError):
+            generate.instrument("changed", "onnx", False)
+
+    def test_numeric_and_speed_gates(self):
+        good = dict(relative_rmse=0.002, cosine=0.99999, max_abs=0.05)
+        self.assertEqual(pilot.gate(good, 10, 9), "pass")
+        for bad in ({"cosine": 0.999}, {"relative_rmse": 0.011}, {"max_abs": 0.11}):
+            self.assertEqual(pilot.gate({**good, **bad}, 10, 6), "parity")
+        for value in (float("nan"), float("inf")):
+            self.assertEqual(pilot.gate({**good, "max_abs": value}, 10, 6), "nonfinite")
+        for value in (0, 9.01, float("nan")):
+            self.assertEqual(pilot.gate(good, 10, value), "latency")
+
+    def test_addon_failure_is_bounded_and_sanitized(self):
+        with patch.object(pilot.Path, "cwd", return_value=self.root), \
+             patch.object(pilot.subprocess, "run", side_effect=subprocess.TimeoutExpired("sensitive", 1)) as run, \
+             patch.object(pilot.Path, "write_text") as save:
+            pilot.install("/test/python", "trt")
+        self.assertEqual(run.call_count, 2)
+        for item in run.call_args_list:
+            args = item.args[0]
+            self.assertIn("--target", args)
+            self.assertIn("--no-deps", args)
+            self.assertIn("--isolated", args)
+            self.assertLessEqual(item.kwargs["timeout"], 420)
+        text = save.call_args.args[0]
+        self.assertNotIn("sensitive", text)
+        self.assertEqual(json.loads(text)["status"]["trt"]["state"], "TimeoutExpired")
+
+    def test_unexpected_tensor_keeps_torch(self):
+        class Example:
+            def extract_features(self, value):
+                return value
+
+            def contiguous(self):
+                return self
+
+            shape = (2, 3, 512, 512)
+
+        model = Example()
+        trial = pilot.Probe(model, "trt", True)
+        with patch.dict(sys.modules, {"torch": object()}):
+            self.assertIs(model.extract_features(model), model)
+        self.assertEqual(trial.report()["status"], "unsupported_input")
+        self.assertEqual(trial.report()["selected"], "torch")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,45 @@
+# DINOv3 encoder experiment
+
+BATCH-043. Private research and evaluation only. This isolates one tensor operation in TRELLIS.2. Only the generated recipe uses it. The standard recipe, container, supplied weights, image processing, sparse transformer, mesh and texture paths remain unchanged.
+
+## Prepare locally
+
+Run in the modelpnt checkout. No network access or GPU is needed to generate a recipe.
+
+~~~console
+python -B -m unittest discover -s tests -p test_trellis_accel.py
+python -B tools/trellis_accel/generate.py
+~~~
+
+Default output is `target/trellis-accel/trt-compare/recipe.ini`. The generator refuses to overwrite a trial. Options include
+
+- `--backend trt` (default) installs both ONNX Runtime GPU and TensorRT in the session work directory. `--backend onnx` omits TensorRT.
+- `--enable` permits the fastest passing candidate for this disposable session. Without this option all model outputs come from the original extractor, including the benchmarked job.
+- `--native-pack SHA256 --pack PATH/native-pack.zip` copies an independently verified private native bundle beside the generated recipe. This requires the matching RTX 4090, driver and stock runtime. Without a pack the original image digest and base install pins remain eligible for prebuilt adoption.
+
+## Isolated run
+
+Use a new private ledger, unique storage prefix and verified weights. Example using the stock image.
+
+~~~console
+modelpnt --db target/accel-trial.sqlite --recipe target/trellis-accel/trt-compare/recipe.ini podsession plan --ssh-files --direct-weights --worker-https --worker-base-image --secure --gpu "NVIDIA GeForce RTX 4090" --max-life-s 3600 --idle-s 600 --first-job-grace-s 600 --bucket BUCKET --weights-prefix WEIGHTS --prefix UNIQUE
+~~~
+
+For the original prebuilt image omit `--worker-base-image`. Check the offer, hourly rate, cap and teardown deadline before any spend. Start only after approval using the same arguments and `--expect-hourly` at the agreed rate. Monitor preparation with `podsession show`. Use one approved 512 cutout for the cold job and subsequent distinct held-out inputs for warm measurements.
+
+~~~console
+modelpnt --db target/accel-trial.sqlite podjob run --session-id SESSION --worker-https --inputs source.png=INPUT.png --params seed=42 --params decimation_target=700 --params texture_size=512 --max-run-s 1200 --yes
+modelpnt --db target/accel-trial.sqlite podjob wait --job-id JOB --timeout-s 1300
+modelpnt --db target/accel-trial.sqlite podjob pull --job-id JOB --dir target/accel-results
+modelpnt --db target/accel-trial.sqlite podsession stop --session-id SESSION --yes
+~~~
+
+Check remaining work time before submitting. Always stop the isolated Pod after testing, including on failure, and verify termination. No benchmarks automatically create or extend a rental.
+
+## Measurement
+
+The pinned [upstream extractor](https://github.com/microsoft/TRELLIS.2/blob/75fbf0183001ed9876c8dbb35de6b68552ee08bd/trellis2/modules/image_feature_extractor.py) receives a normalized FP32 GPU image of shape 1 × 3 × 512 × 512. The graph returns all 1,029 tokens of width 1,024. It exports the original `extract_features` call using torch 2.6 legacy ONNX export, opset 17. ONNX Runtime uses CUDA I/O binding with CPU fallback disabled. TensorRT 10 builds a mixed FP16 engine on this GPU from the same graph with FP32 boundaries. The engine is only held in memory, and the temporary ONNX directory is removed on normal exit. Treat all working directories as sensitive even after an interrupted run. Never redistribute model graphs, caches or engines.
+
+Inspect `result.json` under `generate_timings.encoder`. The first call includes setup and validation, so it is unsuitable for a warm throughput claim. The report keeps installation times, export and engine construction times, GPU, software versions, 15 synchronized CUDA event samples summarized by median and maximum after four warmups, parity scores, decision and fallback stage. Initial settings permit a candidate only if both the real tensor and its horizontal flip have matching shape, dtype and device, finite values, cosine similarity at least 0.9999, relative L2 error at most 0.01 and maximum absolute error at most 0.1. Median candidate latency must be at least 10 percent lower. These are experimental thresholds. They cannot establish final mesh equivalence or generalization.
+
+A failed dependency install, export or engine gate keeps the original method when the CUDA process remains healthy. Native crashes, resource exhaustion or a deadline can terminate a job. Compare separately collected geometry, textures, previews, end-to-end warm timings and peak memory against a baseline before adopting any speed result. This experiment does not ship a reusable engine or enable unreviewed acceleration in production.
