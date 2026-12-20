@@ -112,7 +112,7 @@ pub fn plan(ops: &Ops, name: &str) -> Result<Plan> {
 /// read through the provider and written to a known_hosts file of its own,
 /// the person's identity, the port and the address last. Also that file
 /// and the alias the key is pinned under.
-fn pinned(
+pub(crate) fn pinned(
     ops: &Ops,
     provider: &dyn crate::provider::Provider,
     instance: &crate::provider::Instance,
@@ -332,7 +332,7 @@ fn known_hosts_option(path: &Path) -> String {
 
 /// The OpenSSH client: Windows' own when it is there, since a shell's PATH
 /// may put another build first; `ssh` from PATH otherwise.
-fn ssh_program() -> PathBuf {
+pub(crate) fn ssh_program() -> PathBuf {
     // Unit tests: the sandbox's (absent) ssh, never the person's.
     if let Some(sandbox) = crate::folders::sandbox() {
         return sandbox.join("bin").join("ssh");

@@ -6,8 +6,8 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use super::*;
 use crate::batches::sessions::{
-    Buckets, find_job, find_session, plan, pull_job, records, run_job, show, show_job, spec, start, stop, sweep,
-    wait_job,
+    Buckets, find_job, find_session, plan, pull_job, records, run_job, session_file, session_files, show, show_job,
+    spec, start, stop, sweep, wait_job,
 };
 use crate::storage::{Store, memory::Memory};
 
@@ -637,4 +637,26 @@ fn hf_probe_requires_direct_and_uses_the_standard_image() {
     let probe = spec(&args).unwrap();
     assert_eq!(probe.job.image(), crate::batches::IMAGE);
     assert_eq!(probe.boot_limit(), 2100.);
+}
+
+#[test]
+fn private_worker_is_staged_only_with_explicit_resident_opt_in() {
+    let recipe = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/trellis2-512/recipe.ini");
+    assert!(spec(&session_args(json!({"worker_https":true,"ssh_files":true}))).is_err());
+    let mut args = session_args(json!({"recipe":recipe,"ssh_files":true}));
+    let detail = json!({"session_id":"ps-test","record_prefix":"art/ps-test","work_stop_at_unix":5000});
+    let normal = spec(&args).unwrap();
+    assert!(!session_files(&detail, &normal).iter().any(|(n, _)| n == "worker.py"));
+    args["worker_https"] = json!(true);
+    let pilot = spec(&args).unwrap();
+    let files = session_files(&detail, &pilot);
+    assert_eq!(session_file(&detail, &pilot)["worker_https"], true);
+    for name in ["worker.py", "transport.py"] {
+        assert_eq!(files.iter().filter(|(n, _)| n == name).count(), 1);
+    }
+    assert_eq!(normal.job.digest(), pilot.job.digest());
+    assert_eq!(normal.job.image(), pilot.job.image());
+    args["hf_probe"] = json!(true);
+    args["direct_weights"] = json!(true);
+    assert!(spec(&args).is_err());
 }

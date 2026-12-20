@@ -1,7 +1,8 @@
-# Local TRELLIS worker experiment (BATCH-041)
+# Private TRELLIS worker pilot (BATCH-041)
 
-This is an offline adapter test. Nothing in the CLI, recipe or container starts
-it. Run it in a disposable workspace with Python 3.11+ from the repository root.
+The normal SSH path remains the default. The opt-in CLI path requires a new
+prebuilt resident session. Run the local tests from the repository root with
+Python 3.11+, OpenSSL and the recipe's Pillow installation.
 
 ~~~console
 python -B -m unittest discover -s tests -p "test_trellis*.py"
@@ -53,9 +54,28 @@ claims per session. It does not reclaim slots. A process restart preserves
 admission records on the same filesystem. There is no guarantee across
 storage loss or a power failure.
 
-Do not expose the listener publicly or deploy this test harness. It has no
-provider integration, enrollment, independent authorization of manifests,
-SSH forwarding, TLS, event stream, cancellation, durable collection receipts,
-range transfers or broker. Existing modelpnt shutdown and billing controls
-remain in the production path. The pilot neither replaces nor exercises those
-controls on a live host.
+## RunPod comparison
+
+Use a separate ledger and plan a fresh session with the TRELLIS 512 recipe,
+the existing verified weights prefix, an explicit GPU and price, a lifetime
+limit and the flags `--ssh-files --direct-weights --worker-https`. Start only
+after reviewing the plan. No extra provider ports are requested. Wait for
+preparation to finish. Use `podjob run` with the same input and settings
+twice, adding `--worker-https` only to the second job. Collect each using
+`podjob wait` before the Pod expires. Stop the test session when done.
+
+The controller records the requested job before admission. The private path
+starts one pinned SSH forward per submission or collection. An isolated
+Python interpreter on the PC checks the exact ephemeral certificate digest
+obtained over SSH before sending HTTP. The worker generates its own random
+authorization value. Both travel via process pipes and stay out of the ledger.
+The Pod verifies staged file hashes and uses the recipe interpreter. Each
+forward carries one persistent HTTPS connection for the requests in that
+operation. It is closed after use. Status still uses the ordinary SSH path.
+
+Compare admission_ms and collection_ms, including channel setup, separately
+from GPU execution. The worker accepts only seed, decimation_target and
+texture_size overrides. A missing reply after admission is ambiguous. Check
+the recorded job ID with podjob show before considering another submission.
+Do not expose the listener publicly. This pilot has no event stream, broker,
+range transfers or cross-invocation connection pooling.

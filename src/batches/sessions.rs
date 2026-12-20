@@ -111,6 +111,7 @@ pub(crate) struct Spec {
     ssh_files: bool,
     direct_weights: bool,
     hf_probe: bool,
+    worker_https: bool,
     /// The recipe, the GPU choice and the weights prefix, as a batch run of
     /// the same recipe would have them, with the lifetime as its limit.
     pub(super) job: Job,
@@ -264,12 +265,18 @@ pub(crate) fn spec(args: &Value) -> Result<Spec> {
         "direct weights require a resident TRELLIS SSH session"
     );
     let hf_probe = args["hf_probe"] == true;
+    let worker_https = args["worker_https"] == true;
+    ensure!(
+        !worker_https || (resident(&job.recipe) && ssh_files && job.prebuilt() && !hf_probe),
+        "private HTTPS needs prebuilt resident TRELLIS with --ssh-files and no HF probe"
+    );
     if hf_probe {
         ensure!(direct_weights, "HF probe requires direct weights and SSH files");
         super::direct::probe_file(&job)?;
         job.recipe.runpod_image = None;
     }
     Ok(Spec {
+        worker_https,
         hf_probe,
         direct_weights,
         ssh_files,
@@ -335,6 +342,7 @@ impl Record {
     fn session_summary(&self) -> Value {
         let mut shown = json!({"state": self.state(), "requested": rfc3339(self.time), "overdue": self.overdue()});
         for key in [
+            "worker_https",
             "hf_probe",
             "direct_weights",
             "weight_transfers",
@@ -377,6 +385,10 @@ impl Record {
         let mut shown = json!({"state": self.state(), "queued": rfc3339(self.time)});
         for key in [
             "ssh_files",
+            "worker_https",
+            "admission_ms",
+            "collection_ms",
+            "artifacts",
             "result_dir",
             "job_id",
             "session_id",
@@ -725,7 +737,7 @@ pub(super) fn session_file(detail: &Value, spec: &Spec) -> Value {
         "session_id": detail["session_id"], "idle_s": spec.idle_s, "max_life_s": spec.max_life_s(),
         // Work stops ahead of the Pod, so the record reaches the bucket.
         "stop_at_unix": detail["work_stop_at_unix"], "poll_s": if resident(&spec.job.recipe) {1} else {5}, "slots": 1,
-        "resident":resident(&spec.job.recipe),
+        "worker_https":spec.worker_https, "resident":resident(&spec.job.recipe),
         "first_job_grace_s": spec.grace_s, "purpose": spec.purpose,
         "ssh_files":spec.ssh_files, "bucket": if spec.ssh_files {""} else {&spec.job.bucket}, "prefix": detail["record_prefix"], "weights_prefix": spec.job.prefix,
         "prebuilt_image":spec.job.recipe.runpod_image,
@@ -735,8 +747,11 @@ pub(super) fn session_file(detail: &Value, spec: &Spec) -> Value {
 }
 
 /// Every file the session's folder starts with.
-fn session_files(detail: &Value, spec: &Spec) -> Vec<(String, String)> {
+pub(super) fn session_files(detail: &Value, spec: &Spec) -> Vec<(String, String)> {
     let mut files: Vec<(String, String)> = FILES.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+    if spec.worker_https {
+        files.extend(super::worker::FILES.iter().map(|(n, t)| (n.to_string(), t.to_string())));
+    }
     files.push(("session.json".into(), session_file(detail, spec).to_string()));
     files.extend(
         spec.job
@@ -810,7 +825,7 @@ pub(super) fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, spec: &Spe
         "least_cost_usd": ready_s.zip(job_s).map(|(ready, one)| at(ready + one + spec.idle_s as f64)),
         "weights": spec.weights(), "weights_prefix": job.prefix,
         "job_inputs": spec.job_inputs(),
-        "job_params": job.recipe.params, "resident":resident(&job.recipe),
+        "worker_https":spec.worker_https, "job_params": job.recipe.params, "resident":resident(&job.recipe),
         "weight_transfer_reserve_s":resident(&job.recipe).then(|| transfer_reserve(spec.max_life_s())),
         "staging": staging,
         "boot": BOOT_NOTE,
@@ -835,7 +850,7 @@ fn reload(session: &Record) -> Result<Spec> {
         "recipe": detail["recipe_path"], "bucket": detail["bucket"], "prefix": detail["prefix"],
         "weights_prefix": detail["weights_prefix"], "max_life_s": detail["max_life_s"],
         "idle_s": detail["idle_s"], "first_job_grace_s": detail["first_job_grace_s"],
-        "hf_probe":detail["hf_probe"], "purpose": detail["purpose"], "ssh_files":detail["ssh_files"], "direct_weights":detail["direct_weights"],
+        "worker_https":detail["worker_https"], "hf_probe":detail["hf_probe"], "purpose": detail["purpose"], "ssh_files":detail["ssh_files"], "direct_weights":detail["direct_weights"],
     }))?;
     ensure!(
         spec.job.digest() == session.text("sha256"),
@@ -1069,7 +1084,7 @@ pub(super) fn start(
             "session_id": session_id, "pod_name": name, "recipe": job.recipe.name, "recipe_path": job.recipe_path,
             "sha256": job.digest(), "output_use": job.recipe.output_use, "owner": ops.actor,
             "purpose": spec.purpose, "bucket": job.bucket, "prefix": spec.prefix, "weights_prefix": job.prefix,
-            "ssh_files": spec.ssh_files, "direct_weights":spec.direct_weights, "hf_probe":spec.hf_probe, "probe_size":probe_size, "direct_sizes":direct_sizes, "record_prefix": record_prefix,
+            "worker_https":spec.worker_https, "ssh_files": spec.ssh_files, "direct_weights":spec.direct_weights, "hf_probe":spec.hf_probe, "probe_size":probe_size, "direct_sizes":direct_sizes, "record_prefix": record_prefix,
             "output_folder": job.recipe.output_folder(),
             "max_life_s": spec.max_life_s(), "idle_s": spec.idle_s, "first_job_grace_s": spec.grace_s,
             "stop_at_unix": stop_at, "stop_at": stop_text, "start_by_unix": start_by, "start_by": rfc3339(start_by),
@@ -1083,6 +1098,14 @@ pub(super) fn start(
             },
         }),
     };
+    if spec.worker_https {
+        session.detail["worker_files"] = Value::Object(
+            session_files(&session.detail, spec)
+                .into_iter()
+                .map(|(name, src)| (name, json!(super::worker::hash(src.as_bytes()))))
+                .collect(),
+        );
+    }
     interrupt::check()?;
     let lease = if ops.actor.starts_with("mcp") {
         Some(
@@ -1505,6 +1528,11 @@ pub(super) fn run_job(
         session.state()
     );
     let spec = reload(&session)?;
+    let https = args["worker_https"] == true;
+    ensure!(
+        !https || spec.worker_https,
+        "this session did not enable --worker-https"
+    );
     let wanted = spec.job_inputs();
     let inputs = text_map(args, "inputs")?;
     let given: Vec<&str> = inputs.iter().map(|(name, _)| name.as_str()).collect();
@@ -1533,6 +1561,14 @@ pub(super) fn run_job(
         );
     }
     let params = text_map(args, "params")?;
+    if https {
+        ensure!(
+            params
+                .iter()
+                .all(|(k, _)| matches!(k.as_str(), "seed" | "decimation_target" | "texture_size")),
+            "private worker accepts only seed, decimation_target and texture_size overrides"
+        );
+    }
     let mut summary = spec.job.recipe.summary();
     for (name, value) in &params {
         ensure!(
@@ -1585,7 +1621,7 @@ pub(super) fn run_job(
         outcome: "requested".into(),
         time: now(),
         detail: json!({
-            "job_id": job_id, "session_id": session.text("session_id"), "recipe": spec.job.recipe.name,
+            "worker_https":https, "job_id": job_id, "session_id": session.text("session_id"), "recipe": spec.job.recipe.name,
             "ssh_files":spec.ssh_files,"outputs":spec.job.recipe.outputs,"bucket": bucket, "prefix": prefix, "output_folder": output_folder,
             "output_use": spec.job.recipe.output_use,
             // Only the names: what an input holds is the caller's own.
@@ -1593,10 +1629,39 @@ pub(super) fn run_job(
             "max_run_s": max_run_s,
         }),
     };
+    let pilot = if https {
+        ensure!(
+            inputs.len() == 1 && inputs[0].0 == "source.png",
+            "private worker accepts one cutout"
+        );
+        let path = std::path::Path::new(&inputs[0].1);
+        let meta = path.symlink_metadata()?;
+        ensure!(
+            meta.is_file()
+                && path
+                    .file_name()
+                    .is_some_and(|s| !s.to_string_lossy().to_ascii_lowercase().contains(".env"))
+                && meta.len() <= 16 << 20
+                && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")),
+            "expected a regular PNG up to 16 MiB"
+        );
+        let mut data = Vec::new();
+        use std::io::Read;
+        std::fs::File::open(path)?.take((16 << 20) + 1).read_to_end(&mut data)?;
+        ensure!(
+            data.len() <= 16 << 20 && data.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "invalid PNG"
+        );
+        job.detail["input_sha256"] = json!(super::worker::hash(&data));
+        Some(data)
+    } else {
+        None
+    };
     job.note(ops, None, json!({}))?;
+    let admission = Instant::now();
     let dir = run_dir(session.text("session_id"));
     let run = format!("{dir}/jobs/{job_id}");
-    if spec.ssh_files {
+    if spec.ssh_files && !https {
         for (name, path) in &inputs {
             let path = std::path::PathBuf::from(path);
             ensure!(
@@ -1619,7 +1684,7 @@ pub(super) fn run_job(
                 Duration::from_secs(900),
             )?;
         }
-    } else {
+    } else if !spec.ssh_files {
         let store = buckets.at(&bucket, &prefix)?;
         for (name, path) in &inputs {
             store
@@ -1640,10 +1705,34 @@ pub(super) fn run_job(
         "session_id": session.text("session_id"), "session_dir": dir, "work_dir": spec.work_dir(&dir), "prebuilt_image":spec.job.recipe.runpod_image,
         "runtime_location": session.detail["location"], "exclusive": true,
     });
-    let printed = outside
-        .python(&pod, &token, &job_program(&dir, &run, &file))
-        .context("the job could not be handed to the session")?;
-    let answer = colab_jobs::launcher_line(&printed)?;
+    let answer = if let Some(data) = pilot {
+        let params = &file["recipe"]["params"];
+        let selected = [
+            "session_pipeline",
+            "background",
+            "stop_after",
+            "seed",
+            "decimation_target",
+            "texture_size",
+        ];
+        let values = Value::Object(selected.iter().map(|&k| (k.to_string(), params[k].clone())).collect());
+        let remote = super::worker::Remote {
+            ops,
+            runpod,
+            pod: &pod,
+            session: &session,
+        };
+        remote
+            .admit(&job_id, &data, &values, max_run_s)
+            .with_context(|| format!("check podjob show for {job_id} before any resubmission"))?
+    } else {
+        let printed = outside
+            .python(&pod, &token, &job_program(&dir, &run, &file))
+            .context("the job could not be handed to the session")?;
+        colab_jobs::launcher_line(&printed)?
+    };
+    job.detail["admission_ms"] = json!(admission.elapsed().as_millis());
+    job.detail["upload_ms"] = answer["upload_ms"].clone();
     if answer["queued"] != true {
         let reason = answer["reason"]
             .as_str()
@@ -1656,7 +1745,7 @@ pub(super) fn run_job(
     let (_, job_s) = measured(ops, &spec.job.recipe.name)?;
     Ok(json!({
         "job_id": job_id, "session_id": session.text("session_id"), "state": "queued",
-        "queue_position": answer["queue_position"], "prefix": prefix, "max_run_s": max_run_s,
+        "worker_https":https, "admission_ms":job.detail["admission_ms"], "queue_position": answer["queue_position"], "prefix": prefix, "max_run_s": max_run_s,
         "measured_job_s": job_s,
         "next": "wait_podjob for its end, then pull_podjob for its outputs; show_podjob reads it at any time",
     }))
@@ -1718,6 +1807,7 @@ pub(super) fn show_job(
             let folder = job.text("output_folder");
             if state == "finished" {
                 let names: Vec<String> = serde_json::from_value(job.detail["outputs"].clone())?;
+                let started = Instant::now();
                 let mut collected = Vec::new();
                 for name in names {
                     super::local::flat(&name)?;
@@ -1730,12 +1820,26 @@ pub(super) fn show_job(
                     {
                         continue;
                     }
-                    super::local::pull(outside, &pod, &format!("{run}/{folder}/{name}"), &cache.join(&name))?;
                     collected.push(name);
                 }
+                if job.detail["worker_https"] == true {
+                    let remote = super::worker::Remote {
+                        ops,
+                        runpod,
+                        pod: &pod,
+                        session: &session,
+                    };
+                    job.detail["artifacts"] = remote.collect(job.text("job_id"), &collected, &cache)?;
+                } else {
+                    for name in &collected {
+                        super::local::pull(outside, &pod, &format!("{run}/{folder}/{name}"), &cache.join(name))?;
+                    }
+                }
+                job.detail["collection_ms"] = json!(started.elapsed().as_millis());
                 job.detail["outputs"] = json!(collected);
             }
-            seen["storage"] = json!({"state":"ok","transfer":"ssh"});
+            seen["storage"] =
+                json!({"state":"ok","transfer":if job.detail["worker_https"]==true {"private-https"}else{"ssh"}});
             job.detail["result_dir"] = json!(cache);
         }
     } else if ended.is_some()

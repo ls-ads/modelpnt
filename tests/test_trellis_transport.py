@@ -105,3 +105,58 @@ class TransportTests(unittest.TestCase):
                 except ConnectionResetError:
                     pass
         self.worker.handle.assert_not_called()
+
+
+class PrivateTLSTests(unittest.TestCase):
+    def test_missing_openssl(self):
+        with patch.object(transport, "_openssl", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "OpenSSL"):
+                transport.serve_tls(Mock(), SECRET)
+
+    @unittest.skipUnless(transport._openssl(), "requires preinstalled OpenSSL")
+    def test_https_session(self):
+        import hashlib
+        from http.client import HTTPSConnection
+        import ssl
+        import subprocess
+
+        trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        create = subprocess.run
+        temporary = []
+
+        def capture_certificate(*args, **kwargs):
+            result = create(*args, **kwargs)
+            temporary.append(Path(kwargs["cwd"]))
+            trust.load_verify_locations(cafile=str(temporary[-1] / "cert.pem"))
+            return result
+
+        worker = Mock()
+        worker.handle.return_value = 200, {}, b"ready"
+        with patch.object(subprocess, "run", side_effect=capture_certificate):
+            server, pin = transport.serve_tls(worker, SECRET, port=0)
+        self.addCleanup(server.server_close)
+        self.assertFalse(temporary[0].exists())
+        self.assertEqual(server.server_address[0], "127.0.0.1")
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+
+        with patch.object(transport, "HANDSHAKE_SECONDS", 0.4):
+            with socket.create_connection(server.server_address, timeout=3) as idle:
+                conn = HTTPSConnection(*server.server_address, timeout=3, context=trust)
+                self.addCleanup(conn.close)
+                conn.connect()
+                first = conn.sock
+                self.assertEqual(hashlib.sha256(first.getpeercert(binary_form=True)).hexdigest(), pin)
+                for _ in range(2):
+                    conn.request("GET", "/v1/session", headers={"Authorization": AUTH})
+                    self.assertEqual(conn.getresponse().read(), b"ready")
+                    self.assertIs(first, conn.sock)
+                conn.request("GET", "/v1/session")
+                self.assertEqual(conn.getresponse().status, 401)
+                try:
+                    self.assertEqual(idle.recv(1), b"")
+                except ConnectionResetError:
+                    pass
+        self.assertEqual(worker.handle.call_count, 2)

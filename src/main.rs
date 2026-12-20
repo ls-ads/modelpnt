@@ -1040,6 +1040,9 @@ impl BatchCommand {
 /// What a RunPod session is, for its plan and its start.
 #[derive(clap::Args)]
 struct PodSessionSpec {
+    /// Stage the private HTTPS worker for opt-in resident TRELLIS jobs.
+    #[arg(long)]
+    worker_https: bool,
     /// Benchmark only the pinned Hugging Face weight on the standard image, then terminate.
     #[arg(long)]
     hf_probe: bool,
@@ -1076,7 +1079,7 @@ struct PodSessionSpec {
 impl PodSessionSpec {
     fn args(self, recipe: Option<&str>) -> Value {
         modelpnt::table::compact(json!({"recipe": recipe, "bucket": self.bucket, "prefix": self.prefix,
-            "hf_probe":self.hf_probe.then_some(true), "direct_weights":self.direct_weights.then_some(true), "expect_hourly":self.expect_hourly,
+            "worker_https":self.worker_https.then_some(true), "hf_probe":self.hf_probe.then_some(true), "direct_weights":self.direct_weights.then_some(true), "expect_hourly":self.expect_hourly,
             "ssh_files":self.ssh_files.then_some(true),"weights_prefix": self.weights_prefix, "max_life_s": self.max_life_s, "idle_s": self.idle_s,
             "first_job_grace_s": self.first_job_grace_s, "gpu": self.gpu, "secure": self.secure,
             "countries": self.countries, "purpose": self.purpose}))
@@ -1125,6 +1128,9 @@ impl PodSessionCommand {
 #[derive(Subcommand)]
 enum PodJobCommand {
     Run {
+        /// Transfer this job through the session's private HTTPS worker over SSH.
+        #[arg(long)]
+        worker_https: bool,
         #[arg(long)]
         session_id: String,
         /// NAME=PATH: an input the job brings, as the recipe reads it, from a file on this machine.
@@ -1177,9 +1183,10 @@ impl PodJobCommand {
                 params,
                 max_run_s,
                 yes,
+                worker_https,
             } => (
                 "run_podjob",
-                json!({"session_id": session_id, "inputs": map(&inputs, "inputs")?,
+                json!({"worker_https":worker_https,"session_id": session_id, "inputs": map(&inputs, "inputs")?,
                        "params": map(&params, "params")?, "max_run_s": max_run_s, "confirm": yes}),
             ),
             Self::Show { job_id, log_bytes } => ("show_podjob", json!({"job_id": job_id, "log_bytes": log_bytes})),

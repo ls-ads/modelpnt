@@ -120,6 +120,14 @@ fn confined(mut command: Command) -> Command {
     command
 }
 
+/// The local pilot client runs isolated Python with no provider or user configuration.
+pub(crate) fn pilot_python() -> Command {
+    confined(only(
+        if cfg!(windows) { "python" } else { "python3" },
+        &[SYSTEM_VARIABLES],
+    ))
+}
+
 /// The tunnel's ssh: only what ssh needs, by name.
 pub fn ssh(program: impl AsRef<OsStr>) -> Command {
     confined(only(program, &[SYSTEM_VARIABLES, SSH_VARIABLES]))
@@ -349,6 +357,8 @@ mod tests {
     /// the person's; and tests/cli.rs's config-folder test lets the binary
     /// run the real `reg`, `getent` or `id` to ask the OS for the folder.
     const STARTS: &[(&str, &str, &str)] = &[
+        ("worker.rs", "ssh", "crate::tunnel::ssh_program()"),
+        ("worker.rs", "pilot_python", ""),
         ("colab.rs", "system", "gcloud"),
         (
             "config_cli.rs",
@@ -398,7 +408,7 @@ mod tests {
                 return Some(word.to_string());
             }
         }
-        for kind in ["ssh", "task", "system", "persons"] {
+        for kind in ["ssh", "task", "system", "persons", "pilot_python"] {
             if compact.contains(&format!("child::{kind};")) || compact.contains(&format!("child::{kind}as")) {
                 return Some(format!("an import of child::{kind}"));
             }
@@ -423,7 +433,7 @@ mod tests {
     /// argument list, whitespace closed up.
     fn calls(source: &str) -> Vec<(&'static str, String)> {
         let mut found = Vec::new();
-        for kind in ["ssh", "task", "system", "persons"] {
+        for kind in ["ssh", "task", "system", "persons", "pilot_python"] {
             let needle = format!("child::{kind}(");
             for (at, _) in source.match_indices(&needle) {
                 let rest = &source[at + needle.len()..];

@@ -731,6 +731,7 @@ fn job_file(detail: &Value, recipe: &BatchRecipe, entry: &str) -> Value {
 
 mod direct;
 mod local;
+mod worker;
 
 /// One run as the ledger knows it: what its latest record says.
 struct Run {

@@ -93,7 +93,9 @@ class Direct(unittest.TestCase):
     def test_probe_returns_measurement_without_link(self):
         conn = Connection(self.data)
         self.req["probe"] = True
-        result = direct_weight.fetch(self.req, lambda *a, **k: conn)
+        # A tiny in-memory body may complete within a single clock tick.
+        with mock.patch.object(direct_weight.time, "monotonic", side_effect=[10, 11, 13]):
+            result = direct_weight.fetch(self.req, lambda *a, **k: conn)
         self.assertNotIn("signature", result)
         report = json.loads(result)
         self.assertEqual(report["sha256"], self.sha)

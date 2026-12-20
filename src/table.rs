@@ -452,7 +452,7 @@ const RUN_BATCH_PARAMS: [Param; 10] = [
 const PODSESSION_ID: Param = must("session_id", TEXT, "The session_id start_podsession returned.");
 const PODJOB_ID: Param = must("job_id", TEXT, "The job_id run_podjob returned.");
 /// What a RunPod session is: the same for its plan and for its start.
-const PODSESSION_PARAMS: [Param; 15] = [
+const PODSESSION_PARAMS: [Param; 16] = [
     INPUT_RECIPE,
     INPUT_BUCKET,
     p(
@@ -535,8 +535,13 @@ const PODSESSION_PARAMS: [Param; 15] = [
         Kind::Bool,
         "Measure only a direct Hugging Face checkpoint download on the base image, then terminate. No storage fallback or inference.",
     ),
+    p(
+        "worker_https",
+        Kind::Bool,
+        "Stage the loopback TLS worker for opt-in TRELLIS jobs on this new SSH session.",
+    ),
 ];
-const START_PODSESSION_PARAMS: [Param; 16] = [
+const START_PODSESSION_PARAMS: [Param; 17] = [
     PODSESSION_PARAMS[0],
     PODSESSION_PARAMS[1],
     PODSESSION_PARAMS[2],
@@ -552,6 +557,7 @@ const START_PODSESSION_PARAMS: [Param; 16] = [
     PODSESSION_PARAMS[12],
     PODSESSION_PARAMS[13],
     PODSESSION_PARAMS[14],
+    PODSESSION_PARAMS[15],
     CONFIRM,
 ];
 /// The states `list_tasks` filters by: the worker's, and `unsent` for a
@@ -1264,6 +1270,11 @@ pub const OPS: &[Op] = &[
                 },
                 Default::Int(crate::batches::sessions::JOB_RUN_S),
                 "The job's own hard limit, from its turn. The session's lifetime still ends it.",
+            ),
+            p(
+                "worker_https",
+                Kind::Bool,
+                "Use private HTTPS over SSH for this job on a pilot session. Requires a prepared pipeline.",
             ),
             CONFIRM,
         ],
