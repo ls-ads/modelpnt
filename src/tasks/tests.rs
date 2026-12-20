@@ -125,7 +125,16 @@ fn build_args() -> Value {
 }
 
 fn run(ops: &Ops, args: &Value, store: &Memory, vm: &Vm) -> Result<Value> {
-    run_task(ops, &prepare(ops, args)?, &Remote { store, vm }, None)
+    run_task(
+        ops,
+        &prepare(ops, args)?,
+        &Remote {
+            store,
+            files: store,
+            vm,
+        },
+        None,
+    )
 }
 
 fn run_id(ops: &Ops, args: &Value, store: &Memory, vm: &Vm) -> String {
@@ -452,7 +461,11 @@ fn a_queue_write_that_fails_leaves_the_task_unsent_and_the_work_free_to_ask_agai
     assert_eq!(row["state"], "unsent");
     assert!(kinds(&ops).contains(&"run_task:unconfirmed".to_string()));
     // Our own status object does not make it queued: only a manifest does.
-    let remote = Remote { store: &store, vm: &vm };
+    let remote = Remote {
+        store: &store,
+        files: &store,
+        vm: &vm,
+    };
     let shown = refresh(&ops, &id, &remote).unwrap();
     assert_eq!((&shown["state"], &shown["done"]), (&json!("unsent"), &json!(true)));
     // If the write landed after all, the task is the worker's.
@@ -470,7 +483,11 @@ fn a_task_is_read_from_the_worker_recorded_and_its_log_scrubbed() {
     let tree = Tree::new("show");
     let ops = registered(&tree);
     let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
-    let remote = Remote { store: &store, vm: &vm };
+    let remote = Remote {
+        store: &store,
+        files: &store,
+        vm: &vm,
+    };
     let id = run_id(&ops, &build_args(), &store, &vm);
     let sha = ops.ledger.task(&id).unwrap().unwrap()["source_sha256"].clone();
 
@@ -593,7 +610,11 @@ fn a_wait_is_bounded_and_a_cancel_is_one_object() {
     let tree = Tree::new("wait");
     let ops = registered(&tree);
     let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
-    let remote = Remote { store: &store, vm: &vm };
+    let remote = Remote {
+        store: &store,
+        files: &store,
+        vm: &vm,
+    };
     let id = run_id(&ops, &build_args(), &store, &vm);
     let began = Instant::now();
     let waiting = wait_task(
@@ -641,7 +662,17 @@ fn artifacts_are_pulled_by_hash_into_one_folder_and_nowhere_else() {
     let out = Tree::new("pull-out");
     let dir = out.0.join("bin");
     let args = |names: Value| json!({"task_id": id, "dir": dir.to_str().unwrap(), "names": names});
-    let pull = |names: Value| pull_artifacts(&ops, &args(names), &store);
+    let pull = |names: Value| {
+        pull_artifacts(
+            &ops,
+            &args(names),
+            &Remote {
+                store: &store,
+                files: &store,
+                vm: &vm,
+            },
+        )
+    };
     assert!(pull(json!([])).is_err(), "no result yet");
 
     let (game, tool) = (b"game binary".to_vec(), b"tool binary".to_vec());
@@ -674,7 +705,18 @@ fn artifacts_are_pulled_by_hash_into_one_folder_and_nowhere_else() {
         assert!(!artifact_name(name), "{name}");
         assert!(pull(json!([name])).is_err(), "{name}");
     }
-    assert!(pull_artifacts(&ops, &json!({"task_id": id, "dir": "relative/dir"}), &store).is_err());
+    assert!(
+        pull_artifacts(
+            &ops,
+            &json!({"task_id": id, "dir": "relative/dir"}),
+            &Remote {
+                store: &store,
+                files: &store,
+                vm: &vm
+            }
+        )
+        .is_err()
+    );
     assert!(!dir.exists(), "a refused pull makes nothing");
 
     let pulled = pull(json!(["game"])).unwrap();
@@ -811,7 +853,11 @@ fn a_plan_estimates_and_reads_but_never_writes() {
     let tree = Tree::new("plan");
     let ops = registered(&tree);
     let (store, vm) = (Memory::default(), Vm::new("TERMINATED"));
-    let remote = Remote { store: &store, vm: &vm };
+    let remote = Remote {
+        store: &store,
+        files: &store,
+        vm: &vm,
+    };
     let mut args = build_args();
     args.as_object_mut().unwrap().remove("confirm");
     args["timeout_s"] = json!(3600);
@@ -878,7 +924,11 @@ fn a_worker_is_shown_with_what_could_be_read_and_switched_by_request() {
     let ops = registered(&tree);
     let worker = ops.ledger.worker("build-1").unwrap().unwrap();
     let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
-    let remote = Remote { store: &store, vm: &vm };
+    let remote = Remote {
+        store: &store,
+        files: &store,
+        vm: &vm,
+    };
     let bare = show_worker(&worker, &remote);
     assert_eq!(
         (&bare["instance_status"], &bare["queued"]),
@@ -970,7 +1020,13 @@ type Step<'s> = &'s mut dyn FnMut(&Remote) -> Result<()>;
 
 /// The same bucket and VM for every step, as one worker's would be.
 fn with<'a>(store: &'a Memory, vm: &'a Vm) -> impl Fn(&Worker, Step) -> Result<()> + 'a {
-    move |_, step| step(&Remote { store, vm })
+    move |_, step| {
+        step(&Remote {
+            store,
+            files: store,
+            vm,
+        })
+    }
 }
 
 /// A ledger with an exec host and a workspace over a small tree.
@@ -1078,6 +1134,10 @@ fn a_command_syncs_the_tree_and_holds_the_host_alone() {
     assert_eq!(manifest["recipe"], "run-command");
     assert_eq!(manifest["params"], json!({"command": words, "outputs": ["captures"]}));
     assert_eq!(manifest["source_sha256"], tree_sha);
+    // Its files are in the bucket's shared folder, and the manifest says so:
+    // a runner from before that folder refuses the field instead of looking
+    // under its prefix and finding nothing.
+    assert_eq!(manifest["files_at"], "bucket");
     // The same work again is the same task.
     let again = run(&ops, &command_args(&words), &store, &vm).unwrap();
     assert_eq!(
@@ -1095,7 +1155,11 @@ fn a_command_syncs_the_tree_and_holds_the_host_alone() {
     let second = run_task(
         &ops,
         &prepare(&ops, &replacing).unwrap(),
-        &Remote { store: &store, vm: &vm },
+        &Remote {
+            store: &store,
+            files: &store,
+            vm: &vm,
+        },
         Some(&id),
     )
     .unwrap();
@@ -1130,7 +1194,16 @@ fn a_task_that_never_reached_the_host_does_not_hold_it() {
     let id = run_id(&ops, &command_args(&["make"]), &store, &vm);
     // As if this machine stopped between the status and the manifest.
     store.objects.borrow_mut().remove(&format!("queue/heavy-1/{id}.json"));
-    let shown = refresh(&ops, &id, &Remote { store: &store, vm: &vm }).unwrap();
+    let shown = refresh(
+        &ops,
+        &id,
+        &Remote {
+            store: &store,
+            files: &store,
+            vm: &vm,
+        },
+    )
+    .unwrap();
     assert_eq!(
         (shown["state"].as_str(), &shown["done"]),
         (Some("unsent"), &json!(true))
@@ -1164,12 +1237,30 @@ fn a_commands_outputs_come_back_under_their_paths() {
         &json!({"protocol": 1, "task_id": id, "state": "passed", "exit_code": 0,
                 "artifacts": [{"name": "outputs.json", "sha256": listing_sha, "bytes": listing.len()}]}),
     );
-    let shown = refresh(&ops, &id, &Remote { store: &store, vm: &vm }).unwrap();
+    let shown = refresh(
+        &ops,
+        &id,
+        &Remote {
+            store: &store,
+            files: &store,
+            vm: &vm,
+        },
+    )
+    .unwrap();
     assert_eq!(shown["outputs_at"], format!("tasks/{id}/artifacts/outputs.json"));
     // The host is free once the run has ended.
     assert!(ops.ledger.busy_with("heavy-1").unwrap().is_none());
     let out = Tree::new("exec-out-dir");
-    let pulled = pull_artifacts(&ops, &json!({"task_id": id, "dir": out.0.to_str().unwrap()}), &store).unwrap();
+    let pulled = pull_artifacts(
+        &ops,
+        &json!({"task_id": id, "dir": out.0.to_str().unwrap()}),
+        &Remote {
+            store: &store,
+            files: &store,
+            vm: &vm,
+        },
+    )
+    .unwrap();
     assert_eq!(pulled["outputs"]["pulled"], 1);
     assert_eq!(fs::read(out.0.join("captures").join("frame-1.png")).unwrap(), shot);
     // A run the runner refused for a missing file makes the next sync ask about every file.
@@ -1179,13 +1270,44 @@ fn a_commands_outputs_come_back_under_their_paths() {
         &json!({"protocol": 1, "task_id": next, "state": "refused", "exit_code": null,
                 "refusal": format!("{}: assets/big.bin", exec_host::MISSING), "artifacts": []}),
     );
-    refresh(&ops, &next, &Remote { store: &store, vm: &vm }).unwrap();
+    refresh(
+        &ops,
+        &next,
+        &Remote {
+            store: &store,
+            files: &store,
+            vm: &vm,
+        },
+    )
+    .unwrap();
     store
         .objects
         .borrow_mut()
         .retain(|name, _| !name.starts_with("sync/files/"));
     let healed = run(&ops, &command_args(&["capture", "third"]), &store, &vm).unwrap();
     assert_eq!(healed["sync"]["sent_files"], 3);
+    // An old runner's refusal of the shared folder says what to do.
+    let id = healed["task_id"].as_str().unwrap().to_string();
+    store.set(
+        &format!("tasks/{id}/result.json"),
+        &json!({"protocol": 1, "task_id": id, "state": "refused", "exit_code": null,
+                "refusal": "unknown manifest field 'files_at'", "artifacts": []}),
+    );
+    let shown = refresh(
+        &ops,
+        &id,
+        &Remote {
+            store: &store,
+            files: &store,
+            vm: &vm,
+        },
+    )
+    .unwrap();
+    let fix = shown["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("runner set heavy-1 --yes") && fix.contains("older"),
+        "{fix}"
+    );
 }
 
 #[test]
@@ -1263,7 +1385,11 @@ fn a_host_is_created_or_started_only_when_the_quota_has_room() {
     add_worker(&ops, &args, &with(&store, &vm)).unwrap();
     *vm.quota.borrow_mut() = full();
     let worker = ops.ledger.worker("heavy-1").unwrap().unwrap();
-    let remote = Remote { store: &store, vm: &vm };
+    let remote = Remote {
+        store: &store,
+        files: &store,
+        vm: &vm,
+    };
     let refused = switch_worker(&ops, "start_worker", &worker, &remote).unwrap_err();
     assert!(format!("{refused:#}").contains("CPUS_ALL_REGIONS"));
     assert!(!vm.asked.borrow().contains(&"start"));
@@ -1307,7 +1433,16 @@ fn a_run_states_its_platform_and_the_outputs_record_where_they_were_made() {
                 "toolchain": {"rustc": null, "cargo": null, "blender": "4.5.18", "platform": "linux-x86_64"},
                 "artifacts": []}),
     );
-    let shown = refresh(&ops, &id, &Remote { store: &store, vm: &vm }).unwrap();
+    let shown = refresh(
+        &ops,
+        &id,
+        &Remote {
+            store: &store,
+            files: &store,
+            vm: &vm,
+        },
+    )
+    .unwrap();
     assert_eq!(shown["platform"], "linux-x86_64");
 }
 
@@ -1334,7 +1469,16 @@ fn a_run_names_its_blender_and_the_version_is_recorded() {
                 "toolchain": {"rustc": null, "cargo": null, "blender": "5.3.0", "platform": "linux-x86_64"},
                 "artifacts": []}),
     );
-    let shown = refresh(&ops, &id, &Remote { store: &store, vm: &vm }).unwrap();
+    let shown = refresh(
+        &ops,
+        &id,
+        &Remote {
+            store: &store,
+            files: &store,
+            vm: &vm,
+        },
+    )
+    .unwrap();
     assert_eq!(
         (&shown["platform"], &shown["blender"]),
         (&json!("linux-x86_64"), &json!("5.3.0"))
@@ -1384,7 +1528,11 @@ fn set_runner_plans_then_pins_the_new_runner_and_restarts_nothing() {
     ops.ledger.update_task(&id, "running", None, None, None).unwrap();
     vm.asked.borrow_mut().clear();
     let worker = ops.ledger.worker("heavy-1").unwrap().unwrap();
-    let remote = Remote { store: &store, vm: &vm };
+    let remote = Remote {
+        store: &store,
+        files: &store,
+        vm: &vm,
+    };
     let events = ops.ledger.events(None, 100).unwrap().len();
     // Without confirm: the plan, and nothing sent, set or recorded.
     let plan = set_runner(&ops, &worker, &remote, false).unwrap();
@@ -1426,7 +1574,17 @@ fn set_runner_touches_only_an_exec_host_modelpnt_created() {
     let ops = registered(&tree);
     let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
     let worker = ops.ledger.worker("build-1").unwrap().unwrap();
-    let refused = set_runner(&ops, &worker, &Remote { store: &store, vm: &vm }, true).unwrap_err();
+    let refused = set_runner(
+        &ops,
+        &worker,
+        &Remote {
+            store: &store,
+            files: &store,
+            vm: &vm,
+        },
+        true,
+    )
+    .unwrap_err();
     assert!(refused.to_string().contains("README"), "{refused}");
     assert!(vm.asked.borrow().is_empty() && store.names().is_empty());
 }

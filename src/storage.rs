@@ -4,7 +4,16 @@
 //! Only the protocol's object names can be asked for: a name is checked
 //! against the bucket layout before it reaches a URL. Error bodies are
 //! never read: a failure is its status code and nothing else.
-use std::{cell::OnceCell, collections::BTreeMap, io::Write, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::PathBuf,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
@@ -24,6 +33,15 @@ pub const CHUNK: usize = 8 * 1024 * 1024;
 const CHUNK_TIME: Duration = Duration::from_secs(600);
 /// The most a `get` returns: the protocol's JSON objects and a log tail.
 pub const MOST_SMALL: u64 = 4 * 1024 * 1024;
+/// Requests in flight at once when many objects are sent or asked about.
+/// One at a time, a sync of 874 small files took about 245 s, nearly all
+/// of it waiting on round trips; 16 keeps a ~10 MB/s line busy without
+/// opening more connections than a laptop or Cloud Storage minds.
+pub const PARALLEL: usize = 16;
+/// The one folder that belongs to the bucket rather than to a prefix:
+/// exec hosts' files by their SHA-256, one copy for every host the bucket
+/// serves. (docs/exec-hosts.md)
+pub const SHARED_FILES: &str = "sync/files";
 
 /// The objects under one bucket prefix, named relative to it.
 pub trait Store {
@@ -47,6 +65,57 @@ pub trait Store {
         let body = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
         self.put(name, &body, false).map(|_| ())
     }
+    /// Whether each of these objects exists, in order. A store that can
+    /// ask several at once does.
+    fn exist_each(&self, names: &[String]) -> Result<Vec<bool>> {
+        names.iter().map(|name| self.exists(name)).collect()
+    }
+    /// `put_file` for each (name, file). A store that can send several at
+    /// once does; the first failure is the answer, and what was already
+    /// sent stays sent, as content-addressed objects may.
+    fn put_files(&self, files: &[(String, PathBuf)]) -> Result<()> {
+        files.iter().try_for_each(|(name, path)| self.put_file(name, path))
+    }
+}
+
+/// Do `work` on every item with up to `PARALLEL` threads, answers in the
+/// items' order. After the first failure no new item is started.
+fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let answers: Mutex<Vec<Option<Result<R>>>> = Mutex::new((0..items.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..PARALLEL.min(items.len()) {
+            scope.spawn(|| {
+                while !failed.load(Ordering::Relaxed) {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(at) else { break };
+                    let answer = work(item);
+                    failed.fetch_or(answer.is_err(), Ordering::Relaxed);
+                    answers.lock().expect("no thread panics holding it")[at] = Some(answer);
+                }
+            });
+        }
+    });
+    // An item never started (after a failure) has no answer; the failure
+    // itself is among those that do.
+    let mut done = Vec::with_capacity(items.len());
+    for answer in answers.into_inner().expect("no thread panics holding it") {
+        match answer {
+            Some(Ok(value)) => done.push(value),
+            Some(Err(error)) => return Err(error),
+            None => {}
+        }
+    }
+    ensure!(done.len() == items.len(), "not every request was made");
+    Ok(done)
+}
+
+/// `sync/files/<sha256>`: a name in the bucket's shared folder.
+fn shared_name(name: &str) -> bool {
+    name.strip_prefix(SHARED_FILES)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
 /// A bucket name as Cloud Storage allows it, without the dotted domain form.
@@ -140,13 +209,29 @@ enum Ask<'a> {
 pub const PIPELINE_RECORD: &str = "pipeline.json";
 
 /// The method and the path with its query for a request, refused unless
-/// every name in it is one the layout has.
+/// every name in it is one the layout has. An empty prefix is the
+/// bucket's shared folder, where only `sync/files/<sha256>` can be named,
+/// read, described, written and listed.
 fn shape(bucket: &str, prefix: &str, ask: Ask) -> Result<(&'static str, String)> {
+    let shared = prefix.is_empty();
     ensure!(
-        bucket_name(bucket) && prefix_name(prefix),
+        bucket_name(bucket) && (shared || prefix_name(prefix)),
         "invalid Cloud Storage bucket or prefix"
     );
+    if shared {
+        ensure!(
+            matches!(
+                ask,
+                Ask::Put { .. } | Ask::Read { .. } | Ask::Describe { .. } | Ask::Begin { .. }
+            ) || matches!(ask, Ask::List { folder, .. } if folder == SHARED_FILES),
+            "only content-addressed files are kept outside a prefix"
+        );
+    }
     let full = |name: &str| -> Result<String> {
+        if shared {
+            ensure!(shared_name(name), "invalid Cloud Storage object name");
+            return Ok(query_value(name));
+        }
         ensure!(object_name(name), "invalid Cloud Storage object name");
         Ok(query_value(&format!("{prefix}/{name}")))
     };
@@ -222,9 +307,14 @@ fn shape(bucket: &str, prefix: &str, ask: Ask) -> Result<(&'static str, String)>
         }
         Ask::List { folder, page } => {
             ensure!(object_name(&format!("{folder}/x")), "invalid Cloud Storage folder");
+            let lead = if shared {
+                format!("{folder}/")
+            } else {
+                format!("{prefix}/{folder}/")
+            };
             let mut path = format!(
                 "{objects}?prefix={}&maxResults=1000&fields={}",
-                query_value(&format!("{prefix}/{folder}/")),
+                query_value(&lead),
                 query_value("items(name),nextPageToken")
             );
             if let Some(token) = page {
@@ -243,7 +333,7 @@ pub struct Bucket {
     /// Where the token comes from; None only for the local stand-in.
     key_command: Option<String>,
     stand_in_token: Option<String>,
-    token: OnceCell<String>,
+    token: OnceLock<String>,
     agent: ureq::Agent,
     /// For a resumable upload, whose 308 answers are progress, not redirects.
     direct: ureq::Agent,
@@ -346,10 +436,30 @@ impl Bucket {
             prefix: prefix.to_string(),
             key_command,
             stand_in_token,
-            token: OnceCell::new(),
+            token: OnceLock::new(),
             agent,
             direct,
         })
+    }
+
+    /// The same bucket's shared folder, `sync/files`, outside any prefix:
+    /// each file there is named by its SHA-256, so every exec host in the
+    /// bucket can use one copy. The token, once asked for, is shared too.
+    pub fn shared_files(&self) -> Bucket {
+        let token = OnceLock::new();
+        if let Some(value) = self.token.get() {
+            let _ = token.set(value.clone());
+        }
+        Bucket {
+            base: self.base.clone(),
+            bucket: self.bucket.clone(),
+            prefix: String::new(),
+            key_command: self.key_command.clone(),
+            stand_in_token: self.stand_in_token.clone(),
+            token,
+            agent: self.agent.clone(),
+            direct: self.direct.clone(),
+        }
     }
 
     /// The token, asked for once: a `Bucket` lives for one operation.
@@ -656,7 +766,12 @@ impl Store for Bucket {
     }
 
     fn list(&self, folder: &str) -> Result<Vec<String>> {
-        let lead = format!("{}/", self.prefix);
+        let shared = self.prefix.is_empty();
+        let lead = if shared {
+            String::new()
+        } else {
+            format!("{}/", self.prefix)
+        };
         let mut names = Vec::new();
         let mut page: Option<String> = None;
         for _ in 0..20 {
@@ -669,7 +784,7 @@ impl Store for Bucket {
             for item in listing["items"].as_array().into_iter().flatten() {
                 // Only names this prefix could hold are passed on.
                 if let Some(name) = item["name"].as_str().and_then(|n| n.strip_prefix(&lead))
-                    && object_name(name)
+                    && (if shared { shared_name(name) } else { object_name(name) })
                 {
                     names.push(name.to_string());
                 }
@@ -680,6 +795,23 @@ impl Store for Bucket {
             }
         }
         bail!("too many objects for one listing")
+    }
+
+    /// Asked `PARALLEL` at a time, with the token fetched once first.
+    fn exist_each(&self, names: &[String]) -> Result<Vec<bool>> {
+        if names.len() > 1 {
+            self.auth()?;
+        }
+        in_parallel(names, |name| self.exists(name))
+    }
+
+    /// Sent `PARALLEL` at a time: a sync of many small files is round
+    /// trips, not bytes.
+    fn put_files(&self, files: &[(String, PathBuf)]) -> Result<()> {
+        if files.len() > 1 {
+            self.auth()?;
+        }
+        in_parallel(files, |(name, path)| self.put_file(name, path)).map(|_| ())
     }
 
     fn delete(&self, name: &str) -> Result<()> {
@@ -718,6 +850,8 @@ pub(crate) mod memory {
         pub(crate) puts: RefCell<Vec<(String, bool)>>,
         /// A name whose `put` fails as a lost connection would.
         pub(crate) broken: RefCell<Option<String>>,
+        /// Each request that only asks, as `exists NAME` or `list FOLDER`.
+        pub(crate) asked: RefCell<Vec<String>>,
     }
 
     impl Memory {
@@ -759,10 +893,12 @@ pub(crate) mod memory {
         }
 
         fn exists(&self, name: &str) -> Result<bool> {
+            self.asked.borrow_mut().push(format!("exists {name}"));
             Ok(self.objects.borrow().contains_key(name))
         }
 
         fn list(&self, folder: &str) -> Result<Vec<String>> {
+            self.asked.borrow_mut().push(format!("list {folder}"));
             let lead = format!("{folder}/");
             Ok(self
                 .objects
@@ -1009,6 +1145,102 @@ mod tests {
                 "{bucket} {prefix}"
             );
         }
+    }
+
+    #[test]
+    fn the_shared_folder_holds_content_addressed_files_and_nothing_else() {
+        let sha = "ab".repeat(32);
+        let name = format!("sync/files/{sha}");
+        // Outside any prefix: the object is named as it is.
+        assert_eq!(
+            shape("my-bucket", "", Ask::Read { name: &name }).unwrap(),
+            (
+                "GET",
+                format!("/storage/v1/b/my-bucket/o/sync%2Ffiles%2F{sha}?alt=media")
+            )
+        );
+        assert_eq!(
+            shape(
+                "my-bucket",
+                "",
+                Ask::Put {
+                    name: &name,
+                    create_only: false
+                }
+            )
+            .unwrap()
+            .1,
+            format!("/upload/storage/v1/b/my-bucket/o?uploadType=media&name=sync%2Ffiles%2F{sha}")
+        );
+        assert_eq!(
+            shape(
+                "my-bucket",
+                "",
+                Ask::List {
+                    folder: SHARED_FILES,
+                    page: None
+                }
+            )
+            .unwrap()
+            .1,
+            "/storage/v1/b/my-bucket/o?prefix=sync%2Ffiles%2F&maxResults=1000&fields=items%28name%29%2CnextPageToken"
+        );
+        // Nothing but a SHA-256 under sync/files, and nothing is deleted or listed elsewhere.
+        for bad in [
+            "sync/files/abc".to_string(),
+            format!("sync/trees/{sha}.json"),
+            format!("tasks/{sha}"),
+            format!("sync/files/{}", "AB".repeat(32)),
+            format!("sync/files/{sha}/x"),
+        ] {
+            assert!(shape("my-bucket", "", Ask::Read { name: &bad }).is_err(), "{bad}");
+        }
+        assert!(shape("my-bucket", "", Ask::Delete { name: &name }).is_err());
+        assert!(
+            shape(
+                "my-bucket",
+                "",
+                Ask::List {
+                    folder: "queue/w1",
+                    page: None
+                }
+            )
+            .is_err()
+        );
+        assert!(shape("my-bucket", "", Ask::Record).is_err());
+        assert!(shape("my-bucket", "", Ask::RunStatus { folder: "out" }).is_err());
+        // Under a prefix the same name is the prefix's own, as before.
+        assert!(
+            shape("my-bucket", "mp", Ask::Read { name: &name })
+                .unwrap()
+                .1
+                .contains("mp%2Fsync%2Ffiles")
+        );
+    }
+
+    #[test]
+    fn many_requests_are_made_at_once_and_the_first_failure_is_the_answer() {
+        let items: Vec<usize> = (0..100).collect();
+        let running = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let doubled = in_parallel(&items, |n| {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            running.fetch_sub(1, Ordering::SeqCst);
+            Ok(n * 2)
+        })
+        .unwrap();
+        assert_eq!(
+            doubled,
+            items.iter().map(|n| n * 2).collect::<Vec<_>>(),
+            "in the items' order"
+        );
+        let most = most.load(Ordering::SeqCst);
+        assert!(most > 1 && most <= PARALLEL, "{most}");
+        let failed = in_parallel(&items, |n| if *n == 40 { bail!("item 40") } else { Ok(*n) });
+        assert_eq!(failed.unwrap_err().to_string(), "item 40");
+        assert!(in_parallel(&Vec::<usize>::new(), |n| Ok(*n)).unwrap().is_empty());
     }
 
     #[test]

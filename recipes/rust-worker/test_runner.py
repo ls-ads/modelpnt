@@ -4,11 +4,13 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -1092,19 +1094,21 @@ class CommandCase(RunnerCase):
         self.config = runner.Config("demo-bucket", WORKER, "mp", 900, self.work, "exec-host")
         self.runner = runner.Runner(self.config, self.storage, self.launcher, self.clock, self.host)
 
-    def sync(self, files, executable=()):
-        """Store files and their tree as modelpnt's sync does; returns the tree's hash."""
+    def sync(self, files, executable=(), files_at=None):
+        """Store files and their tree as modelpnt's sync does; returns the tree's hash. The files
+        go under the prefix, or at the top of the bucket with files_at "bucket"."""
         entries = []
+        folder = "sync/files" if files_at == "bucket" else "mp/sync/files"
         for path, body in sorted(files.items()):
-            self.storage.objects[f"mp/sync/files/{sha(body)}"] = body
+            self.storage.objects[f"{folder}/{sha(body)}"] = body
             entries.append([path, sha(body), len(body), path in executable])
         tree = json.dumps({"protocol": 1, "files": entries}).encode()
         self.storage.objects[f"mp/sync/trees/{sha(tree)}.json"] = tree
         return sha(tree)
 
     def queue_command(self, files, command=("cargo", "build", "--release"), outputs=(), task_id=TASK,
-                      executable=(), blender=None):
-        digest = self.sync(files, executable)
+                      executable=(), blender=None, files_at=None):
+        digest = self.sync(files, executable, files_at)
         if not self.config.exec_host and task_id == TASK:
             self.exec_host()
         params = {"command": list(command), "outputs": list(outputs)}
@@ -1113,6 +1117,8 @@ class CommandCase(RunnerCase):
         manifest = {"protocol": 1, "task_id": task_id, "workspace": "my-game", "recipe": "run-command",
                     "source_sha256": digest, "params": params,
                     "timeout_s": 600, "submitted_at": "2026-12-18T20:15:00Z", "owner": "mcp:claude-code"}
+        if files_at is not None:
+            manifest["files_at"] = files_at
         self.storage.objects[f"mp/queue/{WORKER}/{task_id}.json"] = json.dumps(manifest).encode()
         return manifest
 
@@ -1347,11 +1353,83 @@ class CommandCase(RunnerCase):
         self.queue_command({"a.txt": b"a"})
         result = self.refused("can reach the metadata server")
         self.assertIn("startup script", result["refusal"])
-        # Checked once per runner start, and still refused after.
+        # Looked at again for the next command, and still refused.
         self.queue_command({"a.txt": b"b"}, task_id="t-20261218T201600Z-3f9c2a1c")
         self.runner.tick()
+        again = self.read("result.json", "t-20261218T201600Z-3f9c2a1c")
+        self.assertIn("can reach the metadata server", again["refusal"])
         probes = [argv for argv in self.launcher.raw if "python3" in argv]
-        self.assertEqual(len(probes), 1)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(self.launcher.started, [], "no command ran")
+
+    def test_no_command_runs_where_its_user_cannot_look_up_names(self):
+        """The firewall rule once blocked DNS too, as the metadata server is the resolver: every
+        cargo call then failed to resolve its index. The runner now refuses that, naming DNS."""
+        self.launcher.probe_code = runner.PROBE_NO_DNS
+        self.queue_command({"a.txt": b"a"})
+        result = self.refused("cannot look up names")
+        self.assertIn("DNS", result["refusal"])
+        self.assertEqual(self.launcher.started, [])
+        # Once DNS works, the next command runs, and the check is not repeated after that.
+        self.launcher.probe_code = runner.PROBE_READY
+        later = "t-20261218T201600Z-3f9c2a1c"
+        self.queue_command({"a.txt": b"b"}, task_id=later)
+        self.runner.tick()
+        self.assertEqual(self.read("result.json", later)["state"], "passed")
+        self.queue_command({"a.txt": b"c"}, task_id="t-20261218T201700Z-3f9c2a1d")
+        self.runner.tick()
+        probes = [argv for argv in self.launcher.raw if "python3" in argv]
+        self.assertEqual(len(probes), 2)
+
+    def test_the_probe_needs_both_no_metadata_and_a_name_looked_up(self):
+        """The probe itself, run here with the network replaced: exit 3 only when the metadata
+        server refuses and a public name resolves in time."""
+        def outcome(connects, resolves, dns_s=runner.PROBE_DNS_S):
+            def connect(address, timeout):
+                if not connects:
+                    raise ConnectionRefusedError
+                return io.BytesIO()
+            def lookup(name, port, **kwargs):
+                self.assertEqual(name, runner.PROBE_NAME)
+                if resolves == "hangs":
+                    time.sleep(1)
+                if not resolves:
+                    raise socket.gaierror("no name")
+                return [("addr",)]
+            with patch.object(socket, "create_connection", connect), patch.object(socket, "getaddrinfo", lookup):
+                with self.assertRaises(SystemExit) as ended:
+                    exec(compile(runner.command_probe(dns_s), "probe", "exec"), {"__name__": "__main__"})
+            return ended.exception.code
+        self.assertEqual(outcome(connects=False, resolves=True), runner.PROBE_READY)
+        self.assertEqual(outcome(connects=False, resolves=False), runner.PROBE_NO_DNS)
+        self.assertEqual(outcome(connects=False, resolves="hangs", dns_s=0.1), runner.PROBE_NO_DNS)
+        self.assertEqual(outcome(connects=True, resolves=True), 0)
+
+    def test_files_shared_across_hosts_are_read_and_written_at_the_top_of_the_bucket(self):
+        """With files_at "bucket" the tree's files are read from sync/files at the top of the
+        bucket, shared by every host, and outputs go there too; without it, under the prefix."""
+        self.queue_command({"a.txt": b"shared"}, outputs=["captures"], files_at="bucket")
+        self.launcher.writes = {"captures/shot.png": b"png bytes"}
+        self.assertNotIn(f"mp/sync/files/{sha(b'shared')}", self.storage.objects)
+        self.runner.tick()
+        self.assertEqual(self.read("result.json")["state"], "passed")
+        self.assertEqual((self.tree() / "a.txt").read_bytes(), b"shared")
+        listing = json.loads(self.storage.objects[f"mp/tasks/{TASK}/artifacts/outputs.json"])
+        self.assertEqual(listing["files_at"], "bucket")
+        self.assertIn(f"sync/files/{sha(b'png bytes')}", self.storage.objects)
+        self.assertNotIn(f"mp/sync/files/{sha(b'png bytes')}", self.storage.objects)
+        # A file missing from there is refused in the words modelpnt recognises.
+        later = "t-20261218T201600Z-3f9c2a1c"
+        self.queue_command({"b.txt": b"gone"}, task_id=later, files_at="bucket")
+        del self.storage.objects[f"sync/files/{sha(b'gone')}"]
+        self.runner.tick()
+        self.assertRegex(self.read("result.json", later)["refusal"], "^" + runner.MISSING)
+        # Any other value is refused before anything is read.
+        good = {"protocol": 1, "task_id": TASK, "workspace": "my-game", "recipe": "run-command",
+                "source_sha256": "a" * 64, "params": {"command": ["x"]}, "timeout_s": 60}
+        with self.assertRaisesRegex(runner.Refusal, "files_at"):
+            runner.parse_manifest(json.dumps({**good, "files_at": "elsewhere"}).encode(), TASK)
+        self.assertEqual(runner.parse_manifest(json.dumps(good).encode(), TASK)["files_at"], None)
 
     def test_a_stopped_command_leaves_nothing_running(self):
         self.queue_command({"a.txt": b"a"})
@@ -1411,9 +1489,16 @@ class StartupCase(unittest.TestCase):
 
     def test_the_metadata_server_is_blocked_for_the_command_user_only(self):
         rules = section("guard_rules()", "\n}\n")
-        self.assertIn("meta skuid $1 ip daddr 169.254.169.254 reject", rules)
-        self.assertIn("meta skuid $1 ip6 daddr fd20:ce::254 reject", rules)
-        self.assertEqual(rules.count("skuid"), 2, "nothing else is blocked, and no other user")
+        lines = [line.strip() for line in rules.splitlines() if "skuid" in line]
+        # The metadata server is also the resolver: DNS to it goes through, nothing else does.
+        self.assertEqual(lines, [
+            "meta skuid $1 ip daddr 169.254.169.254 udp dport 53 accept",
+            "meta skuid $1 ip daddr 169.254.169.254 tcp dport 53 accept",
+            "meta skuid $1 ip daddr 169.254.169.254 reject",
+            "meta skuid $1 ip6 daddr fd20:ce::254 udp dport 53 accept",
+            "meta skuid $1 ip6 daddr fd20:ce::254 tcp dport 53 accept",
+            "meta skuid $1 ip6 daddr fd20:ce::254 reject",
+        ], "nothing else is blocked or let through, and no other user is touched")
         guard = section("# --- command user", "# --- service")
         # Loaded, then checked, at every boot, before the runner is started; a failure stops the script.
         self.assertIn('guard_rules "$(id -u mpcmd)" | nft -f -', guard)
@@ -1444,38 +1529,76 @@ class StartupCase(unittest.TestCase):
         for word in ("opencode", "agy", "anthropic", "gemini", "claude", "api_key", "apikey"):
             self.assertNotIn(word, lowered)
 
-    @unittest.skipUnless(sys.platform == "linux" and all(shutil.which(t) for t in ("nft", "unshare", "ip", "nc")),
-                         "needs Linux with nft, unshare, ip and nc")
+    @unittest.skipUnless(sys.platform == "linux" and all(shutil.which(t) for t in ("nft", "unshare", "ip", "python3")),
+                         "needs Linux with nft, unshare, ip and python3")
     def test_guard_rejects_only_the_guarded_uid(self):
         """In a private network namespace, where this user is uid 0 and nothing outside changes:
-        the metadata address on a dummy interface with a listener, reached with no guard, with
-        the guard for another uid, and with the guard for this one."""
+        the metadata addresses on a dummy interface with listeners, reached with no guard, with
+        the guard for another uid, and with the guard for this one. Under its own guard the uid
+        still reaches DNS (UDP and TCP port 53) and nothing else: HTTP on port 80 is refused."""
         rules = section("guard_rules()", "\n}\n") + "\n}\n"
         script = rules + GUARD_BEHAVIOUR
         done = subprocess.run(["unshare", "-Urn", "bash", "-c", script], capture_output=True, text=True,
-                              timeout=60)
-        self.assertEqual(done.stdout.split(), ["connected", "connected", "refused"], done.stderr)
+                              timeout=120)
+        everything = ["udp53 open", "tcp53 open", "tcp80 open", "tcp443 open"]
+        dns_only = ["udp53 open", "tcp53 open", "tcp80 shut", "tcp443 shut"]
+        self.assertEqual(done.stdout.splitlines(), (
+            ["no guard"] + [f"v4 {t}" for t in everything] + [f"v6 {t}" for t in everything]
+            + ["guard for another uid"] + [f"v4 {t}" for t in everything] + [f"v6 {t}" for t in everything]
+            + ["guard for this uid"] + [f"v4 {t}" for t in dns_only] + [f"v6 {t}" for t in dns_only]),
+            done.stderr)
 
 
+# Each probe binds its client to another local address, so the listener's own answers (sent by
+# the same uid) go there and not to the metadata address: only what the client sends is judged.
+# A TCP probe is open when the connection is made; a UDP one when the listener gets the datagram.
 GUARD_BEHAVIOUR = """
 set -u
 ip link set lo up
 ip link add d0 type dummy
 ip addr add 169.254.169.254/32 dev d0
+ip addr add 10.9.9.9/32 dev d0
+ip addr add fd20:ce::254/128 dev d0 nodad
+ip addr add fd00::9/128 dev d0 nodad
 ip link set d0 up
-try() {
-  nc -l -s 169.254.169.254 -p 80 >/dev/null 2>&1 &
-  listener=$!
-  sleep 0.3
-  if echo hi | nc -w 2 -N 169.254.169.254 80 >/dev/null 2>&1; then echo connected; else echo refused; fi
-  kill $listener 2>/dev/null; wait $listener 2>/dev/null
+probes() {
+  python3 -I - <<'PY'
+import socket
+for family, server, client, name in ((socket.AF_INET, "169.254.169.254", "10.9.9.9", "v4"),
+                                     (socket.AF_INET6, "fd20:ce::254", "fd00::9", "v6")):
+    for kind, port in (("udp", 53), ("tcp", 53), ("tcp", 80), ("tcp", 443)):
+        stream = kind == "tcp"
+        style = socket.SOCK_STREAM if stream else socket.SOCK_DGRAM
+        listener, sender = socket.socket(family, style), socket.socket(family, style)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((server, port))
+        sender.bind((client, 0))
+        listener.settimeout(1)
+        sender.settimeout(1)
+        try:
+            if stream:
+                listener.listen(1)
+                sender.connect((server, port))
+            else:
+                sender.sendto(b"hi", (server, port))
+                listener.recv(16)
+            print(f"{name} {kind}{port} open")
+        except OSError:
+            print(f"{name} {kind}{port} shut")
+        finally:
+            sender.close()
+            listener.close()
+PY
 }
-try
+echo "no guard"
+probes
 guard_rules 4242 | nft -f -
-try
+echo "guard for another uid"
+probes
 nft delete table inet mp_guard
 guard_rules 0 | nft -f -
-try
+echo "guard for this uid"
+probes
 """
 
 if __name__ == "__main__":
