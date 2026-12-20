@@ -99,12 +99,45 @@ The original work deadline, per-job time limit and idle release still apply.
 Transport failure ends the sequence without reconnecting or retrying an
 admission. Check the session ledger for completed jobs and use podjob show
 or wait on an uncertain ID before issuing another run. The remaining inputs
-are not automatically submitted. Without --then-source the original
-single-job behavior is unchanged.
+are not automatically submitted. Single jobs still use the original path unless they request a controller.
 
 Compare admission_ms and collection_ms, including channel setup, separately
 from GPU execution. The worker accepts only seed, decimation_target and
 texture_size overrides. A missing reply after admission is ambiguous. Check
 the recorded job ID with podjob show before considering another submission.
 Do not expose the listener publicly. This pilot has no event stream, broker,
-range transfers or cross-invocation connection pooling.
+or range transfers.
+
+## Independent CLI and MCP callers
+
+Use the same executable, OS user and ledger for every process. Start the
+foreground owner in a separate terminal once the worker is ready. Keep the
+ledger and modelpnt data directory private to this account.
+
+~~~console
+modelpnt --db pilot.sqlite controller --session-id SESSION --idle-s 180
+modelpnt --db pilot.sqlite podjob run --session-id SESSION --inputs source.png=a.png --worker-https --controller --yes
+modelpnt --db pilot.sqlite podjob wait --job-id JOB
+modelpnt --db pilot.sqlite controller --session-id SESSION --stop
+~~~
+
+Repeat run and wait with additional images before stopping. A separate
+`modelpnt --db pilot.sqlite mcp` process can call `show_podjob` and
+`wait_podjob` using the same job ID. An authorized MCP submitter sets
+`worker_https` and `controller` to true in `run_podjob` with the usual
+confirmation and powers. Starting the owner stays under local operator
+control. Do not combine controller mode with then_sources.
+
+One process owns SSH and pinned HTTPS. A local SQLite mailbox serializes up
+to eight pending exchanges. No additional listening port is needed. The
+mailbox can contain image or output bytes until collected or expired.
+A crash can leave bytes on disk until restart. A new owner clears pending
+work and has a new ID. Never share the data directory across accounts.
+The ledger stores controller_id and cumulative connection_seq. The sequence
+includes a session check at startup and after ten quiet seconds. These
+checks do not extend either idle timer. Session deadlines still apply.
+
+A stopped owner leaves the Pod running under its existing limits. A new
+controller submission requires a ready owner. After a lost reply use show
+or wait on the existing job ID. Later reads can fall back to the original
+transport when the owner is gone. They never resubmit the job.

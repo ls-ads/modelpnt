@@ -1283,6 +1283,11 @@ pub const OPS: &[Op] = &[
                 "Use private HTTPS over SSH for this job on a pilot session. Requires a prepared pipeline.",
             ),
             p(
+                "controller",
+                Kind::Bool,
+                "Use the existing local controller for this worker_https session. Incompatible with then_sources.",
+            ),
+            p(
                 "then_sources",
                 Kind::TextList,
                 "Up to 15 more PNG paths. With worker_https, wait and collect the sequence on one private connection.",

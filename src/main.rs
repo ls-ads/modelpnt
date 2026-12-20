@@ -238,6 +238,18 @@ enum Command {
     /// Keep one batch recipe prepared on a RunPod Pod and queue jobs on it; the recipe is --recipe.
     #[command(subcommand)]
     Podsession(PodSessionCommand),
+    /// Hold one private TRELLIS worker connection in this foreground process.
+    Controller {
+        /// The running TRELLIS worker session in this ledger.
+        #[arg(long)]
+        session_id: String,
+        /// End the local controller after this many seconds without a job operation.
+        #[arg(long, default_value_t = 180)]
+        idle_s: u64,
+        /// Signal the local owner to exit without stopping the Pod.
+        #[arg(long)]
+        stop: bool,
+    },
     /// Run, read, wait for and pull jobs on a RunPod session.
     #[command(subcommand)]
     Podjob(PodJobCommand),
@@ -1134,6 +1146,9 @@ enum PodJobCommand {
         /// Transfer this job through the session's private HTTPS worker over SSH.
         #[arg(long)]
         worker_https: bool,
+        /// Submit via the foreground controller for this session.
+        #[arg(long, requires = "worker_https", conflicts_with = "then_sources")]
+        controller: bool,
         /// Additional cutouts in order. Reuse one private connection and collect each job before the next.
         #[arg(long = "then-source", value_name = "PNG", requires = "worker_https")]
         then_sources: Vec<String>,
@@ -1190,10 +1205,11 @@ impl PodJobCommand {
                 max_run_s,
                 yes,
                 worker_https,
+                controller,
                 then_sources,
             } => (
                 "run_podjob",
-                json!({"then_sources":then_sources,"worker_https":worker_https,"session_id": session_id, "inputs": map(&inputs, "inputs")?,
+                json!({"controller":controller,"then_sources":then_sources,"worker_https":worker_https,"session_id": session_id, "inputs": map(&inputs, "inputs")?,
                        "params": map(&params, "params")?, "max_run_s": max_run_s, "confirm": yes}),
             ),
             Self::Show { job_id, log_bytes } => ("show_podjob", json!({"job_id": job_id, "log_bytes": log_bytes})),
@@ -1859,6 +1875,11 @@ fn run() -> Result<u8> {
             let (tool, arguments) = command.arguments(args.recipe.as_deref());
             print(&call(tool, arguments)?)
         }
+        Command::Controller {
+            session_id,
+            idle_s,
+            stop,
+        } => print(&modelpnt::batches::controller::serve(&ops, &session_id, idle_s, stop)?),
         Command::Podsession(command) => {
             let (tool, arguments) = command.arguments(args.recipe.as_deref());
             print(&call(tool, arguments)?)
@@ -2777,7 +2798,8 @@ mod tests {
     /// setup and the launcher are the person's (reasons at their
     /// definitions), and `tools` and `mcp` are MCP's own tools/list and the
     /// server itself. (IFACE-007)
-    const HUMAN_ONLY: &[&str] = &["budget", "view", "check", "opencode", "secret", "config"];
+    // Like the MCP server itself, only the local operator launches a connection owner.
+    const HUMAN_ONLY: &[&str] = &["controller", "budget", "view", "check", "opencode", "secret", "config"];
     const FACES: &[&str] = &["tools", "mcp"];
 
     fn ops_on(ledger: Ledger) -> Ops {

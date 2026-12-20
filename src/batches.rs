@@ -729,6 +729,7 @@ fn job_file(detail: &Value, recipe: &BatchRecipe, entry: &str) -> Value {
     file
 }
 
+pub mod controller;
 mod direct;
 mod local;
 mod worker;

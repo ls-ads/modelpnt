@@ -397,6 +397,7 @@ impl Record {
         for key in [
             "ssh_files",
             "worker_https",
+            "controller_id",
             "series_id",
             "connection_seq",
             "admission_ms",
@@ -857,6 +858,17 @@ pub(super) fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, spec: &Spe
 }
 
 /// The session a booting or running record was started from, unchanged.
+pub(super) fn check_controller(session: &Record) -> Result<()> {
+    ensure!(
+        session.outcome == "started"
+            && !session.pod_gone()
+            && reload(session)?.worker_https
+            && session.detail["worker_files"]["worker.py"] == super::worker::hash(super::worker::FILES[1].1.as_bytes()),
+        "requires a running compatible worker session"
+    );
+    Ok(())
+}
+
 fn reload(session: &Record) -> Result<Spec> {
     let detail = &session.detail;
     let spec = spec(&json!({
@@ -1281,7 +1293,7 @@ pub(super) fn start(
 
 /// The Pod a session runs on, when RunPod still has it running. None when
 /// it is gone or has stopped.
-fn live_pod(runpod: &Runpod, session: &Record) -> Result<Option<Instance>> {
+pub(super) fn live_pod(runpod: &Runpod, session: &Record) -> Result<Option<Instance>> {
     let Some(pod_id) = session.detail["pod_id"].as_str() else {
         return Ok(None);
     };
@@ -1617,6 +1629,15 @@ pub(super) fn run_job(
     args: &Value,
 ) -> Result<Value> {
     let extra = args["then_sources"].as_array().filter(|items| !items.is_empty());
+    if args["controller"] == true {
+        ensure!(
+            args["worker_https"] == true && extra.is_none(),
+            "controller requires worker_https and a single job"
+        );
+        let session = find_session(ops, args["session_id"].as_str().unwrap_or_default())?;
+        let mut link = super::controller::connect(ops, &session)?;
+        return run_one(ops, runpod, outside, buckets, args, Some(&mut link));
+    }
     if let Some(paths) = extra {
         return series(ops, runpod, outside, buckets, args, paths);
     }
@@ -1746,6 +1767,9 @@ fn run_one(
             "series requires a new session staged with the current worker"
         );
         job.detail["series_id"] = json!(link.id);
+        if args["controller"] == true {
+            job.detail["controller_id"] = json!(link.id);
+        }
     }
     let pilot = if https {
         ensure!(
@@ -1823,8 +1847,16 @@ fn run_one(
             pod: &pod,
             session: &session,
         };
+        let requests = remote.admission(&job_id, &data, &values, max_run_s);
+        if args["controller"] == true {
+            job.note(
+                ops,
+                None,
+                json!({"admission_sha256":super::worker::hash(&serde_json::to_vec(&requests)?)}),
+            )?;
+        }
         remote
-            .admit(connection, &job_id, &data, &values, max_run_s)
+            .admit(connection, &job_id, &requests)
             .with_context(|| format!("check podjob show for {job_id} before any resubmission"))?
     } else {
         let printed = outside
@@ -1833,6 +1865,9 @@ fn run_one(
         colab_jobs::launcher_line(&printed)?
     };
     job.detail["admission_ms"] = json!(admission.elapsed().as_millis());
+    if args["controller"] == true {
+        job.detail["connection_seq"] = answer["connection_seq"].clone();
+    }
     job.detail["upload_ms"] = answer["upload_ms"].clone();
     if answer["queued"] != true {
         let reason = answer["reason"]
@@ -1846,6 +1881,7 @@ fn run_one(
     let (_, job_s) = measured(ops, &spec.job.recipe.name)?;
     Ok(json!({
         "job_id": job_id, "session_id": session.text("session_id"), "state": "queued",
+        "controller_id":job.detail["controller_id"],"connection_seq":job.detail["connection_seq"],
         "worker_https":https, "admission_ms":job.detail["admission_ms"], "queue_position": answer["queue_position"], "prefix": prefix, "max_run_s": max_run_s,
         "measured_job_s": job_s,
         "next": "wait_podjob for its end, then pull_podjob for its outputs; show_podjob reads it at any time",
@@ -1868,13 +1904,21 @@ fn show_one(
     outside: &dyn Outside,
     buckets: &dyn Buckets,
     args: &Value,
-    mut connection: Option<&mut super::worker::Series>,
+    connection: Option<&mut super::worker::Series>,
 ) -> Result<Value> {
     let mut job = find_job(ops, args["job_id"].as_str().unwrap_or_default())?;
     if !job.open() {
         return Ok(job.job_summary());
     }
     let session = find_session(ops, job.text("session_id"))?;
+    let mut attached = if connection.is_none() && job.detail["controller_id"].is_string() {
+        super::controller::connect(ops, &session)
+            .ok()
+            .filter(|link| job.detail["controller_id"] == link.id)
+    } else {
+        None
+    };
+    let mut connection = connection.or(attached.as_mut());
     let pod = match session.outcome == "started" && !session.pod_gone() {
         true => live_pod(runpod, &session)?,
         false => None,
@@ -1892,6 +1936,7 @@ fn show_one(
     let dir = run_dir(session.text("session_id"));
     let run = format!("{dir}/jobs/{}", job.text("job_id"));
     let bytes = args["log_bytes"].as_i64().unwrap_or(2000).clamp(0, 16384);
+    let read_job_id = job.text("job_id").to_owned();
     let read = || {
         outside
             .python(
@@ -1900,7 +1945,7 @@ fn show_one(
                 &launcher_program(&dir, &run, "--status", &format!(", '{bytes}'"), false),
             )
             .and_then(|printed| colab_jobs::launcher_line(&printed))
-            .with_context(|| format!("cannot read job {} on Pod {}", job.text("job_id"), pod.id))
+            .with_context(|| format!("cannot read job {} on Pod {}", read_job_id, pod.id))
     };
     let mut seen = if let Some(link) = connection.as_deref_mut() {
         ensure!(job.detail["series_id"] == link.id, "job does not belong to this series");
@@ -1910,8 +1955,14 @@ fn show_one(
             pod: &pod,
             session: &session,
         };
-        remote.status(link, job.text("job_id"))?
+        let status = remote.status(link, job.text("job_id"))?;
+        job.detail["connection_seq"] = json!(link.sequence);
+        status
     } else {
+        if job.detail["controller_id"].is_string() {
+            // Keep provenance but do not report the admission sequence as a fresh read.
+            job.detail["connection_seq"] = Value::Null;
+        }
         read()?
     };
     let state = seen["state"].as_str().unwrap_or_default().to_string();

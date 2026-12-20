@@ -226,6 +226,7 @@ impl Stream {
 }
 
 pub(super) struct Series {
+    relay: bool,
     stream: Option<Stream>,
     pub id: String,
     pub sequence: u64,
@@ -234,18 +235,37 @@ pub(super) struct Series {
 impl Series {
     pub fn new() -> Self {
         Self {
+            relay: false,
             stream: None,
             id: colab_jobs::request_id(),
             sequence: 0,
         }
     }
-    fn batch(&mut self, remote: &Remote<'_>, requests: &[Value]) -> Result<Vec<Value>> {
+    pub(super) fn attached(id: String) -> Self {
+        Self {
+            relay: true,
+            id,
+            ..Self::new()
+        }
+    }
+    pub(super) fn batch(&mut self, remote: &Remote<'_>, requests: &[Value]) -> Result<Vec<Value>> {
         let left = remote.session.detail["work_stop_at_unix"]
             .as_f64()
             .context("no work deadline")?
             - now();
         ensure!(left > 1.0, "worker session expired");
         let end = Instant::now() + Duration::from_secs_f64(left.min(170.0));
+        if self.relay {
+            let replies = checked(
+                super::controller::exchange(remote, &self.id, requests, end)?,
+                requests.len(),
+            )?;
+            self.sequence = replies
+                .last()
+                .and_then(|r| r["connection_seq"].as_u64())
+                .context("missing sequence")?;
+            return Ok(replies);
+        }
         if self.stream.is_none() {
             ensure!(self.sequence == 0, "cannot resume a broken worker stream");
             self.stream = Some(Stream::connect(remote)?);
@@ -302,30 +322,26 @@ impl Remote<'_> {
         Ok(report)
     }
 
-    pub fn admit(
-        &self,
-        series: Option<&mut Series>,
-        id: &str,
-        data: &[u8],
-        params: &Value,
-        max_run_s: i64,
-    ) -> Result<Value> {
+    pub fn admission(&self, id: &str, data: &[u8], params: &Value, max_run_s: i64) -> [Value; 2] {
         let sha = hash(data);
         let manifest = json!({"version":1,"session_id":self.session.text("session_id"),"recipe":"trellis2-512",
             "recipe_sha256": self.session.text("sha256"), "inputs":{"source.png":{"bytes":data.len(),"sha256":sha}},
             "params":params,"max_run_s":max_run_s});
-        let requests = [
+        [
             request("PUT", &format!("/v1/blobs/{sha}"), data),
             request("PUT", &format!("/v1/jobs/{id}"), manifest.to_string().as_bytes()),
-        ];
-        let replies = self.exchange(series, &requests)?;
+        ]
+    }
+
+    pub fn admit(&self, series: Option<&mut Series>, id: &str, requests: &[Value; 2]) -> Result<Value> {
+        let replies = self.exchange(series, requests)?;
         let receipt: Value = serde_json::from_slice(&decoded(&replies[1])?).context("invalid admission receipt")?;
         ensure!(
             receipt["job_id"] == id && receipt["state"] == "queued",
             "unexpected worker admission"
         );
         Ok(
-            json!({"queued":true,"queue_position":receipt["position"].as_u64(),"upload_ms":replies[0]["total_ms"][0].as_u64()}),
+            json!({"queued":true,"connection_seq":replies[1]["connection_seq"],"queue_position":receipt["position"].as_u64(),"upload_ms":replies[0]["total_ms"][0].as_u64()}),
         )
     }
 
