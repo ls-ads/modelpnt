@@ -74,7 +74,33 @@ obtained over SSH before sending HTTP. The worker generates its own random
 authorization value. Both travel via process pipes and stay out of the ledger.
 The Pod verifies staged file hashes and uses the recipe interpreter. Each
 forward carries one persistent HTTPS connection for the requests in that
-operation. It is closed after use. Status still uses the ordinary SSH path.
+operation. It is closed after use. A standalone job still uses SSH for status.
+
+## Several inputs on one connection
+
+On a newly prepared pilot session, add one or more --then-source arguments
+to a private job. Example for three cutouts on an already authorized session:
+
+~~~console
+modelpnt --json podjob run --worker-https --session-id SESSION --inputs source.png=a.png --then-source b.png --then-source c.png --params seed=42 --params decimation_target=700 --params texture_size=512 --max-run-s 420 --yes
+~~~
+
+The foreground controller checks PNG headers and size limits before the
+first admission. It uses one SSH forward and one pinned HTTPS socket for up
+to 16 jobs, sharing the parameters. It uploads each source in full, polls
+status over that connection and verifies the outputs before admitting the
+next job. The first admission includes connection setup. Each entry in jobs
+has a separate local job ID and result directory, a common series_id and a
+cumulative connection_seq including status reads. Retrieve files with the
+usual podjob pull command.
+
+Keep the controller running. There is no daemon or local service to stop.
+The original work deadline, per-job time limit and idle release still apply.
+Transport failure ends the sequence without reconnecting or retrying an
+admission. Check the session ledger for completed jobs and use podjob show
+or wait on an uncertain ID before issuing another run. The remaining inputs
+are not automatically submitted. Without --then-source the original
+single-job behavior is unchanged.
 
 Compare admission_ms and collection_ms, including channel setup, separately
 from GPU execution. The worker accepts only seed, decimation_target and

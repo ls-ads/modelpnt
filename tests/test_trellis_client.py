@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import io
 import json
 from pathlib import Path
 import secrets
@@ -106,6 +107,49 @@ class ClientTests(unittest.TestCase):
         for count in (0, 7):
             with self.assertRaises(ValueError):
                 client.run(dict(self.params, requests=[item] * count))
+
+    def stream_cli(self, batches, disconnect=False):
+        sockets = []
+        reply = transport._Handler._reply
+
+        def record(handler, *args, **kwargs):
+            sockets.append(handler.connection)
+            reply(handler, *args, **kwargs)
+            if disconnect:
+                handler.close_connection = True
+
+        lines = [self.params] + [{"requests": items} for items in batches]
+        body = b"".join(json.dumps(line).encode() + b"\n" for line in lines)
+        cmd = [sys.executable, "-B", "-I", "-c", Path(client.__file__).read_text(), "--stream"]
+        with mock.patch.object(transport._Handler, "_reply", record):
+            p = subprocess.run(cmd, input=body, capture_output=True, timeout=15)
+        self.assertEqual(p.stderr, b"")
+        self.assertNotIn(self.secret.encode(), p.stdout)
+        return p.returncode, [json.loads(line) for line in p.stdout.splitlines()], sockets
+
+    def test_stream_shares_one_socket_across_batches(self):
+        item = dict(method="GET", path="/v1/session", body_base64="")
+        code, replies, sockets = self.stream_cli([[item, item], [item], [dict(item, repeat=2)]])
+        self.assertEqual(code, 0)
+        self.assertEqual([[r["connection_seq"] for r in row] for row in replies], [[1, 2], [3], [5]])
+        self.assertEqual(len(sockets), 5)
+        self.assertTrue(all(sock is sockets[0] for sock in sockets))
+
+    def test_stream_lost_socket_is_terminal(self):
+        item = dict(method="GET", path="/v1/session", body_base64="")
+        code, replies, sockets = self.stream_cli([[item], [item]], disconnect=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(replies[0][0]["connection_seq"], 1)
+        self.assertEqual(replies[1], {"error": "private HTTPS request failed"})
+        self.assertEqual(len(sockets), 1)
+        self.worker.handle.assert_called_once()
+
+    def test_stream_header_only_and_invalid_frames(self):
+        self.assertEqual(self.stream_cli([]), (0, [], []))
+        with mock.patch.object(client, "MAX_INPUT", 8):
+            for frame in (b"12345678\n", b"{}"):
+                with self.assertRaises(ValueError):
+                    client.read_line(io.BytesIO(frame))
 
     def test_failures_are_sanitized(self):
         self.worker.handle.return_value = 200, {}, self.secret.encode()

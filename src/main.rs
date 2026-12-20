@@ -1134,6 +1134,9 @@ enum PodJobCommand {
         /// Transfer this job through the session's private HTTPS worker over SSH.
         #[arg(long)]
         worker_https: bool,
+        /// Additional cutouts in order. Reuse one private connection and collect each job before the next.
+        #[arg(long = "then-source", value_name = "PNG", requires = "worker_https")]
+        then_sources: Vec<String>,
         #[arg(long)]
         session_id: String,
         /// NAME=PATH: an input the job brings, as the recipe reads it, from a file on this machine.
@@ -1187,9 +1190,10 @@ impl PodJobCommand {
                 max_run_s,
                 yes,
                 worker_https,
+                then_sources,
             } => (
                 "run_podjob",
-                json!({"worker_https":worker_https,"session_id": session_id, "inputs": map(&inputs, "inputs")?,
+                json!({"then_sources":then_sources,"worker_https":worker_https,"session_id": session_id, "inputs": map(&inputs, "inputs")?,
                        "params": map(&params, "params")?, "max_run_s": max_run_s, "confirm": yes}),
             ),
             Self::Show { job_id, log_bytes } => ("show_podjob", json!({"job_id": job_id, "log_bytes": log_bytes})),

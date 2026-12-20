@@ -30,7 +30,9 @@ def main():
     secret = secrets.token_hex(32)
     server, fingerprint = transport.serve_tls(worker, secret, port=info["port"])
     with server:
-        stop = min(float(session["stop_at_unix"]), time.time() + 180)
+        stop = float(session["stop_at_unix"])
+        if info.get("persistent") is not True:
+            stop = min(stop, time.time() + 180)
         if time.time() >= stop:
             raise ValueError("expired session")
         threading.Thread(target=server.serve_forever, daemon=True).start()

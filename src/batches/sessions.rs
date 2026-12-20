@@ -397,6 +397,8 @@ impl Record {
         for key in [
             "ssh_files",
             "worker_https",
+            "series_id",
+            "connection_seq",
             "admission_ms",
             "collection_ms",
             "artifacts",
@@ -1524,12 +1526,110 @@ fn text_map(args: &Value, key: &str) -> Result<Vec<(String, String)>> {
     }
 }
 
+fn worker_png(file: &str) -> Result<Vec<u8>> {
+    let path = std::path::Path::new(file);
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file()
+            && path
+                .file_name()
+                .is_some_and(|s| !s.to_string_lossy().to_ascii_lowercase().contains(".env"))
+            && meta.len() <= 16 << 20
+            && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")),
+        "expected a regular PNG up to 16 MiB"
+    );
+    let mut data = Vec::new();
+    use std::io::Read;
+    std::fs::File::open(path)?.take((16 << 20) + 1).read_to_end(&mut data)?;
+    ensure!(
+        data.len() <= 16 << 20 && data.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "invalid PNG"
+    );
+    Ok(data)
+}
+
+pub(super) fn series_sources<'a>(args: &'a Value, paths: &'a [Value]) -> Result<Vec<&'a str>> {
+    ensure!(
+        args["worker_https"] == true && (1..=15).contains(&paths.len()),
+        "a private HTTPS series takes 1 to 15 additional cutouts"
+    );
+    let mut inputs = Vec::new();
+    for path in std::iter::once(&args["inputs"]["source.png"]).chain(paths) {
+        let name = path.as_str().context("missing series PNG path")?;
+        // Check the whole sequence before the first job. Still read each file again
+        // at admission, so replacing a local input cannot bypass the limits.
+        worker_png(name)?;
+        inputs.push(name);
+    }
+    Ok(inputs)
+}
+
+fn series(
+    ops: &Ops,
+    runpod: &Runpod,
+    outside: &dyn Outside,
+    buckets: &dyn Buckets,
+    args: &Value,
+    paths: &[Value],
+) -> Result<Value> {
+    let sources = series_sources(args, paths)?;
+    let mut next = args.clone();
+    let mut connection = super::worker::Series::new();
+    let mut jobs = Vec::new();
+    let start = Instant::now();
+    for path in sources {
+        interrupt::check()?;
+        next["inputs"]["source.png"] = json!(path);
+        let admission = run_one(ops, runpod, outside, buckets, &next, Some(&mut connection))
+            .with_context(|| format!("series {} stopped after {} collected jobs", connection.id, jobs.len()))?;
+        let id = admission["job_id"].as_str().context("missing worker job ID")?;
+        let query = json!({"job_id":id});
+        loop {
+            interrupt::check()?;
+            let state = show_one(ops, runpod, outside, buckets, &query, Some(&mut connection)).with_context(|| {
+                format!(
+                    "series {} stopped, check podjob show for {id} before resubmitting",
+                    connection.id
+                )
+            })?;
+            if !find_job(ops, id)?.open() {
+                ensure!(
+                    state["state"] == "finished" && state["result_dir"].is_string(),
+                    "series {} stopped at {id}, check podjob show",
+                    connection.id
+                );
+                jobs.push(state);
+                break;
+            }
+            interrupt::sleep(Duration::from_secs(2))?;
+        }
+    }
+    Ok(
+        json!({"series_id":connection.id,"jobs":jobs,"requests":connection.sequence,"wall_ms":start.elapsed().as_millis()}),
+    )
+}
+
 pub(super) fn run_job(
     ops: &Ops,
     runpod: &Runpod,
     outside: &dyn Outside,
     buckets: &dyn Buckets,
     args: &Value,
+) -> Result<Value> {
+    let extra = args["then_sources"].as_array().filter(|items| !items.is_empty());
+    if let Some(paths) = extra {
+        return series(ops, runpod, outside, buckets, args, paths);
+    }
+    run_one(ops, runpod, outside, buckets, args, None)
+}
+
+fn run_one(
+    ops: &Ops,
+    runpod: &Runpod,
+    outside: &dyn Outside,
+    buckets: &dyn Buckets,
+    args: &Value,
+    connection: Option<&mut super::worker::Series>,
 ) -> Result<Value> {
     let session = find_session(ops, args["session_id"].as_str().unwrap_or_default())?;
     ensure!(
@@ -1640,29 +1740,19 @@ pub(super) fn run_job(
             "max_run_s": max_run_s,
         }),
     };
+    if let Some(link) = connection.as_ref() {
+        ensure!(
+            session.detail["worker_files"]["worker.py"] == super::worker::hash(super::worker::FILES[1].1.as_bytes()),
+            "series requires a new session staged with the current worker"
+        );
+        job.detail["series_id"] = json!(link.id);
+    }
     let pilot = if https {
         ensure!(
             inputs.len() == 1 && inputs[0].0 == "source.png",
             "private worker accepts one cutout"
         );
-        let path = std::path::Path::new(&inputs[0].1);
-        let meta = path.symlink_metadata()?;
-        ensure!(
-            meta.is_file()
-                && path
-                    .file_name()
-                    .is_some_and(|s| !s.to_string_lossy().to_ascii_lowercase().contains(".env"))
-                && meta.len() <= 16 << 20
-                && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")),
-            "expected a regular PNG up to 16 MiB"
-        );
-        let mut data = Vec::new();
-        use std::io::Read;
-        std::fs::File::open(path)?.take((16 << 20) + 1).read_to_end(&mut data)?;
-        ensure!(
-            data.len() <= 16 << 20 && data.starts_with(b"\x89PNG\r\n\x1a\n"),
-            "invalid PNG"
-        );
+        let data = worker_png(&inputs[0].1)?;
         job.detail["input_sha256"] = json!(super::worker::hash(&data));
         Some(data)
     } else {
@@ -1734,7 +1824,7 @@ pub(super) fn run_job(
             session: &session,
         };
         remote
-            .admit(&job_id, &data, &values, max_run_s)
+            .admit(connection, &job_id, &data, &values, max_run_s)
             .with_context(|| format!("check podjob show for {job_id} before any resubmission"))?
     } else {
         let printed = outside
@@ -1769,6 +1859,17 @@ pub(super) fn show_job(
     buckets: &dyn Buckets,
     args: &Value,
 ) -> Result<Value> {
+    show_one(ops, runpod, outside, buckets, args, None)
+}
+
+fn show_one(
+    ops: &Ops,
+    runpod: &Runpod,
+    outside: &dyn Outside,
+    buckets: &dyn Buckets,
+    args: &Value,
+    mut connection: Option<&mut super::worker::Series>,
+) -> Result<Value> {
     let mut job = find_job(ops, args["job_id"].as_str().unwrap_or_default())?;
     if !job.open() {
         return Ok(job.job_summary());
@@ -1801,7 +1902,18 @@ pub(super) fn show_job(
             .and_then(|printed| colab_jobs::launcher_line(&printed))
             .with_context(|| format!("cannot read job {} on Pod {}", job.text("job_id"), pod.id))
     };
-    let mut seen = read()?;
+    let mut seen = if let Some(link) = connection.as_deref_mut() {
+        ensure!(job.detail["series_id"] == link.id, "job does not belong to this series");
+        let remote = super::worker::Remote {
+            ops,
+            runpod,
+            pod: &pod,
+            session: &session,
+        };
+        remote.status(link, job.text("job_id"))?
+    } else {
+        read()?
+    };
     let state = seen["state"].as_str().unwrap_or_default().to_string();
     let ended = colab_jobs::ended_as(&state).map(str::to_string);
     // Ended with its outputs still on the Pod, usually for a token that ran
@@ -1840,7 +1952,11 @@ pub(super) fn show_job(
                         pod: &pod,
                         session: &session,
                     };
-                    job.detail["artifacts"] = remote.collect(job.text("job_id"), &collected, &cache)?;
+                    job.detail["artifacts"] =
+                        remote.collect(connection.as_deref_mut(), job.text("job_id"), &collected, &cache)?;
+                    if let Some(link) = connection {
+                        job.detail["connection_seq"] = json!(link.sequence);
+                    }
                 } else {
                     for name in &collected {
                         super::local::pull(outside, &pod, &format!("{run}/{folder}/{name}"), &cache.join(name))?;

@@ -1282,6 +1282,11 @@ pub const OPS: &[Op] = &[
                 Kind::Bool,
                 "Use private HTTPS over SSH for this job on a pilot session. Requires a prepared pipeline.",
             ),
+            p(
+                "then_sources",
+                Kind::TextList,
+                "Up to 15 more PNG paths. With worker_https, wait and collect the sequence on one private connection.",
+            ),
             CONFIRM,
         ],
         powers: &[Power::Deploy, Power::Content],

@@ -667,3 +667,21 @@ fn private_worker_is_staged_only_with_explicit_resident_opt_in() {
     args["direct_weights"] = json!(true);
     assert!(spec(&args).is_err());
 }
+
+#[test]
+fn series_checks_every_cutout_before_admission() {
+    use crate::batches::sessions::series_sources;
+    let (dir, _) = job_files();
+    let path = dir.path().join("pilot.png");
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+    let mut args = json!({"inputs":{"source.png":path},"worker_https":true});
+    let extra = vec![json!(path); 15];
+    assert_eq!(series_sources(&args, &extra).unwrap().len(), 16);
+    assert!(series_sources(&args, &vec![json!(path); 16]).is_err());
+    assert!(series_sources(&args, &[json!(path), Value::Null]).is_err());
+    args["worker_https"] = json!(false);
+    assert!(series_sources(&args, &extra).is_err());
+    args["worker_https"] = json!(true);
+    std::fs::write(&path, b"broken").unwrap();
+    assert!(series_sources(&args, &extra).is_err());
+}

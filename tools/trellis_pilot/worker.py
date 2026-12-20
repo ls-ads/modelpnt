@@ -197,7 +197,12 @@ class Worker:
         if state not in ("queued", "starting", "running", "finished", "failed", "interrupted", "deadline"):
             return response(409, state="reconcile")
         if role is None:
-            return response(200, job_id=run.name, state=state)
+            if state in ("starting", "running") and not self.pod.launcher.alive(status.get("pid")):
+                state = "interrupted"
+            fields = {key: status.get(key) for key in ("started_unix", "ended_unix", "exit_code")}
+            if state == "finished":
+                fields["outputs"] = [{"name": name} for name in OUTPUTS if (run / "out" / name).is_file()]
+            return response(200, job_id=run.name, state=state, **fields)
         if state != "finished" or role not in OUTPUTS:
             return response(404)
         file = run / "out" / role

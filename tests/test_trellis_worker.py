@@ -159,6 +159,21 @@ class Admission(unittest.TestCase):
         self.assertEqual((status, body), (200, b"glTF"))
         self.assertEqual(headers["X-Content-SHA256"], sha256(body).hexdigest())
 
+    def test_status_for_private_series_is_scoped(self):
+        self.assertEqual(self.submit(), 202)
+        launcher.write_json(self.run / "status.json", {"state": "finished", "started_unix": 10,
+                            "ended_unix": 12, "exit_code": 0, "stdout": "private"})
+        out = self.run / "out"
+        out.mkdir()
+        for name in ("candidate.glb", "job.json"):
+            (out / name).write_bytes(b"local")
+        code, _, data = self.worker.handle("GET", PATH, b"")
+        self.assertEqual(code, 200)
+        facts = json.loads(data)
+        self.assertEqual(facts["outputs"], [{"name": "candidate.glb"}])
+        self.assertEqual(facts["ended_unix"] - facts["started_unix"], 2)
+        self.assertNotIn("stdout", facts)
+
     def test_png(self):
         try:
             from PIL import Image

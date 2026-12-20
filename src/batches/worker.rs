@@ -51,16 +51,21 @@ fn decoded(reply: &Value) -> Result<Vec<u8>> {
         .context("invalid HTTPS body")
 }
 
-fn client(input: Value, end: Instant) -> Result<Vec<Value>> {
-    let mut child = Guard(
+fn start_client(stream: bool) -> Result<Guard> {
+    Ok(Guard(
         crate::child::pilot_python()
             .args(["-I", "-B", "-c", CLIENT])
+            .args(stream.then_some("--stream"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .context("cannot start the local private HTTPS client")?,
-    );
+    ))
+}
+
+fn client(input: Value, end: Instant) -> Result<Vec<Value>> {
+    let mut child = start_client(false)?;
     let mut sink = child.0.stdin.take().context("missing client stdin")?;
     let source = child.0.stdout.take().context("missing client stdout")?;
     let (tx, rx) = mpsc::channel();
@@ -78,7 +83,18 @@ fn client(input: Value, end: Instant) -> Result<Vec<Value>> {
     serde_json::from_slice(&bytes).map_err(|_| anyhow!("private HTTPS client failed"))
 }
 
-fn round_trip(ops: &Ops, runpod: &Runpod, pod: &Instance, session: &Record, requests: &[Value]) -> Result<Vec<Value>> {
+struct Tunnel {
+    _child: Guard,
+    _pipe: std::process::ChildStdin,
+}
+
+fn tunnel(
+    ops: &Ops,
+    runpod: &Runpod,
+    pod: &Instance,
+    session: &Record,
+    persistent: bool,
+) -> Result<(Tunnel, Value, Instant)> {
     let left = session.detail["work_stop_at_unix"]
         .as_f64()
         .context("no worker deadline")?
@@ -134,7 +150,7 @@ fn round_trip(ops: &Ops, runpod: &Runpod, pod: &Instance, session: &Record, requ
     let source = child.0.stdout.take().context("missing SSH stdout")?;
     let mut sink = child.0.stdin.take().context("missing SSH stdin")?;
     let info = json!({"folder":run_dir(session.text("session_id")), "location":session.detail["location"],
-        "port":local, "recipe_digest":session.text("sha256"), "hashes":session.detail["worker_files"]});
+        "persistent":persistent,"port":local, "recipe_digest":session.text("sha256"), "hashes":session.detail["worker_files"]});
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut line = String::new();
@@ -147,8 +163,12 @@ fn round_trip(ops: &Ops, runpod: &Runpod, pod: &Instance, session: &Record, requ
         .context("private SSH worker timed out")?;
     let auth: Value = serde_json::from_str(&line)
         .map_err(|_| anyhow!("SSH worker could not initialize, check session readiness and pins"))?;
-    let input = json!({"local_port":local,"remote_port":local,"fingerprint":auth["fingerprint"],"secret":auth["secret"],"requests":requests});
-    let replies = client(input, end)?;
+    let input =
+        json!({"local_port":local,"remote_port":local,"fingerprint":auth["fingerprint"],"secret":auth["secret"]});
+    Ok((Tunnel { _child: child, _pipe }, input, end))
+}
+
+fn checked(replies: Vec<Value>, count: usize) -> Result<Vec<Value>> {
     for reply in &replies {
         ensure!(
             matches!(reply["status"].as_u64(), Some(200..=202)),
@@ -156,8 +176,106 @@ fn round_trip(ops: &Ops, runpod: &Runpod, pod: &Instance, session: &Record, requ
             reply["status"].as_u64().unwrap_or_default()
         );
     }
-    ensure!(requests.len() == replies.len(), "incomplete worker response");
+    ensure!(count == replies.len(), "incomplete worker response");
     Ok(replies)
+}
+
+// Only this thread holds the client pipes. Dropping the scope kills both
+// children, unblocking all reads even if the remote endpoint stopped replying.
+struct Stream {
+    _tunnel: Tunnel,
+    _child: Guard,
+    send: mpsc::Sender<Value>,
+    receive: mpsc::Receiver<Vec<u8>>,
+    pod_id: String,
+    session_id: String,
+}
+
+impl Stream {
+    fn connect(remote: &Remote<'_>) -> Result<Self> {
+        let (ssh, config, _) = tunnel(remote.ops, remote.runpod, remote.pod, remote.session, true)?;
+        let mut child = start_client(true)?;
+        let mut sink = child.0.stdin.take().context("missing stream stdin")?;
+        let mut source = BufReader::new(child.0.stdout.take().context("missing stream stdout")?);
+        let (send, requests) = mpsc::channel::<Value>();
+        let (tx, receive) = mpsc::channel();
+        thread::spawn(move || {
+            if writeln!(sink, "{config}").is_err() {
+                return;
+            }
+            for request in requests {
+                let mut data = Vec::new();
+                if writeln!(sink, "{request}").is_err()
+                    || source.by_ref().take(115 << 20).read_until(b'\n', &mut data).is_err()
+                    || data.last() != Some(&b'\n')
+                    || tx.send(data).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            _tunnel: ssh,
+            _child: child,
+            send,
+            receive,
+            pod_id: remote.pod.id.clone(),
+            session_id: remote.session.text("session_id").to_owned(),
+        })
+    }
+}
+
+pub(super) struct Series {
+    stream: Option<Stream>,
+    pub id: String,
+    pub sequence: u64,
+}
+
+impl Series {
+    pub fn new() -> Self {
+        Self {
+            stream: None,
+            id: colab_jobs::request_id(),
+            sequence: 0,
+        }
+    }
+    fn batch(&mut self, remote: &Remote<'_>, requests: &[Value]) -> Result<Vec<Value>> {
+        let left = remote.session.detail["work_stop_at_unix"]
+            .as_f64()
+            .context("no work deadline")?
+            - now();
+        ensure!(left > 1.0, "worker session expired");
+        let end = Instant::now() + Duration::from_secs_f64(left.min(170.0));
+        if self.stream.is_none() {
+            ensure!(self.sequence == 0, "cannot resume a broken worker stream");
+            self.stream = Some(Stream::connect(remote)?);
+        }
+        let stream = self.stream.as_ref().context("missing worker stream")?;
+        ensure!(
+            stream.pod_id == remote.pod.id && stream.session_id == remote.session.text("session_id"),
+            "worker session changed"
+        );
+        stream
+            .send
+            .send(json!({"requests":requests}))
+            .map_err(|_| anyhow!("closed worker input"))?;
+        let data = stream
+            .receive
+            .recv_timeout(limit(end)?)
+            .context("worker connection interrupted")?;
+        let replies = checked(
+            serde_json::from_slice(&data).map_err(|_| anyhow!("invalid worker stream reply"))?,
+            requests.len(),
+        )?;
+        for reply in &replies {
+            self.sequence += 1;
+            ensure!(
+                reply["connection_seq"] == self.sequence,
+                "unexpected HTTPS request sequence"
+            );
+        }
+        Ok(replies)
+    }
 }
 
 pub(super) struct Remote<'a> {
@@ -168,7 +286,30 @@ pub(super) struct Remote<'a> {
 }
 
 impl Remote<'_> {
-    pub fn admit(&self, id: &str, data: &[u8], params: &Value, max_run_s: i64) -> Result<Value> {
+    fn exchange(&self, series: Option<&mut Series>, requests: &[Value]) -> Result<Vec<Value>> {
+        if let Some(connection) = series {
+            return connection.batch(self, requests);
+        }
+        let (_ssh, mut input, end) = tunnel(self.ops, self.runpod, self.pod, self.session, false)?;
+        input["requests"] = json!(requests);
+        checked(client(input, end)?, requests.len())
+    }
+
+    pub fn status(&self, series: &mut Series, id: &str) -> Result<Value> {
+        let reply = self.exchange(Some(series), &[request("GET", &format!("/v1/jobs/{id}"), &[])])?;
+        let report: Value = serde_json::from_slice(&decoded(&reply[0])?).context("invalid worker status")?;
+        ensure!(report["job_id"] == id, "wrong job in worker reply");
+        Ok(report)
+    }
+
+    pub fn admit(
+        &self,
+        series: Option<&mut Series>,
+        id: &str,
+        data: &[u8],
+        params: &Value,
+        max_run_s: i64,
+    ) -> Result<Value> {
         let sha = hash(data);
         let manifest = json!({"version":1,"session_id":self.session.text("session_id"),"recipe":"trellis2-512",
             "recipe_sha256": self.session.text("sha256"), "inputs":{"source.png":{"bytes":data.len(),"sha256":sha}},
@@ -177,7 +318,7 @@ impl Remote<'_> {
             request("PUT", &format!("/v1/blobs/{sha}"), data),
             request("PUT", &format!("/v1/jobs/{id}"), manifest.to_string().as_bytes()),
         ];
-        let replies = round_trip(self.ops, self.runpod, self.pod, self.session, &requests)?;
+        let replies = self.exchange(series, &requests)?;
         let receipt: Value = serde_json::from_slice(&decoded(&replies[1])?).context("invalid admission receipt")?;
         ensure!(
             receipt["job_id"] == id && receipt["state"] == "queued",
@@ -188,12 +329,18 @@ impl Remote<'_> {
         )
     }
 
-    pub fn collect(&self, id: &str, names: &[String], cache: &std::path::Path) -> Result<Value> {
+    pub fn collect(
+        &self,
+        series: Option<&mut Series>,
+        id: &str,
+        names: &[String],
+        cache: &std::path::Path,
+    ) -> Result<Value> {
         let requests: Vec<_> = names
             .iter()
             .map(|n| request("GET", &format!("/v1/jobs/{id}/artifacts/{n}"), &[]))
             .collect();
-        let replies = round_trip(self.ops, self.runpod, self.pod, self.session, &requests)?;
+        let replies = self.exchange(series, &requests)?;
         let mut facts = json!({});
         for (name, reply) in names.iter().zip(replies) {
             super::local::flat(name)?;

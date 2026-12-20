@@ -13,6 +13,7 @@ import sys
 import time
 
 MAX_FILE = 16 << 20
+MAX_INPUT = 23 << 20
 HEX = re.compile(r"[a-fA-F0-9]{64}")
 
 
@@ -34,6 +35,7 @@ class Client:
         self._pin = bytes.fromhex(fingerprint)
         self._headers = {"Host": f"127.0.0.1:{remote_port}", "Authorization": "Bearer " + secret}
         self._started = False
+        self.connection_seq = 0
 
     def close(self):
         self._started = True
@@ -54,6 +56,7 @@ class Client:
                     raise ValueError("untrusted certificate")
             if self._conn.sock is None:
                 raise ValueError("closed client")
+            self.connection_seq += 1
             self._conn.request(method, path, body, self._headers)
             response = self._conn.getresponse()
             headers = {}
@@ -101,32 +104,66 @@ def execute(client, secret, request):
                 sha256=digest, total_ms=elapsed)
 
 
+def execute_batch(client, secret, batch, *, stream=False):
+    if not isinstance(batch, list) or not 1 <= len(batch) <= 6:
+        raise ValueError("invalid batch")
+    responses = []
+    for item in batch:
+        reply = execute(client, secret, item)
+        if stream:
+            # When benchmarking repeats, report the last request in the group.
+            reply["connection_seq"] = client.connection_seq
+        responses.append(reply)
+        if not 200 <= reply["status"] < 300:
+            break
+    return responses
+
+
 def run(request):
     secret = request["secret"]
     client = Client(request["local_port"], request["remote_port"], request["fingerprint"], secret)
     try:
         if "requests" not in request:
             return execute(client, secret, request)
-        batch = request["requests"]
-        if not isinstance(batch, list) or not 1 <= len(batch) <= 6:
-            raise ValueError("invalid batch")
-        responses = []
-        for item in batch:
-            reply = execute(client, secret, item)
-            responses.append(reply)
-            if not 200 <= reply["status"] < 300:
-                break
-        return responses
+        return execute_batch(client, secret, request["requests"])
+    finally:
+        client.close()
+
+
+def read_line(source):
+    raw = source.readline(MAX_INPUT + 1)
+    if len(raw) > MAX_INPUT or (raw and not raw.endswith(b"\n")):
+        raise ValueError("invalid frame")
+    return raw
+
+
+def stream(source, output):
+    config = json.loads(read_line(source))
+    if set(config) != {"local_port", "remote_port", "fingerprint", "secret"}:
+        raise ValueError("invalid stream configuration")
+    client = Client(**config)
+    try:
+        while raw := read_line(source):
+            request = json.loads(raw)
+            if set(request) != {"requests"}:
+                raise ValueError("invalid stream message")
+            replies = execute_batch(client, config["secret"], request["requests"], stream=True)
+            output.write(json.dumps(replies, separators=(",", ":")).encode("ascii") + b"\n")
+            output.flush()
     finally:
         client.close()
 
 
 if __name__ == "__main__":
     try:
-        raw = sys.stdin.buffer.read(23 << 20)
-        if len(raw) >= 23 << 20:
-            raise ValueError("oversized input")
-        print(json.dumps(run(json.loads(raw))))
+        if sys.argv[1:] == ["--stream"]:
+            stream(sys.stdin.buffer, sys.stdout.buffer)
+        else:
+            raw = sys.stdin.buffer.read(MAX_INPUT)
+            if len(raw) >= MAX_INPUT:
+                raise ValueError("oversized input")
+            print(json.dumps(run(json.loads(raw))))
     except Exception:
-        print('{"error":"private HTTPS request failed"}')
+        sys.stdout.buffer.write(b'{"error":"private HTTPS request failed"}\n')
+        sys.stdout.buffer.flush()
         sys.exit(1)
