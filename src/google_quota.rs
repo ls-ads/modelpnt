@@ -1,4 +1,4 @@
-//! Read only quotas: GPUs for `quota_google`, and vCPUs and disk for a CPU
+//! Read only quotas: GPUs and vCPUs for `quota_google`, and vCPUs and disk for a CPU
 //! host about to be created or started. Available quota says nothing about
 //! live VM inventory.
 
@@ -13,9 +13,9 @@ pub fn check(settings: &Settings, region: Option<&str>) -> Result<Value> {
     let region = resolve_region(region, settings.get("GOOGLE_ZONE"))?;
     let google = Google::new(settings)?;
     // Request only quotas. A full projects.get response includes VM metadata.
-    let global = gpu_metrics(&google.call("GET", "?fields=quotas", None)?)?;
+    let global = compute_metrics(&google.call("GET", "?fields=quotas", None)?)?;
     let path = format!("/regions/{region}?fields=quotas,quotaStatusWarning");
-    let regional = gpu_metrics(&google.call("GET", &path, None)?)?;
+    let regional = compute_metrics(&google.call("GET", &path, None)?)?;
     Ok(json!({"region": region, "global": global, "regional": regional}))
 }
 
@@ -28,11 +28,7 @@ pub fn host(google: &Google, region: &str) -> Result<Value> {
     let region = resolve_region(Some(region), None)?;
     let keep = |metric: &str| {
         !metric.starts_with("PREEMPTIBLE")
-            && (metric == "CPUS"
-                || metric == "CPUS_ALL_REGIONS"
-                || metric.ends_with("_CPUS")
-                || metric == "SSD_TOTAL_GB"
-                || metric == "DISKS_TOTAL_GB")
+            && (cpu_metric(metric) || metric == "SSD_TOTAL_GB" || metric == "DISKS_TOTAL_GB")
     };
     let global = metrics(&google.call("GET", "?fields=quotas", None)?, &keep)?;
     let path = format!("/regions/{region}?fields=quotas,quotaStatusWarning");
@@ -60,8 +56,12 @@ fn resolve_region<'a>(region: Option<&'a str>, zone: Option<&'a str>) -> Result<
 
 // A missing metric is unknown. Preserve an explicit zero limit and reject
 // incomplete data rather than inferring a zero usage or exposing raw errors.
-fn gpu_metrics(response: &Value) -> Result<Value> {
-    metrics(response, &|metric| metric.contains("GPU"))
+fn cpu_metric(metric: &str) -> bool {
+    matches!(metric, "CPUS" | "CPUS_ALL_REGIONS") || metric.ends_with("_CPUS")
+}
+
+fn compute_metrics(response: &Value) -> Result<Value> {
+    metrics(response, &|metric| metric.contains("GPU") || cpu_metric(metric))
 }
 
 fn metrics(response: &Value, keep: &dyn Fn(&str) -> bool) -> Result<Value> {
@@ -110,13 +110,16 @@ mod tests {
                 "/projects/my-project?fields=quotas",
                 json!({"quotas": [
                     {"metric":"GPUS_ALL_REGIONS","limit":4,"usage":1,"owner":"private"},
-                    {"metric":"CPUS","limit":99,"usage":1}
+                    {"metric":"CPUS_ALL_REGIONS","limit":32,"usage":8}
                 ]}),
             ),
             (
                 "GET",
                 "/regions/us-central1?fields=quotas,quotaStatusWarning",
                 json!({"quotas": [
+                    {"metric":"CPUS","limit":16,"usage":4},
+                    {"metric":"N2_CPUS","limit":12,"usage":10},
+                    {"metric":"SSD_TOTAL_GB","limit":500,"usage":360},
                     {"metric":"NVIDIA_L4_GPUS","limit":2,"usage":1},
                     {"metric":"PREEMPTIBLE_NVIDIA_L4_GPUS","limit":0,"usage":0}
                 ]}),
@@ -134,8 +137,10 @@ mod tests {
             report,
             json!({
                 "region":"us-central1",
-                "global":{"GPUS_ALL_REGIONS":{"limit":4.0,"usage":1.0,"remaining":3.0}},
+                "global":{"CPUS_ALL_REGIONS":{"limit":32.0,"usage":8.0,"remaining":24.0},"GPUS_ALL_REGIONS":{"limit":4.0,"usage":1.0,"remaining":3.0}},
                 "regional":{
+                    "CPUS":{"limit":16.0,"usage":4.0,"remaining":12.0},
+                    "N2_CPUS":{"limit":12.0,"usage":10.0,"remaining":2.0},
                     "NVIDIA_L4_GPUS":{"limit":2.0,"usage":1.0,"remaining":1.0},
                     "PREEMPTIBLE_NVIDIA_L4_GPUS":{"limit":0.0,"usage":0.0,"remaining":0.0}
                 }
@@ -206,13 +211,14 @@ mod tests {
 
     #[test]
     fn unavailable_quota_does_not_imply_unused_capacity() {
-        assert_eq!(gpu_metrics(&json!({"quotas":[]})).unwrap(), json!({}));
+        assert_eq!(compute_metrics(&json!({"quotas":[]})).unwrap(), json!({}));
         for bad in [
             json!({"quotaStatusWarning":{"message":"private"},"quotas":[]}),
             json!({"quotas":[{"metric":"NVIDIA_L4_GPUS","limit":1}]}),
+            json!({"quotas":[{"metric":"CPUS","limit":8}]}),
             json!({"error":{"message":"private"}}),
         ] {
-            assert!(!gpu_metrics(&bad).unwrap_err().to_string().contains("private"));
+            assert!(!compute_metrics(&bad).unwrap_err().to_string().contains("private"));
         }
     }
 }

@@ -1764,7 +1764,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "quota_google",
-        summary: "Read global and regional Google Cloud GPU quotas, usage and remaining capacity.",
+        summary: "Read global and regional Google Cloud GPU and vCPU quotas, usage and remaining capacity.",
         params: &[p(
             "region",
             TEXT,

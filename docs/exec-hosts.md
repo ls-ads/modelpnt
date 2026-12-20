@@ -209,3 +209,12 @@ A worker modelpnt did not create is updated by hand, as in [Updating the runner]
 - A build script that reads `.git` sees no repository on the host.
 - Two machines driving one host do not share the lock: each has its own ledger.
 - No GPU: captures draw on the CPU through lavapipe, so their frame times say nothing about a GPU. A project's GPU quota is often 0 until raised.
+
+## Check CPU capacity
+
+Run `modelpnt google quota --region us-central1 --json` for a read-only snapshot.
+Check `global.CPUS_ALL_REGIONS` and the applicable regional quota (`CPUS` or
+the machine family's entry such as `N2_CPUS`). Each reports limit, usage and
+remaining vCPUs. Use the smaller applicable remainder and divide by vCPUs per
+worker, rounding down. Keep preemptible quotas separate. Missing metrics are
+unknown. Quota does not guarantee inventory. Plan each worker before spending.
