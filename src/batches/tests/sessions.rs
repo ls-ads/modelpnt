@@ -781,6 +781,14 @@ fn native_pack_checks_before_rental_and_sends_over_ssh_once() {
     std::fs::write(dir.path().join("native_driver.py"), b"# fixture").unwrap();
     std::fs::write(&recipe, &qualified).unwrap();
     let cuda = spec(&args).unwrap();
+    for gpu in ["NVIDIA L40S", "NVIDIA L40", "NVIDIA RTX 6000 Ada Generation"] {
+        let profile = qualified.replace(RTX4090, gpu) + &format!("native_gpu = {gpu}\n");
+        std::fs::write(&recipe, &profile).unwrap();
+        assert!(spec(&args).is_ok());
+    }
+    std::fs::write(&recipe, qualified.clone() + "native_gpu = NVIDIA A40\n").unwrap();
+    assert!(spec(&args).is_err());
+    std::fs::write(&recipe, &qualified).unwrap();
     let trial = world_as("cli:script", &[(STORAGE_TOKEN, "")]);
     let other = Pod::new();
     other.status.borrow_mut()["host"] = host.clone();

@@ -67,6 +67,19 @@ class TrialTests(unittest.TestCase):
         self.assertEqual((path.parent / pack.name).read_bytes(), pack.read_bytes())
         self.assertIn("image_cond_model, 'onnx', True", (path.parent / "run.py").read_text("utf-8"))
 
+        for name in ("NVIDIA A40", "NVIDIA H100"):
+            with self.assertRaises(ValueError):
+                generate.generate("trt", False, sha, pack, self.root, ada=name)
+        with self.assertRaises(ValueError):
+            generate.generate(root=self.root, ada="NVIDIA L40")
+        path = generate.generate("trt", False, sha, pack, self.root, ada="NVIDIA L40")
+        recipe.read(path, encoding="utf-8")
+        self.assertEqual(recipe["batch"]["runpod_gpus"], "NVIDIA L40")
+        self.assertEqual(recipe["params"]["native_gpu"], "NVIDIA L40")
+        self.assertEqual(recipe["params"]["native_driver_policy"], "cuda124")
+        self.assertEqual(recipe["params"]["native_install"], "parallel")
+        self.assertTrue((path.parent / "native_driver.py").is_file())
+
     def test_unknown_mode_or_changed_hook_refused(self):
         with self.assertRaises(ValueError):
             generate.generate("injected", root=self.root)

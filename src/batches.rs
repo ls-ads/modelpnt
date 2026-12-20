@@ -389,6 +389,21 @@ struct Choice {
     candidates: usize,
 }
 
+// BATCH-050. Keep the exact build target unless a restore opts into one tested family.
+fn native_target(job: &Job) -> Result<&str> {
+    let params = &job.recipe.params;
+    match params.get("native_gpu").map(String::as_str) {
+        None => Ok("NVIDIA GeForce RTX 4090"),
+        Some(gpu @ ("NVIDIA L40S" | "NVIDIA L40" | "NVIDIA RTX 6000 Ada Generation"))
+            if params.get("native_driver_policy").is_some_and(|p| p == "cuda124")
+                && job.recipe.pins.get("native_pack").is_some_and(|p| p.len() == 64) =>
+        {
+            Ok(gpu)
+        }
+        _ => bail!("unsupported native GPU restore target"),
+    }
+}
+
 /// The cheapest offer with the recipe's memory, among the types the recipe
 /// allows if it names any. Community cloud is preferred: Secure is taken
 /// only when asked for, or when Community has nothing that fits. An offer
@@ -399,12 +414,12 @@ struct Choice {
 /// chosen and is refused when named.
 fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
     if job.recipe.pins.contains_key("native_pack") {
-        let target = "NVIDIA GeForce RTX 4090";
+        let target = native_target(job)?;
         ensure!(
             job.recipe.name == "trellis2-512"
                 && job.recipe.runpod_gpus == [target]
                 && job.gpu.as_deref().is_none_or(|gpu| gpu == target),
-            "native packs require the exact TRELLIS RTX 4090 target"
+            "native packs require the exact TRELLIS recipe target"
         );
     }
     let need = job.recipe.min_vram_gb;

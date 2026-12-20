@@ -850,7 +850,7 @@ fn native_host(job: &Job) -> Result<Option<Value>> {
     Ok(Some(json!({
         "qualify":qualify, "driver": version("native_driver", 2..=3)?,
         "libc": ["glibc",version("native_glibc", 2..=2)?],
-        "gpu":"NVIDIA GeForce RTX 4090", "arch":"x86_64"
+        "gpu":super::native_target(job)?, "arch":"x86_64"
     })))
 }
 

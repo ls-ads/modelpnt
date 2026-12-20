@@ -121,6 +121,28 @@ class TestNative(unittest.TestCase):
         with self.assertRaises(ValueError):
             native_recipe.generate("build", self.root, qualify_cuda124=True)
 
+    def test_ada_restore_needs_explicit_device_and_matching_host(self):
+        pin = self.build().pin
+        for gpu in native_recipe.ADA:
+            with self.assertRaises(ValueError):
+                native_recipe.generate(pin, self.root, pack=self.bundle, ada=gpu)
+            path = native_recipe.generate(pin, self.root, pack=self.bundle, qualify_cuda124=True, ada=gpu)
+            cfg = configparser.ConfigParser(interpolation=None)
+            cfg.read(path / "recipe.ini")
+            self.assertEqual(cfg["batch"]["runpod_gpus"], gpu)
+            self.recipe["params"].update(cfg["params"])
+            candidate = pack.Pack(self.run, self.root)
+            host = dict(driver="580.10", arch="x86_64", gpu=gpu, libc=TARGET["libc"],
+                        driver_api=13000, qualified=True)
+            target = dict(TARGET, driver=host["driver"], gpu=gpu)
+            with mock.patch.object(native_driver, "probe", return_value=host):
+                with self.assertRaises(ValueError):
+                    candidate.install(pack.ROLES, self.fake_call, lambda _: json.dumps(TARGET).encode())
+                receipt = candidate.install(pack.ROLES, self.fake_call, lambda _: json.dumps(target).encode())
+            self.assertEqual(receipt["archive_gpu"], TARGET["gpu"])
+            self.assertEqual(receipt["fingerprint"]["target"], target)
+            self.assertEqual(self.calls[-1][-1], pack.SMOKE)
+
     def test_incompatible_packs_never_install(self):
         candidate = self.build()
         for changes in [dict(gpu="Other"), dict(abi="cp311"), dict(driver="556.0"), dict(torch="2.7")]:

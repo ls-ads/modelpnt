@@ -17,6 +17,11 @@ Default output is `target/trellis-accel/trt-compare/recipe.ini`. The generator r
 - `--enable` permits the fastest passing candidate for this disposable session. Without this option all model outputs come from the original extractor, including the benchmarked job.
 - `--native-pack SHA256 --pack PATH/native-pack.zip` copies an independently verified private native bundle beside the generated recipe. This requires the matching RTX 4090, driver and stock runtime. Without a pack the original image digest and base install pins remain eligible for prebuilt adoption.
 
+- With a private pack, `--ada "NVIDIA L40"` opts into the separate
+  BATCH-050 profile, parallel restore and CUDA 12.4 driver qualification.
+  The output path includes the selected GPU. Use the same exact GPU when
+  planning and starting. Keep `--enable` off for comparison runs.
+
 When using a native pack, the generator checks the archive digest before
 parsing its target. The plan includes the driver, glibc and Python patch.
 The [native host checks](../../recipes/trellis2-512/README.md#native-host-checks)

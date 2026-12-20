@@ -33,9 +33,14 @@ def instrument(text, backend, enable):
     return text
 
 
-def generate(backend="trt", enable=False, native_pack=None, pack=None, root=TARGET):
+def generate(backend="trt", enable=False, native_pack=None, pack=None, root=TARGET, ada=None):
     if backend not in ("onnx", "trt") or type(enable) is not bool:
         raise ValueError("unknown backend or mode")
+    native = runpy.run_path(str(SOURCE / "native_recipe.py"))
+    if ada is not None:
+        if native_pack is None or ada not in native["ADA"]:
+            raise ValueError("Ada comparison needs a supported card and a trusted native archive")
+        root = root / ada.replace(" ", "-")
     if pack is not None and native_pack is None:
         raise ValueError("pack requires an independent SHA-256 pin")
 
@@ -51,11 +56,14 @@ def generate(backend="trt", enable=False, native_pack=None, pack=None, root=TARG
     scripts = [SOURCE / s.strip() for s in batch["support"].split(",")]
     scripts.append(HERE / "encoder_pilot.py")
     if native_pack is not None:
-        bind = runpy.run_path(str(SOURCE / "native_recipe.py"))["host_pins"]
+        bind = native["host_pins"]
         recipe["params"].update(bind(pack, native_pack, recipe["pins"]))
         recipe["pins"]["native_pack"] = native_pack
         del batch["runpod_image"]
-        batch["runpod_gpus"] = "NVIDIA GeForce RTX 4090"
+        batch["runpod_gpus"] = ada or "NVIDIA GeForce RTX 4090"
+        if ada:
+            scripts.append(SOURCE / "native_driver.py")
+            recipe["params"].update(native_gpu=ada, native_driver_policy="cuda124", native_install="parallel")
         scripts.append(SOURCE / "trellis_pack.py")
     batch["support"] = ", ".join(p.name for p in scripts)
     mode = "enable" if enable else "compare"
@@ -79,4 +87,5 @@ if __name__ == "__main__":
     parser.add_argument("--enable", action="store_true", help="use a candidate only after the gates pass")
     parser.add_argument("--native-pack", help="trusted SHA-256 of a compatible private archive")
     parser.add_argument("--pack", type=Path)
+    parser.add_argument("--ada", help="named Ada card for a private CUDA 12.4 restore comparison")
     print(generate(**vars(parser.parse_args())))

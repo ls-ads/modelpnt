@@ -328,6 +328,18 @@ observed runtime with the full archive fingerprint except for the separately
 checked driver and runs the existing native smoke tests. A changed Python,
 torch, CUDA toolkit, C++ ABI, device or recipe identity still fails.
 
+BATCH-050 adds a separate opt-in evaluation on another Ada device. For
+example, append `--ada "NVIDIA L40"` to the generation command above.
+The other choices are `NVIDIA L40S` and `NVIDIA RTX 6000 Ada Generation`.
+Use the printed recipe path (under `target/trellis-native/NVIDIA-L40/`
+for L40) and the identical device name with `--gpu` in both plan and start.
+Use a fresh ledger and prefix. Each profile permits only its selected card.
+The preflight and torch must agree on that card and SM 8.9. The trusted
+archive must still name the original RTX 4090. The receipt exposes
+`archive_gpu` alongside the observed target. The default build and restore
+keep their original device constraint. A successful test on one card does
+not qualify the other cards.
+
 The archive driver remains bound to the trusted manifest. On a successful
 run, inspect `environment.native_pack.driver_qualification` for both drivers
 and the observed CUDA driver API version. The runtime fingerprint records
@@ -338,7 +350,7 @@ only. It does not authorize engine reuse or change the default launcher.
 
 Offline tests covered driver boundaries, initialization failure, ABI
 mismatches, pre-transfer refusal and retention of both version records.
-Live evaluation of a different driver remains unverified.
+The L40 trial below exercised a different driver. Other driver pairs remain unverified.
 
 ## Parallel dependency restore pilot
 
@@ -387,5 +399,32 @@ In the first parallel trial the 54,297,800-byte archive came from GCS
 in 15.45 s and the 1,212,559,808-byte DINO snapshot came from Hugging Face
 in 17.80 s. The last live preparation log showed Python package downloads.
 The session then ended before a readiness receipt or inference. The
-terminal observations above were added afterward. The cause and any
-end-to-end startup improvement remain unverified.
+terminal observations above were added afterward. The cause is unknown.
+
+### L40 qualification
+
+One isolated Secure L40 (48 GB) restored the trusted 4090 bundle with
+`--parallel --qualify-cuda124 --ada "NVIDIA L40"`. The archive driver was
+595.112.07 and the observed driver was 595.112.13. Both smoke checks passed.
+The archive arrived from GCS in 12.89 s and 1.21 GB of encoder weights
+arrived directly from Hugging Face in 5.55 s. Request to ready took 246 s,
+including 176 s of preparation (64.28 s install, 17.93 s weights and
+85.10 s load). The earlier serial 4090 trial took 1,100 s with a 756.61 s
+SSH archive transfer. Different cards, hosts and transfer paths prevent
+attributing the difference to the installer alone.
+
+Three private HTTPS jobs used the same resident process, input, seed 42,
+700-triangle target and 512-pixel textures.
+
+| Job | Sample (s) | Export (s) | Worker (s) | Triangles |
+| --- | ---: | ---: | ---: | ---: |
+| First | 89.01 | 5.58 | 97.36 | 698 |
+| Warm 1 | 20.07 | 4.00 | 26.26 | 676 |
+| Warm 2 | 15.57 | 3.83 | 21.64 | 680 |
+
+Worker time includes validation and previews. All three output sets
+passed digest checks. Each raw mesh reported open edges. Exact position
+welding gave zero boundary and nonmanifold edges. Identical seeds did
+not produce identical geometry. At the quoted USD 0.82/hour, 500 s of
+local elapsed time through termination gives an estimated USD 0.114 for
+the session, excluding storage and egress. This is one trial.
