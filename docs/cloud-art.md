@@ -205,6 +205,31 @@ The launcher stops the workload a tenth of `max_run_s` early (between two and te
 
 `batch run` at the command line waits for the Pod to answer, up to twenty minutes, and removes it if it never does. Over MCP the call answers `booting` after about 40 seconds and the next `show_batch` that finds the Pod answering starts the run: call it about once a minute until the state is `running`.
 
+**Fetching from the bucket.** The launcher fetches every input of 128 MiB or more as 64 MiB byte ranges, sixteen at a time, each written in place and retried on its own up to four times; a file is renamed into place only when all its ranges have arrived, and a failure leaves no part behind. `status.json` carries `restore` (bytes, files, seconds, MB/s) while it runs. One file at a time, LTX-2.5's 71 GB took about 44 minutes on an L40S Community Pod (about 27 MB/s); in ranges, 3.8 minutes on another L40S Community Pod (about 308 MB/s) and 12.8 minutes on an RTX 6000 Ada one (about 93 MB/s). The host's network sets the pace, and it varies more than threefold. A Pod outside Google's network pays the bucket's internet egress on every fetch.
+
+## RunPod sessions
+
+A batch run pays for its Pod, its install and its fetch every time. A session pays for them once and then runs queued jobs of one recipe on the loaded model:
+
+```sh
+R=recipes/ltx25-i2v/recipe.ini
+modelpnt podsession plan  --recipe "$R" --prefix art/clips --weights-prefix art/clips/staged --max-life-s 5400
+modelpnt podsession start --recipe "$R" --prefix art/clips --weights-prefix art/clips/staged --max-life-s 5400 --yes
+modelpnt podjob run  --session-id ps-0123456789ab --inputs source.png=frame.png --inputs prompt.txt=p.txt --yes
+modelpnt podjob wait --job-id pj-0123456789ab
+modelpnt podjob pull --job-id pj-0123456789ab --dir out   # writes out/pj-0123456789ab/
+modelpnt podsession show --session-id ps-0123456789ab
+modelpnt podsession stop --session-id ps-0123456789ab --yes
+```
+
+**What runs.** The same image, Pod command and `stopAt` as a batch run. The supervisor (`pod_session.py`) fetches the recipe's staged files from `--weights-prefix`, runs the recipe's own preparation once (`run.py --prepare`: the GPU check, the install, the weights check, and whatever the recipe loads ahead, such as LTX-2.5's pipeline kept built by `ltx_generate.py --serve`), then runs queued jobs one at a time. A job brings only the recipe's other inputs (`job_inputs` in the plan) and its own `--params`; its outputs go to `PREFIX/sessions/SESSION/jobs/JOB/out/`.
+
+**The lifetime.** `max_life_s` (600 to 43200) from the confirmed call, held the three batch ways. Inside it the Pod ends itself `idle_s` (default 600) after its last job, `first_job_grace_s` after preparing if no job comes, and at once if the preparation fails; before ending it puts its record (`status.json`, `prepare.log`, `supervisor.log`) under the session's folder. `podsession show` closes the ledger entry for a session whose Pod has gone and says why, with the end of the preparation's log when it failed.
+
+**Tokens.** The storage token goes to the supervisor on SSH standard input, as for a batch run, and is held in memory. Every `podjob run` and every `podsession show` brings a fresh one; a token is never in the Pod's environment, its command or any RunPod API call. A queue that outlives an hour without a call stalls at its next upload until one comes.
+
+**Cost.** The plan gives the most a session can cost (hourly price times `max_life_s`) and, once sessions of the recipe have run here, the measured time to ready and per job. Every `podjob run` needs `--yes`: it spends the session's time.
+
 ## What a rerun can skip
 
 The script writes a marker when a stage finishes. A later run with the same bucket and prefix restores the output folder first, then skips a stage only if all of this holds:
