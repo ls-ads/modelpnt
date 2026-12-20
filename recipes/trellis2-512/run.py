@@ -54,7 +54,9 @@ ITEM_FILES = ("candidate.glb", "validation.json", "result.json")
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--stage", choices=CHILD_STAGES, help="run one stage's body in this process")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare", action="store_true", help="prepare a Pod session without a source image")
+    mode.add_argument("--stage", choices=CHILD_STAGES, help="run one stage's body in this process")
     return parser.parse_args(argv)
 
 
@@ -385,6 +387,25 @@ def install_check(run, child):
     return {"file": run.name("install-check.json"), "outputs": []}
 
 
+def prepare(run, child):
+    """Share only the installation and pipeline in this session's work folder."""
+    gpu = check_gpu(child)
+    install(run, child)
+    run.stage("weights", lambda: child("weights"), local=[Path.cwd() / "weights" / "pipeline.json"],
+              key=settings_key(run.recipe), shared=bool(run.job.get("session_id")))
+    return gpu
+
+
+def session_prepare(run, child):
+    if stop_after(run.recipe) != "none":
+        raise ValueError("a session needs stop_after = none")
+    gpu = prepare(run, child)
+    stages.write_json(run.out / "prepared.json", {
+        "gpu": gpu, "stages": {name: stages.stage_summary(stage) for name, stage in run.stages.items()},
+        **prebuilt.result_fact(run, "install"),
+    })
+
+
 def orchestrate_many(run, inputs, form, child=child):
     """The many-items form: the same stages, with generate making every
     picture of the archive in one process and the result listing each."""
@@ -394,10 +415,7 @@ def orchestrate_many(run, inputs, form, child=child):
     gpu, made = {}, {}
     # A fresh runtime that restored every item's GLB needs no GPU stack.
     if many.pending(run, items, key_of):
-        gpu = check_gpu(child)
-        install(run, child)
-        run.stage("weights", lambda: child("weights"), local=[Path.cwd() / "weights" / "pipeline.json"],
-                  key=settings_key(recipe))
+        gpu = prepare(run, child)
         made = child("generate")
     entries = made.get("items") or many.each(run, items, key_of, None, many.Budget(None, 0), (), revisions(recipe))
     drawn = child("preview")
@@ -424,11 +442,7 @@ def orchestrate(run, inputs, child=child):
     # A fresh runtime that restored a finished GLB needs no GPU stack to
     # validate and preview it; one that did not starts from the top.
     if not run.proven("generate", key):
-        gpu = check_gpu(child)
-        work = Path.cwd()
-        install(run, child)
-        run.stage("weights", lambda: child("weights"), local=[work / "weights" / "pipeline.json"],
-                  key=settings_key(recipe))
+        gpu = prepare(run, child)
     made = run.stage("generate", lambda: child("generate"), outputs=[glb], key=key)
     report_name = run.name("validation.json")
 
@@ -459,6 +473,9 @@ def main(argv=None):
     os.environ.update(HF_HUB_DISABLE_IMPLICIT_TOKEN="1", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
     trellis_env.activate()
     run = stages.Run(job, out)
+    if args.prepare:
+        session_prepare(run, child)
+        return 0
     if args.stage:
         if stop_after(job["recipe"]) == "install" and args.stage not in trellis_env.LAUNCHER_STAGES:
             raise PermissionError(f"stop_after = install: the {args.stage} stage does not run")

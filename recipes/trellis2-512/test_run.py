@@ -174,7 +174,7 @@ class TrellisTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             recipe_run.check_dino(self.recipe, self.inputs)
 
-    def orchestrate(self, calls):
+    def orchestrate(self, calls, prepare=False):
         run = stages.Run(self.job, self.out)
 
         def child(stage):
@@ -201,7 +201,25 @@ class TrellisTest(unittest.TestCase):
                 return {"name": "Test A100", "total_vram_bytes": 42 * 10**9, "environment": {"python": "3.13.1"}}
             return {}
 
+        if prepare:
+            return recipe_run.session_prepare(run, child)
         return recipe_run.orchestrate(run, self.inputs, child=child)
+
+    def test_session_prepares_before_source_and_reuses_pipeline_in_another_job(self):
+        self.assertTrue(recipe_run.parse_args(["--prepare"]).prepare)
+        self.job["session_id"] = "s-1"
+        source = self.inputs / "source.png"
+        source.unlink()
+        calls = []
+        self.orchestrate(calls, prepare=True)
+        self.assertEqual(calls, ["gpu", "install", "weights"])
+        self.assertIn("weights", json.loads((self.out / "prepared.json").read_text())["stages"])
+        self.out = self.root / "job" / "out"
+        self.out.mkdir(parents=True)
+        source.write_bytes(b"image one")
+        calls.clear()
+        self.orchestrate(calls)
+        self.assertEqual(calls, ["gpu", "generate", "validate", "preview"])
 
     def test_a_run_writes_its_declared_outputs_and_a_complete_result(self):
         calls = []

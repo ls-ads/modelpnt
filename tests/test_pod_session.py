@@ -169,6 +169,7 @@ class PodSessionTest(unittest.TestCase):
         with self.assertRaises(RuntimeError) as raised:
             pod.run_prepare(self.dir, info, self.clock.now + 600, clock=self.clock, sleep=lambda _s: None)
         self.assertIn("exit code 3", str(raised.exception))
+        self.assertEqual(pod.report(self.dir)["prepare"]["exit_code"], 3)
 
     def test_a_job_is_given_the_sessions_scripts_and_weights_by_link_and_nothing_outside_its_jobs(self):
         if sys.platform == "win32":

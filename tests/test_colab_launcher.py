@@ -103,7 +103,7 @@ class LauncherTest(unittest.TestCase):
         packed.parent.mkdir()
         packed.write_bytes(bytes([0, 255]))
         with mock.patch.object(launcher, "Store", side_effect=AssertionError("storage")):
-            self.assertEqual(launcher.watch(self.run_dir, ""), 0)
+            self.assertEqual(launcher.watch(self.run_dir, lambda: ""), 0)
         self.assertFalse(packed.exists())
         self.assertEqual(self.status()["storage"]["state"], "local")
         self.assertEqual(launcher.watch(self.run_dir, TOKEN), 1)

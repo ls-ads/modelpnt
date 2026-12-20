@@ -1,6 +1,6 @@
 # trellis2-512
 
-TRELLIS.2 image to textured GLB at 512, as a `kind = batch` recipe for a Colab GPU. `owner-accepted`: non-commercial use only. What has run, and where, is in [`verified.ini`](../verified.ini). See [Image-to-3D batch recipes](../../docs/cloud-art.md) for how to run it and what survives.
+TRELLIS.2 image to textured GLB at 512, as a `kind = batch` recipe for a Colab GPU or RunPod. `owner-accepted`: non-commercial use only. What has run, and where, is in [`verified.ini`](../verified.ini). See [Image-to-3D batch recipes](../../docs/cloud-art.md) for how to run it and what survives.
 
 | | |
 | --- | --- |
@@ -34,6 +34,14 @@ Environment: the install stage does not use the Colab image's Python, torch or C
 Install-only run: set `stop_after = install` in `[params]` and run as usual, on the same accelerator. The run checks the GPU, builds the environment, writes `install-check.json` (`"model_run": false`, the environment's versions, stage times) and stops. It fetches no weights, generates nothing and writes no `result.json`; the weights and generate stages refuse to start in that mode. Set it back to `none` for a real run: on the same runtime the finished install is reused.
 
 Unverified: that the native extensions compile in this environment, the CPython patch release and the unpinned pip packages, peak memory, install and run time. Untested choice: `background = ZhengPeng7/BiRefNet` (MIT). There is no attention option: TRELLIS.2's sparse attention accepts only flash-attn or xformers, so the recipe always uses flash-attn.
+
+## RunPod sessions
+
+Use `podsession plan --ssh-files` with this recipe, the staged weights prefix and explicit lifetime and idle limits. Keep the same flags for an approved start. The client verifies and streams the three DINOv3 files. The Pod may still download public dependencies and pipeline weights. This session path has only passed offline tests with simulated GPU stages. Live generation remains unverified.
+
+The supervisor calls `run.py --prepare` before dispatch. Preparation checks the GPU, installs or verifies the pinned environment and prepares weights in the shared working directory. It writes `prepared.json`. Check `podsession show` for `prepare.step = ready` before the first trial. A running supervisor can still be preparing. An HTTP 409 on status leaves readiness and shutdown unknown. Check inventory before any new launch.
+
+Queue one RGBA cutout as `source.png` with transparent background and an opaque subject. Jobs run serially in a session. Use `podjob wait` while the Pod is alive to collect outputs over SSH, then `podjob pull` into a fresh directory. Review validation and result JSON alongside the GLB. If no renderer works, the preview report explains the missing frames. Save status during preparation. The client records observed preparation failures, but a Pod that disappears before a read can take its local logs with it.
 
 ## A prebuilt image for RunPod
 

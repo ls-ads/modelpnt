@@ -688,7 +688,7 @@ def watch(run, token, tick=None, limit=None):
         save()
         check_quarantine(job)
         if job.get("local_transfer"):
-            if token or job.get("bucket") or job.get("release_file"):
+            if bearer(token) or job.get("bucket") or job.get("release_file"):
                 raise ValueError("local transfer requires an isolated job")
             source = run.with_name(run.name + ".inputs")
             for name in job["inputs"]:

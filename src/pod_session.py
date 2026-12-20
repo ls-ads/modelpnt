@@ -80,7 +80,8 @@ def prepare_job(folder, info):
         "run_id": info["session_id"], "colab_id": info["session_id"], "entry": info["entry"],
         "out_name": "out", "inputs": info["weights"], "output_use": info["recipe"]["output_use"],
         "recipe": info["recipe"], "session_dir": str(folder), "session_id": info["session_id"],
-        "work_dir": str(Path(folder) / "work"),
+        "work_dir": info.get("work_dir") or str(Path(folder) / "work"),
+        "prebuilt_image": info.get("prebuilt_image"),
     }
 
 
@@ -91,7 +92,8 @@ def run_prepare(folder, info, deadline, popen=subprocess.Popen, clock=time.time,
     folder = Path(folder)
     out = folder / "prepare" / "out"
     out.mkdir(parents=True, exist_ok=True)
-    (folder / "work").mkdir(exist_ok=True)
+    work = Path(info.get("work_dir") or folder / "work")
+    work.mkdir(parents=True, exist_ok=True)
     launcher.write_json(folder / "prepare" / "job.json", prepare_job(folder, info))
     environment = dict(
         os.environ, PYTHONUNBUFFERED="1", MODELPNT_JOB=str(folder / "prepare" / "job.json"),
@@ -100,7 +102,7 @@ def run_prepare(folder, info, deadline, popen=subprocess.Popen, clock=time.time,
     )
     with (folder / "prepare.log").open("ab") as log:
         child = popen([sys.executable, "-u", str(folder / "scripts" / info["entry"]), "--prepare"],
-                      cwd=str(folder / "work"), env=environment, stdin=subprocess.DEVNULL, stdout=log,
+                      cwd=str(work), env=environment, stdin=subprocess.DEVNULL, stdout=log,
                       stderr=subprocess.STDOUT, start_new_session=True)
         while child.poll() is None:
             if clock() >= deadline:
@@ -108,6 +110,8 @@ def run_prepare(folder, info, deadline, popen=subprocess.Popen, clock=time.time,
                 raise TimeoutError("the preparation did not finish before the session's work had to stop")
             sleep(2)
     if child.returncode:
+        stage = launcher.current_stage(out)
+        note(folder, exit_code=child.returncode, failed_stage=stage)
         raise RuntimeError(f"the recipe's preparation ended with exit code {child.returncode}: see prepare.log")
     prepared = launcher.read_json(out / PREPARED)
     if not isinstance(prepared, dict):

@@ -120,6 +120,14 @@ pub(crate) struct Spec {
 }
 
 impl Spec {
+    fn work_dir(&self, dir: &str) -> String {
+        if self.job.prebuilt() {
+            format!("{}/{}", super::PREBUILT_ROOT, self.job.recipe.name)
+        } else {
+            format!("{dir}/work")
+        }
+    }
+
     fn max_life_s(&self) -> i64 {
         self.job.max_run_s
     }
@@ -451,8 +459,7 @@ fn session_outcome(status: &Value) -> &'static str {
 /// Close a session whose Pod is gone, and every job of it still open: with
 /// what the Pod left in the bucket, else as `fallback`.
 fn close(ops: &Ops, buckets: &dyn Buckets, session: &mut Record, fallback: &'static str) -> Result<()> {
-    let end = session
-        .open()
+    let end = (session.open() && session.detail["ssh_files"] != true)
         .then(|| stored(buckets, session, "session_id", "out"))
         .flatten();
     let outcome = end.as_ref().map_or(fallback, session_outcome);
@@ -481,7 +488,9 @@ fn close(ops: &Ops, buckets: &dyn Buckets, session: &mut Record, fallback: &'sta
 /// to an end.
 fn settle_from_bucket(ops: &Ops, buckets: &dyn Buckets, job: &mut Record, gone: bool) -> Result<Option<Value>> {
     let folder = job.text("output_folder").to_string();
-    let status = stored(buckets, job, "job_id", &folder);
+    let status = (job.detail["ssh_files"] != true)
+        .then(|| stored(buckets, job, "job_id", &folder))
+        .flatten();
     match status
         .as_ref()
         .and_then(|s| colab_jobs::ended_as(s["state"].as_str().unwrap_or_default()))
@@ -584,7 +593,14 @@ fn start_program(dir: &str, files: &[(String, String)]) -> String {
          for _mp_turn in range(100):\n\
          \x20   if os.path.exists(os.path.join(_mp_dir, 'status.json')): break\n\
          \x20   time.sleep(0.1)\n\
-         print(json.dumps({{'supervisor_pid': _mp_pid, 'ready': os.path.exists(os.path.join(_mp_dir, 'status.json'))}}))\n",
+         _mp_progress = {{}}\n\
+         for _mp_turn in range(50):\n\
+         \x20   _mp_path = os.path.join(_mp_dir, 'prepare.json')\n\
+         \x20   if os.path.isfile(_mp_path):\n\
+         \x20       with open(_mp_path) as f: _mp_progress = json.load(f)\n\
+         \x20       if _mp_progress.get('step') in ('ready', 'failed'): break\n\
+         \x20   time.sleep(0.1)\n\
+         print(json.dumps({{'supervisor_pid': _mp_pid, 'ready': os.path.exists(os.path.join(_mp_dir, 'status.json')), 'prepare': _mp_progress}}))\n",
         packed = pack(files)
     )
 }
@@ -637,6 +653,8 @@ fn session_file(detail: &Value, spec: &Spec) -> Value {
         "stop_at_unix": detail["work_stop_at_unix"], "poll_s": 5, "slots": 1,
         "first_job_grace_s": spec.grace_s, "purpose": spec.purpose,
         "ssh_files":spec.ssh_files, "bucket": if spec.ssh_files {""} else {&spec.job.bucket}, "prefix": detail["record_prefix"], "weights_prefix": spec.job.prefix,
+        "prebuilt_image":spec.job.recipe.runpod_image,
+        "work_dir": spec.work_dir(&run_dir(detail["session_id"].as_str().unwrap_or_default())),
         "entry": spec.job.scripts[0].0, "weights": spec.weights(), "recipe": spec.job.recipe.summary(),
     })
 }
@@ -766,18 +784,39 @@ fn start_on(
     let printed = outside
         .python(pod, token, &start_program(&dir, &session_files(&session.detail, spec)))
         .context("the session's files could not be copied to the Pod")?;
-    ensure!(
-        colab_jobs::launcher_line(&printed)?["ready"] == true,
-        "the session's supervisor did not start"
-    );
+    let reply = colab_jobs::launcher_line(&printed)?;
+    if reply["prepare"]["step"] == "failed" {
+        return Err(prepare_error(&reply["prepare"]).into());
+    }
+    ensure!(reply["ready"] == true, "the session's supervisor did not start");
     Ok(None)
+}
+
+// Only fixed stage names and numeric exit codes may reach the ledger.
+#[derive(Debug)]
+struct PrepareFailure(String);
+impl std::fmt::Display for PrepareFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for PrepareFailure {}
+fn prepare_error(progress: &Value) -> PrepareFailure {
+    let stage = progress["failed_stage"]
+        .as_str()
+        .filter(|s| matches!(*s, "install" | "weights" | "gpu"))
+        .unwrap_or("startup");
+    let code = progress["exit_code"]
+        .as_i64()
+        .map_or_else(String::new, |n| format!(" (exit {n})"));
+    PrepareFailure(format!("session preparation failed at {stage}{code}"))
 }
 
 fn booting_next(session: &Record) -> String {
     format!(
         "NOT STARTED YET: the Pod exists and bills, and nothing is prepared on it until you call show_podsession \
          with this session_id. Call it about once a minute until state is running; the call that finds the Pod \
-         answering starts the session (the storage token can only be handed over from this machine). If nothing \
+         answering starts the supervisor. Check prepare.step for readiness. If nothing \
          calls it, the Pod ends itself at {} having done nothing",
         session.text("start_by")
     )
@@ -964,12 +1003,13 @@ pub(super) fn start(
             "session_id": session_id, "pod_id": pod.id, "pod_name": name, "state": state, "gpu": offer(&gpu),
             "max_cost_usd": cents_up(most), "stop_at": stop_text, "start_by": rfc3339(start_by),
             "max_life_s": spec.max_life_s(), "idle_s": spec.idle_s, "inputs": staged,
-            "job_inputs": spec.job_inputs(),
+            "job_inputs": spec.job_inputs(), "ssh_files":spec.ssh_files,
         })
     };
     match started {
         Ok(None) => {
             let mut result = shown("running");
+            result["activity"] = json!("preparing");
             result["next"] = json!(
                 "the session is preparing: show_podsession says how far (prepare.step, restore progress). Queue \
                  jobs with run_podjob at any time, even now: they wait for the preparation. The Pod ends itself \
@@ -989,7 +1029,10 @@ pub(super) fn start(
                     "the Pod did not answer over SSH in time: {}",
                     waiting.as_deref().unwrap_or_default()
                 ),
-                Err(_) => "the session could not be started on the Pod".to_string(),
+                Err(error) => error.downcast_ref::<PrepareFailure>().map_or_else(
+                    || "the session could not be started on the Pod".to_string(),
+                    ToString::to_string,
+                ),
             };
             let removed = remove_pods(ops, runpod, &session);
             let facts = match &removed {
@@ -1050,6 +1093,7 @@ pub(super) fn show(
         // A session that failed says why in its preparation's own log,
         // which its supervisor put in the bucket before the Pod ended.
         if ["failed", "interrupted"].contains(&session.state())
+            && session.detail["ssh_files"] != true
             && let Some(log) = stored_log(buckets, session)
         {
             result["prepare_log"] = json!(log);
@@ -1090,7 +1134,16 @@ pub(super) fn show(
             ssh_files || !token.is_empty(),
             "a bucket session requires a storage token"
         );
-        if let Some(waiting) = start_on(outside, &session, &pod, &token, &spec)? {
+        let boot = start_on(outside, &session, &pod, &token, &spec);
+        if let Err(error) = &boot
+            && let Some(reason) = error.downcast_ref::<PrepareFailure>()
+        {
+            session.note(ops, Some("failed"), json!({"reason":reason.to_string()}))?;
+            remove_pods(ops, runpod, &session)?;
+            session.note(ops, None, json!({"pod":"gone"}))?;
+            return with_jobs(ops, &session);
+        }
+        if let Some(waiting) = boot? {
             if now() - session.time > BOOT_LIMIT_S {
                 remove_pods(ops, runpod, &session)?;
                 let reason = format!("the Pod did not answer over SSH in time: {waiting}");
@@ -1111,10 +1164,23 @@ pub(super) fn show(
     if !token.is_empty() {
         let _ = outside.python(&pod, &token, &token_program(&dir));
     }
-    let seen = outside
+    let reply = outside
         .python(&pod, "", &status_program(&dir))
         .and_then(|printed| colab_jobs::launcher_line(&printed))
-        .with_context(|| format!("cannot read session {} on Pod {}", session.text("session_id"), pod.id))?;
+        .with_context(|| format!("cannot read session {} on Pod {}", session.text("session_id"), pod.id));
+    let seen = match reply {
+        Err(error) if ending(&error) => {
+            let mut result = with_jobs(ops, &session)?;
+            result["last_recorded_state"] = result["state"].clone();
+            result["state"] = json!("unknown");
+            result["provider_status"] = json!(409);
+            result["next"] = json!(
+                "RunPod refused the SSH host key lookup. The session could be ending. No supervisor status was read. Check inventory before another launch."
+            );
+            return Ok(result);
+        }
+        other => other?,
+    };
     let activity = seen["state"].as_str().unwrap_or_default().to_string();
     let prepare = &seen["prepare"];
     if let Some(ready) = prepare["ready_after_s"].as_f64()
@@ -1131,12 +1197,21 @@ pub(super) fn show(
     // The supervisor has ended (or died): the Pod is on its way out, or,
     // if the supervisor died, would bill until its delete-by time.
     if ["released", "interrupted"].contains(&activity.as_str()) {
+        if ssh_files && prepare["step"] == "failed" {
+            session.note(
+                ops,
+                Some("failed"),
+                json!({"reason":prepare_error(prepare).to_string()}),
+            )?;
+        }
         remove_pods(ops, runpod, &session)?;
         close(
             ops,
             buckets,
             &mut session,
-            if activity == "interrupted" {
+            if ssh_files && activity == "released" {
+                session_outcome(&seen)
+            } else if activity == "interrupted" {
                 "interrupted"
             } else {
                 "failed"
@@ -1144,6 +1219,10 @@ pub(super) fn show(
         )?;
         let mut result = with_jobs(ops, &session)?;
         result["activity"] = json!(activity);
+        result["prepare"] = prepare.clone();
+        if let Some(log) = seen["prepare_log"].as_str() {
+            result["prepare_log"] = json!(log);
+        }
         return Ok(result);
     }
     let mut result = with_jobs(ops, &session)?;
@@ -1342,7 +1421,7 @@ pub(super) fn run_job(
         "stop_at_unix": work_stop, "max_run_s": max_run_s,
         "out_name": output_folder, "bucket": if spec.ssh_files {""} else {&bucket}, "prefix": prefix,
         "inputs": wanted, "output_use": spec.job.recipe.output_use, "recipe": summary,
-        "session_id": session.text("session_id"), "session_dir": dir, "work_dir": format!("{dir}/work"),
+        "session_id": session.text("session_id"), "session_dir": dir, "work_dir": spec.work_dir(&dir), "prebuilt_image":spec.job.recipe.runpod_image,
         "runtime_location": session.detail["location"], "exclusive": true,
     });
     let printed = outside
@@ -1423,10 +1502,22 @@ pub(super) fn show_job(
             let folder = job.text("output_folder");
             if state == "finished" {
                 let names: Vec<String> = serde_json::from_value(job.detail["outputs"].clone())?;
+                let mut collected = Vec::new();
                 for name in names {
                     super::local::flat(&name)?;
-                    super::local::pull(outside, &pod, &format!("{run}/{folder}/{name}"), &cache.join(name))?;
+                    // TRELLIS can validate its GLB even if no renderer is available.
+                    if job.text("recipe") == "trellis2-512"
+                        && matches!(name.as_str(), "preview-030.png" | "preview-210.png")
+                        && seen["outputs"]
+                            .as_array()
+                            .is_some_and(|outputs| !outputs.iter().any(|o| o["name"] == name))
+                    {
+                        continue;
+                    }
+                    super::local::pull(outside, &pod, &format!("{run}/{folder}/{name}"), &cache.join(&name))?;
+                    collected.push(name);
                 }
+                job.detail["outputs"] = json!(collected);
             }
             seen["storage"] = json!({"state":"ok","transfer":"ssh"});
             job.detail["result_dir"] = json!(cache);

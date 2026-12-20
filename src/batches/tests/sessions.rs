@@ -61,6 +61,14 @@ impl Outside for Pod {
     }
     fn python(&self, _: &Instance, token: &str, program: &str) -> Result<String> {
         self.calls.borrow_mut().push((token.to_string(), program.to_string()));
+        if program.contains("'--status'") && self.status.borrow()["conflict"] == true {
+            return Err(provider::ProviderError {
+                status: 409,
+                code: "Conflict".into(),
+                capacity: false,
+            }
+            .into());
+        }
         Ok(if program.contains("b64encode(block)") {
             json!({"data":"YWJj","size":3,"digest":format!("{:x}",Sha256::digest(b"abc"))}).to_string()
         } else if program.contains("launcher.py', ") && program.contains("'--status'") {
@@ -517,4 +525,36 @@ fn ssh_weights_are_checked_before_upload() {
     assert!(crate::batches::sessions::cache_weight(&bucket, &file).is_err());
     bucket.put("inputs/weights/model.bin", body.as_bytes(), false).unwrap();
     crate::batches::sessions::cache_weight(&bucket, &file).unwrap();
+}
+
+#[test]
+fn a_session_conflict_is_not_proof_of_shutdown_or_readiness() {
+    let world = world();
+    let (pod, buckets, id) = started(&world);
+    pod.status.borrow_mut()["conflict"] = json!(true);
+    let result = show(&world.ops, &world.runpod, &pod, &buckets, &json!({"session_id":id})).unwrap();
+    assert_eq!(result["state"], "unknown");
+    assert_eq!(result["last_recorded_state"], "running");
+    assert_eq!(result["provider_status"], 409);
+    assert_eq!(world.pods().len(), 1);
+}
+
+#[test]
+fn ssh_prepare_failure_retains_a_safe_stage_and_exit_code() {
+    let world = world();
+    let pod = Pod::new();
+    let buckets = Memories::default();
+    let spec = spec(&session_args(json!({"ssh_files":true}))).unwrap();
+    let result = start(&world.ops, &world.runpod, &pod, &spec, Duration::ZERO).unwrap();
+    *pod.status.borrow_mut() =
+        json!({"state":"released","prepare":{"step":"failed","exit_code":2,"failed_stage":"install","reason":TOKEN}});
+    let id = &result["session_id"];
+    let seen = show(&world.ops, &world.runpod, &pod, &buckets, &json!({"session_id":id})).unwrap();
+    assert_eq!(seen["state"], "failed");
+    assert_eq!(
+        find_session(&world.ops, id.as_str().unwrap()).unwrap().text("reason"),
+        "session preparation failed at install (exit 2)"
+    );
+    assert!(!world.events().contains(TOKEN));
+    assert!(world.pods().is_empty());
 }
