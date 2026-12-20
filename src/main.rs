@@ -1040,6 +1040,9 @@ impl BatchCommand {
 /// What a RunPod session is, for its plan and its start.
 #[derive(clap::Args)]
 struct PodSessionSpec {
+    /// Build the worker recipe on the pinned stock image instead of pulling a prebuilt environment.
+    #[arg(long, requires = "worker_https")]
+    worker_base_image: bool,
     /// Stage the private HTTPS worker for opt-in resident TRELLIS jobs.
     #[arg(long)]
     worker_https: bool,
@@ -1079,7 +1082,7 @@ struct PodSessionSpec {
 impl PodSessionSpec {
     fn args(self, recipe: Option<&str>) -> Value {
         modelpnt::table::compact(json!({"recipe": recipe, "bucket": self.bucket, "prefix": self.prefix,
-            "worker_https":self.worker_https.then_some(true), "hf_probe":self.hf_probe.then_some(true), "direct_weights":self.direct_weights.then_some(true), "expect_hourly":self.expect_hourly,
+            "worker_base_image":self.worker_base_image.then_some(true),"worker_https":self.worker_https.then_some(true), "hf_probe":self.hf_probe.then_some(true), "direct_weights":self.direct_weights.then_some(true), "expect_hourly":self.expect_hourly,
             "ssh_files":self.ssh_files.then_some(true),"weights_prefix": self.weights_prefix, "max_life_s": self.max_life_s, "idle_s": self.idle_s,
             "first_job_grace_s": self.first_job_grace_s, "gpu": self.gpu, "secure": self.secure,
             "countries": self.countries, "purpose": self.purpose}))

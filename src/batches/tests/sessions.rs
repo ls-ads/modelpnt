@@ -656,6 +656,13 @@ fn private_worker_is_staged_only_with_explicit_resident_opt_in() {
     }
     assert_eq!(normal.job.digest(), pilot.job.digest());
     assert_eq!(normal.job.image(), pilot.job.image());
+    args["worker_base_image"] = json!(true);
+    let stock = spec(&args).unwrap();
+    assert_eq!(stock.job.image(), crate::batches::IMAGE);
+    assert_eq!(session_file(&detail, &stock)["work_dir"], "/root/modelpnt/ps-test/work");
+    args["worker_https"] = json!(false);
+    assert!(spec(&args).is_err());
+    args["worker_https"] = json!(true);
     args["hf_probe"] = json!(true);
     args["direct_weights"] = json!(true);
     assert!(spec(&args).is_err());

@@ -91,8 +91,19 @@ fn round_trip(ops: &Ops, runpod: &Runpod, pod: &Instance, session: &Record, requ
     let (args, _, _) = crate::tunnel::pinned(ops, runpod, pod)?;
     let local = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
     let forward = format!("127.0.0.1:{local}:127.0.0.1:{local}");
+    let work = if session.detail["worker_base_image"] == true {
+        let id = session.text("session_id");
+        let suffix = id.strip_prefix("ps-").context("invalid worker session")?;
+        ensure!(
+            suffix.len() == 12 && suffix.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid session ID"
+        );
+        format!("{}/work", run_dir(id))
+    } else {
+        format!("{PREBUILT_ROOT}/trellis2-512")
+    };
     let command = format!(
-        "{PREBUILT_ROOT}/trellis2-512/env/bin/python -I -B -u -c 'import base64;exec(base64.b64decode(\"{}\"))'",
+        "{work}/env/bin/python -I -B -u -c 'import base64;exec(base64.b64decode(\"{}\"))'",
         STANDARD.encode(BRIDGE)
     );
     let mut child = Guard(

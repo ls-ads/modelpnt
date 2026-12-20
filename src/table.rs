@@ -452,7 +452,7 @@ const RUN_BATCH_PARAMS: [Param; 10] = [
 const PODSESSION_ID: Param = must("session_id", TEXT, "The session_id start_podsession returned.");
 const PODJOB_ID: Param = must("job_id", TEXT, "The job_id run_podjob returned.");
 /// What a RunPod session is: the same for its plan and for its start.
-const PODSESSION_PARAMS: [Param; 16] = [
+const PODSESSION_PARAMS: [Param; 17] = [
     INPUT_RECIPE,
     INPUT_BUCKET,
     p(
@@ -540,8 +540,13 @@ const PODSESSION_PARAMS: [Param; 16] = [
         Kind::Bool,
         "Stage the loopback TLS worker for opt-in TRELLIS jobs on this new SSH session.",
     ),
+    p(
+        "worker_base_image",
+        Kind::Bool,
+        "Install on the stock PyTorch image for a new worker pilot session only.",
+    ),
 ];
-const START_PODSESSION_PARAMS: [Param; 17] = [
+const START_PODSESSION_PARAMS: [Param; 18] = [
     PODSESSION_PARAMS[0],
     PODSESSION_PARAMS[1],
     PODSESSION_PARAMS[2],
@@ -558,6 +563,7 @@ const START_PODSESSION_PARAMS: [Param; 17] = [
     PODSESSION_PARAMS[13],
     PODSESSION_PARAMS[14],
     PODSESSION_PARAMS[15],
+    PODSESSION_PARAMS[16],
     CONFIRM,
 ];
 /// The states `list_tasks` filters by: the worker's, and `unsent` for a

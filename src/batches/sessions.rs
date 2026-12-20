@@ -112,6 +112,7 @@ pub(crate) struct Spec {
     direct_weights: bool,
     hf_probe: bool,
     worker_https: bool,
+    worker_base_image: bool,
     /// The recipe, the GPU choice and the weights prefix, as a batch run of
     /// the same recipe would have them, with the lifetime as its limit.
     pub(super) job: Job,
@@ -270,12 +271,21 @@ pub(crate) fn spec(args: &Value) -> Result<Spec> {
         !worker_https || (resident(&job.recipe) && ssh_files && job.prebuilt() && !hf_probe),
         "private HTTPS needs prebuilt resident TRELLIS with --ssh-files and no HF probe"
     );
+    let worker_base_image = args["worker_base_image"] == true;
+    ensure!(
+        !worker_base_image || worker_https,
+        "worker base image requires a private worker session"
+    );
+    if worker_base_image {
+        job.recipe.runpod_image = None;
+    }
     if hf_probe {
         ensure!(direct_weights, "HF probe requires direct weights and SSH files");
         super::direct::probe_file(&job)?;
         job.recipe.runpod_image = None;
     }
     Ok(Spec {
+        worker_base_image,
         worker_https,
         hf_probe,
         direct_weights,
@@ -343,6 +353,7 @@ impl Record {
         let mut shown = json!({"state": self.state(), "requested": rfc3339(self.time), "overdue": self.overdue()});
         for key in [
             "worker_https",
+            "worker_base_image",
             "hf_probe",
             "direct_weights",
             "weight_transfers",
@@ -825,7 +836,7 @@ pub(super) fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, spec: &Spe
         "least_cost_usd": ready_s.zip(job_s).map(|(ready, one)| at(ready + one + spec.idle_s as f64)),
         "weights": spec.weights(), "weights_prefix": job.prefix,
         "job_inputs": spec.job_inputs(),
-        "worker_https":spec.worker_https, "job_params": job.recipe.params, "resident":resident(&job.recipe),
+        "worker_base_image":spec.worker_base_image,"worker_https":spec.worker_https, "job_params": job.recipe.params, "resident":resident(&job.recipe),
         "weight_transfer_reserve_s":resident(&job.recipe).then(|| transfer_reserve(spec.max_life_s())),
         "staging": staging,
         "boot": BOOT_NOTE,
@@ -850,7 +861,7 @@ fn reload(session: &Record) -> Result<Spec> {
         "recipe": detail["recipe_path"], "bucket": detail["bucket"], "prefix": detail["prefix"],
         "weights_prefix": detail["weights_prefix"], "max_life_s": detail["max_life_s"],
         "idle_s": detail["idle_s"], "first_job_grace_s": detail["first_job_grace_s"],
-        "worker_https":detail["worker_https"], "hf_probe":detail["hf_probe"], "purpose": detail["purpose"], "ssh_files":detail["ssh_files"], "direct_weights":detail["direct_weights"],
+        "worker_base_image":detail["worker_base_image"], "worker_https":detail["worker_https"], "hf_probe":detail["hf_probe"], "purpose": detail["purpose"], "ssh_files":detail["ssh_files"], "direct_weights":detail["direct_weights"],
     }))?;
     ensure!(
         spec.job.digest() == session.text("sha256"),
@@ -1084,7 +1095,7 @@ pub(super) fn start(
             "session_id": session_id, "pod_name": name, "recipe": job.recipe.name, "recipe_path": job.recipe_path,
             "sha256": job.digest(), "output_use": job.recipe.output_use, "owner": ops.actor,
             "purpose": spec.purpose, "bucket": job.bucket, "prefix": spec.prefix, "weights_prefix": job.prefix,
-            "worker_https":spec.worker_https, "ssh_files": spec.ssh_files, "direct_weights":spec.direct_weights, "hf_probe":spec.hf_probe, "probe_size":probe_size, "direct_sizes":direct_sizes, "record_prefix": record_prefix,
+            "worker_base_image":spec.worker_base_image,"worker_https":spec.worker_https, "ssh_files": spec.ssh_files, "direct_weights":spec.direct_weights, "hf_probe":spec.hf_probe, "probe_size":probe_size, "direct_sizes":direct_sizes, "record_prefix": record_prefix,
             "output_folder": job.recipe.output_folder(),
             "max_life_s": spec.max_life_s(), "idle_s": spec.idle_s, "first_job_grace_s": spec.grace_s,
             "stop_at_unix": stop_at, "stop_at": stop_text, "start_by_unix": start_by, "start_by": rfc3339(start_by),

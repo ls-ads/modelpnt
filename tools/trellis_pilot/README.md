@@ -59,7 +59,10 @@ storage loss or a power failure.
 Use a separate ledger and plan a fresh session with the TRELLIS 512 recipe,
 the existing verified weights prefix, an explicit GPU and price, a lifetime
 limit and the flags `--ssh-files --direct-weights --worker-https`. Start only
-after reviewing the plan. No extra provider ports are requested. Wait for
+after reviewing the plan. An optional --worker-base-image on plan and start
+uses the pinned stock PyTorch image, builds the recipe environment from
+scratch and leaves the hosted image intact. Budget for a longer preparation.
+No extra provider ports are requested. Wait for
 preparation to finish. Use `podjob run` with the same input and settings
 twice, adding `--worker-https` only to the second job. Collect each using
 `podjob wait` before the Pod expires. Stop the test session when done.
