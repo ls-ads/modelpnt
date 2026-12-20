@@ -116,8 +116,87 @@ def install_key(recipe):
     return hashlib.sha256(json.dumps(revisions(recipe), sort_keys=True).encode()).hexdigest()
 
 
+def export_settings(recipe):
+    target = number(recipe, "decimation_target", 100, 2_000_000)
+    size = number(recipe, "texture_size", 256, 8192)
+    if 800 < target < 1000:
+        raise ValueError("choose a prop target of 100 to 800 or a standard target of at least 1000")
+    if target <= 800 and size != 512:
+        raise ValueError("a prop target of 100 to 800 requires texture_size=512")
+    return target, size
+
+
+def weights_key(recipe):
+    """Only settings that change the local pipeline or its pinned files."""
+    values = [revisions(recipe), recipe.get("fetch", []), background(recipe)]
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def check_prop(path):
+    """Inspect the exported GLB itself. The requested count is approximate."""
+    import io
+    import struct
+    from PIL import Image
+
+    data = Path(path).read_bytes()
+    magic, version, length, size, kind = struct.unpack_from("<4s4I", data)
+    if (magic, version, length, kind) != (b"glTF", 2, len(data), 0x4e4f534a):
+        raise ValueError("invalid prop GLB header")
+    doc = json.loads(data[20:20 + size])
+    extent, tag = struct.unpack_from("<II", data, 20 + size)
+    start = 28 + size
+    if (tag != 0x004e4942 or extent + start != len(data) or len(doc["buffers"]) != 1
+            or "uri" in doc["buffers"][0]):
+        raise ValueError("expected one embedded GLB buffer")
+    faces = 0
+    for mesh in doc["meshes"]:
+        for prim in mesh["primitives"]:
+            attrs = prim["attributes"]
+            if prim.get("mode", 4) != 4 or "indices" not in prim or "NORMAL" not in attrs or "TEXCOORD_0" not in attrs:
+                raise ValueError("props require indexed triangles, normals and UVs")
+            count = doc["accessors"][prim["indices"]]["count"]
+            if count % 3:
+                raise ValueError("incomplete triangle")
+            faces += count // 3
+            material = doc["materials"][prim["material"]]
+            if "normalTexture" in material and "TANGENT" not in attrs:
+                raise ValueError("props with normal maps need tangents")
+            base = material.get("pbrMetallicRoughness", {}).get("baseColorTexture", {})
+            for ref in [base] + ([material["normalTexture"]] if "normalTexture" in material else []):
+                index = ref.get("index", -1)
+                if not 0 <= index < len(doc.get("textures", [])):
+                    raise ValueError("missing prop texture")
+                source = doc["textures"][index].get("source", -1)
+                if not 0 <= source < len(doc.get("images", [])):
+                    raise ValueError("missing prop image")
+    if not 100 <= faces <= 800:
+        raise ValueError(f"exported {faces} triangles outside prop budget 100 to 800")
+    if not doc.get("images"):
+        raise ValueError("missing prop textures")
+    for image in doc["images"]:
+        if "uri" in image or image.get("mimeType") != "image/png":
+            raise ValueError("props require embedded PNG textures")
+        view = doc["bufferViews"][image["bufferView"]]
+        offset = start + view.get("byteOffset", 0)
+        end = offset + view["byteLength"]
+        if view["buffer"] != 0 or offset < start or end > len(data):
+            raise ValueError("invalid image buffer")
+        with Image.open(io.BytesIO(data[offset:end])) as texture:
+            if texture.format != "PNG" or texture.size != (512, 512):
+                raise ValueError("props require 512x512 PNG textures")
+            texture.verify()
+    return {"triangles": faces, "embedded_pngs": len(doc["images"]), "texture_size": 512}
+
+
+def validate_export(recipe, path):
+    report = stages.validate_glb(path)
+    if export_settings(recipe)[0] <= 800:
+        report["prop"] = check_prop(path)
+    return report
+
+
 def settings_key(recipe):
-    """What the staged weights are staged for: these pins and settings."""
+    """Every generation setting contributes to artifact identity."""
     material = json.dumps([revisions(recipe), recipe["params"]], sort_keys=True)
     return hashlib.sha256(material.encode()).hexdigest()
 
@@ -221,14 +300,15 @@ def make_glb(recipe, pipeline, o_voxel, image, target):
 
     clock = time.perf_counter
     times, mark = {}, clock()
+    triangles, texture_size = export_settings(recipe)
     mesh = pipeline.run(image, seed=number(recipe, "seed", 0, 2**31 - 1), pipeline_type="512")[0]
     mesh.simplify(16777216)
     times["sample_s"], mark = round(clock() - mark, 3), clock()
     glb = o_voxel.postprocess.to_glb(
         vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs, coords=mesh.coords,
         attr_layout=mesh.layout, voxel_size=mesh.voxel_size, aabb=[[-0.5] * 3, [0.5] * 3],
-        decimation_target=number(recipe, "decimation_target", 1000, 2_000_000),
-        texture_size=number(recipe, "texture_size", 256, 8192),
+        decimation_target=triangles,
+        texture_size=texture_size,
         remesh=True, remesh_band=1, remesh_project=0, verbose=True,
     )
     pieces = None
@@ -272,7 +352,7 @@ def generate_many(run, inputs, form):
         finally:
             # What one item leaves on the card is not the next one's to carry.
             torch.cuda.empty_cache()
-        report = stages.validate_glb(folder / "candidate.glb")
+        report = validate_export(recipe, folder / "candidate.glb")
         if pieces:
             report["pieces"] = pieces
         stages.write_json(folder / "validation.json", report)
@@ -307,7 +387,7 @@ def frames(run):
 
 
 def stage_validate(run, _inputs):
-    return stages.validate_glb(run.path("candidate.glb"))
+    return validate_export(run.recipe, run.path("candidate.glb"))
 
 
 def preview_many(run):
@@ -389,10 +469,11 @@ def install_check(run, child):
 
 def prepare(run, child):
     """Share only the installation and pipeline in this session's work folder."""
+    export_settings(run.recipe)
     gpu = check_gpu(child)
     install(run, child)
     run.stage("weights", lambda: child("weights"), local=[Path.cwd() / "weights" / "pipeline.json"],
-              key=settings_key(run.recipe), shared=bool(run.job.get("session_id")))
+              key=weights_key(run.recipe), shared=bool(run.job.get("session_id")))
     return gpu
 
 
@@ -433,6 +514,8 @@ def orchestrate(run, inputs, child=child):
     recipe = run.recipe
     if stop_after(recipe) == "install":
         return install_check(run, child)
+    export_settings(recipe)
+    number(recipe, "seed", 0, 2**31 - 1)
     form = many.form(recipe)
     if form and form.staged(inputs):
         return orchestrate_many(run, inputs, form, child)

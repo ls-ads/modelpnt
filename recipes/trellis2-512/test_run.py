@@ -93,6 +93,90 @@ class TrellisTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             recipe_run.pin({"pins": {"code": "abc; rm -rf /"}}, "code")
 
+    def test_prop_settings_before_sampling_and_distinct_artifacts(self):
+        self.job["session_id"] = "s-1"
+        source = self.inputs / "source.png"
+        params = self.recipe["params"]
+        params.update(decimation_target="700", texture_size="512")
+        self.assertEqual(recipe_run.export_settings(self.recipe), (700, 512))
+        calls = []
+        self.orchestrate(calls, prepare=True)
+        for n, (name, value) in enumerate([("seed", "43"), ("texture_size", "1024"),
+                                           ("decimation_target", "600"), ("largest_piece_only", "true")]):
+            before = dict(params)
+            if name == "texture_size":
+                params["decimation_target"] = "50000"
+            key = recipe_run.generate_key(self.recipe, source)
+            params[name] = value
+            self.assertNotEqual(key, recipe_run.generate_key(self.recipe, source))
+            self.out = self.root / f"job-{n}" / "out"
+            self.out.mkdir(parents=True)
+            calls.clear()
+            self.orchestrate(calls)
+            self.assertEqual(calls, ["gpu", "generate", "validate", "preview"])
+            params.clear()
+            params.update(before)
+        previous = recipe_run.weights_key(self.recipe)
+        params["background"] = "test/model"
+        self.assertNotEqual(previous, recipe_run.weights_key(self.recipe))
+        params["background"] = "alpha-only"
+        self.recipe["revision"] = "different"
+        self.assertNotEqual(previous, recipe_run.weights_key(self.recipe))
+        for target, size in [("99", "512"), ("700", "2048")]:
+            params.update(decimation_target=target, texture_size=size)
+            calls.clear()
+            with self.assertRaises(ValueError):
+                self.orchestrate(calls)
+            self.assertEqual(calls, [])
+
+    def test_direct_prop_export(self):
+        pipeline, voxel = mock.Mock(), mock.Mock()
+        pipeline.run.return_value = [mock.Mock()]
+        self.recipe["params"].update(decimation_target="700", texture_size="512")
+        recipe_run.make_glb(self.recipe, pipeline, voxel, None, self.out / "candidate.glb")
+        args = voxel.postprocess.to_glb.call_args.kwargs
+        self.assertEqual((args["decimation_target"], args["texture_size"]), (700, 512))
+        voxel.postprocess.to_glb.return_value.export.assert_called_once_with(
+            str(self.out / "candidate.glb"), extension_webp=False)
+
+    def test_prop_checks_written_geometry_and_images(self):
+        from PIL import Image
+        path = self.out / "candidate.glb"
+        attrs = {"POSITION": 1, "NORMAL": 2, "TEXCOORD_0": 3}
+        prim = {"indices": 0, "attributes": attrs, "material": 0}
+        material = {"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}
+        doc = {"meshes": [{"primitives": [prim]}], "accessors": [{"count": 2100}],
+               "materials": [material], "textures": [{"source": 0}],
+               "images": [{"mimeType": "image/png", "bufferView": 0}]}
+
+        def check(size=512):
+            png = io.BytesIO()
+            Image.new("RGB", (size, size)).save(png, "PNG")
+            data = png.getvalue()
+            doc["bufferViews"] = [{"buffer": 0, "byteLength": len(data)}]
+            data += bytes(-len(data) % 4)
+            doc["buffers"] = [{"byteLength": len(data)}]
+            body = json.dumps(doc).encode()
+            body += b" " * (-len(body) % 4)
+            path.write_bytes(struct.pack("<4sIII4s", b"glTF", 2, len(body) + len(data) + 28, len(body), b"JSON")
+                             + body + struct.pack("<I4s", len(data), b"BIN\0") + data)
+            return recipe_run.check_prop(path)
+
+        self.assertEqual(check()["triangles"], 700)
+        with self.assertRaisesRegex(ValueError, "512x512"):
+            check(256)
+        material["normalTexture"] = {"index": 0}
+        with self.assertRaisesRegex(ValueError, "tangents"):
+            check()
+        attrs["TANGENT"] = 4
+        self.assertEqual(check()["embedded_pngs"], 1)
+        doc["accessors"][0]["count"] = 801 * 3
+        with self.assertRaisesRegex(ValueError, "outside prop budget"):
+            check()
+        del prim["indices"]
+        with self.assertRaisesRegex(ValueError, "indexed"):
+            check()
+
     def test_params_are_checked(self):
         self.assertEqual(recipe_run.background(self.recipe), "alpha-only")
         self.assertEqual(recipe_run.number(self.recipe, "seed", 0, 100), 42)
@@ -458,9 +542,8 @@ class TrellisTest(unittest.TestCase):
         self.with_params(largest_piece_only="true")
         calls = []
         result = self.orchestrate(calls)
-        # Another setting: the earlier mesh is not this one. (The weights
-        # are staged again too, as for any change of [params].)
-        self.assertEqual(calls, ["gpu", "weights", "generate", "validate", "preview"])
+        # Piece selection changes the mesh while preserving staged weights.
+        self.assertEqual(calls, ["gpu", "generate", "validate", "preview"])
         saved = json.loads((self.out / "validation.json").read_text())
         self.assertEqual(saved["pieces"], PIECES)
         self.assertEqual(saved["geometry"]["faces"], 1)

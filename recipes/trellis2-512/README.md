@@ -43,6 +43,21 @@ The supervisor calls `run.py --prepare` before dispatch. Preparation checks the 
 
 Queue one RGBA cutout as `source.png` with transparent background and an opaque subject. Jobs run serially in a session. Use `podjob wait` while the Pod is alive to collect outputs over SSH, then `podjob pull` into a fresh directory. Review validation and result JSON alongside the GLB. If no renderer works, the preview report explains the missing frames. Save status during preparation. The client records observed preparation failures, but a Pod that disappears before a read can take its local logs with it.
 
+## Small props
+
+For a fresh session using this revision, pass repeated job options such as
+`--params seed=42 --params decimation_target=700 --params texture_size=512`.
+Targets from 100 to 800 enable the prop checks and require 512 textures.
+The regular defaults remain 50000 and 2048. The pipeline samples at resolution
+512 and requests decimation during GLB export. Actual triangle counts vary.
+This low target has only been tested offline with a simulated exporter.
+
+Validation rejects props outside 100 to 800 indexed triangles, missing normals
+or UVs, normal maps without tangents, and textures other than embedded 512 by
+512 PNGs. Inspect the GLB for visual quality. A matplotlib preview shows only
+flat grey geometry. Seed, triangle target, texture size and piece selection
+change the generated artifact while allowing reuse of staged weights.
+
 ## A prebuilt image for RunPod
 
 On a fresh RunPod Pod the install stage is most of a run: 1098 s of the live run below, about 18 to 20 of every 25 to 31 minutes. `image/Dockerfile` builds that environment ahead of time, on the base image every RunPod batch run starts from, by running this recipe's own install stage (`../batch_common/prebuilt.py build`). Every version comes from `recipe.ini`; the Dockerfile names none. No weights, no Hugging Face key and nothing secret are in the image: DINOv3 is gated and is still fetched and checked by every run.
