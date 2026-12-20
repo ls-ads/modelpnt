@@ -98,11 +98,21 @@ const PLACE_OPS: &[&str] = &[
     "run_batch",
     "plan_pipeline",
     "run_pipeline",
+    "plan_podsession",
+    "start_podsession",
 ];
 const SESSION_OPS: &[&str] = &["plan_session", "start_session"];
 /// The operations whose `recipe` is a batch recipe, which may be named
 /// instead of given as a path.
-const RECIPE_OPS: &[&str] = &["run_colab", "plan_input", "add_input", "plan_batch", "run_batch"];
+const RECIPE_OPS: &[&str] = &[
+    "run_colab",
+    "plan_input",
+    "add_input",
+    "plan_batch",
+    "run_batch",
+    "plan_podsession",
+    "start_podsession",
+];
 
 /// Where a value in the settings came from, in words for a result.
 fn origin(settings: &Settings, setting: &str) -> &'static str {

@@ -159,6 +159,20 @@ fn object_name(name: &str) -> bool {
         && name.len() <= 512
 }
 
+/// The names a batch run or a session's job writes for itself, in its
+/// output folder: read and listed from here, never written, so a pull can
+/// fetch them and nothing on this side can change them.
+fn output_name(name: &str) -> bool {
+    let mut parts = name.split('/');
+    let top = parts.next().unwrap_or_default();
+    let rest: Vec<&str> = parts.collect();
+    ["out", crate::recipe::PRIVATE_MARK].contains(&top)
+        && !rest.is_empty()
+        && rest.len() <= 3
+        && rest.iter().all(|p| part(p))
+        && name.len() <= 512
+}
+
 /// What a request does, before it is a method and a URL.
 #[derive(Clone, Copy, Debug)]
 enum Ask<'a> {
@@ -235,6 +249,18 @@ fn shape(bucket: &str, prefix: &str, ask: Ask) -> Result<(&'static str, String)>
         ensure!(object_name(name), "invalid Cloud Storage object name");
         Ok(query_value(&format!("{prefix}/{name}")))
     };
+    // A run's outputs can be read as well as written names; the shared
+    // folder still holds only content-addressed files.
+    let readable = |name: &str| -> Result<String> {
+        if shared {
+            return full(name);
+        }
+        ensure!(
+            object_name(name) || output_name(name),
+            "invalid Cloud Storage object name"
+        );
+        Ok(query_value(&format!("{prefix}/{name}")))
+    };
     let objects = format!("/storage/v1/b/{bucket}/o");
     Ok(match ask {
         Ask::Put { name, create_only } => {
@@ -245,7 +271,7 @@ fn shape(bucket: &str, prefix: &str, ask: Ask) -> Result<(&'static str, String)>
                 format!("/upload{objects}?uploadType=media&name={}{guard}", full(name)?),
             )
         }
-        Ask::Read { name } => ("GET", format!("{objects}/{}?alt=media", full(name)?)),
+        Ask::Read { name } => ("GET", format!("{objects}/{}?alt=media", readable(name)?)),
         Ask::Describe { name } => ("GET", format!("{objects}/{}?fields=size", full(name)?)),
         Ask::Inspect { name } => (
             "GET",
@@ -306,7 +332,11 @@ fn shape(bucket: &str, prefix: &str, ask: Ask) -> Result<(&'static str, String)>
             ("POST", path)
         }
         Ask::List { folder, page } => {
-            ensure!(object_name(&format!("{folder}/x")), "invalid Cloud Storage folder");
+            let probe = format!("{folder}/x");
+            ensure!(
+                object_name(&probe) || output_name(&probe),
+                "invalid Cloud Storage folder"
+            );
             let lead = if shared {
                 format!("{folder}/")
             } else {
@@ -784,7 +814,11 @@ impl Store for Bucket {
             for item in listing["items"].as_array().into_iter().flatten() {
                 // Only names this prefix could hold are passed on.
                 if let Some(name) = item["name"].as_str().and_then(|n| n.strip_prefix(&lead))
-                    && (if shared { shared_name(name) } else { object_name(name) })
+                    && (if shared {
+                        shared_name(name)
+                    } else {
+                        object_name(name) || output_name(name)
+                    })
                 {
                     names.push(name.to_string());
                 }
@@ -885,7 +919,7 @@ pub(crate) mod memory {
         }
 
         fn get(&self, name: &str, tail: Option<u64>) -> Result<Option<Vec<u8>>> {
-            assert!(object_name(name), "{name} is not in the layout");
+            assert!(object_name(name) || output_name(name), "{name} is not in the layout");
             Ok(self.objects.borrow().get(name).map(|bytes| match tail {
                 Some(n) if (bytes.len() as u64) > n => bytes[bytes.len() - n as usize..].to_vec(),
                 _ => bytes.clone(),
@@ -1112,6 +1146,37 @@ mod tests {
             );
             assert!(shape("my-bucket", "mp", Ask::Delete { name: bad }).is_err(), "{bad:?}");
         }
+        // A run's output folder is read and listed, never written.
+        assert!(shape("my-bucket", "mp", Ask::Read { name: "out/video.mp4" }).is_ok());
+        assert!(
+            shape(
+                "my-bucket",
+                "mp",
+                Ask::List {
+                    folder: "out",
+                    page: None
+                }
+            )
+            .is_ok()
+        );
+        for name in ["out/video.mp4", "out/../inputs/x", "out"] {
+            let put = Ask::Put {
+                name,
+                create_only: false,
+            };
+            assert!(shape("my-bucket", "mp", put).is_err(), "{name:?}");
+            assert!(shape("my-bucket", "mp", Ask::Delete { name }).is_err(), "{name:?}");
+        }
+        assert!(
+            shape(
+                "my-bucket",
+                "mp",
+                Ask::Read {
+                    name: "out/../inputs/x"
+                }
+            )
+            .is_err()
+        );
         let (method, path) = shape("my-bucket", "art/p", Ask::RunStatus { folder: "out" }).unwrap();
         assert_eq!(
             (method, path.as_str()),

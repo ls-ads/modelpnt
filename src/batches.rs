@@ -604,13 +604,19 @@ fn release_file(batch_id: &str) -> String {
 /// The name a Pod is listed under: whose it is, the recipe, the run and
 /// when it is to be deleted by, all readable from `instance list`.
 fn pod_name(recipe: &str, batch_id: &str, stop_at: f64) -> String {
+    named("batch", recipe, batch_id, stop_at)
+}
+
+/// A Pod's name for a kind of use (`batch`, `session`), so `instance list`
+/// tells them apart.
+fn named(kind: &str, recipe: &str, id: &str, stop_at: f64) -> String {
     let short: String = recipe.chars().take(24).collect();
     let until: String = rfc3339(stop_at)
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect::<String>()
         .to_ascii_lowercase();
-    format!("modelpnt-batch-{short}-{batch_id}-until-{until}")
+    format!("modelpnt-{kind}-{short}-{id}-until-{until}")
 }
 
 /// The Pod's command, its PID 1. It starts the image's own services (SSH
@@ -1448,6 +1454,8 @@ pub fn call(ops: &Ops, tool: &str, args: &Value, time: Duration) -> Result<Value
     }
     Ok(result)
 }
+
+pub mod sessions;
 
 #[cfg(test)]
 mod tests;

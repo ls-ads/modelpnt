@@ -25,6 +25,15 @@ TOKEN = "ya29.planted-token"
 GCE_ZONE = launcher.gce_zone
 
 
+def ranged(request, data):
+    """The bytes a request's Range header asks for, as Cloud Storage gives them."""
+    asked = request.get_header("Range")
+    if not asked:
+        return data
+    start, end = (int(part) for part in asked.removeprefix("bytes=").split("-"))
+    return data[start:end + 1]
+
+
 class Bucket:
     """Objects by full name, behind the three calls the launcher makes."""
 
@@ -50,7 +59,7 @@ class Bucket:
             name = urllib.parse.unquote(url.path.split("/o/", 1)[1])
             if name not in self.objects:
                 raise urllib.error.HTTPError(request.full_url, 404, "nope", {}, io.BytesIO())
-            return io.BytesIO(self.objects[name])
+            return io.BytesIO(ranged(request, self.objects[name]))
         prefix = query["prefix"][0]
         items = [{"name": n, "size": str(len(d))} for n, d in sorted(self.objects.items()) if n.startswith(prefix)]
         return io.BytesIO(json.dumps({"items": items}).encode())
@@ -150,6 +159,56 @@ class LauncherTest(unittest.TestCase):
             if path.is_file():
                 self.assertNotIn(TOKEN.encode(), path.read_bytes(), path)
         self.assertFalse(any(TOKEN.encode() in data for data in bucket.objects.values()))
+
+    def test_a_large_input_arrives_in_ranges_at_once_whole_and_with_its_progress(self):
+        weights = bytes(range(256)) * 41  # 10496 bytes: eleven ranges of 1000
+        small = b"{}"
+        bucket = Bucket({"art/p/inputs/w/model.bin": weights, "art/p/inputs/cfg.json": small})
+        flaky, seen = [3], []
+        real = bucket.__call__
+
+        def sometimes(request, timeout=None):
+            # The first ranges asked for fail once each with a code worth
+            # retrying; the run still gets every byte, in place.
+            if request.get_header("Range") and flaky[0]:
+                flaky[0] -= 1
+                raise urllib.error.HTTPError(request.full_url, 503, "secret body", {}, io.BytesIO(b"x"))
+            return real(request, timeout)
+
+        store = launcher.Store("b", "art/p", TOKEN)
+        wanted = [("inputs/w/model.bin", self.run_dir / "in" / "w" / "model.bin", len(weights)),
+                  ("inputs/cfg.json", self.run_dir / "in" / "cfg.json", len(small))]
+        with mock.patch.object(launcher.urllib.request, "urlopen", sometimes), \
+                mock.patch.object(launcher.time, "sleep", lambda _s: None):
+            facts = launcher.fetch_all(store, wanted, seen.append, streams=4, part=1000, sleep=lambda _s: None)
+        self.assertEqual((self.run_dir / "in" / "w" / "model.bin").read_bytes(), weights)
+        self.assertEqual((self.run_dir / "in" / "cfg.json").read_bytes(), small)
+        self.assertEqual([p.name for p in (self.run_dir / "in" / "w").iterdir()], ["model.bin"])
+        ranged = [r.get_header("Range") for r in bucket.requests if r.get_header("Range")]
+        self.assertEqual(len(ranged), 11)
+        self.assertIn("bytes=10000-10495", ranged)
+        self.assertEqual((facts["bytes"], facts["of_bytes"], facts["files"], facts["of_files"]),
+                         (len(weights) + 2, len(weights) + 2, 2, 2))
+        self.assertEqual(seen[-1], facts)
+        # A range refused for good fails the whole restore by its code, and
+        # no file of the final name is left half written.
+        bucket = Bucket({"art/p/inputs/w/model.bin": weights})
+        bucket.fail = 403
+        target = self.run_dir / "again" / "model.bin"
+        with mock.patch.object(launcher.urllib.request, "urlopen", bucket):
+            with self.assertRaises(launcher.StoreError) as raised:
+                launcher.fetch_all(store, [("inputs/w/model.bin", target, len(weights))], streams=2, part=1000,
+                                   sleep=lambda _s: None)
+        self.assertEqual(raised.exception.code, 403)
+        self.assertFalse(target.exists())
+
+    def test_a_run_reports_how_its_restore_went(self):
+        bucket = Bucket({"art/p/inputs/cfg.json": b"{}"})
+        self.job("pass\n", bucket="b", prefix="art/p", inputs=["cfg.json"])
+        with mock.patch.object(launcher.urllib.request, "urlopen", bucket):
+            self.assertEqual(launcher.watch(self.run_dir, TOKEN), 0)
+        restore = self.status()["storage"]["restore"]
+        self.assertEqual((restore["bytes"], restore["files"], restore["of_files"]), (2, 1, 1))
 
     CHECK_MESH = ("import os, pathlib\n"
                   "inputs = pathlib.Path(os.environ['MODELPNT_INPUT_DIR'])\n"

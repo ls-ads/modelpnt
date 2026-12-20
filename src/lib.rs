@@ -43,6 +43,9 @@
 //!   queue of detached runs, and releases any runtime past its time.
 //! - `batches` — batch recipes on a RunPod Pod that ends itself: the GPU is
 //!   the cheapest with the recipe's memory, and `max_run_s` is a hard limit.
+//!   `batches::sessions` keeps one such Pod for one recipe, prepared once
+//!   (staged files fetched, environment installed, model loaded where the
+//!   recipe can keep it), and runs queued jobs on it until it is idle.
 //! - `cuda_capability` — which CUDA compute capability a rented GPU has, by
 //!   its name, so a recipe whose pinned build ends at one generation is
 //!   never placed on a newer card or on one that is not known.

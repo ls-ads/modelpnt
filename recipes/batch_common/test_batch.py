@@ -82,6 +82,56 @@ class BatchTest(unittest.TestCase):
         (self.root / "source.png").write_bytes(b"two")
         self.assertNotEqual(first, batch.run_key(demo, self.root))
 
+    def test_a_session_prepares_once_and_its_jobs_neither_install_nor_hash_the_shared_weights_again(self):
+        demo = dict(recipe(code="a" * 40), inputs=["source.png", "weights.bin"], licence="demo", licence_url="",
+                    gated=False)
+        ran, warmed = [], []
+
+        def child(stage):
+            ran.append(stage)
+            if stage == "generate":
+                (self.root / "job-out" / "out.bin").write_bytes(b"made")
+            return {"name": "card"} if stage == "gpu" else {}
+
+        script = batch.Script(self.root / "run.py", "Demo.", {"gpu": None, "install": None, "weights": None,
+                                                               "generate": None},
+                              "out.bin", lambda r: ["code"], mesh=False,
+                              warm=lambda run, inputs: warmed.append(1) or {"pid": 9})
+        inputs = self.root / "weights-in"
+        inputs.mkdir()
+        (inputs / "weights.bin").write_bytes(b"heavy")
+        session = self.root / "session"
+        (session / "prepare" / "out").mkdir(parents=True)
+        prep = stages.Run({"recipe": demo, "session_dir": str(session)}, session / "prepare" / "out",
+                          machine=lambda: "m", cache=None)
+        prepared = script.session_prepare(prep, inputs, child)
+        self.assertEqual(ran, ["gpu", "install", "weights"])
+        # Each stage's own timing, as result.json shows it.
+        self.assertEqual(sorted(prepared["stages"]), ["install", "weights"])
+        self.assertFalse(prepared["stages"]["install"]["skipped"])
+        self.assertEqual(warmed, [1])
+        self.assertEqual(prepared["digests"], {"weights.bin": stages.sha256(inputs / "weights.bin")})
+        self.assertEqual(prepared["serving"], {"pid": 9})
+        # A job on the session: its own input and the session's weights.
+        ran.clear()
+        job_inputs = self.root / "job-in"
+        job_inputs.mkdir()
+        (job_inputs / "source.png").write_bytes(b"picture")
+        (job_inputs / "weights.bin").write_bytes(b"heavy")
+        (self.root / "job-out").mkdir()
+        job = stages.Run({"recipe": demo, "session_dir": str(session)}, self.root / "job-out",
+                         machine=lambda: "m", cache=None)
+        with mock.patch.object(stages, "sha256", wraps=stages.sha256) as hashed:
+            result = script.orchestrate(job, job_inputs, child)
+        self.assertEqual(ran, ["generate"])
+        read = [Path(c.args[0]) for c in hashed.call_args_list]
+        self.assertEqual([p.name for p in read if p.parent == job_inputs], ["source.png"])
+        self.assertEqual(result["gpu"]["note"], "checked once by the session's preparation")
+        # The key is the one a run of its own would compute for these bytes.
+        self.assertEqual(batch.run_key(demo, job_inputs, prepared["digests"]), batch.run_key(demo, job_inputs))
+        # A run of its own is not a session's job, whatever lies around.
+        self.assertIsNone(batch.session_prepared({"recipe": demo}))
+
     def test_a_card_below_the_compute_capability_is_refused(self):
         class Cuda:
             def get_device_capability(self, _index):

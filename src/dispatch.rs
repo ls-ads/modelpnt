@@ -108,6 +108,11 @@ fn route(ops: &Ops, op: &Op, args: &Value, reader: For) -> Result<Value> {
         "plan_batch" | "run_batch" | "show_batch" | "stop_batch" => {
             crate::batches::call(ops, op.name, args, crate::inputs::time_for(reader))
         }
+        "plan_podsession" | "start_podsession" | "show_podsession" | "stop_podsession" | "run_podjob"
+        | "show_podjob" | "wait_podjob" | "pull_podjob" => {
+            crate::batches::sessions::call(ops, op.name, args, crate::inputs::time_for(reader))
+        }
+        "list_podsessions" => page(crate::batches::sessions::sessions(ops)?),
         "plan_pipeline" | "run_pipeline" | "show_pipeline" | "stop_pipeline" => {
             crate::pipelines::call(ops, op.name, args, crate::inputs::time_for(reader))
         }

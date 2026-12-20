@@ -3347,3 +3347,54 @@ fn a_prebuilt_image_named_by_tag_is_refused_by_both_faces_and_one_named_by_diges
     assert!(failed && !text.contains("pinned by digest"), "{text}");
     assert!(seen.lock().unwrap().len() > asked, "and so did the MCP server");
 }
+
+/// A RunPod session and its jobs answer the same on both faces: a session
+/// that cannot be is refused before RunPod is asked anything, and a job or
+/// session the ledger does not hold is named as missing. (The sessions
+/// themselves are in src/batches/tests/sessions.rs.)
+#[test]
+fn a_pod_session_is_refused_alike_by_both_faces_before_runpod_is_asked() {
+    let (api, seen) = stand_in();
+    let run = Run::new(api, "pod-session");
+    let recipe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("recipes/stable-point-aware-3d/recipe.ini");
+    let recipe = recipe.to_str().unwrap();
+    let cli = [
+        "podsession",
+        "plan",
+        "--recipe",
+        recipe,
+        "--bucket",
+        "art",
+        "--prefix",
+        "art/x",
+        "--max-life-s",
+        "3600",
+        "--idle-s",
+        "5",
+    ];
+    let (ok, _, err) = run.modelpnt(&cli);
+    assert!(!ok && err.contains("idle_s"), "{err}");
+    let mcp = json!({"recipe": recipe, "bucket": "art", "prefix": "art/x", "max_life_s": 3600, "idle_s": 5});
+    let replies = run.serve(&[initialize(), tool_call(1, "plan_podsession", mcp)]);
+    let (failed, text) = tool_text(&replies, 1);
+    assert!(failed && text.contains("idle_s"), "{text}");
+    for (words, tool, args) in [
+        (
+            vec!["podjob", "show", "--job-id", "pj-000000000000"],
+            "show_podjob",
+            json!({"job_id": "pj-000000000000"}),
+        ),
+        (
+            vec!["podsession", "show", "--session-id", "ps-000000000000"],
+            "show_podsession",
+            json!({"session_id": "ps-000000000000"}),
+        ),
+    ] {
+        let (ok, _, err) = run.modelpnt(&words);
+        assert!(!ok && err.contains("000000000000"), "{err}");
+        let replies = run.serve(&[initialize(), tool_call(1, tool, args)]);
+        let (failed, text) = tool_text(&replies, 1);
+        assert!(failed && text.contains("000000000000"), "{text}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "nothing was asked of RunPod");
+}

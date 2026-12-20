@@ -1,0 +1,456 @@
+//! A RunPod session against the batch tests' stand-ins: RunPod's API on
+//! loopback, a fake Pod that answers the session's programs, and a bucket
+//! in memory. Nothing reaches RunPod, Google or a real ssh.
+
+use std::{collections::BTreeMap, rc::Rc};
+
+use super::*;
+use crate::batches::sessions::{
+    Buckets, find_job, find_session, plan, pull_job, records, run_job, show, show_job, spec, start, stop, sweep,
+    wait_job,
+};
+use crate::storage::{Store, memory::Memory};
+
+/// The LTX-2.5 recipe: five staged files and two inputs a job brings.
+const LTX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/ltx25-i2v/recipe.ini");
+
+/// A Pod with a session's supervisor on it, as far as the programs sent
+/// to it can tell.
+struct Pod {
+    balance: f64,
+    started: Cell<bool>,
+    status: RefCell<Value>,
+    job_status: RefCell<Value>,
+    /// Every program, with the token that rode ahead of it.
+    calls: RefCell<Vec<(String, String)>>,
+}
+
+impl Pod {
+    fn new() -> Pod {
+        Pod {
+            balance: 25.0,
+            started: Cell::new(false),
+            status: RefCell::new(json!({"state": "preparing", "queued": [], "life_remaining_s": 3000,
+                "prepare": {"step": "weights", "restore": {"bytes": 5, "of_bytes": 10, "mb_per_s": 400.0}}})),
+            job_status: RefCell::new(json!({"state": "queued", "storage": {"state": "off"}})),
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn sent(&self, word: &str) -> Vec<(String, String)> {
+        let calls = self.calls.borrow();
+        calls.iter().filter(|(_, p)| p.contains(word)).cloned().collect()
+    }
+}
+
+impl Outside for Pod {
+    fn balance_usd(&self) -> Result<f64> {
+        Ok(self.balance)
+    }
+
+    fn public_key(&self) -> Result<String> {
+        Ok(PUBLIC_KEY.into())
+    }
+
+    fn python(&self, _: &Instance, token: &str, program: &str) -> Result<String> {
+        self.calls.borrow_mut().push((token.to_string(), program.to_string()));
+        Ok(
+            if program.contains("launcher.py', ") && program.contains("'--status'") {
+                self.job_status.borrow().to_string()
+            } else if program.contains("'--upload'") {
+                json!({"state": "ok"}).to_string()
+            } else if program.contains("'--status'") {
+                match self.started.get() {
+                    true => self.status.borrow().to_string(),
+                    false => json!({"state": "missing"}).to_string(),
+                }
+            } else if program.contains("'--job'") {
+                json!({"queued": true, "queue_position": 1}).to_string()
+            } else if program.contains("'--token'") {
+                json!({"delivered": true}).to_string()
+            } else {
+                self.started.set(true);
+                json!({"supervisor_pid": 5, "ready": true}).to_string()
+            },
+        )
+    }
+}
+
+/// One memory per prefix, as Cloud Storage keeps them apart.
+#[derive(Default)]
+struct Memories(RefCell<BTreeMap<String, Rc<Memory>>>);
+
+impl Memories {
+    fn of(&self, prefix: &str) -> Rc<Memory> {
+        self.0.borrow_mut().entry(prefix.to_string()).or_default().clone()
+    }
+}
+
+struct Shared(Rc<Memory>);
+
+impl Store for Shared {
+    fn put(&self, name: &str, body: &[u8], create_only: bool) -> Result<bool> {
+        self.0.put(name, body, create_only)
+    }
+    fn get(&self, name: &str, tail: Option<u64>) -> Result<Option<Vec<u8>>> {
+        self.0.get(name, tail)
+    }
+    fn exists(&self, name: &str) -> Result<bool> {
+        self.0.exists(name)
+    }
+    fn list(&self, folder: &str) -> Result<Vec<String>> {
+        self.0.list(folder)
+    }
+    fn delete(&self, name: &str) -> Result<()> {
+        self.0.delete(name)
+    }
+    fn download(&self, name: &str, most: u64, to: &mut dyn std::io::Write) -> Result<bool> {
+        self.0.download(name, most, to)
+    }
+}
+
+impl Buckets for Memories {
+    fn at(&self, bucket: &str, prefix: &str) -> Result<Box<dyn Store>> {
+        assert_eq!(bucket, "art-bucket");
+        Ok(Box::new(Shared(self.of(prefix))))
+    }
+}
+
+fn session_args(extra: Value) -> Value {
+    let mut args = json!({"recipe": PLAIN, "bucket": "art-bucket", "prefix": "art/s", "max_life_s": 3600,
+                          "purpose": "two test clips"});
+    args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    args
+}
+
+/// A started session, its Pod and its bucket.
+fn started(world: &World) -> (Pod, Memories, String) {
+    let pod = Pod::new();
+    let buckets = Memories::default();
+    let spec = spec(&session_args(json!({}))).unwrap();
+    let answer = start(&world.ops, &world.runpod, &pod, &spec, Duration::ZERO).unwrap();
+    assert_eq!(answer["state"], "running", "{answer}");
+    (pod, buckets, answer["session_id"].as_str().unwrap().to_string())
+}
+
+/// Two small files on this machine for a job of the plain recipe.
+fn job_files() -> (tempfile_dir::Dir, Value) {
+    let dir = tempfile_dir::Dir::new();
+    std::fs::write(dir.path().join("source.png"), b"picture").unwrap();
+    std::fs::write(dir.path().join("weights.tar"), b"tar").unwrap();
+    let inputs = json!({"source.png": dir.path().join("source.png"), "weights.tar": dir.path().join("weights.tar")});
+    (dir, inputs)
+}
+
+/// A scratch folder under the sandbox, removed afterwards.
+mod tempfile_dir {
+    pub(super) struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        pub(super) fn new() -> Dir {
+            let path = crate::folders::sandbox()
+                .unwrap()
+                .join(format!("session-test-{}", crate::colab_jobs::request_id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Dir(path)
+        }
+
+        pub(super) fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[test]
+fn a_plan_splits_the_recipes_inputs_and_prices_the_whole_lifetime() {
+    let world = world();
+    let pod = Pod::new();
+    let ltx = spec(&session_args(
+        json!({"recipe": LTX, "weights_prefix": "exp/w", "max_life_s": 5400}),
+    ))
+    .unwrap();
+    let planned = plan(&world.ops, &world.runpod, &pod, &ltx).unwrap();
+    assert_eq!(planned["gpu"]["gpu"], "NVIDIA A40");
+    // The ceiling is the price for every second the session may exist.
+    assert_eq!(planned["max_cost_usd"], json!(0.6));
+    assert_eq!(planned["weights"].as_array().unwrap().len(), 5);
+    assert_eq!(planned["job_inputs"], json!(["source.png", "prompt.txt"]));
+    assert_eq!(planned["weights_prefix"], "exp/w");
+    // Nothing has run yet, so nothing is claimed for a job's time.
+    assert!(planned["per_job"]["measured_s"].is_null());
+    assert!(planned["token"].as_str().unwrap().contains("standard input"));
+    assert!(world.created().is_empty());
+    for bad in [
+        json!({"idle_s": 10}),
+        json!({"max_life_s": 60}),
+        json!({"first_job_grace_s": -1}),
+        json!({"purpose": "two\nlines"}),
+        json!({"prefix": "../up"}),
+    ] {
+        assert!(spec(&session_args(bad.clone())).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_session_starts_one_pod_that_ends_itself_and_hands_the_token_only_on_standard_input() {
+    let world = world();
+    let (pod, _buckets, session_id) = started(&world);
+    let created = world.created();
+    assert_eq!(created.len(), 1);
+    let body = created[0].to_string();
+    assert!(created[0]["name"].as_str().unwrap().starts_with("modelpnt-session-"));
+    // The Pod's own command waits for the supervisor's release file.
+    assert!(body.contains(&format!("/root/modelpnt/{session_id}/release")));
+    assert!(!body.contains(TOKEN));
+    // The token rode ahead of the start program and is in no program.
+    let starts = pod.sent("Popen");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].0, TOKEN);
+    assert!(pod.calls.borrow().iter().all(|(_, program)| !program.contains(TOKEN)));
+    assert!(!world.events().contains(TOKEN));
+    let session = find_session(&world.ops, &session_id).unwrap();
+    assert_eq!(session.state(), "running");
+    assert_eq!(session.detail["record_prefix"], format!("art/s/sessions/{session_id}"));
+    assert_eq!(session.detail["purpose"], "two test clips");
+    assert_eq!(session.detail["owner"], "cli:script");
+    // Starting twice for the same answer starts once.
+    pod.started.set(true);
+    let spec = crate::batches::sessions::spec(&session_args(json!({}))).unwrap();
+    let again = start(&world.ops, &world.runpod, &pod, &spec, Duration::ZERO).unwrap();
+    assert_ne!(again["session_id"], json!(session_id));
+}
+
+#[test]
+fn a_job_sends_its_inputs_to_its_own_folder_and_is_queued_with_a_fresh_token() {
+    let world = world();
+    let (pod, buckets, session_id) = started(&world);
+    let (_dir, inputs) = job_files();
+    let job = |extra: Value| {
+        let mut args = json!({"session_id": session_id, "inputs": inputs});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run_job(&world.ops, &world.runpod, &pod, &buckets, &args)
+    };
+    // Refused before anything is sent: a missing input, one the recipe
+    // does not take, a param it does not have, a value on two lines.
+    let missing = json!({"inputs": {"source.png": inputs["source.png"]}});
+    assert!(job(missing).unwrap_err().to_string().contains("weights.tar"));
+    let extra = json!({"inputs": {"source.png": inputs["source.png"], "weights.tar": inputs["weights.tar"],
+                                  "other.png": inputs["source.png"]}});
+    assert!(job(extra).unwrap_err().to_string().contains("other.png"));
+    assert!(
+        job(json!({"params": {"steps": "9"}}))
+            .unwrap_err()
+            .to_string()
+            .contains("low_vram")
+    );
+    assert!(job(json!({"params": {"low_vram": "a\nb"}})).is_err());
+    assert!(pod.sent("'--job'").is_empty());
+    let queued = job(json!({"params": {"low_vram": "true"}})).unwrap();
+    assert_eq!(queued["state"], "queued");
+    let job_id = queued["job_id"].as_str().unwrap();
+    let prefix = format!("art/s/sessions/{session_id}/jobs/{job_id}");
+    assert_eq!(queued["prefix"], prefix);
+    let held = buckets.of(&prefix);
+    assert_eq!(held.objects.borrow()["inputs/source.png"], b"picture");
+    assert_eq!(held.objects.borrow()["inputs/weights.tar"], b"tar");
+    let sent = pod.sent("'--job'");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, TOKEN);
+    // The job's file says where it runs and what it may change: the
+    // session's work folder, this job's params, and no release file.
+    let packed = sent[0]
+        .1
+        .split("b64decode('")
+        .nth(1)
+        .unwrap()
+        .split('\'')
+        .next()
+        .unwrap();
+    let file: Value = serde_json::from_slice(&STANDARD_TEST.decode(packed).unwrap()).unwrap();
+    assert_eq!(file["recipe"]["params"]["low_vram"], "true");
+    assert_eq!(file["work_dir"], format!("/root/modelpnt/{session_id}/work"));
+    assert_eq!(file["prefix"], prefix);
+    assert!(file["release_file"].is_null());
+    // Its allowance counts from its turn; only the session's end is fixed now.
+    let session = find_session(&world.ops, &session_id).unwrap();
+    assert_eq!(file["stop_at_unix"], session.detail["work_stop_at_unix"]);
+    let record = find_job(&world.ops, job_id).unwrap();
+    assert_eq!(record.state(), "queued");
+    // What an input holds stays the caller's: only names are recorded.
+    assert!(!world.events().contains("picture"));
+}
+
+use base64::{Engine, engine::general_purpose::STANDARD as STANDARD_TEST};
+
+#[test]
+fn a_finished_job_is_recorded_with_its_time_and_pulled_and_a_plan_then_quotes_it() {
+    let world = world();
+    let (pod, buckets, session_id) = started(&world);
+    let (_dir, inputs) = job_files();
+    let args = json!({"session_id": session_id, "inputs": inputs});
+    let job_id = run_job(&world.ops, &world.runpod, &pod, &buckets, &args).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    *pod.job_status.borrow_mut() = json!({"state": "running", "stage": "generate", "storage": {"state": "ok"}});
+    let seen = show_job(&world.ops, &world.runpod, &pod, &buckets, &json!({"job_id": job_id})).unwrap();
+    assert_eq!(
+        (seen["state"].as_str(), seen["stage"].as_str()),
+        (Some("running"), Some("generate"))
+    );
+    *pod.job_status.borrow_mut() = json!({"state": "finished", "stage": "generate", "elapsed_s": 64,
+        "exit_code": 0, "storage": {"state": "ok"}, "outputs": [{"name": "video.mp4", "bytes": 3}]});
+    let waited = wait_job(&world.ops, &world.runpod, &pod, &buckets, &json!({"job_id": job_id})).unwrap();
+    assert_eq!(waited["state"], "finished");
+    assert_eq!(find_job(&world.ops, &job_id).unwrap().detail["elapsed_s"], 64);
+    // The outputs come from the bucket, into a folder of the job's own.
+    let prefix = format!("art/s/sessions/{session_id}/jobs/{job_id}");
+    buckets
+        .of(&prefix)
+        .objects
+        .borrow_mut()
+        .insert("out/video.mp4".into(), b"mp4".to_vec());
+    let dir = tempfile_dir::Dir::new();
+    let pulled = pull_job(&world.ops, &buckets, &json!({"job_id": job_id, "dir": dir.path()})).unwrap();
+    assert_eq!(pulled["files"], json!([{"name": "video.mp4", "bytes": 3}]));
+    assert_eq!(
+        std::fs::read(dir.path().join(&job_id).join("video.mp4")).unwrap(),
+        b"mp4"
+    );
+    // The next plan of the recipe quotes the job it measured.
+    let spec = spec(&session_args(json!({}))).unwrap();
+    let planned = plan(&world.ops, &world.runpod, &pod, &spec).unwrap();
+    assert_eq!(planned["per_job"]["measured_s"], 64.0);
+}
+
+#[test]
+fn a_read_brings_a_fresh_token_records_the_preparation_and_ends_a_released_session() {
+    let world = world();
+    let (pod, buckets, session_id) = started(&world);
+    let read = || {
+        show(
+            &world.ops,
+            &world.runpod,
+            &pod,
+            &buckets,
+            &json!({"session_id": session_id}),
+        )
+        .unwrap()
+    };
+    let seen = read();
+    assert_eq!(
+        (seen["state"].as_str(), seen["activity"].as_str()),
+        (Some("running"), Some("preparing"))
+    );
+    assert_eq!(seen["prepare"]["restore"]["mb_per_s"], 400.0);
+    let tokens = pod.sent("'--token'");
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].0, TOKEN);
+    pod.status.borrow_mut()["prepare"] = json!({"step": "ready", "ready_after_s": 300.0});
+    pod.status.borrow_mut()["state"] = json!("idle");
+    read();
+    assert!(
+        find_session(&world.ops, &session_id).unwrap().detail["ready_after_s"]
+            .as_f64()
+            .unwrap()
+            >= 300.0
+    );
+    // The supervisor ended the session and put its record in the bucket:
+    // the Pod is removed and the session is ended as it was meant to.
+    let record = format!("art/s/sessions/{session_id}");
+    buckets.of(&record).objects.borrow_mut().insert(
+        "out/status.json".into(),
+        json!({"run_id": session_id, "state": "released", "reason": "idle",
+               "prepare": {"step": "ready", "ready_after_s": 300.0}})
+        .to_string()
+        .into_bytes(),
+    );
+    pod.status.borrow_mut()["state"] = json!("released");
+    let ended = read();
+    assert_eq!(ended["state"], "ended");
+    assert!(world.pods().is_empty());
+    assert_eq!(ended["reason"], "idle");
+}
+
+#[test]
+fn a_gone_pod_leaves_its_jobs_ended_as_the_bucket_says_and_the_rest_interrupted() {
+    let world = world();
+    let (pod, buckets, session_id) = started(&world);
+    let (_dir, inputs) = job_files();
+    let args = json!({"session_id": session_id, "inputs": inputs});
+    let first = run_job(&world.ops, &world.runpod, &pod, &buckets, &args).unwrap()["job_id"].clone();
+    let second = run_job(&world.ops, &world.runpod, &pod, &buckets, &args).unwrap()["job_id"].clone();
+    let prefix = format!("art/s/sessions/{session_id}/jobs/{}", first.as_str().unwrap());
+    buckets.of(&prefix).objects.borrow_mut().insert(
+        "out/status.json".into(),
+        json!({"run_id": first, "state": "finished", "started_unix": 100.0, "ended_unix": 170.0})
+            .to_string()
+            .into_bytes(),
+    );
+    world.account.lock().unwrap().pods.clear();
+    let record = format!("art/s/sessions/{session_id}");
+    buckets
+        .of(&record)
+        .objects
+        .borrow_mut()
+        .insert("out/prepare.log".into(), b"pip: no matching distribution".to_vec());
+    let seen = show(
+        &world.ops,
+        &world.runpod,
+        &pod,
+        &buckets,
+        &json!({"session_id": session_id}),
+    )
+    .unwrap();
+    // No record of its own in the bucket: the Pod went without one. What
+    // its preparation printed is there to say why.
+    assert_eq!(seen["state"], "interrupted");
+    assert_eq!(seen["prepare_log"], "pip: no matching distribution");
+    let first = find_job(&world.ops, first.as_str().unwrap()).unwrap();
+    assert_eq!((first.state(), &first.detail["elapsed_s"]), ("finished", &json!(70.0)));
+    assert_eq!(
+        find_job(&world.ops, second.as_str().unwrap()).unwrap().state(),
+        "interrupted"
+    );
+    // A job on an ended session is refused.
+    assert!(run_job(&world.ops, &world.runpod, &pod, &buckets, &args).is_err());
+}
+
+#[test]
+fn a_stop_and_an_overdue_session_both_leave_no_pod() {
+    let world = world();
+    let (pod, buckets, session_id) = started(&world);
+    let stopped = stop(&world.ops, &world.runpod, &buckets, &json!({"session_id": session_id})).unwrap();
+    assert_eq!(stopped["state"], "stopped");
+    assert!(world.pods().is_empty());
+    let spec = spec(&session_args(json!({}))).unwrap();
+    let other = start(&world.ops, &world.runpod, &pod, &spec, Duration::ZERO).unwrap();
+    let mut late = find_session(&world.ops, other["session_id"].as_str().unwrap()).unwrap();
+    late.detail["stop_at_unix"] = json!(now() - 5.0);
+    world
+        .ops
+        .ledger
+        .record(
+            "cli:script",
+            None,
+            "start_podsession",
+            &late.outcome,
+            late.detail.clone(),
+        )
+        .unwrap();
+    let swept = sweep(&world.ops, &world.runpod, &buckets).unwrap();
+    assert_eq!(swept.len(), 1);
+    assert!(world.pods().is_empty());
+    let states: Vec<String> = records(&world.ops, "start_podsession")
+        .unwrap()
+        .iter()
+        .map(|s| s.state().to_string())
+        .collect();
+    assert_eq!(states, ["stopped", "deadline"]);
+}

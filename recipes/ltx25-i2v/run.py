@@ -24,8 +24,12 @@ is on no command line and in no result. Upstream's opt-in watermark is
 not applied, and nothing here removes one: see README.md.
 """
 import json
+import os
 from pathlib import Path
+import re
+import subprocess
 import sys
+import time
 
 import anim
 import batch
@@ -195,11 +199,16 @@ def stage_generate(run, inputs):
     (folder / "prompt.txt").write_bytes((inputs / "prompt.txt").read_bytes())
     told = settings(recipe, folder, inputs)
     stages.write_json(folder / "settings.json", told)
-    driver = Path(__file__).with_name("ltx_generate.py")
-    facts = anim.run_commands(
-        [("generate", [str(py_env.interpreter()), str(driver), str(folder / "settings.json")], told["output"])],
-        folder)
-    made = json.loads(Path(told["report"]).read_text(encoding="utf-8"))
+    if run.job.get("session_dir"):
+        # On a session the model is already loaded: the clip is one request
+        # to the process the session's preparation started.
+        facts, made = ask_server(serve_folder(run.job), told, run.job.get("colab_id") or "clip")
+    else:
+        driver = Path(__file__).with_name("ltx_generate.py")
+        facts = anim.run_commands(
+            [("generate", [str(py_env.interpreter()), str(driver), str(folder / "settings.json")], told["output"])],
+            folder)
+        made = json.loads(Path(told["report"]).read_text(encoding="utf-8"))
 
     # video.mp4 is upstream's file, byte for byte.
     product = anim.keep(told["output"], run, "video.mp4")
@@ -237,11 +246,115 @@ def stage_generate(run, inputs):
     return facts
 
 
+# --- a RunPod session: the model loaded once -------------------------------
+
+def serve_folder(job):
+    return Path(job["session_dir"]) / "serve" / "ltx25-i2v"
+
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def start_server(folder, model, popen=subprocess.Popen):
+    """The process that builds upstream's pipeline once and keeps it, in a
+    session of its own so it outlives the job that started it. Started
+    only if none is running: one that is rebuilds for a request that asks
+    for another model, so the card never holds two."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    server = stages.read_json(folder / "server.json") or {}
+    if alive(server.get("pid")) and server.get("state") in ("loading", "ready"):
+        return server
+    stages.write_json(folder / "model.json", model)
+    (folder / "stop").unlink(missing_ok=True)
+    driver = Path(__file__).resolve().with_name("ltx_generate.py")
+    with (folder / "serve.log").open("ab") as log:
+        child = popen([str(py_env.interpreter()), str(driver), "--serve", str(folder)], stdin=subprocess.DEVNULL,
+                      stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    return {"pid": child.pid, "state": "starting"}
+
+
+def wait_ready(folder, clock=time.monotonic, sleep=time.sleep, limit_s=1800):
+    """Until the pipeline is built, or it fails, or the process is gone."""
+    folder = Path(folder)
+    until = clock() + limit_s
+    while clock() < until:
+        server = stages.read_json(folder / "server.json") or {}
+        if server.get("state") == "ready":
+            return server
+        if server.get("state") == "failed":
+            raise RuntimeError(f"the model server could not build the pipeline: {server.get('error')}")
+        if server.get("pid") and not alive(server["pid"]):
+            raise RuntimeError("the model server stopped while loading: see serve/ltx25-i2v/serve.log")
+        sleep(1)
+    raise TimeoutError("the model server did not finish loading in time")
+
+
+def model_of(told):
+    return {name: told[name] for name in ("transformer", "text_encoder", "video_vae", "audio_vae", "upsampler",
+                                          "quantization")}
+
+
+def warm(run, inputs):
+    """The session's preparation: build the pipeline now, so the first job
+    finds it loaded."""
+    folder = (Path.cwd() / "ltx").resolve()
+    folder.mkdir(exist_ok=True)
+    model = model_of(settings(run.recipe, folder, inputs))
+    started = time.monotonic()
+    start_server(serve_folder(run.job), model)
+    server = wait_ready(serve_folder(run.job))
+    return {"server": "ltx_generate.py --serve", "pid": server.get("pid"), "build_s": server.get("build_s"),
+            "ready_after_s": round(time.monotonic() - started, 1)}
+
+
+def ask_server(folder, told, ident, clock=time.monotonic, sleep=time.sleep):
+    """One clip from the loaded pipeline: the request goes in, the answer
+    comes back. The model files are the session's, so a request for the
+    same model never reloads them."""
+    folder = Path(folder)
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", ident):
+        raise ValueError("unexpected request name")
+    start_server(folder, model_of(told))
+    # The work folder is the session's: an earlier job's clip is not this one.
+    Path(told["output"]).unlink(missing_ok=True)
+    reply = folder / "outbox" / f"{ident}.json"
+    reply.unlink(missing_ok=True)
+    (folder / "inbox").mkdir(parents=True, exist_ok=True)
+    stages.write_json(folder / "inbox" / f"{ident}.json", told)
+    started = clock()
+    while not reply.is_file():
+        server = stages.read_json(folder / "server.json") or {}
+        if server.get("state") == "failed":
+            raise RuntimeError(f"the model server could not build the pipeline: {server.get('error')}")
+        if server.get("pid") and not alive(server["pid"]):
+            raise RuntimeError("the model server stopped: see serve/ltx25-i2v/serve.log")
+        sleep(0.5)
+    answer = stages.read_json(reply) or {}
+    reply.unlink(missing_ok=True)
+    if not answer.get("ok"):
+        raise RuntimeError(f"the model server could not make the clip: {answer.get('error')}")
+    made = answer["report"]
+    if not Path(told["output"]).is_file():
+        raise RuntimeError("the model server answered without writing the clip")
+    Path(told["report"]).write_text(json.dumps(made, indent=2), encoding="utf-8")
+    facts = {"peak_vram_bytes": made.get("torch_peak_bytes"),
+             "peak_vram_source": "torch.cuda.max_memory_allocated in the session's model server, for this clip",
+             "timings": {"generate_s": round(clock() - started, 3)}, "gpu": made.get("gpu", ""),
+             "model_loaded": True}
+    return facts, made
+
+
 SCRIPT = anim.Script(
     __file__, __doc__,
     {"gpu": py_env.stage_gpu, "install": stage_install, "weights": stage_weights, "generate": stage_generate},
     product="video.mp4", needs=needs, check=check, python=py_env.python_for,
-    extra=lambda recipe: {"model": Path(FILES["transformer"]).name},
+    extra=lambda recipe: {"model": Path(FILES["transformer"]).name}, warm=warm,
 )
 main = SCRIPT.main
 
