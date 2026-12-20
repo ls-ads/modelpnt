@@ -198,3 +198,52 @@ connection setup, writing the file, checking SHA-256 and publishing the
 verified file. The session's elapsed time also includes allocation,
 boot, SSH and removal. Multiplying the session seconds by the hourly
 rate and dividing by 3600 gives an estimate of GPU charges.
+
+### Private native wheels on an RTX 4090 (experimental)
+
+This optional RunPod pilot leaves the default recipe alone. The separate stock
+image build compiles utils3d and the five TRELLIS packages from the pinned
+sources into wheels. Flash Attention retains its independently checked wheel.
+The archive contains executable code. Keep it private, review its provenance
+and license terms and pin the SHA-256 locally. Do not accept a pin supplied
+by an untrusted host. Model weights are separate.
+
+From the project root, generate a fresh build recipe once. The generator
+refuses to overwrite an existing work folder. The empty source.png satisfies
+the input schema and is never decoded. The build has no gated inputs.
+
+~~~text
+python -B recipes/trellis2-512/native_recipe.py build
+modelpnt --recipe target/trellis-native/build/recipe.ini batch plan --local-dir target/trellis-native/build --gpu "NVIDIA GeForce RTX 4090" --max-run-s 2400
+~~~
+
+Check the price, hard stop and cost limit before authorizing a batch run.
+Keep polling batch show until the CLI has collected both native-pack.zip and
+install-check.json into the batch ID folder and confirmed termination. The
+local transfer uses SSH. Allow time for collection before the hard stop.
+Compare the independently verified archive digest to the build receipt in
+environment.native_pack. The build and restore both run small CuMesh and
+FlexGEMM checks before reporting success.
+
+~~~text
+python -B recipes/trellis2-512/native_recipe.py SHA256 --pack target/trellis-native/build/BATCH_ID/native-pack.zip
+modelpnt --recipe target/trellis-native/SHA256/recipe.ini podsession plan --gpu "NVIDIA GeForce RTX 4090" --ssh-files --direct-weights --worker-https --worker-base-image --bucket BUCKET --prefix PREFIX --max-life-s 3600
+~~~
+
+Replace uppercase placeholders. Use the existing verified weights prefix.
+The CLI checks the pack before rental and sends it once into the preparation
+folder via SSH. The installer checks the outer digest, inventory, wheel hashes,
+pins, exact GPU, driver, CUDA, CPython, torch, platform and ABI. Incompatible
+bundles fail without switching to a source build. Restore skips the CUDA
+toolkit download and wheel compilation. It still installs Python, torch,
+other dependencies and the pinned TRELLIS source. Runtime JIT requirements,
+live transfer time and output equivalence remain unverified. Review the
+receipt and first validated GLB before relying on this path.
+
+The first isolated 4090 build completed and passed both GPU checks. Its
+54,297,800-byte bundle transferred to another 4090 over SSH in 16.84 s.
+During restore, pip processed all six local wheels and then tried to resolve
+o-voxel's direct Git dependency on CuMesh. The Pod disappeared before a
+final diagnosis or GLB. Local installs now use --no-deps --no-index to
+prevent transitive Git downloads. The revised path still needs a live
+restore and a quality comparison. No startup speedup is established.

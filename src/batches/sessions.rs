@@ -267,9 +267,22 @@ pub(crate) fn spec(args: &Value) -> Result<Spec> {
     );
     let hf_probe = args["hf_probe"] == true;
     let worker_https = args["worker_https"] == true;
+    let pack = job.recipe.pins.get("native_pack");
+    if let Some(pin) = pack {
+        ensure!(
+            resident(&job.recipe)
+                && ssh_files
+                && !hf_probe
+                && !job.prebuilt()
+                && pin.len() == 64
+                && pin.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && job.scripts.iter().any(|(name, _)| name == "trellis_pack.py"),
+            "native packs require a stock resident TRELLIS SSH session, pack helper and SHA-256 pin"
+        );
+    }
     ensure!(
-        !worker_https || (resident(&job.recipe) && ssh_files && job.prebuilt() && !hf_probe),
-        "private HTTPS needs prebuilt resident TRELLIS with --ssh-files and no HF probe"
+        !worker_https || (resident(&job.recipe) && ssh_files && (job.prebuilt() || pack.is_some()) && !hf_probe),
+        "private HTTPS needs prebuilt or native pack resident TRELLIS with --ssh-files and no HF probe"
     );
     let worker_base_image = args["worker_base_image"] == true;
     ensure!(
@@ -778,8 +791,29 @@ pub(super) fn session_files(detail: &Value, spec: &Spec) -> Vec<(String, String)
 
 // --- plan, start, show, stop -----------------------------------------------
 
+/// A separately trusted local bundle, never a path supplied by the worker.
+/// Check before planning, before rental and again before streaming the bytes.
+fn native_pack(job: &Job) -> Result<Option<(std::path::PathBuf, u64, String)>> {
+    let Some(pin) = job.recipe.pins.get("native_pack") else {
+        return Ok(None);
+    };
+    let path = std::path::Path::new(&job.recipe_path).with_file_name("native-pack.zip");
+    let meta = std::fs::symlink_metadata(&path).context("native pack unavailable")?;
+    ensure!(
+        meta.is_file() && (1..=2_u64 << 30).contains(&meta.len()),
+        "expected a regular native pack up to 2 GiB"
+    );
+    let (bytes, sha, _) = crate::inputs::digests(&path, false)?;
+    ensure!(
+        bytes == meta.len() && sha == *pin,
+        "native pack SHA-256 or size mismatch"
+    );
+    Ok(Some((path, bytes, sha)))
+}
+
 pub(super) fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, spec: &Spec) -> Result<Value> {
     let job = &spec.job;
+    let pack = native_pack(job)?;
     let offered = offers(runpod, job)?;
     let choice = choose(job, &offered)?;
     let gpu = &choice.chosen;
@@ -838,6 +872,7 @@ pub(super) fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, spec: &Spe
         },
         "least_cost_usd": ready_s.zip(job_s).map(|(ready, one)| at(ready + one + spec.idle_s as f64)),
         "weights": spec.weights(), "weights_prefix": job.prefix,
+        "native_pack": pack.map(|(_, bytes, sha)|json!({"bytes":bytes,"sha256":sha,"source":"ssh"})),
         "job_inputs": spec.job_inputs(),
         "worker_base_image":spec.worker_base_image,"worker_https":spec.worker_https, "job_params": job.recipe.params, "resident":resident(&job.recipe),
         "weight_transfer_reserve_s":resident(&job.recipe).then(|| transfer_reserve(spec.max_life_s())),
@@ -933,6 +968,24 @@ fn start_on(
     }
     if spec.ssh_files {
         ensure!(token.is_empty(), "SSH file sessions do not take a token");
+        if let Some((path, bytes, sha)) = native_pack(&spec.job)? {
+            let end = session.detail["work_stop_at_unix"]
+                .as_f64()
+                .context("missing session work deadline")?;
+            let timeout = weight_timeout(spec.max_life_s(), end - now())?;
+            let transfer = Instant::now();
+            outside.send(
+                pod,
+                &path,
+                &format!("{dir}/weights/native-pack.zip"),
+                bytes,
+                &sha,
+                timeout,
+            )?;
+            session.detail["weight_transfers"]["native-pack.zip"] = json!({
+                "source":"ssh","bytes":bytes,"sha256":sha,"elapsed_s":transfer.elapsed().as_secs_f64()
+            });
+        }
         for weight in &spec.job.recipe.fetch {
             let path = weight_path(weight)?;
             if spec.direct_weights
@@ -1024,6 +1077,7 @@ pub(super) fn start(
 ) -> Result<Value> {
     let asked = Instant::now();
     let job = &spec.job;
+    native_pack(job)?;
     let probe_size = spec.hf_probe.then(|| super::direct::probe_size(ops, job)).transpose()?;
     let survey = if spec.hf_probe { None } else { job.survey(ops)? };
     let token = if spec.ssh_files {

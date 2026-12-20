@@ -196,6 +196,21 @@ fn job(args: &Value) -> Result<Job> {
             local::Transfer::read(dir.as_str().context("expected local directory")?, &recipe)
         })
         .transpose()?;
+    if let Some(pin) = recipe.pins.get("native_pack") {
+        ensure!(
+            (pin == "build") == local.is_some(),
+            "build a native pack via local batch and restore it via SSH session"
+        );
+        if pin == "build" {
+            ensure!(
+                recipe.params.get("stop_after").is_some_and(|v| v == "install")
+                    && recipe.runpod_image.is_none()
+                    && recipe.outputs == ["install-check.json", "native-pack.zip"]
+                    && scripts.iter().any(|(name, _)| name == "trellis_pack.py"),
+                "expected an install-only native pack build on the stock image"
+            );
+        }
+    }
     let expect_hourly = text("expect_hourly").map(str::parse::<f64>).transpose()?;
     ensure!(
         expect_hourly.is_none_or(|p| p.is_finite() && p > 0.),
@@ -383,6 +398,15 @@ struct Choice {
 /// newer than the build, or one whose generation is not known, is never
 /// chosen and is refused when named.
 fn choose(job: &Job, offers: &[GpuType]) -> Result<Choice> {
+    if job.recipe.pins.contains_key("native_pack") {
+        let target = "NVIDIA GeForce RTX 4090";
+        ensure!(
+            job.recipe.name == "trellis2-512"
+                && job.recipe.runpod_gpus == [target]
+                && job.gpu.as_deref().is_none_or(|gpu| gpu == target),
+            "native packs require the exact TRELLIS RTX 4090 target"
+        );
+    }
     let need = job.recipe.min_vram_gb;
     let limit = job.recipe.max_cuda_capability;
     let allowed = &job.recipe.runpod_gpus;
@@ -961,6 +985,10 @@ pub(crate) fn recorded(ops: &Ops) -> Result<Vec<Value>> {
 
 /// What a confirmed run would create and cost. Spends and changes nothing.
 fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job) -> Result<Value> {
+    ensure!(
+        !job.recipe.pins.contains_key("native_pack") || job.local.is_some(),
+        "a native pack restore requires an SSH session"
+    );
     let offered = offers(runpod, job)?;
     let choice = choose(job, &offered)?;
     let gpu = &choice.chosen;
@@ -1100,6 +1128,10 @@ fn boot(
 
 fn run(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, job: &Job, time: Duration) -> Result<Value> {
     let asked = Instant::now();
+    ensure!(
+        !job.recipe.pins.contains_key("native_pack") || job.local.is_some(),
+        "a native pack restore requires an SSH session"
+    );
     // Everything that can be refused before a Pod exists is refused first.
     let survey = job.survey(ops)?;
     let token = if job.local.is_some() {

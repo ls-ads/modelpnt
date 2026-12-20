@@ -685,3 +685,52 @@ fn series_checks_every_cutout_before_admission() {
     std::fs::write(&path, b"broken").unwrap();
     assert!(series_sources(&args, &extra).is_err());
 }
+
+#[test]
+fn native_pack_checks_before_rental_and_sends_over_ssh_once() {
+    let dir = tempfile_dir::Dir::new();
+    let recipe = dir.path().join("recipe.ini");
+    let pack = dir.path().join("native-pack.zip");
+    let sha = format!("{:x}", Sha256::digest(b"verified wheel pack"));
+    let base = include_str!("../../../recipes/trellis2-512/recipe.ini")
+        .split("\n[fetch]")
+        .next()
+        .unwrap()
+        .lines()
+        .filter(|s| {
+            !s.starts_with("runpod_image = ")
+                && !s.starts_with("support = ")
+                && !s.starts_with("inputs = ")
+                && !s.starts_with("gated = ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(
+            "[batch]",
+            &format!("[batch]\nsupport = trellis_pack.py\ninputs = source.png\ngated =\nrunpod_gpus = {RTX4090}"),
+        );
+    for name in ["run.py", "trellis_pack.py"] {
+        std::fs::write(dir.path().join(name), b"# fixture").unwrap();
+    }
+    std::fs::write(&recipe, format!("{base}\nnative_pack = {sha}\n[params]\nsession_pipeline = resident\nbackground = alpha-only\nstop_after = none\nseed = 42\ndecimation_target = 700\ntexture_size = 512\n")).unwrap();
+    let world = world_as("cli:script", &[(STORAGE_TOKEN, "")]);
+    let pod = Pod::new();
+    let mut args =
+        session_args(json!({"recipe": recipe,"ssh_files":true,"worker_https":true,"worker_base_image":true}));
+    let pilot = spec(&args).unwrap();
+    assert!(plan(&world.ops, &world.runpod, &pod, &pilot).is_err());
+    std::fs::write(&pack, b"wrong").unwrap();
+    assert!(start(&world.ops, &world.runpod, &pod, &pilot, Duration::ZERO).is_err());
+    assert!(pod.calls.borrow().is_empty());
+    std::fs::write(&pack, b"verified wheel pack").unwrap();
+    let preview = plan(&world.ops, &world.runpod, &pod, &pilot).unwrap();
+    assert_eq!(preview["native_pack"]["sha256"], sha);
+    let result = start(&world.ops, &world.runpod, &pod, &pilot, Duration::ZERO).unwrap();
+    assert_eq!(result["state"], "running");
+    assert_eq!(pod.sent("/weights/native-pack.zip").len(), 1);
+    assert!(pod.calls.borrow().iter().all(|(token, _)| token.is_empty()));
+    args["gpu"] = json!("NVIDIA A40");
+    assert!(plan(&world.ops, &world.runpod, &pod, &spec(&args).unwrap()).is_err());
+    args["ssh_files"] = json!(false);
+    assert!(spec(&args).is_err());
+}
