@@ -63,6 +63,29 @@ class TrialTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             generate.instrument("changed", "onnx", False)
 
+    def test_synthetic_job_requires_pins_and_creates_no_storage_client(self):
+        from tools.trellis_accel import synthetic
+        config = self.root / "config.json"
+        config.write_bytes(b'{"hidden_size":1024,"num_register_tokens":4}')
+        extractor = self.root / "extractor.py"
+        extractor.write_bytes(b"pass")
+        out = self.root / "test"
+        with self.assertRaisesRegex(ValueError, "config"):
+            synthetic.generate(config, extractor, out)
+        raw = config.read_bytes()
+        pin = hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
+        with patch.object(synthetic,"CONFIG_BLOB",pin):
+            with self.assertRaisesRegex(ValueError, "extractor"):
+                synthetic.generate(config, extractor, out)
+            with patch.object(synthetic,"EXTRACTOR_SHA",hashlib.sha256(b"pass").hexdigest()):
+                digest = synthetic.generate(config, extractor, out)
+                with self.assertRaises(FileExistsError):
+                    synthetic.generate(config, extractor, out)
+        code = (out / "pilot.py").read_bytes()
+        self.assertEqual(digest,hashlib.sha256(code).hexdigest())
+        self.assertNotIn(b"storage.googleapis.com",code)
+        self.assertIn(b"DINO_SYNTHETIC",code)
+
     def test_fixed_encoder_preserves_grid_and_normalizes_channels(self):
         from unittest.mock import Mock
         torch, model, pixels = Mock(), Mock(), Mock()

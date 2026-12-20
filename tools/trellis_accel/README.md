@@ -38,7 +38,7 @@ Check remaining work time before submitting. Always stop the isolated Pod after 
 
 ## Measurement
 
-The pinned [upstream extractor](https://github.com/microsoft/TRELLIS.2/blob/75fbf0183001ed9876c8dbb35de6b68552ee08bd/trellis2/modules/image_feature_extractor.py) receives a normalized FP32 GPU image of shape 1 Ã— 3 Ã— 512 Ã— 512. The graph returns all 1,029 tokens of width 1,024. It exports the original `extract_features` call using torch 2.6 legacy ONNX export, opset 17. ONNX Runtime uses CUDA I/O binding with CPU fallback disabled. TensorRT 10 builds a mixed FP16 engine on this GPU from the same graph with FP32 boundaries. The engine is only held in memory, and the temporary ONNX directory is removed on normal exit. Treat all working directories as sensitive even after an interrupted run. Never redistribute model graphs, caches or engines.
+The pinned [upstream extractor](https://github.com/microsoft/TRELLIS.2/blob/75fbf0183001ed9876c8dbb35de6b68552ee08bd/trellis2/modules/image_feature_extractor.py) receives a normalized FP32 GPU image of shape 1 Ãƒâ€” 3 Ãƒâ€” 512 Ãƒâ€” 512. The graph returns all 1,029 tokens of width 1,024. It exports the original `extract_features` call using torch 2.6 legacy ONNX export, opset 17. ONNX Runtime uses CUDA I/O binding with CPU fallback disabled. TensorRT 10 builds a mixed FP16 engine on this GPU from the same graph with FP32 boundaries. The engine is only held in memory, and the temporary ONNX directory is removed on normal exit. Treat all working directories as sensitive even after an interrupted run. Never redistribute model graphs, caches or engines.
 
 Inspect `result.json` under `generate_timings.encoder`. The first call includes setup and validation, so it is unsuitable for a warm throughput claim. The report keeps installation times, export and engine construction times, GPU, software versions, 15 synchronized CUDA event samples summarized by median and maximum after four warmups, parity scores, decision and fallback stage. Initial settings permit a candidate only if both the real tensor and its horizontal flip have matching shape, dtype and device, finite values, cosine similarity at least 0.9999, relative L2 error at most 0.01 and maximum absolute error at most 0.1. Median candidate latency must be at least 10 percent lower. These are experimental thresholds. They cannot establish final mesh equivalence or generalization.
 
@@ -58,3 +58,25 @@ precomputed rotary grid for the pinned shape. It checks the resulting torch
 module against the original features before export. The provider declined
 creation of the follow-up test pod. No revised encoder speed or parity
 result on the target GPU is claimed. Do not enable accelerated jobs by default.
+
+## Synthetic encoder check
+
+For an independent graph conversion check, use the pinned DINOv3 model
+configuration and the exact upstream extractor from the linked revision.
+The generator requires the original on-disk Git blob bytes without line
+ending normalization. It checks both pins and emits a private disposable
+script. Keep the generated script out of source control.
+
+~~~console
+python -B tools/trellis_accel/synthetic.py PATH_TO_DINO_CONFIG PATH_TO_UPSTREAM_EXTRACTOR
+~~~
+
+The script in `target/synthetic-encoder/pilot.py` builds a seeded random
+encoder of the same shape. Use the modelpnt session plan for one A100
+standard session, lifetime 1800 seconds, with an exclusive detached code
+job limited to 1650 seconds. No storage bucket, uploaded checkpoint, user
+image or provider credential is needed. Review billing and obtain approval
+before a session start. Inspect the job log through modelpnt colab show.
+A DINO_SYNTHETIC record indicates a completed probe. Check each candidate's
+status, gate and phase separately. Numerical or timing measurements from
+this test cannot establish trained-checkpoint or RTX 4090 performance.
