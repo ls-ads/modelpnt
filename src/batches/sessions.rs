@@ -805,11 +805,29 @@ name, driver = (part.strip() for part in device.split(","))
 print(json.dumps(dict(gpu=name, driver=driver, arch=platform.machine(), libc=platform.libc_ver())))
 "#;
 
+const QUALIFY_CUDA124: &str = concat!(
+    include_str!("../../recipes/trellis2-512/native_driver.py"),
+    "\nprint(json.dumps(probe()))\n"
+);
+
 fn native_host(job: &Job) -> Result<Option<Value>> {
     let params = &job.recipe.params;
-    if !["native_driver", "native_glibc", "native_python"]
-        .iter()
-        .any(|key| params.contains_key(*key))
+    let qualify = match params.get("native_driver_policy").map(String::as_str) {
+        Some("cuda124") => {
+            ensure!(
+                job.scripts.iter().any(|(name, _)| name == "native_driver.py")
+                    && job.recipe.pins.get("cuda").is_some_and(|cuda| cuda == "12.4"),
+                "CUDA 12.4 qualification needs its native driver helper and matching pins"
+            );
+            true
+        }
+        None | Some("exact") => false,
+        _ => bail!("unknown native driver policy"),
+    };
+    if !qualify
+        && !["native_driver", "native_glibc", "native_python"]
+            .iter()
+            .any(|key| params.contains_key(*key))
     {
         return Ok(None);
     }
@@ -830,7 +848,7 @@ fn native_host(job: &Job) -> Result<Option<Value>> {
         "expected a CPython 3.10 patch"
     );
     Ok(Some(json!({
-        "driver": version("native_driver", 2..=3)?,
+        "qualify":qualify, "driver": version("native_driver", 2..=3)?,
         "libc": ["glibc",version("native_glibc", 2..=2)?],
         "gpu":"NVIDIA GeForce RTX 4090", "arch":"x86_64"
     })))
@@ -838,6 +856,12 @@ fn native_host(job: &Job) -> Result<Option<Value>> {
 
 fn check_native_host(expected: &Value, actual: &Value) -> Result<()> {
     for field in ["gpu", "arch", "libc", "driver"] {
+        if field == "driver" && expected["qualify"] == true {
+            if actual["qualified"] != true || actual["driver_api"].as_u64().unwrap_or(0) < 12040 {
+                return Err(PrepareFailure("native CUDA 12.4 check failed before transfer".into()).into());
+            }
+            continue;
+        }
         if actual[field] != expected[field] {
             return Err(PrepareFailure(format!("native pack host mismatch at {field} before transfer")).into());
         }
@@ -1026,8 +1050,13 @@ fn start_on(
         ensure!(token.is_empty(), "SSH file sessions do not take a token");
         if let Some((path, bytes, sha)) = native_pack(&spec.job)? {
             if let Some(expected) = native_host(&spec.job)? {
+                let program = if expected["qualify"] == true {
+                    QUALIFY_CUDA124
+                } else {
+                    NATIVE_HOST
+                };
                 let actual = outside
-                    .python(pod, "", NATIVE_HOST)
+                    .python(pod, "", program)
                     .and_then(|text| colab_jobs::launcher_line(&text))
                     .map_err(|_| PrepareFailure("native host probe failed before transfer".into()))?;
                 check_native_host(&expected, &actual)?;

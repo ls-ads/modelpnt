@@ -774,6 +774,31 @@ fn native_pack_checks_before_rental_and_sends_over_ssh_once() {
     assert!(!format!("{err:#}").contains("private information"));
     assert!(wrong.sent("/weights/").is_empty());
     assert!(mismatch.account.lock().unwrap().pods.is_empty());
+    let qualified = checked.replace(
+        "support = trellis_pack.py",
+        "support = trellis_pack.py, native_driver.py",
+    ) + "native_driver_policy = cuda124\n";
+    std::fs::write(dir.path().join("native_driver.py"), b"# fixture").unwrap();
+    std::fs::write(&recipe, &qualified).unwrap();
+    let cuda = spec(&args).unwrap();
+    let trial = world_as("cli:script", &[(STORAGE_TOKEN, "")]);
+    let other = Pod::new();
+    other.status.borrow_mut()["host"] = host.clone();
+    other.status.borrow_mut()["host"]["driver"] = json!("580.10");
+    other.status.borrow_mut()["host"]["driver_api"] = json!(12030);
+    other.status.borrow_mut()["host"]["qualified"] = json!(false);
+    assert!(start(&trial.ops, &trial.runpod, &other, &cuda, Duration::ZERO).is_err());
+    assert!(other.sent("/weights/").is_empty());
+    assert!(trial.account.lock().unwrap().pods.is_empty());
+    let capable = world_as("cli:script", &[(STORAGE_TOKEN, "")]);
+    other.status.borrow_mut()["host"]["driver_api"] = json!(13000);
+    other.status.borrow_mut()["host"]["qualified"] = json!(true);
+    assert_eq!(
+        start(&capable.ops, &capable.runpod, &other, &cuda, Duration::ZERO).unwrap()["state"],
+        "running"
+    );
+    assert_eq!(other.sent("/weights/native-pack.zip").len(), 1);
+    std::fs::write(&recipe, &checked).unwrap();
     pod.status.borrow_mut()["host"] = host;
     let result = start(&world.ops, &world.runpod, &pod, &pilot, Duration::ZERO).unwrap();
     assert_eq!(result["state"], "running");

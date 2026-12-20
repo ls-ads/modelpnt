@@ -208,6 +208,10 @@ class Pack:
         if mode not in ("serial", "parallel") or (mode == "parallel" and not self.restoring):
             raise ValueError("parallel installation requires a native restore")
         self.parallel = mode == "parallel"
+        policy = self.recipe.get("params", {}).get("native_driver_policy", "exact")
+        if policy not in ("exact", "cuda124") or (policy != "exact" and not self.restoring):
+            raise ValueError("unsupported native driver policy")
+        self.qualify_driver = policy == "cuda124"
         self.out = run.out
         self.path = inputs / NAME if self.restoring else run.out / NAME
         if self.restoring and not re.fullmatch(r"[a-f0-9]{64}", self.pin):
@@ -221,10 +225,19 @@ class Pack:
         self.phase("native")
         start = time.monotonic()
         target = fingerprint(self.recipe, output)
+        expected = target
+        qualification = {}
+        if self.qualify_driver:
+            from native_driver import qualify
+            driver = self.recipe["params"]["native_driver"]
+            qualification["driver_qualification"] = qualify(target["target"], driver)
+            # Compare the source driver's version against the trusted manifest.
+            # Keep the actual observed fingerprint intact for the receipt.
+            expected = dict(target, target=dict(target["target"], driver=driver))
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
             directory = Path(tmp)
             if self.restoring:
-                paths = restore(self.path, self.pin, directory, target)
+                paths = restore(self.path, self.pin, directory, expected)
                 verified = time.monotonic()
                 env.pip(*paths, options=("--no-deps", "--no-index", "--only-binary=:all:"), call=call)
             else:
@@ -238,7 +251,7 @@ class Pack:
                         bundle.write(directory / role / item["name"], item["name"])
                 if self.path.stat().st_size > MAX_PACK:
                     raise ValueError("native pack exceeds limit")
-        return {"mode": "restore" if self.restoring else "build", "bytes": self.path.stat().st_size,
+        return {**qualification, "mode": "restore" if self.restoring else "build", "bytes": self.path.stat().st_size,
                 "sha256": self.pin if self.restoring else stages.sha256(self.path), "fingerprint": target,
                 "verify_unpack_s": round(verified - start, 3) if self.restoring else None,
                 "native_s": round(time.monotonic() - start, 3), "smoke": "passed"}

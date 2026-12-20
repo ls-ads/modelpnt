@@ -13,6 +13,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "batch_common")]
 import native_recipe
+import native_driver
 import recipe_job
 import run
 import stages
@@ -65,6 +66,60 @@ class TestNative(unittest.TestCase):
         self.assertEqual(self.calls[1][-1], pack.SMOKE)
         compile(pack.SMOKE, "<smoke>", "exec")
         compile(pack.PROBE, "<probe>", "exec")
+
+    def test_cuda124_driver_gate(self):
+        for version in ("550.54.15", "555.30", "595.112.07"):
+            self.assertTrue(native_driver.compatible(version, 12040, "8.9"))
+        for version in ("550.54.14", "549.100", "550.54", "555.x", "0000.555"):
+            self.assertFalse(native_driver.compatible(version, 13000, "8.9"))
+        self.assertFalse(native_driver.compatible("595.112.07", 12030, "8.9"))
+        self.assertFalse(native_driver.compatible("595.112.07", 13000, "9.0"))
+        with mock.patch.object(native_driver.subprocess, "check_output", return_value=b"GPU, 595.112.07, 8.9"), \
+                mock.patch.object(native_driver.platform, "libc_ver", return_value=("glibc", "2.39")), \
+                mock.patch.object(native_driver.platform, "machine", return_value="x86_64"), \
+                mock.patch.object(native_driver.ctypes, "CDLL") as library:
+            library.return_value.cuInit.return_value = 1
+            self.assertRaises(RuntimeError, native_driver.probe)
+            library.return_value.cuInit.return_value = 0
+            versions = iter((12030, 12040))
+
+            def get_version(pointer):
+                native_driver.ctypes.cast(pointer, native_driver.ctypes.POINTER(native_driver.ctypes.c_int))[0] = next(versions)
+                return 0
+
+            library.return_value.cuDriverGetVersion.side_effect = get_version
+            self.assertFalse(native_driver.probe()["qualified"])
+            result = native_driver.probe()
+            self.assertEqual(result["driver_api"], 12040)
+            self.assertTrue(result["qualified"])
+
+    def test_qualified_host_still_checks_all_other_pins_and_runs_smoke(self):
+        pin = self.build().pin
+        path = native_recipe.generate(pin, self.root, pack=self.bundle, qualify_cuda124=True)
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg.read(path / "recipe.ini")
+        self.assertIn("native_driver.py", cfg["batch"]["support"])
+        self.assertTrue((path / "native_driver.py").is_file())
+        exact = run.install_key(self.recipe)
+        self.recipe["params"].update(cfg["params"])
+        self.assertNotEqual(exact, run.install_key(self.recipe))
+        candidate = pack.Pack(self.run, self.root)
+        host = dict(driver="580.10", arch="x86_64", gpu=TARGET["gpu"], libc=TARGET["libc"],
+                    driver_api=13000, qualified=True)
+        target = dict(TARGET, driver=host["driver"])
+        with mock.patch.object(native_driver, "probe", return_value=host):
+            for change in ({"python": "3.10.18"}, {"torch": "2.7.0"}, {"cuda": "12.5"}, {"cc": [9, 0]},
+                           {"driver": "555.30"}, {"abi": "other"}, {"cxx11": True}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    candidate.install(pack.ROLES, self.fake_call, lambda _: json.dumps(dict(target, **change)).encode())
+            self.assertFalse(self.calls)
+            receipt = candidate.install(pack.ROLES, self.fake_call, lambda _: json.dumps(target).encode())
+        self.assertEqual(self.calls[-1][-1], pack.SMOKE)
+        self.assertEqual(receipt["fingerprint"]["target"], target)
+        self.assertEqual(receipt["driver_qualification"], dict(policy="cuda124", archive_driver=TARGET["driver"],
+                                                               runtime_driver="580.10", driver_api=13000))
+        with self.assertRaises(ValueError):
+            native_recipe.generate("build", self.root, qualify_cuda124=True)
 
     def test_incompatible_packs_never_install(self):
         candidate = self.build()

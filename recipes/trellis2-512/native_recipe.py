@@ -47,12 +47,16 @@ def host_pins(pack, wanted, pins):
             raise ValueError("invalid native manifest") from error
 
 
-def generate(pin, root=ROOT, parallel=False, pack=None):
+def generate(pin, root=ROOT, parallel=False, pack=None, qualify_cuda124=False):
     build = pin == "build"
     if not build and not re.fullmatch(r"[a-f0-9]{64}", pin):
         raise ValueError("expected build or a trusted SHA-256 digest")
     if parallel and build:
         raise ValueError("parallel is only for restore")
+    if qualify_cuda124:
+        if build:
+            raise ValueError("driver qualification requires a restore")
+        root = root / "cuda124"
     folder = root / "parallel" / pin if parallel else root / pin
     recipe = configparser.ConfigParser(interpolation=None)
     recipe.read(HERE / "recipe.ini", encoding="utf-8")
@@ -65,6 +69,9 @@ def generate(pin, root=ROOT, parallel=False, pack=None):
     del settings["runpod_image"]
     settings["runpod_gpus"] = "NVIDIA GeForce RTX 4090"
     support = [s.strip() for s in settings["support"].split(",")] + ["trellis_pack.py"]
+    if qualify_cuda124:
+        support.append("native_driver.py")
+        recipe["params"]["native_driver_policy"] = "cuda124"
     for script in [settings["entry"], *support]:
         shutil.copyfile(HERE / script, folder / Path(script).name)
     settings["support"] = ", ".join(Path(script).name for script in support)
@@ -92,9 +99,10 @@ def main():
     parser.add_argument("pin", help="build or the trusted SHA-256 of a private bundle")
     parser.add_argument("--pack", type=Path, help="native-pack.zip collected from a trusted build")
     parser.add_argument("--parallel", action="store_true", help="overlap checkout and binary downloads on restore")
+    parser.add_argument("--qualify-cuda124", action="store_true", help="evaluate another CUDA 12.4-capable driver")
     args = parser.parse_args()
     try:
-        folder = generate(args.pin, parallel=args.parallel, pack=args.pack)
+        folder = generate(args.pin, parallel=args.parallel, pack=args.pack, qualify_cuda124=args.qualify_cuda124)
     except ValueError as error:
         parser.error(str(error))
     print(folder / "recipe.ini")

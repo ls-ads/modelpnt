@@ -295,7 +295,50 @@ checks are still required before inference.
 An offline check used the original private archive with Python 3.10.18,
 glibc 2.39 and driver 595.112.07. A simulated incompatible host was removed
 before sending any weight files. The updated profile passed a read-only
-Secure RTX 4090 plan. Live host compatibility remains unverified.
+Secure RTX 4090 plan.
+
+In a subsequent live preflight, the Secure RTX 4090's driver differed
+from the private archive. The CLI terminated the pod before staging any
+weight or archive bytes. This confirms the exact-match refusal path.
+It does not identify the cause of earlier interruptions.
+
+### Optional CUDA 12.4 driver evaluation
+
+The [RunPod API schema](https://docs.runpod.io/api-reference/openapi.json)
+lists allowed CUDA versions for GPU pods. It does not document selection of
+an exact driver build. A matching GPU name alone is insufficient.
+
+For a separate wheel evaluation, generate a new profile with the command
+below. Use the generated recipe path for a fresh plan with its own ledger,
+prefix, lifetime and price limit. The normal profile still requires the
+original driver.
+
+~~~console
+python -B recipes/trellis2-512/native_recipe.py SHA256 --pack PATH/native-pack.zip --parallel --qualify-cuda124
+~~~
+
+The generated path is `target/trellis-native/cuda124/parallel/SHA256/recipe.ini`.
+Only this profile may qualify a different driver. It requires the same
+RTX 4090, SM 8.9, x86-64 and glibc. It uses 550.54.15 as a conservative
+Linux floor from [NVIDIA's CUDA 12.4 Update 1 release notes, table 3](https://docs.nvidia.com/cuda/archive/12.4.1/cuda-toolkit-release-notes/).
+Before staging large files, a fixed probe initializes CUDA and requires
+[cuDriverGetVersion](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__VERSION.html)
+to report at least 12040. The installer repeats the checks, compares the
+observed runtime with the full archive fingerprint except for the separately
+checked driver and runs the existing native smoke tests. A changed Python,
+torch, CUDA toolkit, C++ ABI, device or recipe identity still fails.
+
+The archive driver remains bound to the trusted manifest. On a successful
+run, inspect `environment.native_pack.driver_qualification` for both drivers
+and the observed CUDA driver API version. The runtime fingerprint records
+the actual host. Successful native checks alone cannot establish rendering
+or performance equivalence. Validate a cold and a warm GLB on the new
+driver before drawing conclusions. This option covers private native wheels
+only. It does not authorize engine reuse or change the default launcher.
+
+Offline tests covered driver boundaries, initialization failure, ABI
+mismatches, pre-transfer refusal and retention of both version records.
+Live evaluation of a different driver remains unverified.
 
 ## Parallel dependency restore pilot
 
