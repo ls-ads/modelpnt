@@ -137,3 +137,40 @@ Only the largest is kept, not every piece above some share of it: a stray plate 
 Pins come from an earlier private worker script, this repository's earlier worker and upstream's `setup.sh` at the pinned commit.
 
 Tests: `python -B -m unittest discover -s recipes/trellis2-512`
+
+## Direct weight downloads for resident sessions
+
+Add `--direct-weights` to both `podsession plan` and `podsession start`
+with `--ssh-files`. This opt-in applies to the resident TRELLIS pipeline.
+Use the same recipe, staged weights prefix, GPU and limits for both calls.
+Use `--expect-hourly` with the quoted price to check it before creation
+and again on the allocated Pod. A mismatched allocation is removed.
+
+    modelpnt podsession plan --recipe recipes/trellis2-512/recipe.ini --bucket BUCKET --prefix art/transfer-test --weights-prefix art/staged --ssh-files --direct-weights --max-life-s 1200 --idle-s 60 --first-job-grace-s 0
+
+Direct mode requires a verified staged copy under the weights prefix.
+It refuses to stage missing files automatically. Keep the verified local
+cache for SSH fallback. A cold cache may still download to this machine
+before allocation. Tiny files and Git blob pins continue to use SSH.
+For files of at least 8 MiB with a SHA-256 pin, the order is:
+
+1. The local Hub client requests a download link at the pinned revision.
+   A separate HTTPS download host can serve the Pod without the Hub key.
+2. If unavailable, Google Security Token Service exchanges a local storage
+   credential (or the configured Google key command) for a short-lived
+   credential restricted to reading one staged object. Unsupported
+   credentials skip this route. Cloud Storage reads and egress may cost
+   extra and are outside the GPU cost cap.
+3. The original verified file streams over SSH with the remaining time.
+
+The receiver takes the request on SSH stdin. It refuses redirects and
+checks size and SHA-256 before publishing. The source credential stays
+local. Temporary links and delegated tokens are sensitive and should
+never be logged. Each HTTPS receiver gets at most 200 seconds and half
+the remaining transfer window. A failed SSH control channel ends the
+attempt. No route extends the session lifetime.
+
+Read `weight_transfers` on the session for the source, skipped or failed
+routes, bytes, digest and elapsed seconds. The measurement includes
+authorization and any failed paths. Use a separate prefix for each
+test. Stop the session after the test. No inference job is required.

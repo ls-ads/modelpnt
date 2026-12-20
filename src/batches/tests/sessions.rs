@@ -613,3 +613,17 @@ fn resident_weight_transfer_reserves_work_time_and_never_renews_the_deadline() {
     assert!(weight_timeout(3600, -1.).is_err());
     assert_eq!(weight_timeout(1200, 650.).unwrap().as_secs(), 350);
 }
+
+#[test]
+fn direct_weights_require_resident_ssh_and_recheck_the_hourly_price() {
+    assert!(spec(&session_args(json!({"ssh_files":true,"direct_weights":true}))).is_err());
+    let recipe = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/trellis2-512/recipe.ini");
+    let args = session_args(json!({"recipe":recipe,"ssh_files":true,"direct_weights":true}));
+    assert!(spec(&args).is_ok());
+    let world = world();
+    let pod = Pod::new();
+    let wrong = spec(&session_args(json!({"expect_hourly":"0.00001","ssh_files":true}))).unwrap();
+    let error = start(&world.ops, &world.runpod, &pod, &wrong, Duration::ZERO).unwrap_err();
+    assert!(error.to_string().contains("price changed"));
+    assert!(world.created().is_empty());
+}

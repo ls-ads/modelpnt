@@ -729,6 +729,7 @@ fn job_file(detail: &Value, recipe: &BatchRecipe, entry: &str) -> Value {
     file
 }
 
+mod direct;
 mod local;
 
 /// One run as the ledger knows it: what its latest record says.

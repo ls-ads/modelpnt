@@ -452,7 +452,7 @@ const RUN_BATCH_PARAMS: [Param; 10] = [
 const PODSESSION_ID: Param = must("session_id", TEXT, "The session_id start_podsession returned.");
 const PODJOB_ID: Param = must("job_id", TEXT, "The job_id run_podjob returned.");
 /// What a RunPod session is: the same for its plan and for its start.
-const PODSESSION_PARAMS: [Param; 12] = [
+const PODSESSION_PARAMS: [Param; 14] = [
     INPUT_RECIPE,
     INPUT_BUCKET,
     p(
@@ -520,8 +520,18 @@ const PODSESSION_PARAMS: [Param; 12] = [
         Kind::Bool,
         "Transfer files over SSH with all bucket credentials local. Use podjob wait to collect before idle shutdown.",
     ),
+    p(
+        "direct_weights",
+        Kind::Bool,
+        "Resident SSH only. Try direct Hugging Face and object-scoped Cloud Storage downloads before SSH. Network egress can cost extra.",
+    ),
+    p(
+        "expect_hourly",
+        TEXT,
+        "Require this exact GPU price in USD per hour before starting.",
+    ),
 ];
-const START_PODSESSION_PARAMS: [Param; 13] = [
+const START_PODSESSION_PARAMS: [Param; 15] = [
     PODSESSION_PARAMS[0],
     PODSESSION_PARAMS[1],
     PODSESSION_PARAMS[2],
@@ -534,6 +544,8 @@ const START_PODSESSION_PARAMS: [Param; 13] = [
     PODSESSION_PARAMS[9],
     PODSESSION_PARAMS[10],
     PODSESSION_PARAMS[11],
+    PODSESSION_PARAMS[12],
+    PODSESSION_PARAMS[13],
     CONFIRM,
 ];
 /// The states `list_tasks` filters by: the worker's, and `unsent` for a

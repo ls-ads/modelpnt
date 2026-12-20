@@ -109,6 +109,7 @@ impl Buckets for LiveBuckets<'_> {
 /// A session as asked for, before anything is asked of RunPod.
 pub(crate) struct Spec {
     ssh_files: bool,
+    direct_weights: bool,
     /// The recipe, the GPU choice and the weights prefix, as a batch run of
     /// the same recipe would have them, with the lifetime as its limit.
     job: Job,
@@ -206,7 +207,7 @@ pub(crate) fn spec(args: &Value) -> Result<Spec> {
     );
     let job = batch_job(&json!({
         "recipe": args["recipe"], "bucket": args["bucket"], "prefix": weights_prefix,
-        "max_run_s": max_life_s, "gpu": args["gpu"], "secure": args["secure"], "countries": args["countries"],
+        "expect_hourly":args["expect_hourly"], "max_run_s": max_life_s, "gpu": args["gpu"], "secure": args["secure"], "countries": args["countries"],
     }))?;
     ensure!(
         job.scripts
@@ -248,7 +249,13 @@ pub(crate) fn spec(args: &Value) -> Result<Spec> {
             super::local::flat(name)?;
         }
     }
+    let direct_weights = args["direct_weights"] == true;
+    ensure!(
+        !direct_weights || (ssh_files && resident(&job.recipe)),
+        "direct weights require a resident TRELLIS SSH session"
+    );
     Ok(Spec {
+        direct_weights,
         ssh_files,
         job,
         prefix: prefix.to_string(),
@@ -312,6 +319,8 @@ impl Record {
     fn session_summary(&self) -> Value {
         let mut shown = json!({"state": self.state(), "requested": rfc3339(self.time), "overdue": self.overdue()});
         for key in [
+            "direct_weights",
+            "weight_transfers",
             "ssh_files",
             "session_id",
             "pod_id",
@@ -736,6 +745,14 @@ pub(super) fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, spec: &Spe
     let balance = outside.balance_usd().ok();
     let (ready_s, job_s) = measured(ops, &job.recipe.name)?;
     let per_hour = gpu.usd_per_hour;
+    let mut staging = job.staging_plan(ops);
+    if spec.direct_weights
+        && let Some(details) = staging.as_mut().filter(|v| v.is_object())
+    {
+        details["note"] = json!(
+            "Requires verified staging before start. Large pinned weights can download directly on the Pod. Other files use SSH."
+        );
+    }
     let at = |seconds: f64| cents_up(per_hour * seconds / 3600.0);
     Ok(json!({
         "recipe": job.recipe.summary(),
@@ -767,14 +784,15 @@ pub(super) fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, spec: &Spe
         "job_inputs": spec.job_inputs(),
         "job_params": job.recipe.params, "resident":resident(&job.recipe),
         "weight_transfer_reserve_s":resident(&job.recipe).then(|| transfer_reserve(spec.max_life_s())),
-        "staging": job.staging_plan(ops),
+        "staging": staging,
         "boot": BOOT_NOTE,
         "image": job.image(), "disk_gb": job.disk_gb(),
         "volume": "none: the staged files are fetched to the container disk, which ends with the Pod",
         "bucket": job.bucket, "prefix": spec.prefix,
         "pod_name": named("session", &job.recipe.name, "ps-ID", now() + spec.max_life_s() as f64),
         "ssh_files":spec.ssh_files,
-        "token": if spec.ssh_files {"No storage credentials on the Pod. This machine verifies staged weights before creation and streams files over SSH. Use podjob wait before idle shutdown to save outputs locally."}else{TOKEN_NOTE},
+        "direct_weights":spec.direct_weights,
+        "token": if spec.direct_weights {"Large weights: short-lived Hugging Face link, then read-only access to one staged object, then SSH. Cloud Storage egress is outside the GPU cap. Job files stay on SSH."} else if spec.ssh_files {"No storage credentials on the Pod. This machine verifies staged weights before creation and streams files over SSH. Use podjob wait before idle shutdown to save outputs locally."}else{TOKEN_NOTE},
         "sha256": job.digest(),
         "lifetime": "the Pod ends itself idle_s after its last job ends (first_job_grace_s more before the first), \
                      when its preparation fails, and at max_life_s from the request at the latest: by its own \
@@ -789,7 +807,7 @@ fn reload(session: &Record) -> Result<Spec> {
         "recipe": detail["recipe_path"], "bucket": detail["bucket"], "prefix": detail["prefix"],
         "weights_prefix": detail["weights_prefix"], "max_life_s": detail["max_life_s"],
         "idle_s": detail["idle_s"], "first_job_grace_s": detail["first_job_grace_s"],
-        "purpose": detail["purpose"], "ssh_files":detail["ssh_files"],
+        "purpose": detail["purpose"], "ssh_files":detail["ssh_files"], "direct_weights":detail["direct_weights"],
     }))?;
     ensure!(
         spec.job.digest() == session.text("sha256"),
@@ -802,8 +820,9 @@ fn reload(session: &Record) -> Result<Spec> {
 /// Start the supervisor on a Pod that answers, unless it is there already.
 /// Ok(Some(why)) means the Pod does not answer over SSH yet.
 fn start_on(
+    ops: &Ops,
     outside: &dyn Outside,
-    session: &Record,
+    session: &mut Record,
     pod: &Instance,
     token: &str,
     spec: &Spec,
@@ -828,6 +847,23 @@ fn start_on(
         for weight in &spec.job.recipe.fetch {
             let path = weight_path(weight)?;
             let (size, sha) = verify_weight(&path, weight)?;
+            if spec.direct_weights && weight.sha256.is_some() && size >= 8 * 1024 * 1024 {
+                let stop = session.detail["work_stop_at_unix"]
+                    .as_f64()
+                    .context("missing session work deadline")?
+                    - transfer_reserve(spec.max_life_s()) as f64;
+                let transfer = super::direct::Weight {
+                    file: weight,
+                    path: &path,
+                    size,
+                    sha: &sha,
+                    remote: &format!("{dir}/weights/{}", weight.input),
+                    stop,
+                };
+                let facts = transfer.send(ops, outside, pod, &spec.job)?;
+                session.detail["weight_transfers"][&weight.input] = facts;
+                continue;
+            }
             let timeout = if resident(&spec.job.recipe) {
                 let stop = session.detail["work_stop_at_unix"]
                     .as_f64()
@@ -905,6 +941,13 @@ pub(super) fn start(
     let public_key = outside.public_key()?;
     let choice = choose(job, &offers(runpod, job)?)?;
     let gpu = choice.chosen;
+    if let Some(price) = job.expect_hourly {
+        ensure!(
+            gpu.usd_per_hour == price,
+            "GPU price changed to {} USD/hour; re-plan before running",
+            gpu.usd_per_hour
+        );
+    }
     let (data_centers, countries) = sites(job, &gpu);
     let balance = outside
         .balance_usd()
@@ -913,6 +956,10 @@ pub(super) fn start(
     // The staged files are verified in the bucket before a Pod is paid for.
     let mut staged = Value::Null;
     if let Some(survey) = survey.as_ref().filter(|survey| survey.pending()) {
+        ensure!(
+            !spec.direct_weights,
+            "direct mode requires verified staged weights. Stage them separately before starting"
+        );
         staged = crate::inputs::stage(ops, survey, &crate::inputs::Budget::time(time))?;
         if staged["done"] != true {
             return Ok(json!({
@@ -949,7 +996,7 @@ pub(super) fn start(
             "session_id": session_id, "pod_name": name, "recipe": job.recipe.name, "recipe_path": job.recipe_path,
             "sha256": job.digest(), "output_use": job.recipe.output_use, "owner": ops.actor,
             "purpose": spec.purpose, "bucket": job.bucket, "prefix": spec.prefix, "weights_prefix": job.prefix,
-            "ssh_files": spec.ssh_files, "record_prefix": record_prefix,
+            "ssh_files": spec.ssh_files, "direct_weights":spec.direct_weights, "record_prefix": record_prefix,
             "output_folder": job.recipe.output_folder(),
             "max_life_s": spec.max_life_s(), "idle_s": spec.idle_s, "first_job_grace_s": spec.grace_s,
             "stop_at_unix": stop_at, "stop_at": stop_text, "start_by_unix": start_by, "start_by": rfc3339(start_by),
@@ -1033,6 +1080,12 @@ pub(super) fn start(
             )
         })
         .and_then(|()| {
+            if let Some(price) = job.expect_hourly {
+                ensure!(
+                    pod.cost_per_hr == Some(price),
+                    "created Pod did not confirm the expected hourly price"
+                );
+            }
             let landed = pod.data_center.as_deref().unwrap_or_default();
             ensure!(
                 !job.constrained() || data_centers.iter().any(|id| id == landed),
@@ -1053,7 +1106,7 @@ pub(super) fn start(
         loop {
             interrupt::check()?;
             let seen = runpod.instance(&pod.id)?;
-            let Some(waiting) = start_on(outside, &session, &seen, &token, spec)? else {
+            let Some(waiting) = start_on(ops, outside, &mut session, &seen, &token, spec)? else {
                 session.note(ops, Some("started"), json!({"started_unix": now()}))?;
                 return Ok(None);
             };
@@ -1068,7 +1121,7 @@ pub(super) fn start(
             "session_id": session_id, "pod_id": pod.id, "pod_name": name, "state": state, "gpu": offer(&gpu),
             "max_cost_usd": cents_up(most), "stop_at": stop_text, "start_by": rfc3339(start_by),
             "max_life_s": spec.max_life_s(), "idle_s": spec.idle_s, "inputs": staged,
-            "job_inputs": spec.job_inputs(), "ssh_files":spec.ssh_files,
+            "job_inputs": spec.job_inputs(), "ssh_files":spec.ssh_files, "weight_transfers": session.detail["weight_transfers"],
         })
     };
     match started {
@@ -1200,7 +1253,7 @@ pub(super) fn show(
             ssh_files || !token.is_empty(),
             "a bucket session requires a storage token"
         );
-        let boot = start_on(outside, &session, &pod, &token, &spec);
+        let boot = start_on(ops, outside, &mut session, &pod, &token, &spec);
         if let Err(error) = &boot
             && let Some(reason) = error.downcast_ref::<PrepareFailure>()
         {

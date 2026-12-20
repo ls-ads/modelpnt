@@ -268,6 +268,27 @@ impl Hub {
         bail!("Hugging Face redirected the download too many times")
     }
 
+    /// Only a separate download host may see the delegated URL. The
+    /// authenticated request and its bearer stay on this machine.
+    pub(crate) fn download_link(&self, file: &Fetch) -> Result<String> {
+        let (reply, _) = self.ask("GET", file, 0, false)?;
+        ensure!(
+            matches!(reply.status().as_u16(), 301 | 302 | 303 | 307 | 308),
+            "no direct link"
+        );
+        let location = reply
+            .headers()
+            .get("location")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default();
+        let hop = self.hop(&self.base, location)?;
+        ensure!(
+            !hop.with_key && !self.on_this_machine && !hop.url.contains('\\'),
+            "no external HTTPS link"
+        );
+        Ok(hop.url)
+    }
+
     /// Start downloading a pinned file from byte `from`.
     pub fn open(&self, file: &Fetch, from: u64) -> Result<Opened> {
         let (response, ours) = self.ask("GET", file, from, true)?;
