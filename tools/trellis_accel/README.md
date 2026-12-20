@@ -14,6 +14,7 @@ python -B tools/trellis_accel/generate.py
 Default output is `target/trellis-accel/trt-compare/recipe.ini`. The generator refuses to overwrite a trial. Options include
 
 - `--backend trt` (default) installs both ONNX Runtime GPU and TensorRT in the session work directory. `--backend onnx` omits TensorRT.
+- `--backend trt-fp32` compares ONNX and TensorRT with TensorRT FP16 and TF32 builder flags cleared. It records the requested precision and distinguishes a nonfinite tensor from a contract mismatch during parity checks.
 - `--enable` permits the fastest passing candidate for this disposable session. Without this option all model outputs come from the original extractor, including the benchmarked job.
 - `--native-pack SHA256 --pack PATH/native-pack.zip` copies an independently verified private native bundle beside the generated recipe. This requires the matching RTX 4090, driver and stock runtime. Without a pack the original image digest and base install pins remain eligible for prebuilt adoption.
 
@@ -48,7 +49,7 @@ Check remaining work time before submitting. Always stop the isolated Pod after 
 
 ## Measurement
 
-The pinned [upstream extractor](https://github.com/microsoft/TRELLIS.2/blob/75fbf0183001ed9876c8dbb35de6b68552ee08bd/trellis2/modules/image_feature_extractor.py) receives a normalized FP32 GPU image of shape 1 Ãƒâ€” 3 Ãƒâ€” 512 Ãƒâ€” 512. The graph returns all 1,029 tokens of width 1,024. It exports the original `extract_features` call using torch 2.6 legacy ONNX export, opset 17. ONNX Runtime uses CUDA I/O binding with CPU fallback disabled. TensorRT 10 builds a mixed FP16 engine on this GPU from the same graph with FP32 boundaries. The engine is only held in memory, and the temporary ONNX directory is removed on normal exit. Treat all working directories as sensitive even after an interrupted run. Never redistribute model graphs, caches or engines.
+The pinned [upstream extractor](https://github.com/microsoft/TRELLIS.2/blob/75fbf0183001ed9876c8dbb35de6b68552ee08bd/trellis2/modules/image_feature_extractor.py) receives a normalized FP32 GPU image of shape 1 x 3 x 512 x 512. The graph returns all 1,029 tokens of width 1,024. It exports the original `extract_features` call using torch 2.6 legacy ONNX export, opset 17. ONNX Runtime uses CUDA I/O binding with CPU fallback disabled. TensorRT 10 builds a mixed FP16 engine on this GPU from the same graph with FP32 boundaries. The engine is only held in memory, and the temporary ONNX directory is removed on normal exit. Treat all working directories as sensitive even after an interrupted run. Never redistribute model graphs, caches or engines.
 
 Inspect `result.json` under `generate_timings.encoder`. The first call includes setup and validation, so it is unsuitable for a warm throughput claim. The report keeps installation times, export and engine construction times, GPU, software versions, 15 synchronized CUDA event samples summarized by median and maximum after four warmups, parity scores, decision and fallback stage. Initial settings permit a candidate only if both the real tensor and its horizontal flip have matching shape, dtype and device, finite values, cosine similarity at least 0.9999, relative L2 error at most 0.01 and maximum absolute error at most 0.1. Median candidate latency must be at least 10 percent lower. These are experimental thresholds. They cannot establish final mesh equivalence or generalization.
 
@@ -66,8 +67,32 @@ encoder call entirely would save under 0.2 percent of that sampling time.
 The revised exporter uses the fixed 1024-channel normalization width and a
 precomputed rotary grid for the pinned shape. It checks the resulting torch
 module against the original features before export. The provider declined
-creation of the follow-up test pod. No revised encoder speed or parity
-result on the target GPU is claimed. Do not enable accelerated jobs by default.
+creation of the follow-up 4090 test pod. A separate Secure RTX A5000
+trial completed with the trained checkpoint. The prebuilt image reached
+readiness in 396 s, including 12.04 s and 92.65 s for ONNX and TensorRT
+dependency installation respectively. Both jobs used PyTorch for output.
+
+| Encoder on A5000 | Median of 15 | Result |
+| --- | ---: | --- |
+| PyTorch | 77.95 ms | Baseline |
+| ONNX Runtime CUDA FP32 | 49.58 ms | Passed both input checks |
+| TensorRT mixed FP16 | Unavailable | Built in 46.03 s but raised ValueError during parity |
+
+The ONNX export took 13.40 s and runtime setup took another 1.33 s.
+The 28.38 ms saving per encoder call is about 0.1% of the warm 28.82 s
+sampling stage. This is a component estimate. The warm job used the
+original encoder. The first GLB had three boundary edges after welding
+identical positions and the warm GLB had none. Keep accelerated jobs
+disabled by default.
+
+A second isolated A5000 with `--backend trt-fp32` reached readiness
+in 383 s and exported the identical graph digest. Over 15 repeats,
+PyTorch measured 77.43 ms, ONNX Runtime CUDA 49.19 ms and TensorRT
+FP32 72.34 ms. The full-precision engine built in 16.79 s and passed
+both numerical checks, but its 6.6% latency reduction missed the 10%
+gate. ONNX passed again. The resulting PyTorch mesh had 676 triangles
+and zero welded boundary or nonmanifold edges. No accelerated mesh or
+other card was qualified by these comparisons.
 
 ## Synthetic encoder check
 

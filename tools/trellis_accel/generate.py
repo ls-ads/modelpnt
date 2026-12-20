@@ -34,7 +34,7 @@ def instrument(text, backend, enable):
 
 
 def generate(backend="trt", enable=False, native_pack=None, pack=None, root=TARGET, ada=None):
-    if backend not in ("onnx", "trt") or type(enable) is not bool:
+    if backend not in ("onnx", "trt", "trt-fp32") or type(enable) is not bool:
         raise ValueError("unknown backend or mode")
     native = runpy.run_path(str(SOURCE / "native_recipe.py"))
     if ada is not None:
@@ -83,7 +83,7 @@ def generate(backend="trt", enable=False, native_pack=None, pack=None, root=TARG
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("trt", "onnx"), default="trt")
+    parser.add_argument("--backend", choices=("trt", "onnx", "trt-fp32"), default="trt")
     parser.add_argument("--enable", action="store_true", help="use a candidate only after the gates pass")
     parser.add_argument("--native-pack", help="trusted SHA-256 of a compatible private archive")
     parser.add_argument("--pack", type=Path)

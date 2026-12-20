@@ -122,6 +122,20 @@ class TrialTests(unittest.TestCase):
         norm.assert_called_once_with(model.layer[1].return_value, (1024,))
         self.assertIs(result, norm.return_value)
 
+    def test_full_precision_comparison(self):
+        from unittest.mock import Mock, call
+        config, trt = Mock(), Mock()
+        self.assertEqual(pilot.configure_precision(config, trt, True), "fp32")
+        config.set_flag.assert_not_called()
+        self.assertEqual(config.clear_flag.call_args_list,
+                         [call(trt.BuilderFlag.TF32), call(trt.BuilderFlag.FP16)])
+        self.assertEqual(pilot.configure_precision(config, trt, False), "mixed-fp16")
+        config.set_flag.assert_called_once_with(trt.BuilderFlag.FP16)
+        path = generate.generate("trt-fp32", root=self.root)
+        code = (path.parent / "run.py").read_text("utf-8")
+        self.assertIn("'trt-fp32', False", code)
+        self.assertIn("interpreter(), 'trt-fp32'", code)
+
     def test_numeric_and_speed_gates(self):
         good = dict(relative_rmse=0.002, cosine=0.99999, max_abs=0.05)
         self.assertEqual(pilot.gate(good, 10, 9), "pass")

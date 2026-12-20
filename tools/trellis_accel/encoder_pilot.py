@@ -29,7 +29,7 @@ def install(python, backend):
     root = Path(tempfile.mkdtemp(prefix="encoder-", dir=Path.cwd()))
     status = {}
     for name, packages in ADDONS.items():
-        if name == "trt" and backend != "trt":
+        if name == "trt" and backend not in ("trt", "trt-fp32"):
             continue
         start = time.perf_counter()
         args = [str(python), "-m", "pip", "--isolated", "install", "--no-input",
@@ -167,7 +167,16 @@ def onnx_runner(torch, path, facts):
     return run
 
 
-def trt_runner(torch, path, facts):
+def configure_precision(config, trt, fp32):
+    if fp32:
+        config.clear_flag(trt.BuilderFlag.TF32)
+        config.clear_flag(trt.BuilderFlag.FP16)
+        return "fp32"
+    config.set_flag(trt.BuilderFlag.FP16)
+    return "mixed-fp16"
+
+
+def trt_runner(torch, path, facts, fp32=False):
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.ERROR)
@@ -179,7 +188,7 @@ def trt_runner(torch, path, facts):
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 30)
     config.builder_optimization_level = 2
-    config.set_flag(trt.BuilderFlag.FP16)
+    facts["precision"] = configure_precision(config, trt, fp32)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("engine build")
@@ -194,7 +203,6 @@ def trt_runner(torch, path, facts):
             raise ValueError("engine binding")
     context = engine.create_execution_context()
     facts["version"] = trt.__version__
-    facts["precision"] = "mixed-fp16"
     facts["engine_bytes"] = memoryview(plan).nbytes
 
     def run(x):
@@ -294,7 +302,7 @@ class Probe:
             self.data.update(export_graph(torch, self.encoder.model, sample, expected, path))
             self.data["export_s"] = elapsed(start)
             for name, factory in (("onnx", onnx_runner), ("trt", trt_runner)):
-                if name == "trt" and self.backend != "trt":
+                if name == "trt" and self.backend not in ("trt", "trt-fp32"):
                     continue
                 facts = self.data["candidates"][name] = {"phase": "build", "available": False}
                 start = time.perf_counter()
@@ -302,7 +310,10 @@ class Probe:
                     if setup["status"][name]["state"] != "installed":
                         facts["gate"] = "install_failed"
                         continue
-                    runner = factory(torch, path, facts)
+                    if name == "trt":
+                        runner = factory(torch, path, facts, fp32=self.backend == "trt-fp32")
+                    else:
+                        runner = factory(torch, path, facts)
                     facts.update(build_s=elapsed(start), available=True, phase="parity")
                     output = runner(sample)
                     facts["sample"] = quality(torch, output, expected)
@@ -318,6 +329,9 @@ class Probe:
                         self.cached, self.first_output = runner, output
                 except Exception as exc:
                     facts.update(gate="unavailable", error=type(exc).__name__)
+                    if facts["phase"] == "parity" and type(exc) is ValueError:
+                        if str(exc) in ("nonfinite tensor", "output contract"):
+                            facts["reason"] = str(exc)
                 finally:
                     runner = None
                     gc.collect()
