@@ -1,6 +1,6 @@
 # Rust worker
 
-A persistent Compute Engine VM that builds, tests and lints Rust workspaces with warm caches, renders GLB files to images and lowers their triangle count. It takes task manifests from one Cloud Storage bucket and writes status, logs, results and artifacts back to it. It opens no port, and Modelpnt never needs SSH. This folder holds the VM side only: `runner.py` is the loop, `render_glb.py` and `decimate_glb.py` are the scripts Blender runs for `render-glb` and `decimate-glb`, `startup.sh` prepares the machine at every boot. Nothing here creates, starts or stops a VM.
+A persistent Compute Engine VM that builds, tests and lints Rust workspaces with warm caches, renders GLB files to images and lowers their triangle count. It takes task manifests from one Cloud Storage bucket and writes status, logs, results and artifacts back to it. It opens no port, and modelpnt never needs SSH. This folder holds the VM side only: `runner.py` is the loop, `render_glb.py` and `decimate_glb.py` are the scripts Blender runs for `render-glb` and `decimate-glb`, `startup.sh` prepares the machine at every boot. Nothing here creates, starts or stops a VM.
 
 The runner follows the worker task protocol, version 1. A manifest names a recipe (`rust-build`, `rust-test`, `rust-clippy`, `render-glb` or `decimate-glb`) and validated params. It never carries a command line: every argv is assembled in `runner.py`, values are joined to their flag with `=`, and no shell is involved. An unknown recipe, param or value ends the task with state `refused` and a reason. So do a missing snapshot, a wrong SHA-256, and an archive holding a link, a device, an absolute path or `..`. The `x86_64-pc-windows-msvc` target is refused; `x86_64-pc-windows-gnu` is built with mingw-w64 and its binaries are uploaded with `.exe`.
 
@@ -109,7 +109,7 @@ gcloud compute instances create build-1 \
 - One task at a time, and a workspace's tasks share one source folder and one target folder.
 - A task cut off by a stop or a crash is marked `interrupted` at the next start and is not rerun.
 - The idle clock also runs while the queue cannot be read, so a worker that has lost its bucket powers off instead of billing.
-- A task queued in the seconds before a power-off waits until Modelpnt starts the VM again. The last heartbeat has state `stopping`.
+- A task queued in the seconds before a power-off waits until modelpnt starts the VM again. The last heartbeat has state `stopping`.
 - `timeout_s` covers the cargo step, not the download and unpack before it.
 - Without `bin`, `rust-build` uploads only binaries named after the requested packages; a library-only build has no artifacts.
 - `tests.json` is read from cargo's human-readable output. Test arguments that change that format (`--format=json`, `-q`) give an empty summary.

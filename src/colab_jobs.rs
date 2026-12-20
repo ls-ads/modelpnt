@@ -897,7 +897,7 @@ pub fn call(ops: &Ops, tool: &str, args: &Value, time: Duration) -> Result<Value
             ensure!(args["confirm"] == true, "confirm termination");
             ensure!(
                 owned(args["runtime"].as_str().unwrap_or_default()),
-                "only named Modelpnt runtimes can be stopped"
+                "only named modelpnt runtimes can be stopped"
             );
         }
         "show_colab" => {

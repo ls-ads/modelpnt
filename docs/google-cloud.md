@@ -72,7 +72,7 @@ Check both global and regional Compute Engine quotas. A positive regional limit 
 
 The first run prints an offline plan. The confirmed run uploads a self-contained Python script to a new Colab runtime, checks the GPU, returns printed text in `result.stdout` and checks that the runtime disappears. Use A100, L4 or T4. Add `--highmem` for extra host memory. Keep source below 4 MiB and output short. Jobs must finish within the transport timeout of 300 seconds per call. Kernel files disappear on termination. Keep secrets out of input and output.
 
-The corresponding MCP tools are `quota_google`, `status_colab`, `run_colab` and `stop_colab`. Send source text in `code`. Execution requires deploy and content powers plus `confirm: true`. A confirmed stop requires deploy. The ledger stores runtime identifiers and outcomes. If creation or cleanup is uncertain, check status before retrying. Release an abandoned Modelpnt runtime only after checking the exact name against the ledger.
+The corresponding MCP tools are `quota_google`, `status_colab`, `run_colab` and `stop_colab`. Send source text in `code`. Execution requires deploy and content powers plus `confirm: true`. A confirmed stop requires deploy. The ledger stores runtime identifiers and outcomes. If creation or cleanup is uncertain, check status before retrying. Release an abandoned modelpnt runtime only after checking the exact name against the ledger.
 
 ```sh
 modelpnt colab stop --project PROJECT_ID --runtime runtimes/modelpnt-REPLACE_WITH_ID --yes

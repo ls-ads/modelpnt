@@ -1,8 +1,8 @@
 # Tasks on a worker VM
 
-A task is one durable unit of work, such as a cargo build, that runs on a persistent Compute Engine VM while you keep working. Modelpnt uploads a snapshot of your source to a Cloud Storage bucket and writes a small manifest beside it. The runner on the VM picks the manifest up, runs a fixed recipe and writes status, log, result and artifacts back to the bucket. Nothing connects to the VM directly. The exchange is specified in [the worker protocol](worker-protocol.md).
+A task is one durable unit of work, such as a cargo build, that runs on a persistent Compute Engine VM while you keep working. modelpnt uploads a snapshot of your source to a Cloud Storage bucket and writes a small manifest beside it. The runner on the VM picks the manifest up, runs a fixed recipe and writes status, log, result and artifacts back to the bucket. Nothing connects to the VM directly. The exchange is specified in [the worker protocol](worker-protocol.md).
 
-Modelpnt does not create the bucket. For the fixed recipes, make the VM once, install the runner, then record the VM as a worker. To run your own heavy commands, let modelpnt create an [exec host](exec-hosts.md) instead.
+modelpnt does not create the bucket. For the fixed recipes, make the VM once, install the runner, then record the VM as a worker. To run your own heavy commands, let modelpnt create an [exec host](exec-hosts.md) instead.
 
 ## Setup
 
@@ -18,7 +18,7 @@ modelpnt workspace add my-game --root /full/path/to/my-game --worker build-1 \
 modelpnt workspace plan my-game
 ```
 
-`--hourly-cents` is your own figure for the VM while it runs. Plans estimate from it. Modelpnt does not read prices from Google.
+`--hourly-cents` is your own figure for the VM while it runs. Plans estimate from it. modelpnt does not read prices from Google.
 
 A workspace's patterns are its allow-list. Only matching regular files under the root are ever uploaded. `*` and `?` stay within one name, `**` crosses directories and a leading `!` takes files out. Links are not followed. `.git`, `.env` files, `*.pem`, `*.key` and a few well-known credential files are never uploaded whatever the patterns say. `workspace plan` reports the file count, the size and the snapshot's SHA-256 without uploading. One snapshot holds at most 100,000 files and 1 GiB.
 
@@ -123,7 +123,7 @@ Ledger rows and events hold task IDs, names, hashes and states. They hold no tok
 ## Limits
 
 - Before it creates or starts an exec host, modelpnt checks the project's vCPU and disk quotas. It does not check them for a plain worker.
-- Modelpnt does not create, resize or delete a plain worker's VM, and does not remove a finished task's objects from the bucket. It creates and deletes only exec hosts.
+- modelpnt does not create, resize or delete a plain worker's VM, and does not remove a finished task's objects from the bucket. It creates and deletes only exec hosts.
 - A stopped VM still bills for its disk. A removed worker's VM keeps billing if it is running.
 - Starting or stopping returns once Google accepts the request. `worker show` says where the VM stands.
 - An interrupted task is not rerun automatically.

@@ -2,7 +2,7 @@
 
 > **For agents:** to make an asset or run code on the GPU with only the MCP tools, start with `status` and follow [the agent guide](agents.md). This page is the reference behind it.
 
-Use the same Modelpnt executable, OS user, machine configuration and ledger for all coordinators in one pool. Different Google projects need separate explicit configurations or per-process GOOGLE_PROJECT overrides. Verify the intended project before any submission. Never change the default gcloud project for other work. Use the correct personal ADC credentials for Colab. See [Google setup](google-cloud.md).
+Use the same modelpnt executable, OS user, machine configuration and ledger for all coordinators in one pool. Different Google projects need separate explicit configurations or per-process GOOGLE_PROJECT overrides. Verify the intended project before any submission. Never change the default gcloud project for other work. Use the correct personal ADC credentials for Colab. See [Google setup](google-cloud.md).
 
 ## Agent access
 
@@ -22,7 +22,7 @@ Assign one coordinator to collect work with expected outputs and a source finger
 | build show | show_build | Check a build by build_id |
 | build cancel | cancel_build | Cancel an active managed build |
 
-A project keeps its own source-archive adapter outside this repository. Upload the reviewed private archive separately using create-only semantics. Verify its SHA-256 and exact storage generation. Modelpnt binds the declared digest to the plan and pins the object generation. It does not fetch and rehash the object. Use the configured project's dedicated build identity. Arguments and optional artifact filenames are JSON arrays encoded as text. Use a pinned builder digest. Confirm the final arguments against the request fingerprint before submitting the same parameters with `confirm: true` or `--yes`.
+A project keeps its own source-archive adapter outside this repository. Upload the reviewed private archive separately using create-only semantics. Verify its SHA-256 and exact storage generation. modelpnt binds the declared digest to the plan and pins the object generation. It does not fetch and rehash the object. Use the configured project's dedicated build identity. Arguments and optional artifact filenames are JSON arrays encoded as text. Use a pinned builder digest. Confirm the final arguments against the request fingerprint before submitting the same parameters with `confirm: true` or `--yes`.
 
 The shared pool admits up to two standard E2 workers or one high-CPU worker in the same region. A high-CPU build requires separate cost review. The default is E2_STANDARD_2 for at most 1,200 seconds. Queue time is capped at 300 seconds. Keep a fresh logical name per intentional attempt. Poll by returned build ID. If submission times out, inspect the submission ID in build list and the ledger before considering a retry. A claimed name stays reserved. Successful uploads go to the source bucket under results/BUILD_ID/. Verify the artifact's internal source fingerprint. Inspect incomplete or failed results before issuing follow-up work.
 
@@ -34,7 +34,7 @@ Use the [grip recipe](../recipes/grip-l4/README.md) to prepare a private reviewe
 | --- | --- | --- |
 | job plan | plan_job | Validate parameters and preview resource limits offline |
 | job add | add_job | Create the job definition after confirmation |
-| job list | list_jobs | List Modelpnt grip jobs in a region |
+| job list | list_jobs | List modelpnt grip jobs in a region |
 | job show | show_job | Check readiness or the specified execution |
 | job run | run_job | Start one execution of a ready job |
 | job cancel | cancel_job | Cancel a named execution |
@@ -50,7 +50,7 @@ Wait for readiness after creation. Use the same region and name for all calls, a
 | colab run | run_colab | Plan, then with confirmation run Python code or a batch recipe |
 | colab show | show_colab | Read one detached run in a short call, and optionally upload its outputs |
 | colab list | list_colabs | Detached runs as the ledger last recorded them |
-| colab stop | stop_colab | Release a Modelpnt runtime |
+| colab stop | stop_colab | Release a modelpnt runtime |
 | session plan | plan_session | What a session would allocate, its limits and how it is released; spends nothing |
 | session start | start_session | Allocate one A100 runtime with a queue, for at most `max_life_s` |
 | session show | show_session | What is running and queued, and time left in the idle window and the lifetime |
@@ -64,11 +64,11 @@ Wait for readiness after creation. Use the same region and name for all calls, a
 | input plan | plan_input | The pinned files a batch recipe declares, and which the bucket already holds verified |
 | input add | add_input | Download those files with the person's Hugging Face key, check them and stage them in the bucket |
 
-Use `status_colab` to check personal subscription and current runtime assignments. Eligibility does not guarantee capacity. Use `run_colab` without confirmation for an offline preview. The shared ledger reserves the work's digest before allocation. A lost creation response may still leave a runtime. Check the exact runtime ID against the ledger and use `stop_colab` only for an abandoned Modelpnt runtime. Verify shutdown separately. Never rely on a terminal disconnect as cleanup.
+Use `status_colab` to check personal subscription and current runtime assignments. Eligibility does not guarantee capacity. Use `run_colab` without confirmation for an offline preview. The shared ledger reserves the work's digest before allocation. A lost creation response may still leave a runtime. Check the exact runtime ID against the ledger and use `stop_colab` only for an abandoned modelpnt runtime. Verify shutdown separately. Never rely on a terminal disconnect as cleanup.
 
 A held run is the default. The call stays open through execution and cleanup, each step must finish inside the 300 second transport limit, and the runtime is released before the call returns.
 
-A detached run (`detach: true`) is for work that takes longer. It needs `max_run_s`, at most 21600. The call allocates the runtime, starts the work under a launcher inside it, records the runtime, the session and the stop time in the ledger and returns a `colab_id`. Poll with `show_colab`: state, stage, time left, GPU memory and the end of the log, in one short call. The states are `running`, `finished`, `failed`, `deadline` and `interrupted`. The launcher ends the work at the stop time and does nothing to keep the runtime alive. It then asks Colab to take the runtime back: at the stop time, or 600 seconds after the work ended with its outputs stored in the bucket. **Whether a runtime made through the API honours that request is unverified until a first live run.** So a second line holds whatever the first does: every later Colab operation that reaches the provider (`status_colab`, `show_colab`, `run_colab`, the session operations) first releases each Modelpnt runtime whose run is past its stop time, records the run as `deadline` and reports it under `released_overdue`. `list_colabs` and `list_sessions` read the ledger only and release nothing. Until one of the two happens the runtime bills, so the coordinator that started a run still owns checking on it.
+A detached run (`detach: true`) is for work that takes longer. It needs `max_run_s`, at most 21600. The call allocates the runtime, starts the work under a launcher inside it, records the runtime, the session and the stop time in the ledger and returns a `colab_id`. Poll with `show_colab`: state, stage, time left, GPU memory and the end of the log, in one short call. The states are `running`, `finished`, `failed`, `deadline` and `interrupted`. The launcher ends the work at the stop time and does nothing to keep the runtime alive. It then asks Colab to take the runtime back: at the stop time, or 600 seconds after the work ended with its outputs stored in the bucket. **Whether a runtime made through the API honours that request is unverified until a first live run.** So a second line holds whatever the first does: every later Colab operation that reaches the provider (`status_colab`, `show_colab`, `run_colab`, the session operations) first releases each modelpnt runtime whose run is past its stop time, records the run as `deadline` and reports it under `released_overdue`. `list_colabs` and `list_sessions` read the ledger only and release nothing. Until one of the two happens the runtime bills, so the coordinator that started a run still owns checking on it.
 
 Give `bucket` and `prefix` for inputs and outputs. The runtime's disk is lost with the runtime. A short-lived, bucket-scoped token in `COLAB_STORAGE_TOKEN` travels in one call body and is never recorded. It lasts about an hour, so finish long runs with `show_colab` and `upload: true`, which sends a fresh one. A batch recipe (`recipe`, or `--recipe` on the CLI) supplies the scripts, accelerators and licence terms. See [image-to-3D batch recipes](cloud-art.md) for the layout, what a rerun can skip and the `PRIVATE-study` quarantine.
 
@@ -110,7 +110,7 @@ A session that has ended, by any route, refuses a run and allocates nothing. `re
 
 **Release.** The supervisor asks Colab to take the runtime back when the idle window or the lifetime runs out, with the same request a plain detached run makes. One live session's runtime was gone at its idle deadline with no delete recorded, which is one observation and not yet a guarantee. Every later Colab operation releases a session that is past its lifetime, whose supervisor reports it has ended, or whose supervisor has died, and closes the record of one whose runtime is already gone. `stop_session` and `stop_colab` release it at once. Reading status does not restart the idle window; only a submitted run does. Nothing imitates activity, and Colab's own idle and lifetime limits apply unchanged: if Colab takes the runtime first, the session is over and queued runs are recorded `interrupted`.
 
-**The storage token.** It lasts about an hour and lives only in the supervisor's memory. A fresh one arrives with every submitted run, with `show_colab --upload` and with `show_session --upload`. A queue that outlives its token does not fail: the supervisor reports `needs_token` and waits, inside the same idle window and lifetime, for a Modelpnt call to bring one. Only such a call can; an unattended queue longer than an hour needs somebody to make it.
+**The storage token.** It lasts about an hour and lives only in the supervisor's memory. A fresh one arrives with every submitted run, with `show_colab --upload` and with `show_session --upload`. A queue that outlives its token does not fail: the supervisor reports `needs_token` and waits, inside the same idle window and lifetime, for a modelpnt call to bring one. Only such a call can; an unattended queue longer than an hour needs somebody to make it.
 
 **Reusing an environment.** Every run of a recipe builds in the same folder on the runtime, so the second run of a recipe in a session finds the first one's install and skips it. Across runtimes, `cache_prefix` on `run_colab` keeps a built environment in the bucket. See [image-to-3D batch recipes](cloud-art.md#reusing-an-environment).
 

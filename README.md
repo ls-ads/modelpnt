@@ -4,7 +4,7 @@ A model hosting adapter for people and MCP agents. Deploy private endpoints and 
 
 **Built for humans and agents.** Watch deployment events and spending in the live ledger. Check the plan before allocating a GPU. The goal is any model on any provider. Check the recipe list and provider guides for current support.
 
-**Open by default.** Datapnt lets agents act while you monitor the work. Restrict permissions, private content and spending as needed. Paid operations can be enabled by default on tools that support them. For MCP deployments, configure a provider stop time before starting. Use `modelpnt budget` to inspect the optional compute reservation limit. Storage and provider billing remain separate. Content protections and required confirmations still apply.
+**Open by default.** datapnt lets agents act while you monitor the work. Restrict permissions, private content and spending as needed. Paid operations can be enabled by default on tools that support them. For MCP deployments, configure a provider stop time before starting. Use `modelpnt budget` to inspect the optional compute reservation limit. Storage and provider billing remain separate. Content protections and required confirmations still apply.
 
 **One Rust stack.** We aim to reach every operating system and architecture, including the web through WebAssembly. See the [release assets](https://github.com/ls-ads/modelpnt/releases) for current builds.
 

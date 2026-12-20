@@ -216,7 +216,7 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
     );
     ensure!(
         managed(&row) && tag(&row).is_some() && active(&row),
-        "only active Modelpnt builds can be cancelled"
+        "only active modelpnt builds can be cancelled"
     );
     let detail = json!({"build_id":id,"region":region});
     ops.ledger.record(&ops.actor, None, tool, "requested", detail.clone())?;

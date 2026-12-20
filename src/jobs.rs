@@ -182,7 +182,7 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
         let j = client.request("GET", &path, None)?;
         ensure!(
             owned(&j) && id(&j["name"]) == Some(name),
-            "job is not managed by Modelpnt"
+            "job is not managed by modelpnt"
         );
         j
     };
