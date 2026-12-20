@@ -91,20 +91,39 @@ def timing(torch, fn, sample):
     return {"median_ms": round(statistics.median(intervals), 5), "max_ms": round(max(intervals), 5)}
 
 
-def export_graph(torch, model, extract, sample, path):
+def fixed_features(torch, model, pixels, position):
+    # Mirror the pinned DINOv3 feature path. The legacy ONNX exporter cannot
+    # infer a constant normalized_shape from a traced slice of hidden.shape.
+    pixels = pixels.to(model.embeddings.patch_embeddings.weight.dtype)
+    hidden = model.embeddings(pixels, bool_masked_pos=None)
+    for layer in model.layer:
+        hidden = layer(hidden, position_embeddings=position)
+    return torch.nn.functional.layer_norm(hidden, (OUTPUT[-1],))
+
+
+def export_graph(torch, model, sample, expected, path):
     import onnx
 
     class Encoder(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.model = model
+            # At fixed resolution the rotary grid depends on shape alone.
+            grid = model.rope_embeddings(sample.to(model.embeddings.patch_embeddings.weight.dtype))
+            if len(grid) != 2:
+                raise ValueError("unexpected rotary embedding")
+            self.register_buffer("cosines", grid[0].detach())
+            self.register_buffer("sines", grid[1].detach())
 
         def forward(self, pixels):
-            return extract(pixels)
+            return fixed_features(torch, self.model, pixels, (self.cosines, self.sines))
 
-    torch.onnx.export(Encoder().eval(), (sample,), str(path), input_names=["pixels"],
-                      output_names=["features"], opset_version=17, dynamo=False,
-                      do_constant_folding=True, dynamic_axes=None)
+    module = Encoder().eval()
+    torch.testing.assert_close(module(sample), expected, rtol=1e-5, atol=1e-5)
+    with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+        torch.onnx.export(module, (sample,), str(path), input_names=["pixels"],
+                          output_names=["features"], opset_version=17, dynamo=False,
+                          do_constant_folding=True, dynamic_axes=None)
     onnx.checker.check_model(str(path))
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -272,7 +291,7 @@ class Probe:
             path = Path(work) / "encoder.onnx"
             self.data["phase"] = "export"
             start = time.perf_counter()
-            self.data.update(export_graph(torch, self.encoder.model, self.original, sample, path))
+            self.data.update(export_graph(torch, self.encoder.model, sample, expected, path))
             self.data["export_s"] = elapsed(start)
             for name, factory in (("onnx", onnx_runner), ("trt", trt_runner)):
                 if name == "trt" and self.backend != "trt":

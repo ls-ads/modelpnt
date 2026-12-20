@@ -38,8 +38,23 @@ Check remaining work time before submitting. Always stop the isolated Pod after 
 
 ## Measurement
 
-The pinned [upstream extractor](https://github.com/microsoft/TRELLIS.2/blob/75fbf0183001ed9876c8dbb35de6b68552ee08bd/trellis2/modules/image_feature_extractor.py) receives a normalized FP32 GPU image of shape 1 × 3 × 512 × 512. The graph returns all 1,029 tokens of width 1,024. It exports the original `extract_features` call using torch 2.6 legacy ONNX export, opset 17. ONNX Runtime uses CUDA I/O binding with CPU fallback disabled. TensorRT 10 builds a mixed FP16 engine on this GPU from the same graph with FP32 boundaries. The engine is only held in memory, and the temporary ONNX directory is removed on normal exit. Treat all working directories as sensitive even after an interrupted run. Never redistribute model graphs, caches or engines.
+The pinned [upstream extractor](https://github.com/microsoft/TRELLIS.2/blob/75fbf0183001ed9876c8dbb35de6b68552ee08bd/trellis2/modules/image_feature_extractor.py) receives a normalized FP32 GPU image of shape 1 Ã— 3 Ã— 512 Ã— 512. The graph returns all 1,029 tokens of width 1,024. It exports the original `extract_features` call using torch 2.6 legacy ONNX export, opset 17. ONNX Runtime uses CUDA I/O binding with CPU fallback disabled. TensorRT 10 builds a mixed FP16 engine on this GPU from the same graph with FP32 boundaries. The engine is only held in memory, and the temporary ONNX directory is removed on normal exit. Treat all working directories as sensitive even after an interrupted run. Never redistribute model graphs, caches or engines.
 
 Inspect `result.json` under `generate_timings.encoder`. The first call includes setup and validation, so it is unsuitable for a warm throughput claim. The report keeps installation times, export and engine construction times, GPU, software versions, 15 synchronized CUDA event samples summarized by median and maximum after four warmups, parity scores, decision and fallback stage. Initial settings permit a candidate only if both the real tensor and its horizontal flip have matching shape, dtype and device, finite values, cosine similarity at least 0.9999, relative L2 error at most 0.01 and maximum absolute error at most 0.1. Median candidate latency must be at least 10 percent lower. These are experimental thresholds. They cannot establish final mesh equivalence or generalization.
 
 A failed dependency install, export or engine gate keeps the original method when the CUDA process remains healthy. Native crashes, resource exhaustion or a deadline can terminate a job. Compare separately collected geometry, textures, previews, end-to-end warm timings and peak memory against a baseline before adopting any speed result. This experiment does not ship a reusable engine or enable unreviewed acceleration in production.
+
+## Pilot evidence
+
+On a 24 GB RTX 4090, the first comparison installed ONNX Runtime dependencies
+in 27.17 seconds and TensorRT dependencies in 134.05 seconds. The legacy
+ONNX exporter raised SymbolicValueError. Both jobs completed on PyTorch.
+Across 15 calls its median encoder latency was 29.43 ms, compared with
+15.035 seconds for the second job's sampling stage. Even removing that
+encoder call entirely would save under 0.2 percent of that sampling time.
+
+The revised exporter uses the fixed 1024-channel normalization width and a
+precomputed rotary grid for the pinned shape. It checks the resulting torch
+module against the original features before export. The provider declined
+creation of the follow-up test pod. No revised encoder speed or parity
+result on the target GPU is claimed. Do not enable accelerated jobs by default.

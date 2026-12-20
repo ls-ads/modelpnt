@@ -100,6 +100,9 @@ python -B -m unittest discover -s tests -p 'test_runtime*.py'
 ~~~
 
 Tests use a temporary fixture, a real verification subprocess and mocked GPU
-probes and process handoff. The container build, target shared libraries,
-live GPU startup, effective model offline loading and GLB quality require a
-separate deployment test.
+probes and process handoff. A local Podman build with docker.io/library/python@sha256:868a6a1e674d0095a1d8b8c1521a647d7fe811ce10f30a25cad6ab056e921411
+occupied 134,627,486 bytes including its Python base. With all capabilities
+dropped, networking disabled and a read-only root, UID 65532 sealed a
+synthetic fixture, verified it and rejected a same-length mutation. This
+checks the CPU verifier. The full mounted NVIDIA environment, shared
+libraries and GLB path still need a separate deployment test.

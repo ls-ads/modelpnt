@@ -98,6 +98,32 @@ def receipt(folder):
                 watertight=quality["geometry"]["watertight"], **shape, **seconds)
 
 
+def startup(session):
+    """Only measurements, never local paths, tenant details or provider IDs."""
+    check(session["recipe"] == "trellis2-512", "wrong session recipe")
+    ready = session["ready_after_s"]
+    prep = session["prepare"]
+    check(prep["step"] == "ready", "session not ready")
+    stages = prep["prepared"]["stages"]
+    data = {"requested_to_ready_s": ready, "prepare_s": prep["ready_after_s"],
+            "install_s": stages["install"]["seconds"], "weights_s": stages["weights"]["seconds"],
+            "load_s": prep["prepared"]["serving"]["load_s"]}
+    check(all(type(v) in (float, int) and math.isfinite(v) and v >= 0 for v in data.values()),
+          "bad preparation measurement")
+    check(ready >= data["prepare_s"], "inconsistent clocks")
+    transfers = {}
+    for name, label in (("native-pack.zip", "native"), ("dino/model.safetensors", "encoder")):
+        row = session.get("weight_transfers", {}).get(name)
+        if row is None:
+            continue
+        route, n, seconds = row["source"], row["bytes"], row["elapsed_s"]
+        check(route in ("ssh","gcs","huggingface") and type(n) is int and n > 0 and
+              type(seconds) in (float, int) and math.isfinite(seconds) and seconds > 0, "bad transfer")
+        transfers[label] = dict(route=route, bytes=n, seconds=round(seconds, 3),
+                                MB_per_s=round(n/seconds/1e6, 3))
+    return dict(**data, transfers=transfers)
+
+
 def compare(folders, elapsed=None, hourly=None, failures=0):
     rows = [receipt(p) for p in folders]
     check(rows and len({r["workload"] for r in rows}) == 1, "incomparable workloads")
@@ -114,8 +140,16 @@ def compare(folders, elapsed=None, hourly=None, failures=0):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folders", type=Path, nargs="+")
+    parser.add_argument("--session", type=Path, help="Local JSON from a ready podsession show")
     parser.add_argument("--elapsed-s", type=float)
     parser.add_argument("--hourly-usd", type=float)
     parser.add_argument("--failures", type=int, default=0)
     args = parser.parse_args()
-    print(json.dumps(compare(args.folders,args.elapsed_s,args.hourly_usd,args.failures), indent=2))
+    report = compare(args.folders,args.elapsed_s,args.hourly_usd,args.failures)
+    if args.session:
+        session = json.loads(args.session.read_bytes())
+        for folder in args.folders:
+            info = json.loads((folder / "result.json").read_bytes())
+            check(info["session_id"] == session["session_id"], "different session")
+        report["startup"] = startup(session)
+    print(json.dumps(report, indent=2))

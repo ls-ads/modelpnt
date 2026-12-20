@@ -26,6 +26,18 @@ def triangle(indices, external=False):
 
 
 class Benchmark(unittest.TestCase):
+    def test_startup_does_not_call_transfer_time_boot_time(self):
+        s = {"recipe":"trellis2-512","bucket":"private","ready_after_s":1100,
+             "prepare":{"step":"ready","ready_after_s":300,"prepared":{"serving":{"load_s":79},
+                        "stages":{"install":{"seconds":191},"weights":{"seconds":21}}}},
+             "weight_transfers":{"native-pack.zip":{"source":"gcs","bytes":54000000,"elapsed_s":12}}}
+        report = q.startup(s)
+        self.assertEqual(report["transfers"]["native"]["MB_per_s"],4.5)
+        self.assertNotIn("private",json.dumps(report))
+        s["prepare"]["step"]="loading"
+        with self.assertRaises(ValueError):
+            q.startup(s)
+
     def test_boundaries_and_pinches(self):
         self.assertEqual(q.geometry(triangle([0,1,2]))["boundary_edges"],3)
         self.assertEqual(q.geometry(triangle([0,1,2]*3))["nonmanifold_edges"],3)

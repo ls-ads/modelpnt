@@ -152,6 +152,8 @@ python -B tools/trellis_pilot/qualification.py JOB_A JOB_B --elapsed-s 900 --hou
 
 The report checks all four output hashes and compares the receipt with the GLB header, mesh and embedded material data. It counts edges after welding exact duplicate positions, which removes duplicate vertices along UV seams. A boundary edge has one incident face. A nonmanifold edge has more than two. The separate collapsed-face count covers repeated corner positions. Use the validation receipt for geometric degeneracy and inspect both previews. A mesh can have zero boundaries and still be unsuitable for collision.
 
+Use `--session FILE` with a locally saved JSON response from a ready `podsession show` for the same session. The report separates total readiness from installation, weights, load and measured transfer rates. Do not publish the raw response.
+
 Report medians separately for sampling, export, pipeline load and generation plus preview and validation. Worker timing excludes queuing, transfer and startup. Record pod request, SSH availability, weight transfer, preparation, first output and teardown alongside it. Costs are estimates until reconciled with the provider. Keep local input and output identifiers out of public benchmark submissions.
 
 See the [runtime bootstrap](../runtime/README.md) and [encoder pilot](../trellis_accel/README.md) for optional experiments. Neither changes the normal recipe.

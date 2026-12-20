@@ -63,6 +63,19 @@ class TrialTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             generate.instrument("changed", "onnx", False)
 
+    def test_fixed_encoder_preserves_grid_and_normalizes_channels(self):
+        from unittest.mock import Mock
+        torch, model, pixels = Mock(), Mock(), Mock()
+        model.layer = [Mock(), Mock()]
+        grid = (object(), object())
+        result = pilot.fixed_features(torch, model, pixels, grid)
+        model.embeddings.assert_called_once_with(pixels.to.return_value, bool_masked_pos=None)
+        model.layer[0].assert_called_once_with(model.embeddings.return_value, position_embeddings=grid)
+        model.layer[1].assert_called_once_with(model.layer[0].return_value, position_embeddings=grid)
+        norm = torch.nn.functional.layer_norm
+        norm.assert_called_once_with(model.layer[1].return_value, (1024,))
+        self.assertIs(result, norm.return_value)
+
     def test_numeric_and_speed_gates(self):
         good = dict(relative_rmse=0.002, cosine=0.99999, max_abs=0.05)
         self.assertEqual(pilot.gate(good, 10, 9), "pass")
