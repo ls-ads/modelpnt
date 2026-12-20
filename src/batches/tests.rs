@@ -214,7 +214,15 @@ impl Outside for Fake {
         }
     }
 
-    fn send(&self, _: &Instance, path: &std::path::Path, remote: &str, size: u64, sha: &str) -> Result<()> {
+    fn send(
+        &self,
+        _: &Instance,
+        path: &std::path::Path,
+        remote: &str,
+        size: u64,
+        sha: &str,
+        _: Duration,
+    ) -> Result<()> {
         let bytes = std::fs::read(path)?;
         assert_eq!(size, bytes.len() as u64);
         assert_eq!(sha, format!("{:x}", Sha256::digest(bytes)));

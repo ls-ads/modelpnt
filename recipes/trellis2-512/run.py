@@ -37,6 +37,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 import many
 import prebuilt
@@ -55,6 +56,7 @@ ITEM_FILES = ("candidate.glb", "validation.json", "result.json")
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--serve", action="store_true", help="keep a prepared session pipeline loaded")
     mode.add_argument("--prepare", action="store_true", help="prepare a Pod session without a source image")
     mode.add_argument("--stage", choices=CHILD_STAGES, help="run one stage's body in this process")
     return parser.parse_args(argv)
@@ -362,7 +364,7 @@ def generate_many(run, inputs, form):
     return {"items": entries, "load_s": loaded[2] if loaded else None, "gpu": torch.cuda.get_device_name(0)}
 
 
-def stage_generate(run, inputs):
+def stage_generate(run, inputs, loaded=None):
     import torch
 
     recipe = run.recipe
@@ -371,9 +373,13 @@ def stage_generate(run, inputs):
         return generate_many(run, inputs, form)
     image = check_source(inputs / "source.png", background(recipe) == BACKGROUND_ALPHA)
     torch.cuda.reset_peak_memory_stats()
-    pipeline, o_voxel, load_s = load_pipeline(recipe)
-    times = {"load_s": load_s}
-    made, pieces = make_glb(recipe, pipeline, o_voxel, image, run.path("candidate.glb"))
+    pipeline, o_voxel, load_s = loaded or load_pipeline(recipe)
+    times = {"load_s": 0 if loaded else load_s}
+    try:
+        made, pieces = make_glb(recipe, pipeline, o_voxel, image, run.path("candidate.glb"))
+    finally:
+        if loaded:
+            torch.cuda.empty_cache()
     times.update(made)
     info = {"peak_vram_bytes": int(torch.cuda.max_memory_allocated()), "timings": times,
             "gpu": torch.cuda.get_device_name(0)}
@@ -477,11 +483,150 @@ def prepare(run, child):
     return gpu
 
 
+# The SSH supervisor serializes jobs. Only an ID and a content digest cross
+# this mailbox. All paths and settings come from the session's own job files.
+RESIDENT_EXPORTS = {(700, 512), (1350, 512), (6500, 1024)}
+
+
+def resident_session(job):
+    folder = Path(job["session_dir"])
+    info = stages.read_json(folder / "session.json") or {}
+    if (not job.get("resident") or not info.get("resident") or not info.get("ssh_files")
+            or info.get("bucket") or job.get("bucket") or info.get("slots") != 1
+            or info["session_id"] != job["session_id"] or folder.name != job["session_id"]):
+        raise ValueError("resident pipeline needs one isolated SSH session")
+    return folder
+
+
+def start_resident(run):
+    folder = resident_session(run.job)
+    if (folder / "resident.json").exists():
+        raise RuntimeError("session already has a pipeline record")
+    command = [trellis_env.python_for("generate"), "-u", str(Path(__file__).resolve()), "--serve"]
+    with (folder / "pipeline.log").open("ab") as log:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+    while time.time() < run.job["stop_at_unix"]:
+        if proc.poll() is not None:
+            raise RuntimeError(f"TRELLIS pipeline load exited with code {proc.returncode}")
+        state = stages.read_json(folder / "resident.json") or {}
+        if state.get("pid") == proc.pid and state.get("state") == "ready":
+            return state
+        time.sleep(0.25)
+    proc.kill()
+    proc.wait()
+    raise TimeoutError("session ended during model loading")
+
+
+def arm_deadline(deadline):
+    # On Linux the kernel also terminates a blocked native CUDA call.
+    import signal
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        raise TimeoutError("resident inference deadline passed")
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+
+
+def serve(run, load=load_pipeline, arm=arm_deadline):
+    folder = resident_session(run.job)
+    stop = run.job["stop_at_unix"]
+    state = {"pid": os.getpid(), "session_id": run.job["session_id"],
+             "weights_key": weights_key(run.recipe)}
+    status = folder / "resident.json"
+    request = folder / "request.json"
+    arm(stop)
+    stages.write_json(status, dict(state, state="loading"))
+    try:
+        loaded = load(run.recipe)
+        state["load_s"] = loaded[2]
+        stages.write_json(status, dict(state, state="ready"))
+        while time.time() < stop and not (folder / "release").exists():
+            if not request.exists():
+                time.sleep(0.1)
+                continue
+            message = stages.read_json(request)
+            request.unlink()
+            ident = message["job_id"]
+            if not re.fullmatch(r"pj-[a-f0-9]{12}", ident):
+                raise ValueError("invalid pipeline job ID")
+            root = folder / "jobs" / ident
+            job = stages.read_json(root / "job.json")
+            live = stages.read_json(root / "status.json")
+            reply = root / "reply.json"
+            if (resident_session(job) != folder or job["run_id"] != ident or job["out_name"] != "out"
+                    or not job["local_transfer"] or job["inputs"] != ["source.png"]
+                    or live["run_id"] != ident or live["state"] not in ("starting", "running")
+                    or reply.exists() or (root / "cancel").exists()):
+                raise ValueError("stale or mismatched pipeline job")
+            deadline = min(stop, job["stop_at_unix"], live["deadline_unix"])
+            arm(deadline)
+            inputs = root / "inputs"
+            recipe = job["recipe"]
+            if (weights_key(recipe) != state["weights_key"] or export_settings(recipe) not in RESIDENT_EXPORTS
+                    or generate_key(recipe, inputs / "source.png") != message["key"]):
+                raise ValueError("wrong pipeline or source for this job")
+            try:
+                result = stage_generate(stages.Run(job, root / "out"), inputs, loaded=loaded)
+            except Exception as exc:
+                stages.write_json(reply, dict(message, failure=type(exc).__name__))
+                raise
+            stages.write_json(reply, dict(message, result=result))
+            arm(stop)
+    except Exception as exc:
+        stages.write_json(status, dict(state, state="failed", failure=type(exc).__name__))
+        raise
+    stages.write_json(status, dict(state, state="stopped"))
+    return 0
+
+
+def pipeline_alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def resident_generate(run, key, serving):
+    folder = resident_session(run.job)
+    ident = run.job["run_id"]
+    root = folder / "jobs" / ident
+    if not re.fullmatch(r"pj-[a-f0-9]{12}", ident) or root / "out" != run.out:
+        raise ValueError("unexpected resident output directory")
+    message = {"job_id": ident, "key": key}
+    reply = root / "reply.json"
+    request = folder / "request.json"
+    if reply.exists() or request.exists():
+        raise RuntimeError("stale pipeline request or reply")
+    deadline = min(run.job["stop_at_unix"], stages.read_json(root / "status.json")["deadline_unix"])
+    while time.time() < deadline and not (folder / "release").exists():
+        if reply.exists():
+            answer = stages.read_json(reply)
+            if answer["job_id"] != ident or answer["key"] != key:
+                raise ValueError("mismatched pipeline receipt")
+            if "failure" in answer:
+                raise RuntimeError(f"resident generation failed ({answer['failure']})")
+            return answer["result"]
+        state = stages.read_json(folder / "resident.json")
+        if state != serving or not pipeline_alive(serving["pid"]):
+            raise RuntimeError("resident pipeline unavailable")
+        if message:
+            stages.write_json(request, message)
+            message = None
+        time.sleep(0.1)
+    raise TimeoutError("resident generation stopped at its deadline")
+
+
 def session_prepare(run, child):
     if stop_after(run.recipe) != "none":
         raise ValueError("a session needs stop_after = none")
+    if (run.job.get("session_dir") and run.recipe["params"].get("session_pipeline") == "resident"
+            and not run.job.get("resident")):
+        raise ValueError("use the matching resident SSH session launcher")
     gpu = prepare(run, child)
+    serving = start_resident(run) if run.job.get("resident") else None
     stages.write_json(run.out / "prepared.json", {
+        "serving": serving, "environment": run.recorded("install").get("environment", {}),
         "gpu": gpu, "stages": {name: stages.stage_summary(stage) for name, stage in run.stages.items()},
         **prebuilt.result_fact(run, "install"),
     })
@@ -524,9 +669,22 @@ def orchestrate(run, inputs, child=child):
     gpu = {}
     # A fresh runtime that restored a finished GLB needs no GPU stack to
     # validate and preview it; one that did not starts from the top.
-    if not run.proven("generate", key):
+    prepared, serving = {}, None
+    if run.job.get("resident"):
+        folder = resident_session(run.job)
+        prepared = stages.read_json(folder / "prepare/out/prepared.json")
+        serving = prepared["serving"]
+        if (not serving or serving["session_id"] != run.job["session_id"]
+                or serving["weights_key"] != weights_key(recipe) or export_settings(recipe) not in RESIDENT_EXPORTS):
+            raise ValueError("job does not match prepared pipeline")
+        gpu = prepared["gpu"]
+    elif not run.proven("generate", key):
         gpu = prepare(run, child)
-    made = run.stage("generate", lambda: child("generate"), outputs=[glb], key=key)
+
+    def generate():
+        return resident_generate(run, key, serving) if serving else child("generate")
+
+    made = run.stage("generate", generate, outputs=[glb], key=key)
     report_name = run.name("validation.json")
 
     def validate():
@@ -542,7 +700,9 @@ def orchestrate(run, inputs, child=child):
     return run.result(revisions(recipe), {
         # Python, torch, CUDA and flash-attn as the environment reported
         # them when it was built, here or on the runtime that generated.
-        "environment": run.recorded("install").get("environment", {}),
+        "environment": prepared.get("environment") or run.recorded("install").get("environment", {}),
+        **({"job_id": run.job["run_id"], "session_id": run.job["session_id"],
+            "source_sha256": stages.sha256(inputs / "source.png"), "serving": serving} if serving else {}),
         "gpu": gpu or {"name": made.get("gpu", ""), "note": "generate was restored, not rerun, on this runtime"},
         "peak_vram_bytes": made.get("peak_vram_bytes"), "generate_timings": made.get("timings", {}),
         "resolution": 512, "textured": True, "validation": validation, "preview": preview,
@@ -556,6 +716,8 @@ def main(argv=None):
     os.environ.update(HF_HUB_DISABLE_IMPLICIT_TOKEN="1", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
     trellis_env.activate()
     run = stages.Run(job, out)
+    if args.serve:
+        return serve(run)
     if args.prepare:
         session_prepare(run, child)
         return 0

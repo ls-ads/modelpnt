@@ -103,7 +103,15 @@ pub(crate) trait Outside {
     /// Run Python on the Pod over SSH and return what it printed. `token`
     /// travels on standard input, ahead of the program.
     fn python(&self, pod: &Instance, token: &str, program: &str) -> Result<String>;
-    fn send(&self, pod: &Instance, path: &std::path::Path, remote: &str, size: u64, sha: &str) -> Result<()>;
+    fn send(
+        &self,
+        pod: &Instance,
+        path: &std::path::Path,
+        remote: &str,
+        size: u64,
+        sha: &str,
+        timeout: Duration,
+    ) -> Result<()>;
 }
 
 struct Live<'a> {
@@ -112,7 +120,15 @@ struct Live<'a> {
 }
 
 impl Outside for Live<'_> {
-    fn send(&self, pod: &Instance, path: &std::path::Path, remote: &str, size: u64, sha: &str) -> Result<()> {
+    fn send(
+        &self,
+        pod: &Instance,
+        path: &std::path::Path,
+        remote: &str,
+        size: u64,
+        sha: &str,
+        timeout: Duration,
+    ) -> Result<()> {
         let command = local::receive(remote, size, sha)?;
         let ack = crate::tunnel::stream_on(
             self.ops,
@@ -120,7 +136,7 @@ impl Outside for Live<'_> {
             pod,
             &command,
             std::fs::File::open(path)?,
-            Duration::from_secs(900),
+            timeout,
         )?;
         ensure!(ack.trim() == sha, "SSH file transfer was not verified");
         Ok(())
@@ -1030,6 +1046,7 @@ fn start_on(outside: &dyn Outside, run: &Run, pod: &Instance, token: &str, job: 
                 &format!("{dir}.inputs/{name}"),
                 info["size"].as_u64().context("missing input size")?,
                 info["sha"].as_str().context("missing input digest")?,
+                Duration::from_secs(900),
             )?;
         }
     }

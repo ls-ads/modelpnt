@@ -52,7 +52,15 @@ impl Outside for Pod {
         Ok(PUBLIC_KEY.into())
     }
 
-    fn send(&self, _: &Instance, path: &std::path::Path, remote: &str, size: u64, sha: &str) -> Result<()> {
+    fn send(
+        &self,
+        _: &Instance,
+        path: &std::path::Path,
+        remote: &str,
+        size: u64,
+        sha: &str,
+        _: Duration,
+    ) -> Result<()> {
         let bytes = std::fs::read(path)?;
         assert_eq!(size, bytes.len() as u64);
         assert_eq!(sha, format!("{:x}", Sha256::digest(bytes)));
@@ -557,4 +565,51 @@ fn ssh_prepare_failure_retains_a_safe_stage_and_exit_code() {
     );
     assert!(!world.events().contains(TOKEN));
     assert!(world.pods().is_empty());
+}
+
+#[test]
+fn resident_trellis_requires_ssh_and_fixed_export_settings() {
+    use crate::batches::sessions::{check_resident, session_file};
+    let recipe = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes/trellis2-512/recipe.ini");
+    let mut args = session_args(json!({"recipe":recipe}));
+    assert!(spec(&args).err().unwrap().to_string().contains("ssh-files"));
+    args["ssh_files"] = json!(true);
+    let spec = spec(&args).unwrap();
+    let file = session_file(&json!({"session_id":"ps-sample","work_stop_at_unix":12345}), &spec);
+    assert_eq!(file["resident"], true);
+    assert_eq!(file["bucket"], "");
+    assert_eq!(file["slots"], 1);
+    assert_eq!(file["stop_at_unix"], 12345);
+    let mut params = file["recipe"]["params"].clone();
+    params["seed"] = json!("43");
+    check_resident(&params).unwrap();
+    for (target, texture) in [("1350", "512"), ("6500", "1024")] {
+        let mut animal = params.clone();
+        animal["decimation_target"] = json!(target);
+        animal["texture_size"] = json!(texture);
+        check_resident(&animal).unwrap();
+    }
+    for (key, value) in [
+        ("decimation_target", "6500"),
+        ("texture_size", "1024"),
+        ("seed", "-1"),
+        ("background", "other"),
+        ("session_pipeline", "off"),
+        ("texture_size", "2048"),
+        ("decimation_target", "50000"),
+    ] {
+        let mut bad = params.clone();
+        bad[key] = json!(value);
+        assert!(check_resident(&bad).is_err());
+    }
+}
+
+#[test]
+fn resident_weight_transfer_reserves_work_time_and_never_renews_the_deadline() {
+    use crate::batches::sessions::weight_timeout;
+    assert_eq!(weight_timeout(3600, 2700.9).unwrap().as_secs(), 2100);
+    assert_eq!(weight_timeout(3600, 610.9).unwrap().as_secs(), 10);
+    assert!(weight_timeout(3600, 600.9).is_err());
+    assert!(weight_timeout(3600, -1.).is_err());
+    assert_eq!(weight_timeout(1200, 650.).unwrap().as_secs(), 350);
 }

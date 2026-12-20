@@ -46,6 +46,8 @@ class TrellisTest(unittest.TestCase):
         self.root = Path(folder.name)
         self.job = recipe_job.job(HERE)
         self.recipe = self.job["recipe"]
+        # Existing non-session fixtures exercise the standard export.
+        self.recipe["params"].update(decimation_target="50000", texture_size="2048")
         self.inputs = self.root / "inputs"
         self.inputs.mkdir()
         (self.inputs / "source.png").write_bytes(b"image one")
@@ -92,6 +94,125 @@ class TrellisTest(unittest.TestCase):
             recipe_run.pin(self.recipe, "vram_at_512")
         with self.assertRaises(ValueError):
             recipe_run.pin({"pins": {"code": "abc; rm -rf /"}}, "code")
+
+    def resident(self):
+        import time
+        session = self.root / "ps-test"
+        self.job = recipe_job.job(HERE)
+        self.job.update(resident=True, session_dir=str(session), session_id=session.name,
+                        run_id=session.name, stop_at_unix=time.time() + 30)
+        stages.write_json(session / "session.json", dict(session_id=session.name, resident=True,
+                                                        ssh_files=True, bucket="", slots=1))
+        run = stages.Run(self.job, session / "prepare/out")
+        return session, run
+
+    def resident_job(self, session, seed):
+        ident = f"pj-{seed:012x}"
+        root = session / "jobs" / ident
+        job = json.loads(json.dumps(self.job))
+        job.update(run_id=ident, colab_id=ident, local_transfer=True, inputs=["source.png"], bucket="")
+        job["recipe"]["params"]["seed"] = str(seed)
+        stages.write_json(root / "job.json", job)
+        stages.write_json(root / "status.json", dict(state="running", run_id=ident,
+                                                   deadline_unix=job["stop_at_unix"] - 5))
+        (root / "inputs").mkdir()
+        (root / "inputs/source.png").write_bytes(str(seed).encode())
+        (root / "out").mkdir()
+        return stages.Run(job, root / "out"), root / "inputs"
+
+    def test_one_loaded_pipeline_three_independent_jobs(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+        session, prep = self.resident()
+        model = object()
+        loader = mock.Mock(return_value=(model, "voxel", 68))
+        deadlines = []
+        seen = []
+
+        def make(recipe, pipeline, voxel, image, target):
+            self.assertIs(pipeline, model)
+            self.assertEqual(recipe_run.export_settings(recipe), [(700, 512), (1350, 512), (6500, 1024)][len(seen)])
+            seen.append(recipe["params"]["seed"])
+            target.write_bytes(image + b"-mesh")
+            return {"sample_s": 20}, None
+
+        def child(name):
+            self.assertIn(name, {"validate", "preview"})
+            return {"stage": name}
+
+        torch = mock.Mock()
+        torch.cuda.max_memory_allocated.return_value = 123
+        torch.cuda.get_device_name.return_value = "test"
+        with mock.patch.object(recipe_run, "pipeline_alive", return_value=True), \
+                mock.patch.dict(sys.modules, {"torch": torch}), \
+                mock.patch.object(recipe_run, "make_glb", make), \
+                mock.patch.object(recipe_run, "check_source", lambda p, alpha: p.read_bytes()), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(recipe_run.serve, prep, loader, deadlines.append)
+            try:
+                for _ in range(200):
+                    serving = stages.read_json(session / "resident.json") or {}
+                    if task.done():
+                        task.result()
+                    if serving.get("state") == "ready":
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(serving["state"], "ready")
+                stages.write_json(prep.out / "prepared.json", {"serving": serving, "gpu": {"name": "test"}})
+                receipts = []
+                for seed in (42, 43, 44):
+                    run, inputs = self.resident_job(session, seed)
+                    if seed in (43, 44):
+                        target, size = {43: ("1350", "512"), 44: ("6500", "1024")}[seed]
+                        run.recipe["params"].update(decimation_target=target, texture_size=size)
+                        stages.write_json(run.out.parent / "job.json", run.job)
+                    result = recipe_run.orchestrate(run, inputs, child=child)
+                    self.assertEqual(result["serving"]["load_s"], 68)
+                    self.assertEqual(result["generate_timings"]["load_s"], 0)
+                    self.assertEqual(result["params"]["seed"], str(seed))
+                    self.assertEqual(result["job_id"], run.job["run_id"])
+                    self.assertEqual(result["source_sha256"], stages.sha256(inputs / "source.png"))
+                    self.assertEqual(result["outputs"]["candidate.glb"]["sha256"],
+                                     stages.sha256(run.out / "candidate.glb"))
+                    receipts.append(result)
+                self.assertEqual(len({r["job_id"] for r in receipts}), 3)
+                self.assertEqual(len({r["outputs"]["candidate.glb"]["sha256"] for r in receipts}), 3)
+                self.assertEqual(seen, ["42", "43", "44"])
+                loader.assert_called_once()
+            finally:
+                (session / "release").touch()
+            self.assertEqual(task.result(timeout=3), 0)
+        self.assertEqual(stages.read_json(session / "resident.json")["state"], "stopped")
+        stop = prep.job["stop_at_unix"]
+        self.assertEqual(deadlines, [stop] + [stop - 5, stop] * 3)
+
+    def test_resident_fails_closed_on_stale_reply_and_mismatched_session(self):
+        session, prep = self.resident()
+        run, _ = self.resident_job(session, 42)
+        stages.write_json(run.out.parent / "reply.json", {"job_id": "other"})
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            recipe_run.resident_generate(run, "digest", {})
+        self.assertFalse((session / "request.json").exists())
+        run.job["session_id"] = "other"
+        with self.assertRaisesRegex(ValueError, "isolated"):
+            recipe_run.resident_session(run.job)
+        prep.job["bucket"] = "unexpected"
+        with self.assertRaisesRegex(ValueError, "isolated"):
+            recipe_run.resident_session(prep.job)
+
+    def test_resident_expiry_and_failed_load(self):
+        session, prep = self.resident()
+        with self.assertRaises(TimeoutError):
+            recipe_run.arm_deadline(0)
+        with self.assertRaisesRegex(RuntimeError, "load failed"):
+            recipe_run.serve(prep, mock.Mock(side_effect=RuntimeError("load failed")), lambda deadline: None)
+        self.assertEqual(stages.read_json(session / "resident.json")["state"], "failed")
+        run, inputs = self.resident_job(session, 42)
+        stages.write_json(prep.out / "prepared.json", {
+            "serving": {"weights_key": "different", "session_id": session.name}, "gpu": {}})
+        with self.assertRaisesRegex(ValueError, "match"):
+            recipe_run.orchestrate(run, inputs)
+        self.assertFalse((session / "request.json").exists())
 
     def test_prop_settings_before_sampling_and_distinct_artifacts(self):
         self.job["session_id"] = "s-1"

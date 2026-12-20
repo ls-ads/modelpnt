@@ -185,6 +185,24 @@ class PodSessionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             pod.link_job(self.dir, self.dir.parent / "elsewhere")
 
+    def test_resident_pipeline_must_be_alive_for_readiness(self):
+        info = pod.read(self.dir)
+        info.update(ssh_files=True, bucket="", resident=True, slots=1)
+        launcher.write_json(self.dir / "session.json", info)
+        self.assertTrue(pod.prepare_job(self.dir, info)["resident"])
+        self.assertFalse(pod.prepare_job(self.dir, dict(info, bucket="unexpected"))["resident"])
+        ready = {"pid": 42, "state": "ready"}
+        launcher.write_json(self.dir / "prepare.json", {"step": "ready", "prepared": {"serving": ready}})
+        launcher.write_json(self.dir / "resident.json", ready)
+        with mock.patch.object(session, "report", return_value={"state": "idle"}), \
+                mock.patch.object(launcher, "alive", return_value=True) as alive:
+            self.assertEqual(pod.report(self.dir)["prepare"]["step"], "ready")
+            alive.return_value = False
+            self.assertEqual(pod.report(self.dir)["prepare"]["step"], "failed")
+            alive.return_value = True
+            launcher.write_json(self.dir / "resident.json", dict(ready, pid=43))
+            self.assertEqual(pod.report(self.dir)["prepare"]["step"], "failed")
+
     def test_a_job_queued_while_the_session_prepares_waits_in_the_queue(self):
         launcher.write_json(self.dir / "status.json", {"state": "preparing", "pid": os.getpid()})
         run = self.dir / "jobs" / "j-1"

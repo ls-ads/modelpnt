@@ -119,6 +119,50 @@ pub(crate) struct Spec {
     purpose: String,
 }
 
+fn resident(recipe: &crate::recipe::BatchRecipe) -> bool {
+    recipe.name == "trellis2-512"
+        && recipe
+            .params
+            .get("session_pipeline")
+            .is_some_and(|value| value == "resident")
+}
+
+pub(super) fn check_resident(params: &Value) -> Result<()> {
+    ensure!(
+        params["session_pipeline"] == "resident"
+            && params["background"] == "alpha-only"
+            && params["stop_after"] == "none"
+            && matches!(
+                (params["decimation_target"].as_str(), params["texture_size"].as_str()),
+                (Some("700" | "1350"), Some("512")) | (Some("6500"), Some("1024"))
+            ),
+        "resident TRELLIS requires alpha-only, stop_after=none and target/texture 700/512, 1350/512 or 6500/1024"
+    );
+    ensure!(
+        params["seed"]
+            .as_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|n| n <= i32::MAX as u32),
+        "TRELLIS seed must be 0 to 2147483647"
+    );
+    Ok(())
+}
+
+// One shared transfer window. Never reset it for the next file, retry
+// or extend the Pod's stop. Reserve part of the session for useful work.
+fn transfer_reserve(life: i64) -> i64 {
+    (life / 4).min(600)
+}
+
+pub(super) fn weight_timeout(life: i64, remaining: f64) -> Result<Duration> {
+    let available = (remaining - transfer_reserve(life) as f64).floor();
+    ensure!(
+        available >= 1.,
+        "too little session time left for weights and inference"
+    );
+    Ok(Duration::from_secs(available as u64))
+}
+
 impl Spec {
     fn work_dir(&self, dir: &str) -> String {
         if self.job.prebuilt() {
@@ -186,6 +230,10 @@ pub(crate) fn spec(args: &Value) -> Result<Spec> {
         "purpose is one line of at most 200 characters"
     );
     let ssh_files = args["ssh_files"] == true;
+    if resident(&job.recipe) {
+        ensure!(ssh_files, "resident TRELLIS requires --ssh-files");
+        check_resident(&json!(job.recipe.params))?;
+    }
     if ssh_files {
         ensure!(
             !job.recipe.private() && job.recipe.shared_from.is_none(),
@@ -646,11 +694,12 @@ fn launcher_program(dir: &str, run: &str, mode: &str, extra: &str, with_token: b
 }
 
 /// session.json: what the supervisor is told. No secret.
-fn session_file(detail: &Value, spec: &Spec) -> Value {
+pub(super) fn session_file(detail: &Value, spec: &Spec) -> Value {
     json!({
         "session_id": detail["session_id"], "idle_s": spec.idle_s, "max_life_s": spec.max_life_s(),
         // Work stops ahead of the Pod, so the record reaches the bucket.
-        "stop_at_unix": detail["work_stop_at_unix"], "poll_s": 5, "slots": 1,
+        "stop_at_unix": detail["work_stop_at_unix"], "poll_s": if resident(&spec.job.recipe) {1} else {5}, "slots": 1,
+        "resident":resident(&spec.job.recipe),
         "first_job_grace_s": spec.grace_s, "purpose": spec.purpose,
         "ssh_files":spec.ssh_files, "bucket": if spec.ssh_files {""} else {&spec.job.bucket}, "prefix": detail["record_prefix"], "weights_prefix": spec.job.prefix,
         "prebuilt_image":spec.job.recipe.runpod_image,
@@ -716,7 +765,8 @@ pub(super) fn plan(ops: &Ops, runpod: &Runpod, outside: &dyn Outside, spec: &Spe
         "least_cost_usd": ready_s.zip(job_s).map(|(ready, one)| at(ready + one + spec.idle_s as f64)),
         "weights": spec.weights(), "weights_prefix": job.prefix,
         "job_inputs": spec.job_inputs(),
-        "job_params": job.recipe.params,
+        "job_params": job.recipe.params, "resident":resident(&job.recipe),
+        "weight_transfer_reserve_s":resident(&job.recipe).then(|| transfer_reserve(spec.max_life_s())),
         "staging": job.staging_plan(ops),
         "boot": BOOT_NOTE,
         "image": job.image(), "disk_gb": job.disk_gb(),
@@ -778,7 +828,22 @@ fn start_on(
         for weight in &spec.job.recipe.fetch {
             let path = weight_path(weight)?;
             let (size, sha) = verify_weight(&path, weight)?;
-            outside.send(pod, &path, &format!("{dir}/weights/{}", weight.input), size, &sha)?;
+            let timeout = if resident(&spec.job.recipe) {
+                let stop = session.detail["work_stop_at_unix"]
+                    .as_f64()
+                    .context("missing session work deadline")?;
+                weight_timeout(spec.max_life_s(), stop - now())?
+            } else {
+                Duration::from_secs(900)
+            };
+            outside.send(
+                pod,
+                &path,
+                &format!("{dir}/weights/{}", weight.input),
+                size,
+                &sha,
+                timeout,
+            )?;
         }
     }
     let printed = outside
@@ -1068,6 +1133,7 @@ fn live_pod(runpod: &Runpod, session: &Record) -> Result<Option<Instance>> {
 
 /// What the supervisor is known to report: only these reach a caller.
 const SUPERVISOR_REPORTED: &[&str] = &[
+    "slots",
     "current",
     "queued",
     "done",
@@ -1342,6 +1408,9 @@ pub(super) fn run_job(
         );
         summary["params"][name] = json!(value);
     }
+    if resident(&spec.job.recipe) {
+        check_resident(&summary["params"])?;
+    }
     let max_run_s = args["max_run_s"].as_i64().unwrap_or(JOB_RUN_S);
     ensure!(
         (MIN_JOB_RUN_S..=MAX_LIFE_S).contains(&max_run_s),
@@ -1402,7 +1471,14 @@ pub(super) fn run_job(
                 "unsafe input file"
             );
             let (size, sha, _) = crate::inputs::digests(&path, false)?;
-            outside.send(&pod, &path, &format!("{run}.inputs/{name}"), size, &sha)?;
+            outside.send(
+                &pod,
+                &path,
+                &format!("{run}.inputs/{name}"),
+                size,
+                &sha,
+                Duration::from_secs(900),
+            )?;
         }
     } else {
         let store = buckets.at(&bucket, &prefix)?;
@@ -1413,7 +1489,8 @@ pub(super) fn run_job(
         }
     }
     let file = json!({
-        "local_transfer":spec.ssh_files,
+        "local_transfer":spec.ssh_files, "resident":resident(&spec.job.recipe),
+        "poll_s": if resident(&spec.job.recipe) {1} else {5},
         "run_id": job_id, "colab_id": job_id, "entry": spec.job.scripts[0].0,
         // The session's own stop. max_run_s counts from the job's turn (the
         // launcher's start), not from now: a job queued while the session

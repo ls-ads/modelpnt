@@ -12,7 +12,7 @@ TRELLIS.2 image to textured GLB at 512, as a `kind = batch` recipe for a Colab G
 
 Why not releasable: nvdiffrast and nvdiffrec are non-commercial, and so is the upstream background model. The owner has accepted that for this recipe, so outputs keep their plain names and `result.json` carries the restriction. The default `background = alpha-only` takes an RGBA cutout and loads no background model, which removes the third blocker and leaves the first two.
 
-Inputs: `source.png` is your own image; upload it to `gs://BUCKET/PREFIX/inputs/source.png`. The three DINOv3 files are listed in the recipe's `[fetch]` section. modelpnt downloads them on your machine with your Hugging Face key, checks each against its pin and puts it in the bucket before the run starts. They never enter the runtime by any other route, and your key never enters it at all. Request access to the gated repository first, then:
+For bucket-based runs, `source.png` is your own image. Upload it to `gs://BUCKET/PREFIX/inputs/source.png`. The three DINOv3 files are listed in the recipe's `[fetch]` section. modelpnt downloads them on your machine with your Hugging Face key, checks each against its pin and puts it in the bucket before the run starts. For SSH sessions see the instructions below. Request access to the gated repository first, then:
 
 ```sh
 modelpnt secret set HF_TOKEN
@@ -37,26 +37,64 @@ Unverified: that the native extensions compile in this environment, the CPython 
 
 ## RunPod sessions
 
-Use `podsession plan --ssh-files` with this recipe, the staged weights prefix and explicit lifetime and idle limits. Keep the same flags for an approved start. The client verifies and streams the three DINOv3 files. The Pod may still download public dependencies and pipeline weights. This session path has only passed offline tests with simulated GPU stages. Live generation remains unverified.
+Use the matching modelpnt binary and this recipe together. The resident
+pipeline has only been tested offline with simulated inference. Live CUDA
+reuse, time saved, peak VRAM and mesh quality at the low target are unverified.
 
-The supervisor calls `run.py --prepare` before dispatch. Preparation checks the GPU, installs or verifies the pinned environment and prepares weights in the shared working directory. It writes `prepared.json`. Check `podsession show` for `prepare.step = ready` before the first trial. A running supervisor can still be preparing. An HTTP 409 on status leaves readiness and shutdown unknown. Check inventory before any new launch.
+Start with a quote. Supply the bucket and prefix that hold the pinned files.
 
-Queue one RGBA cutout as `source.png` with transparent background and an opaque subject. Jobs run serially in a session. Use `podjob wait` while the Pod is alive to collect outputs over SSH, then `podjob pull` into a fresh directory. Review validation and result JSON alongside the GLB. If no renderer works, the preview report explains the missing frames. Save status during preparation. The client records observed preparation failures, but a Pod that disappears before a read can take its local logs with it.
+```sh
+modelpnt podsession plan --ssh-files --recipe recipes/trellis2-512/recipe.ini --bucket BUCKET --weights-prefix PREFIX --gpu "RTX 3090" --max-life-s 3600 --idle-s 600 --first-job-grace-s 300 --json
+```
 
-## Small props
+Check `resident`, `ssh_files`, the GPU, hourly price, maximum cost and
+lifetime. Keep all plan flags unchanged for an approved start. The client
+verifies the three gated files locally and streams them over SSH once per
+session. Public pipeline weights download directly on the Pod. No bucket
+credentials, public inference service or additional network port are needed.
 
-For a fresh session using this revision, pass repeated job options such as
-`--params seed=42 --params decimation_target=700 --params texture_size=512`.
-Targets from 100 to 800 enable the prop checks and require 512 textures.
-The regular defaults remain 50000 and 2048. The pipeline samples at resolution
-512 and requests decimation during GLB export. Actual triangle counts vary.
-This low target has only been tested offline with a simulated exporter.
+The weight transfer deadline is the session work cutoff minus
+`weight_transfer_reserve_s` (one quarter of the lifetime, capped at 600 s).
+Time spent booting or sending earlier files reduces the time left. There
+is no transfer retry. A slow link may leave too little time for generation.
+The existing idle release, job timeout and provider stop remain in force.
 
-Validation rejects props outside 100 to 800 indexed triangles, missing normals
-or UVs, normal maps without tangents, and textures other than embedded 512 by
-512 PNGs. Inspect the GLB for visual quality. A matplotlib preview shows only
-flat grey geometry. Seed, triangle target, texture size and piece selection
-change the generated artifact while allowing reuse of staged weights.
+Preparation verifies the installation, stages weights and loads the model
+in a single process. Check `podsession show` for `prepare.step = ready` and
+`prepare.prepared.serving.state = ready` before dispatch. A provider HTTP
+409 leaves readiness unknown. Check inventory before another launch.
+Save preparation reports locally because a terminated Pod loses its logs.
+
+Send one transparent RGBA cutout per job. For each approved job use
+`podjob run --session-id ID --inputs source.png=FILE --params seed=42 --params decimation_target=700 --params texture_size=512`.
+Choose a separate seed per output as needed. The session runs one job at
+a time. The model stays loaded while the launcher validates and previews
+each mesh separately. A failed inference stops the model process. Check
+the session before sending any more work.
+
+Use one `podjob wait` per job while the Pod is alive to collect the outputs
+over SSH, followed by `podjob pull --job-id JOB --dir FOLDER`. Preserve the
+job ID and the finished report alongside each result. The result includes
+session and job IDs, source SHA-256, parameters, output hashes and validation.
+Compare `serving.pid` within a session to verify reuse. `serving.load_s`
+is the one-time model load, shared by all receipts. Per-job
+`generate_timings.load_s` is zero for resident generation.
+
+## Export settings
+
+| Triangle target | Texture edge | Validation |
+| --- | --- | --- |
+| 700 (default) | 512 | Small prop checks below |
+| 1350 | 512 | Standard GLB and geometry report |
+| 6500 | 1024 | Standard GLB and geometry report |
+
+Sampling stays at resolution 512. Decimation during export is approximate.
+Small prop validation rejects meshes outside 100 to 800 indexed triangles,
+missing normals or UVs, normal maps without tangents, and textures other
+than embedded 512 by 512 PNGs. Inspect the GLB for visual quality.
+A matplotlib preview shows only flat grey geometry. Preview files may be
+absent when no renderer works. The archive workflow below is separate
+from these single-image SSH sessions.
 
 ## A prebuilt image for RunPod
 

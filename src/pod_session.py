@@ -82,6 +82,8 @@ def prepare_job(folder, info):
         "recipe": info["recipe"], "session_dir": str(folder), "session_id": info["session_id"],
         "work_dir": info.get("work_dir") or str(Path(folder) / "work"),
         "prebuilt_image": info.get("prebuilt_image"),
+        "resident": bool(info.get("resident") and info.get("ssh_files") and not info.get("bucket")),
+        "stop_at_unix": info.get("stop_at_unix"),
     }
 
 
@@ -249,6 +251,13 @@ def report(folder, clock=time.time):
         result = queue.report(folder, clock)
     result["prepare"] = launcher.read_json(folder / "prepare.json", {}) or {}
     result["released"] = release_file(folder).exists()
+    progress = result["prepare"]
+    if progress.get("step") == "ready" and not result["released"] and read(folder).get("resident"):
+        expected = progress.get("prepared", {}).get("serving")
+        current = launcher.read_json(folder / "resident.json", {}) or {}
+        if (not expected or current != expected or current.get("state") != "ready"
+                or not current.get("pid") or not launcher.alive(current["pid"])):
+            progress.update(step="failed", reason="resident pipeline unavailable")
     if result["prepare"].get("step") != "ready":
         # How the preparation is going, or why it failed, in its own words.
         result["prepare_log"] = log_tail(folder / "prepare.log")
