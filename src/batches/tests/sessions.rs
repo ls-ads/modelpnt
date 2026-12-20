@@ -77,7 +77,9 @@ impl Outside for Pod {
             }
             .into());
         }
-        Ok(if program.contains("b64encode(block)") {
+        Ok(if program.contains("--query-gpu=name,driver_version") {
+            self.status.borrow()["host"].to_string()
+        } else if program.contains("b64encode(block)") {
             json!({"data":"YWJj","size":3,"digest":format!("{:x}",Sha256::digest(b"abc"))}).to_string()
         } else if program.contains("launcher.py', ") && program.contains("'--status'") {
             self.job_status.borrow().to_string()
@@ -758,6 +760,21 @@ fn native_pack_checks_before_rental_and_sends_over_ssh_once() {
     let plan_direct = plan(&world.ops, &world.runpod, &pod, &spec(&direct).unwrap()).unwrap();
     assert_eq!(plan_direct["native_pack"]["source"], "gcs_then_ssh");
     assert_eq!(plan_direct["native_pack"]["staged_input"], format!("native/{sha}.zip"));
+    let mut checked = std::fs::read_to_string(&recipe).unwrap();
+    checked.push_str("native_python = 3.10.18\nnative_driver = 555.30\nnative_glibc = 2.39\n");
+    std::fs::write(&recipe, &checked).unwrap();
+    let pilot = spec(&args).unwrap();
+    let mismatch = world_as("cli:script", &[(STORAGE_TOKEN, "")]);
+    let host = json!({"gpu":RTX4090,"arch":"x86_64","driver":"555.30","libc":["glibc","2.39"]});
+    let wrong = Pod::new();
+    wrong.status.borrow_mut()["host"] = host.clone();
+    wrong.status.borrow_mut()["host"]["driver"] = json!("other private information");
+    let err = start(&mismatch.ops, &mismatch.runpod, &wrong, &pilot, Duration::ZERO).unwrap_err();
+    assert!(format!("{err:#}").contains("host mismatch at driver"));
+    assert!(!format!("{err:#}").contains("private information"));
+    assert!(wrong.sent("/weights/").is_empty());
+    assert!(mismatch.account.lock().unwrap().pods.is_empty());
+    pod.status.borrow_mut()["host"] = host;
     let result = start(&world.ops, &world.runpod, &pod, &pilot, Duration::ZERO).unwrap();
     assert_eq!(result["state"], "running");
     assert_eq!(pod.sent("/weights/native-pack.zip").len(), 1);

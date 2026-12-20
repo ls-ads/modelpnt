@@ -17,6 +17,11 @@ Default output is `target/trellis-accel/trt-compare/recipe.ini`. The generator r
 - `--enable` permits the fastest passing candidate for this disposable session. Without this option all model outputs come from the original extractor, including the benchmarked job.
 - `--native-pack SHA256 --pack PATH/native-pack.zip` copies an independently verified private native bundle beside the generated recipe. This requires the matching RTX 4090, driver and stock runtime. Without a pack the original image digest and base install pins remain eligible for prebuilt adoption.
 
+When using a native pack, the generator checks the archive digest before
+parsing its target. The plan includes the driver, glibc and Python patch.
+The [native host checks](../../recipes/trellis2-512/README.md#native-host-checks)
+also apply to this profile.
+
 ## Isolated run
 
 Use a new private ledger, unique storage prefix and verified weights. Example using the stock image.

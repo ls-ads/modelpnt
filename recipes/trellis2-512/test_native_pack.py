@@ -19,8 +19,8 @@ import stages
 import trellis_env
 import trellis_pack as pack
 
-TARGET = dict(platform="linux-x86_64", gpu=pack.TARGET, cc=[8, 9], driver="555.30", abi="cp310",
-              libc=["glibc", "2.39"], torch="2.6.0", cuda="12.4", python="3.10.19", cxx11=False)
+TARGET = dict(platform="linux-x86_64", gpu=pack.TARGET, cc=[8, 9], driver="555.30", abi="cpython-310-x86_64-linux-gnu",
+              libc=["glibc", "2.39"], torch="2.6.0+cu124", cuda="12.4", python="3.10.19", cxx11=False)
 
 
 class TestNative(unittest.TestCase):
@@ -111,14 +111,43 @@ class TestNative(unittest.TestCase):
         self.assertEqual(result["outputs"], [pack.NAME])
         self.assertFalse(json.loads((out / "install-check.json").read_text())["model_run"])
 
+    def test_patch_provisioning_does_not_change_the_native_fingerprint(self):
+        candidate = self.build()
+        self.recipe["params"]["native_python"] = TARGET["python"]
+        with mock.patch.object(trellis_env, "make_venv", side_effect=RuntimeError("stop")) as make, \
+                mock.patch.object(trellis_env.os, "environ", {}), self.assertRaisesRegex(RuntimeError, "stop"):
+            trellis_env.install(self.recipe, pack=candidate)
+        self.assertEqual(make.call_args.args[0]["pins"]["python"], TARGET["python"])
+        self.assertEqual(self.recipe["pins"]["python"], "3.10")
+        self.recipe["params"]["native_python"] = "3.11.0"
+        with mock.patch.object(trellis_env.os, "environ", {}), self.assertRaisesRegex(ValueError, "Python patch"):
+            trellis_env.install(self.recipe, pack=candidate)
+
+    def test_restore_checks_manifest_before_creating_recipe(self):
+        self.build()
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            native_recipe.generate("0"*64, self.root, pack=self.bundle)
+        self.assertFalse((self.root / ("0"*64)).exists())
+        with zipfile.ZipFile(self.bundle, "w") as archive:
+            archive.writestr("manifest.json", b"{}")
+        pin = stages.sha256(self.bundle)
+        with self.assertRaisesRegex(ValueError, "manifest"):
+            native_recipe.generate(pin, self.root, pack=self.bundle)
+        self.assertFalse((self.root / pin).exists())
+
     def test_generator(self):
-        for pin in ["build", "1" * 64]:
-            folder = native_recipe.generate(pin, self.root)
+        candidate = self.build()
+        for pin in ["build", candidate.pin]:
+            folder = native_recipe.generate(pin, self.root, pack=None if pin == "build" else self.bundle)
             cfg = configparser.ConfigParser(interpolation=None)
             cfg.read(folder / "recipe.ini")
             self.assertNotIn("runpod_image", cfg["batch"])
             self.assertEqual(cfg["pins"]["native_pack"], pin)
             self.assertEqual("fetch" in cfg, pin != "build")
+            if pin != "build":
+                self.assertEqual(cfg["params"]["native_python"], TARGET["python"])
+                self.assertEqual(cfg["params"]["native_driver"], TARGET["driver"])
+                self.assertEqual(cfg["params"]["native_glibc"], TARGET["libc"][1])
             self.assertIn("trellis_pack.py", cfg["batch"]["support"])
             for script in cfg["batch"]["support"].split(", "):
                 self.assertTrue((folder / script).is_file())
@@ -131,8 +160,10 @@ class TestNative(unittest.TestCase):
         self.recipe["params"]["native_install"] = "parallel"
         with self.assertRaisesRegex(ValueError, "requires a native restore"):
             pack.Pack(self.run, self.root)
-        self.recipe["pins"]["native_pack"] = "a" * 64
-        folder = native_recipe.generate("a" * 64, self.root, parallel=True)
+        del self.recipe["params"]["native_install"]
+        candidate = self.build()
+        self.recipe["params"]["native_install"] = "parallel"
+        folder = native_recipe.generate(candidate.pin, self.root, parallel=True, pack=self.bundle)
         cfg = configparser.ConfigParser(interpolation=None)
         cfg.read(folder / "recipe.ini")
         self.assertEqual(cfg["params"]["native_install"], "parallel")

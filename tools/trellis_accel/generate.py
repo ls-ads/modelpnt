@@ -1,9 +1,8 @@
 """Build a disposable resident-only TRELLIS encoder pilot under target/."""
 import argparse
 import configparser
-import hashlib
+import runpy
 from pathlib import Path
-import re
 import shutil
 
 HERE = Path(__file__).resolve().parent
@@ -37,18 +36,7 @@ def instrument(text, backend, enable):
 def generate(backend="trt", enable=False, native_pack=None, pack=None, root=TARGET):
     if backend not in ("onnx", "trt") or type(enable) is not bool:
         raise ValueError("unknown backend or mode")
-    if native_pack is not None:
-        if (not re.fullmatch("[a-f0-9]{64}", native_pack) or not pack or pack.is_symlink()
-                or pack.name != "native-pack.zip" or not pack.is_file()
-                or not 0 < pack.stat().st_size <= 2 * 1024**3):
-            raise ValueError("provide a regular native-pack.zip and trusted digest")
-        digest = hashlib.sha256()
-        with pack.open("rb") as stream:
-            while block := stream.read(1024**2):
-                digest.update(block)
-        if digest.hexdigest() != native_pack:
-            raise ValueError("native pack digest mismatch")
-    elif pack is not None:
+    if pack is not None and native_pack is None:
         raise ValueError("pack requires an independent SHA-256 pin")
 
     recipe = configparser.ConfigParser(interpolation=None)
@@ -62,7 +50,9 @@ def generate(backend="trt", enable=False, native_pack=None, pack=None, root=TARG
     batch = recipe["batch"]
     scripts = [SOURCE / s.strip() for s in batch["support"].split(",")]
     scripts.append(HERE / "encoder_pilot.py")
-    if native_pack:
+    if native_pack is not None:
+        bind = runpy.run_path(str(SOURCE / "native_recipe.py"))["host_pins"]
+        recipe["params"].update(bind(pack, native_pack, recipe["pins"]))
         recipe["pins"]["native_pack"] = native_pack
         del batch["runpod_image"]
         batch["runpod_gpus"] = "NVIDIA GeForce RTX 4090"

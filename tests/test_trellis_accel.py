@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from tools.trellis_accel import generate, encoder_pilot as pilot
@@ -43,7 +44,15 @@ class TrialTests(unittest.TestCase):
 
     def test_private_pack_needs_independent_digest_and_stock_image(self):
         pack = self.root / "native-pack.zip"
-        pack.write_bytes(b"synthetic fixture")
+        config = configparser.ConfigParser(interpolation=None)
+        config.read(generate.SOURCE / "recipe.ini", encoding="utf-8")
+        target = dict(driver="555.30", gpu="NVIDIA GeForce RTX 4090", cc=[8, 9], libc=["glibc", "2.39"],
+                      abi="cpython-310-x86_64-linux-gnu", platform="linux-x86_64", python="3.10.18",
+                      cuda="12.4", cxx11=False, torch="2.6.0+cu124")
+        pins = hashlib.sha256(json.dumps(dict(config["pins"]), sort_keys=True).encode()).hexdigest()
+        with zipfile.ZipFile(pack, "w") as archive:
+            archive.writestr("manifest.json", json.dumps(dict(fingerprint=dict(
+                target=target, pins_sha256=pins, version=1))))
         sha = hashlib.sha256(pack.read_bytes()).hexdigest()
         with self.assertRaises(ValueError):
             generate.generate("onnx", True, "0"*64, pack, self.root)
@@ -53,6 +62,7 @@ class TrialTests(unittest.TestCase):
         recipe.read(path, encoding="utf-8")
         self.assertNotIn("runpod_image", recipe["batch"])
         self.assertEqual(recipe["pins"]["native_pack"], sha)
+        self.assertEqual(recipe["params"]["native_python"], "3.10.18")
         self.assertIn("trellis_pack.py", recipe["batch"]["support"])
         self.assertEqual((path.parent / pack.name).read_bytes(), pack.read_bytes())
         self.assertIn("image_cond_model, 'onnx', True", (path.parent / "run.py").read_text("utf-8"))

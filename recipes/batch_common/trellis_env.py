@@ -162,7 +162,15 @@ def install(recipe, code="code", call=subprocess.check_call, output=subprocess.c
     The cheap refusals come first: pins, compiler, toolkit."""
     check_pins(recipe)
     os.environ.update(MAX_JOBS="2", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
-    uv = make_venv(recipe, call, which)
+    # Only interpreter provisioning needs the exact patch. Preserve the
+    # recipe's major/minor wheel tags and the archive's original fingerprint.
+    provision = recipe
+    if pack and pack.restoring and "native_python" in recipe["params"]:
+        patch = recipe["params"]["native_python"]
+        if not re.fullmatch(r"3\.10\.[0-9]{1,3}", patch) or pinned_env.short(patch) != recipe["pins"]["python"]:
+            raise ValueError("incompatible native Python patch")
+        provision = dict(recipe, pins=dict(recipe["pins"], python=patch))
+    uv = make_venv(provision, call, which)
     facts = {} if pack and pack.restoring else make_toolkit(recipe, output, fetch)
     facts["uv"] = said(output, [uv, "--version"])
     utils = f"git+https://github.com/EasternJournalist/utils3d.git@{pin(recipe, 'utils3d')}"

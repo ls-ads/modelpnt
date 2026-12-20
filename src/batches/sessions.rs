@@ -269,6 +269,7 @@ pub(crate) fn spec(args: &Value) -> Result<Spec> {
     let worker_https = args["worker_https"] == true;
     let pack = job.recipe.pins.get("native_pack");
     if let Some(pin) = pack {
+        native_host(&job)?;
         ensure!(
             resident(&job.recipe)
                 && ssh_files
@@ -795,6 +796,55 @@ pub(super) fn session_files(detail: &Value, spec: &Spec) -> Vec<(String, String)
 
 // --- plan, start, show, stop -----------------------------------------------
 
+// BATCH-048. Fixed probe, no recipe text or credentials in the command.
+// Older archives without a host hint still have the full post-install check.
+const NATIVE_HOST: &str = r#"import json, platform, subprocess
+device = subprocess.check_output(["nvidia-smi", "--query-gpu=name,driver_version",
+                                  "--format=csv,noheader", "-i", "0"], timeout=15).decode()
+name, driver = (part.strip() for part in device.split(","))
+print(json.dumps(dict(gpu=name, driver=driver, arch=platform.machine(), libc=platform.libc_ver())))
+"#;
+
+fn native_host(job: &Job) -> Result<Option<Value>> {
+    let params = &job.recipe.params;
+    if !["native_driver", "native_glibc", "native_python"]
+        .iter()
+        .any(|key| params.contains_key(*key))
+    {
+        return Ok(None);
+    }
+    let version = |name: &str, parts: std::ops::RangeInclusive<usize>| -> Result<&str> {
+        let value = params.get(name).context("incomplete native host profile")?;
+        ensure!(
+            parts.contains(&value.split('.').count())
+                && value
+                    .split('.')
+                    .all(|n| (1..=4).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())),
+            "invalid native host profile"
+        );
+        Ok(value.as_str())
+    };
+    let python = version("native_python", 3..=3)?;
+    ensure!(
+        python.starts_with("3.10.") && python.len() <= 8,
+        "expected a CPython 3.10 patch"
+    );
+    Ok(Some(json!({
+        "driver": version("native_driver", 2..=3)?,
+        "libc": ["glibc",version("native_glibc", 2..=2)?],
+        "gpu":"NVIDIA GeForce RTX 4090", "arch":"x86_64"
+    })))
+}
+
+fn check_native_host(expected: &Value, actual: &Value) -> Result<()> {
+    for field in ["gpu", "arch", "libc", "driver"] {
+        if actual[field] != expected[field] {
+            return Err(PrepareFailure(format!("native pack host mismatch at {field} before transfer")).into());
+        }
+    }
+    Ok(())
+}
+
 /// A separately trusted local bundle, never a path supplied by the worker.
 /// Check before planning, before rental and again before streaming the bytes.
 fn native_pack(job: &Job) -> Result<Option<(std::path::PathBuf, u64, String)>> {
@@ -975,6 +1025,13 @@ fn start_on(
     if spec.ssh_files {
         ensure!(token.is_empty(), "SSH file sessions do not take a token");
         if let Some((path, bytes, sha)) = native_pack(&spec.job)? {
+            if let Some(expected) = native_host(&spec.job)? {
+                let actual = outside
+                    .python(pod, "", NATIVE_HOST)
+                    .and_then(|text| colab_jobs::launcher_line(&text))
+                    .map_err(|_| PrepareFailure("native host probe failed before transfer".into()))?;
+                check_native_host(&expected, &actual)?;
+            }
             let end = session.detail["work_stop_at_unix"]
                 .as_f64()
                 .context("missing session work deadline")?;

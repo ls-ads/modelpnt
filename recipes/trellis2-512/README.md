@@ -275,6 +275,28 @@ seconds and the 1.21 GB checkpoint from the Hub in 6.00 seconds. The host
 stopped answering during preparation and was removed. This validates the
 transfer only. These single-host measurements are not startup guarantees.
 
+## Native host checks
+
+Generate a fresh recipe with the current helper before planning a restore.
+The serial, parallel and encoder profiles verify the private archive digest
+before reading its manifest and check its target against the recipe pins.
+The plan lists `native_driver`, `native_glibc` and `native_python` under
+`job_params`. They describe requirements, not an observation of the host.
+Old generated recipes still follow the original startup sequence.
+
+RunPod assigns the host after allocation. Once SSH responds, modelpnt uses
+a fixed query for GPU name, driver, architecture and glibc. A mismatch
+or unavailable probe stops the new session before the large transfers.
+Allocation and boot time may still be billed. There is no replacement
+request. The installer requests the exact managed Python patch in the
+manifest. The original full fingerprint, wheel hashes and GPU smoke
+checks are still required before inference.
+
+An offline check used the original private archive with Python 3.10.18,
+glibc 2.39 and driver 595.112.07. A simulated incompatible host was removed
+before sending any weight files. The updated profile passed a read-only
+Secure RTX 4090 plan. Live host compatibility remains unverified.
+
 ## Parallel dependency restore pilot
 
 The default profile retains its serial installer. To compare the same
