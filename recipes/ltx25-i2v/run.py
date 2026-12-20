@@ -263,12 +263,12 @@ def alive(pid):
 def start_server(folder, model, popen=subprocess.Popen):
     """The process that builds upstream's pipeline once and keeps it, in a
     session of its own so it outlives the job that started it. Started
-    again only if it is not running or holds another model."""
+    only if none is running: one that is rebuilds for a request that asks
+    for another model, so the card never holds two."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     server = stages.read_json(folder / "server.json") or {}
-    held = stages.read_json(folder / "model.json")
-    if alive(server.get("pid")) and server.get("state") in ("loading", "ready") and held == model:
+    if alive(server.get("pid")) and server.get("state") in ("loading", "ready"):
         return server
     stages.write_json(folder / "model.json", model)
     (folder / "stop").unlink(missing_ok=True)

@@ -174,8 +174,12 @@ class PodSessionTest(unittest.TestCase):
         (self.dir / "queue").mkdir()
         queued = session.enqueue(self.dir, run, clock=self.clock, deliver=lambda *_: None)
         self.assertEqual((queued["queued"], queued["queue_position"]), (True, 1))
+        (self.dir / "prepare.log").write_bytes(b"x" * 5000 + b"installing torch")
         seen = pod.report(self.dir, clock=self.clock)
         self.assertEqual((seen["state"], seen["queued"], seen["released"]), ("preparing", ["000001.json"], False))
+        # The end of the preparation's own log, so a caller can see it go.
+        self.assertTrue(seen["prepare_log"].endswith("installing torch"))
+        self.assertEqual(len(seen["prepare_log"]), pod.LOG_TAIL)
 
 
 if __name__ == "__main__":

@@ -523,8 +523,9 @@ class Script:
             digests = dict(zip(shared, pool.map(lambda name: stages.sha256(inputs / name), shared)))
         serving = self.warm(run, inputs) if self.warm else None
         prepared = {"gpu": gpu, "digests": digests, "stages_s": stages_s, "serving": serving,
-                    "stages": {name: stages.stage_summary(run.recorded(name)) for name in ("install", "weights")
-                               if run.recorded(name)}}
+                    # How long each stage took here, or that it was proven.
+                    "stages": {name: stages.stage_summary(run.stages[name]) for name in ("install", "weights")
+                               if name in run.stages}}
         stages.write_json(run.out / PREPARED, prepared)
         return prepared
 

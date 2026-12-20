@@ -106,6 +106,9 @@ class BatchTest(unittest.TestCase):
                           machine=lambda: "m", cache=None)
         prepared = script.session_prepare(prep, inputs, child)
         self.assertEqual(ran, ["gpu", "install", "weights"])
+        # Each stage's own timing, as result.json shows it.
+        self.assertEqual(sorted(prepared["stages"]), ["install", "weights"])
+        self.assertFalse(prepared["stages"]["install"]["skipped"])
         self.assertEqual(warmed, [1])
         self.assertEqual(prepared["digests"], {"weights.bin": stages.sha256(inputs / "weights.bin")})
         self.assertEqual(prepared["serving"], {"pid": 9})

@@ -219,6 +219,12 @@ class Ltx25ImageToVideoTest(anim_cases.Runs, unittest.TestCase):
         self.assertEqual(json.loads(Path(told["report"]).read_text())["gpu"], "card")
         with self.assertRaises(ValueError):
             recipe_run.ask_server(folder, told, "../j")
+        # A request for another model goes to the same process, which
+        # rebuilds: no second server is started beside the first.
+        started = []
+        recipe_run.start_server(folder, dict(recipe_run.model_of(told), quantization="none"),
+                                popen=lambda *a, **k: started.append(a))
+        self.assertEqual(started, [])
 
         def refuse(_seconds):
             request = next((folder / "inbox").glob("*.json"))

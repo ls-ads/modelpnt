@@ -70,6 +70,8 @@ pub const WAIT_S: i64 = 600;
 pub const MAX_WAIT_S: i64 = 3600;
 /// A job's input is a file on this machine: an image, a prompt, a clip.
 const MOST_INPUT: u64 = 64 << 20;
+/// How much of the end of a preparation's log a read returns.
+const LOG_TAIL: u64 = 3000;
 /// The most one output file `pull_podjob` writes.
 const MOST_OUTPUT: u64 = 8 << 30;
 /// The files the Pod is given beside the recipe's scripts: the launcher
@@ -408,6 +410,13 @@ fn stored(buckets: &dyn Buckets, record: &Record, id_key: &str, folder: &str) ->
     let bytes = store.get(&format!("{folder}/status.json"), None).ok()??;
     let status: Value = serde_json::from_slice(&bytes).ok()?;
     (status["run_id"] == record.detail[id_key]).then_some(status)
+}
+
+/// The end of the preparation's log a session left in the bucket.
+fn stored_log(buckets: &dyn Buckets, session: &Record) -> Option<String> {
+    let store = buckets.at(session.text("bucket"), session.text("record_prefix")).ok()?;
+    let bytes = store.get("out/prepare.log", Some(LOG_TAIL)).ok()??;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The ledger outcome for how a session ended, as its supervisor said:
@@ -999,6 +1008,13 @@ pub(super) fn show(
         let mut result = session.session_summary();
         let jobs = jobs_of(ops, session.text("session_id"))?;
         result["jobs"] = json!(jobs.iter().map(Record::job_summary).collect::<Vec<_>>());
+        // A session that failed says why in its preparation's own log,
+        // which its supervisor put in the bucket before the Pod ended.
+        if ["failed", "interrupted"].contains(&session.state())
+            && let Some(log) = stored_log(buckets, session)
+        {
+            result["prepare_log"] = json!(log);
+        }
         Ok(result)
     };
     if session.pod_gone() {
@@ -1093,6 +1109,9 @@ pub(super) fn show(
         "step": prepare["step"], "restore": prepare["restore"], "ready_after_s": prepare["ready_after_s"],
         "reason": prepare["reason"], "prepared": prepare["prepared"],
     });
+    if let Some(log) = seen["prepare_log"].as_str() {
+        result["prepare_log"] = json!(log);
+    }
     if token.is_empty() {
         result["next"] = json!(format!(
             "no storage token is configured here, so none was sent: a queue that outlives the one it has \
@@ -1244,7 +1263,10 @@ pub(super) fn run_job(
     let run = format!("{dir}/jobs/{job_id}");
     let file = json!({
         "run_id": job_id, "colab_id": job_id, "entry": spec.job.scripts[0].0,
-        "stop_at_unix": work_stop.min(now() + max_run_s as f64), "max_run_s": max_run_s,
+        // The session's own stop. max_run_s counts from the job's turn (the
+        // launcher's start), not from now: a job queued while the session
+        // prepares, or behind another, keeps its whole allowance.
+        "stop_at_unix": work_stop, "max_run_s": max_run_s,
         "out_name": output_folder, "bucket": bucket, "prefix": prefix,
         "inputs": wanted, "output_use": spec.job.recipe.output_use, "recipe": summary,
         "session_id": session.text("session_id"), "session_dir": dir, "work_dir": format!("{dir}/work"),

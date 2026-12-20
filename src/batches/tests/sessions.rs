@@ -277,6 +277,9 @@ fn a_job_sends_its_inputs_to_its_own_folder_and_is_queued_with_a_fresh_token() {
     assert_eq!(file["work_dir"], format!("/root/modelpnt/{session_id}/work"));
     assert_eq!(file["prefix"], prefix);
     assert!(file["release_file"].is_null());
+    // Its allowance counts from its turn; only the session's end is fixed now.
+    let session = find_session(&world.ops, &session_id).unwrap();
+    assert_eq!(file["stop_at_unix"], session.detail["work_stop_at_unix"]);
     let record = find_job(&world.ops, job_id).unwrap();
     assert_eq!(record.state(), "queued");
     // What an input holds stays the caller's: only names are recorded.
@@ -391,6 +394,12 @@ fn a_gone_pod_leaves_its_jobs_ended_as_the_bucket_says_and_the_rest_interrupted(
             .into_bytes(),
     );
     world.account.lock().unwrap().pods.clear();
+    let record = format!("art/s/sessions/{session_id}");
+    buckets
+        .of(&record)
+        .objects
+        .borrow_mut()
+        .insert("out/prepare.log".into(), b"pip: no matching distribution".to_vec());
     let seen = show(
         &world.ops,
         &world.runpod,
@@ -399,8 +408,10 @@ fn a_gone_pod_leaves_its_jobs_ended_as_the_bucket_says_and_the_rest_interrupted(
         &json!({"session_id": session_id}),
     )
     .unwrap();
-    // No record of its own in the bucket: the Pod went without one.
+    // No record of its own in the bucket: the Pod went without one. What
+    // its preparation printed is there to say why.
     assert_eq!(seen["state"], "interrupted");
+    assert_eq!(seen["prepare_log"], "pip: no matching distribution");
     let first = find_job(&world.ops, first.as_str().unwrap()).unwrap();
     assert_eq!((first.state(), &first.detail["elapsed_s"]), ("finished", &json!(70.0)));
     assert_eq!(

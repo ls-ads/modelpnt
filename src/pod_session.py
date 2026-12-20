@@ -42,6 +42,8 @@ import launcher
 import modelpnt_session as queue
 
 PREPARED = "prepared.json"
+# How much of the end of the preparation's log a status read carries.
+LOG_TAIL = 3000
 
 
 def read(folder):
@@ -235,7 +237,19 @@ def report(folder, clock=time.time):
         result = queue.report(folder, clock)
     result["prepare"] = launcher.read_json(folder / "prepare.json", {}) or {}
     result["released"] = release_file(folder).exists()
+    if result["prepare"].get("step") != "ready":
+        # How the preparation is going, or why it failed, in its own words.
+        result["prepare_log"] = log_tail(folder / "prepare.log")
     return result
+
+
+def log_tail(path, limit=LOG_TAIL):
+    try:
+        with open(path, "rb") as log:
+            log.seek(max(0, os.path.getsize(path) - limit))
+            return log.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
 
 
 def main(argv):
