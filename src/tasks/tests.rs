@@ -1035,7 +1035,10 @@ fn host_registered(tree: &Tree, store: &Memory, vm: &Vm) -> Ops {
         .file("game/src/main.rs", "fn main() {}\n")
         .file("assets/big.bin", "ASSET")
         .file(".env", "SECRET=1");
-    let ops = ops();
+    let mut ops = ops();
+    // Each in-memory bucket needs its own stored-file cache. The workspace
+    // excludes target/** and the fixture removes that directory on drop.
+    ops.db_path = tree.0.join("target").join("ledger.sqlite3");
     let mut args = host_args();
     args["create"] = json!(true);
     args["confirm"] = json!(true);
@@ -1209,6 +1212,18 @@ fn a_task_that_never_reached_the_host_does_not_hold_it() {
         (Some("unsent"), &json!(true))
     );
     assert!(run(&ops, &command_args(&["make", "all"]), &store, &vm).is_ok());
+}
+
+#[test]
+fn independent_exec_hosts_do_not_share_stored_file_hints() {
+    let first = Tree::new("first-sync");
+    let second = Tree::new("second-sync");
+    for tree in [&first, &second] {
+        let (store, vm) = (Memory::default(), Vm::new("RUNNING"));
+        let ops = host_registered(tree, &store, &vm);
+        let started = run(&ops, &command_args(&["capture"]), &store, &vm).unwrap();
+        assert_eq!(started["sync"]["sent_files"], 3);
+    }
 }
 
 #[test]
