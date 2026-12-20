@@ -6,10 +6,14 @@
 //! access; it sends back a log, an exit code and named output folders.
 //!
 //! Files travel through the worker's bucket, content-addressed, so a small
-//! edit costs one upload per changed file: `sync/files/<sha256>` holds each
-//! file's bytes once, `sync/trees/<sha256>.json` lists a tree as path, hash,
-//! size and executable bit. A local cache keyed by path, size and
-//! modification time spares hashing files that did not change. The runner
+//! edit costs one upload per changed file: `sync/files/<sha256>`, at the top
+//! of the bucket, holds each file's bytes once for every exec host the
+//! bucket serves, and `sync/trees/<sha256>.json`, under the host's own
+//! prefix, lists a tree as path, hash, size and executable bit. A local
+//! cache keyed by path, size and modification time spares hashing files
+//! that did not change, and remembers which hashes the bucket holds. What
+//! the bucket may lack is asked about in one listing (or a few parallel
+//! questions) and sent `storage::PARALLEL` files at a time. The runner
 //! applies only what differs from the last tree it applied, so build caches
 //! on the host stay warm.
 use std::{
@@ -24,7 +28,10 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{ledger, snapshot, storage::Store};
+use crate::{
+    ledger, snapshot,
+    storage::{self, Store},
+};
 
 /// The profile's name in a worker's record and the VM's metadata.
 pub const PROFILE: &str = "exec-host";
@@ -71,6 +78,19 @@ const MOST_ARG_CHARS: usize = 4096;
 const MOST_OUTPUTS: usize = 16;
 /// The most entries an outputs list may name, as the runner caps it.
 const MOST_OUTPUT_FILES: usize = 20_000;
+/// The manifest field, and its one value, that tells a runner the synced
+/// files are in the bucket's shared `sync/files`, not under its prefix. A
+/// runner from before the shared folder refuses a manifest that has it,
+/// with `unknown manifest field 'files_at'`, so it never looks in the
+/// wrong place. Its outputs listing says the same of the outputs.
+pub const FILES_AT: &str = "files_at";
+pub const FILES_AT_BUCKET: &str = "bucket";
+/// How an old runner's refusal of the field begins.
+pub const OLD_RUNNER: &str = "unknown manifest field 'files_at'";
+/// Up to this many unknown hashes are asked about one by one, in
+/// parallel; more are looked up in a listing of the shared folder, a
+/// thousand names a request.
+const MOST_ASKED: usize = 32;
 
 // ---- the profile
 
@@ -458,7 +478,8 @@ pub struct Entry {
 /// the bucket already. Nothing here is secret: paths and hashes.
 #[derive(Default)]
 struct Cache {
-    /// The bucket and prefix the `stored` hashes are in.
+    /// The bucket the `stored` hashes are in. Files are shared by every
+    /// prefix of a bucket, so a second host there needs none sent again.
     place: String,
     files: BTreeMap<String, (u64, u128, String)>,
     stored: BTreeSet<String>,
@@ -508,10 +529,17 @@ fn write_cache(path: &Path, cache: &Cache) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    // Written aside and renamed, so a crash never leaves half a cache.
-    let partial = path.with_extension("json.part");
+    // Written aside and renamed, so a crash never leaves half a cache. The
+    // side file is this writer's own: two syncs of one workspace at once
+    // (two agents, or tests sharing a folder) must not rename each other's.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = path.with_extension(format!("json.{}-{n}.part", std::process::id()));
     fs::write(&partial, value.to_string()).with_context(|| format!("cannot write {}", partial.display()))?;
-    fs::rename(&partial, path).with_context(|| format!("cannot write {}", path.display()))
+    fs::rename(&partial, path).map_err(|error| {
+        let _ = fs::remove_file(&partial);
+        anyhow!(error).context(format!("cannot write {}", path.display()))
+    })
 }
 
 pub(crate) fn file_sha256(path: &Path) -> Result<String> {
@@ -590,8 +618,8 @@ pub struct Synced {
 }
 
 /// The tree's hash and what a sync would send, without sending anything.
-pub fn survey(root: &Path, patterns: &[String], ops_dir: &Path, workspace: &str, place: &str) -> Result<Value> {
-    let mut cache = read_cache(&cache_path(ops_dir, workspace), place);
+pub fn survey(root: &Path, patterns: &[String], ops_dir: &Path, workspace: &str, bucket: &str) -> Result<Value> {
+    let mut cache = read_cache(&cache_path(ops_dir, workspace), bucket);
     let entries = walk(root, patterns, &mut cache)?;
     let tree = tree_json(&entries);
     let unknown: BTreeMap<&str, u64> = entries
@@ -606,55 +634,98 @@ pub fn survey(root: &Path, patterns: &[String], ops_dir: &Path, workspace: &str,
     )
 }
 
+/// Which of these hashes the bucket's shared folder holds, and how many
+/// requests it took to find out: a few are asked about in parallel, many
+/// are looked up in one listing (falling back to asking if the folder is
+/// too large to list).
+fn held(hashes: &[String], files: &dyn Store) -> Result<(BTreeSet<String>, u64)> {
+    let names: Vec<String> = hashes
+        .iter()
+        .map(|sha| format!("{}/{sha}", storage::SHARED_FILES))
+        .collect();
+    if hashes.len() > MOST_ASKED
+        && let Ok(listed) = files.list(storage::SHARED_FILES)
+    {
+        let listed: BTreeSet<String> = listed.into_iter().collect();
+        let found = hashes
+            .iter()
+            .zip(&names)
+            .filter(|(_, name)| listed.contains(*name))
+            .map(|(sha, _)| sha.clone())
+            .collect();
+        return Ok((found, listed.len().div_ceil(1000).max(1) as u64));
+    }
+    let there = files.exist_each(&names)?;
+    let found = hashes
+        .iter()
+        .zip(there)
+        .filter(|(_, there)| *there)
+        .map(|(sha, _)| sha.clone())
+        .collect();
+    Ok((found, hashes.len() as u64))
+}
+
 /// Send what the bucket lacks of the tree, then the tree's description.
-/// Only files whose hash is not already known to be there are asked
-/// about; only those the bucket lacks are uploaded.
+/// Only hashes not already known to be there are looked up, in the
+/// bucket's shared `files`; only those it lacks are uploaded, in parallel.
+/// The tree's description goes under the host's own prefix, in `store`.
 pub fn push(
     root: &Path,
     patterns: &[String],
     ops_dir: &Path,
     workspace: &str,
-    place: &str,
+    bucket: &str,
     store: &dyn Store,
+    files: &dyn Store,
 ) -> Result<Synced> {
     let began = Instant::now();
     let path = cache_path(ops_dir, workspace);
-    let mut cache = read_cache(&path, place);
+    let mut cache = read_cache(&path, bucket);
     let entries = walk(root, patterns, &mut cache)?;
-    let (mut sent_files, mut sent_bytes, mut checked) = (0u64, 0u64, 0u64);
-    let mut done = BTreeSet::new();
+    // Each content once, in the tree's order, with the first path that has it.
+    let mut unknown: BTreeMap<&str, &Entry> = BTreeMap::new();
     for entry in &entries {
-        if cache.stored.contains(&entry.sha256) || !done.insert(entry.sha256.clone()) {
-            continue;
-        }
-        checked += 1;
-        let name = format!("sync/files/{}", entry.sha256);
-        if !store.exists(&name)? {
-            let full = root.join(&entry.path);
-            // The bytes sent must be the bytes hashed: a file edited since
-            // is refused rather than stored under the wrong name.
-            ensure!(
-                file_sha256(&full)? == entry.sha256,
-                "{} changed while it was being sent; run again",
-                entry.path
-            );
-            store.put_file(&name, &full)?;
-            sent_files += 1;
-            sent_bytes += entry.bytes;
+        if !cache.stored.contains(&entry.sha256) {
+            unknown.entry(entry.sha256.as_str()).or_insert(entry);
         }
     }
+    let hashes: Vec<String> = unknown.keys().map(|sha| sha.to_string()).collect();
+    let (present, lookups) = if hashes.is_empty() {
+        (BTreeSet::new(), 0)
+    } else {
+        held(&hashes, files)?
+    };
+    let mut sending = Vec::new();
+    let mut sent_bytes = 0u64;
+    for (sha, entry) in &unknown {
+        if present.contains(*sha) {
+            continue;
+        }
+        let full = root.join(&entry.path);
+        // The bytes sent must be the bytes hashed: a file edited since
+        // is refused rather than stored under the wrong name.
+        ensure!(
+            file_sha256(&full)? == *sha,
+            "{} changed while it was being sent; run again",
+            entry.path
+        );
+        sending.push((format!("{}/{sha}", storage::SHARED_FILES), full));
+        sent_bytes += entry.bytes;
+    }
+    files.put_files(&sending)?;
     let tree = tree_json(&entries);
     let tree_sha256 = format!("{:x}", Sha256::digest(&tree));
     store.put(&format!("sync/trees/{tree_sha256}.json"), &tree, true)?;
     // Only now is every hash of this tree known to be stored. What older
     // trees held is forgotten, so the cache stays the size of one tree.
-    cache.place = place.to_string();
+    cache.place = bucket.to_string();
     cache.stored = entries.iter().map(|e| e.sha256.clone()).collect();
     write_cache(&path, &cache)?;
     Ok(Synced {
         summary: json!({"tree_sha256": tree_sha256, "files": entries.len(),
                         "bytes": entries.iter().map(|e| e.bytes).sum::<u64>(),
-                        "hashes_checked": checked, "sent_files": sent_files, "sent_bytes": sent_bytes,
+                        "hashes_checked": hashes.len(), "lookup_requests": lookups,
+                        "sent_files": sending.len(), "sent_bytes": sent_bytes,
                         "seconds": (began.elapsed().as_secs_f64() * 100.0).round() / 100.0}),
         tree_sha256,
     })
@@ -739,8 +810,15 @@ impl Write for Hashing {
 
 /// Bring a run's output files into `dir`, by their paths under it. A file
 /// already there with the right hash is left alone, so a second pull of
-/// the same outputs moves nothing.
-pub fn pull_outputs(listing: &Value, dir: &Path, store: &dyn Store) -> Result<Value> {
+/// the same outputs moves nothing. The files are in the bucket's shared
+/// folder (`shared`) when the listing says so, else under the prefix, as a
+/// runner from before the shared folder left them.
+pub fn pull_outputs(listing: &Value, dir: &Path, prefixed: &dyn Store, shared: &dyn Store) -> Result<Value> {
+    let store = if listing[FILES_AT] == FILES_AT_BUCKET {
+        shared
+    } else {
+        prefixed
+    };
     let (files, refused) = listed_outputs(listing);
     let (mut pulled, mut present, mut bytes) = (0u64, 0u64, 0u64);
     for file in &files {

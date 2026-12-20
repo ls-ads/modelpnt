@@ -113,9 +113,21 @@ An exec host runs one command at a time, and modelpnt holds a lock per host in i
 
 ## How the sync works, and what a small edit costs
 
-Files travel through the bucket, each stored once under its SHA-256 at `sync/files/<sha256>`. A run's tree is a list of paths and hashes at `sync/trees/<sha256>.json`, and that hash is the task's `source_sha256`.
+Files travel through the bucket, each stored once under its SHA-256 at `sync/files/<sha256>`. That folder is at the top of the bucket, outside every host's prefix, so every exec host in one bucket shares one copy of each file. A run's tree is a list of paths and hashes at `sync/trees/<sha256>.json` under the host's own prefix, and that hash is the task's `source_sha256`.
 
-**On your machine**, modelpnt keeps a small cache beside the ledger, keyed by path, size and modification time. It records what each file hashed to and which hashes the bucket already holds. A file changed in the last two seconds is hashed again next time, as git does. So a run after a small edit reads only the edited files, sends only those, and asks the bucket about nothing else. If the host reports a missing file, the cache is dropped and the next run checks every file.
+**On your machine**, modelpnt keeps a small cache beside the ledger, keyed by path, size and modification time. It records what each file hashed to and which hashes the bucket already holds; that half is kept per bucket, not per host. A file changed in the last two seconds is hashed again next time, as git does. So a run after a small edit reads only the edited files, sends only those, and asks the bucket about nothing else. If the host reports a missing file, the cache is dropped and the next run checks every file.
+
+**What the bucket lacks** is found with one listing of `sync/files` when more than 32 hashes are unknown (a thousand names a request), or by asking about each in parallel when fewer are. The missing files then go up 16 at a time. A second host given the same tree is sent only the tree list.
+
+| Sync | Requests | Time |
+| --- | --- | --- |
+| First sync, 874 files and 22.5 MB, before this change | about 1,750, one at a time: a check and an upload a file | about 245 s per host, every host |
+| The same, against a local stand-in that waits 140 ms on each request | 876: one listing, 874 files, the tree list | 12 s |
+| The same tree to a second host in the bucket | 1: the tree list | about a second |
+
+On a real line of about 10 MB/s the first sync of such a tree should take 15 to 20 seconds: the bytes take about 2.5 s, and the rest is 55 rounds of 16 requests. This is an estimate, not yet measured on a host.
+
+A runner from before the shared folder looks for files under its own prefix only. modelpnt marks every command's manifest with `files_at`, so such a runner refuses the run, saying `unknown manifest field 'files_at'`, rather than look in the wrong place. `show_task` then says to move the host to this build's runner with `runner set`. Outputs come back from wherever the runner says it put them, so an old runner's outputs can still be pulled.
 
 **On the host**, the runner applies only the difference from the last tree it applied:
 - It writes the changed files.
@@ -151,7 +163,9 @@ Other costs:
 
 A command runs as the user `mpcmd`, not as the runner's user. The startup script sets this up at every boot, before the runner starts:
 
-- **No token.** A firewall rule rejects every connection from `mpcmd` to the metadata server (169.254.169.254, and its IPv6 address). That server is where the VM's service-account token comes from. The runner checks that `mpcmd` really is refused before it runs the first command, and refuses commands if it is not.
+- **No token.** A firewall rule rejects every connection from `mpcmd` to the metadata server (169.254.169.254, and fd20:ce::254 on an IPv6-only VM), except DNS. That server is where the VM's service-account token comes from, over HTTP (and HTTPS on Shielded VMs).
+- **Names still resolve.** The same address is the VM's DNS resolver, as Compute Engine's internal DNS page says. So the rule lets `mpcmd` reach it on port 53, over UDP and TCP, and nothing else. A first version blocked the address outright, and every `cargo` call failed with `Could not resolve host`.
+- **Checked before the first command.** The runner checks, as `mpcmd`, that the metadata server refuses it and that a public name (`storage.googleapis.com`) resolves within 5 seconds. If either fails it refuses commands, and the reason says which: the metadata server, or DNS. A check that fails is made again for the next command; one that passes holds until the runner restarts.
 - **No runner.** The runner, its scripts and its temporary folder cannot be read by `mpcmd`.
 - **No privileges.** The command starts with no capabilities and no way to gain any. It has only the environment the runner gives it. Its home, cargo home and temporary folder are its own, under `/work/_cmd`.
 - **Nothing left behind.** When a command ends, is cancelled or times out, every process of `mpcmd` is killed. The runner then takes the synced tree back, so a command cannot block the next sync.
@@ -176,7 +190,7 @@ modelpnt runner set heavy-1          # the plan: the pins now and new, the VM's 
 modelpnt runner set heavy-1 --yes    # upload the runner and its scripts, then set the pin and the startup script
 ```
 
-The MCP tool is `set_runner`, with `confirm: true` to apply.
+The MCP tool is `set_runner`, with `confirm: true` to apply. It sets the startup script too, and the startup script holds the firewall rule for `mpcmd`, so a new rule reaches a host the same way: at its next boot.
 
 Nothing is stopped, started or reset. The runner on the host goes on with what it is doing, a task included. The host takes the new runner at its next boot, and it boots only after powering itself off between tasks:
 - A runner older than this one powers off when its idle period ends (900 s by default).
@@ -190,7 +204,7 @@ A worker modelpnt did not create is updated by hand, as in [Updating the runner]
 
 ## Limits
 
-- Files in the bucket are not removed: `sync/files` grows with every distinct file content sent. Delete old objects with a bucket lifecycle rule.
+- Files in the bucket are not removed: `sync/files` grows with every distinct file content sent. Delete old objects with a bucket lifecycle rule. A lifecycle rule on a prefix no longer covers them: the shared folder is `sync/files/` at the top of the bucket. Past about 20,000 files there, the listing gives way to asking about each unknown file, 16 at a time.
 - Symbolic links and empty folders are not synced. The executable bit is synced from Linux and macOS. On Windows every file arrives without it.
 - A build script that reads `.git` sees no repository on the host.
 - Two machines driving one host do not share the lock: each has its own ledger.

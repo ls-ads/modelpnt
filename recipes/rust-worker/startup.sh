@@ -30,12 +30,20 @@ EXEC_HOST_PACKAGES=(
 # The firewall rule that keeps the command user (uid $1) off the metadata server, so a
 # command cannot get the VM's service-account token. Every other user, the runner's
 # included, is untouched. The address is the same for metadata.google.internal.
+# The same address is also the VM's DNS resolver (Compute Engine's internal DNS page:
+# 169.254.169.254, or fd20:ce::254 on an IPv6-only VM), so DNS to it, on port 53 over UDP
+# and over TCP, is let through first; everything else to it is refused. The metadata
+# itself is served over HTTP and, on Shielded VMs, HTTPS: neither is on port 53.
 guard_rules() {
   cat <<EOF
 table inet mp_guard {
   chain output {
     type filter hook output priority 0; policy accept;
+    meta skuid $1 ip daddr 169.254.169.254 udp dport 53 accept
+    meta skuid $1 ip daddr 169.254.169.254 tcp dport 53 accept
     meta skuid $1 ip daddr 169.254.169.254 reject
+    meta skuid $1 ip6 daddr fd20:ce::254 udp dport 53 accept
+    meta skuid $1 ip6 daddr fd20:ce::254 tcp dport 53 accept
     meta skuid $1 ip6 daddr fd20:ce::254 reject
   }
  }
@@ -199,7 +207,7 @@ rm -f "$RUNNER_DIR/runner.py.new"
 
 # --- command user (exec hosts) ----------------------------------------------------------------
 # A command an agent sends runs as mpcmd, never as mp: mpcmd cannot reach the metadata server
-# (so it has no token: the bucket stays the runner's), cannot read the runner or its folders,
+# but for DNS (so it has no token: the bucket stays the runner's), cannot read the runner or its folders,
 # and nothing it starts outlives the command. The runner reaches it only through the three
 # helpers below, the only commands its sudoers rule names.
 if [[ $PROFILE == exec-host ]]; then

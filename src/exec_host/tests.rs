@@ -156,7 +156,7 @@ fn a_command_is_a_list_of_words_and_outputs_are_folders_under_the_root() {
 }
 
 fn place() -> &'static str {
-    "my-bucket/mp"
+    "my-bucket"
 }
 
 fn uploads(store: &Memory, top: &str) -> usize {
@@ -175,7 +175,7 @@ fn a_small_edit_sends_only_what_changed() {
     let cache = Tree::new("exec-cache");
     let patterns = vec!["**".to_string(), "!target/**".to_string()];
     let store = Memory::default();
-    let push = || push(&tree.0, &patterns, &cache.0, "my-game", place(), &store).unwrap();
+    let push = || push(&tree.0, &patterns, &cache.0, "my-game", place(), &store, &store).unwrap();
 
     let first = push();
     // Three distinct contents, the duplicate stored once; .env and target never.
@@ -228,7 +228,16 @@ fn a_small_edit_sends_only_what_changed() {
 
     // Another bucket knows none of it: every file is asked about there.
     let elsewhere = Memory::default();
-    let moved = super::push(&tree.0, &patterns, &cache.0, "my-game", "other-bucket/mp", &elsewhere).unwrap();
+    let moved = super::push(
+        &tree.0,
+        &patterns,
+        &cache.0,
+        "my-game",
+        "other-bucket",
+        &elsewhere,
+        &elsewhere,
+    )
+    .unwrap();
     assert_eq!(moved.summary["sent_files"], 3);
 
     // The runner found a file missing: the next sync asks about every file.
@@ -253,10 +262,98 @@ fn a_survey_sends_nothing() {
         (&json!(2), &json!(3), &json!(2))
     );
     let store = Memory::default();
-    let pushed = push(&tree.0, &patterns, &cache.0, "ws", place(), &store).unwrap();
+    let pushed = push(&tree.0, &patterns, &cache.0, "ws", place(), &store, &store).unwrap();
     assert_eq!(seen["tree_sha256"], pushed.tree_sha256.as_str());
     let after = survey(&tree.0, &patterns, &cache.0, "ws", place()).unwrap();
     assert_eq!(after["files_maybe_sent"], 0);
+}
+
+/// What one push asked of each store: requests that only ask, and writes.
+fn requests(store: &Memory) -> (Vec<String>, usize) {
+    (store.asked.borrow().clone(), store.puts.borrow().len())
+}
+
+#[test]
+fn hosts_in_one_bucket_share_files_and_a_second_host_is_sent_only_the_tree_list() {
+    // 874 files, as the tree a first real use sent one request at a time,
+    // twice over, in about 245 s per host.
+    let tree = Tree::new("exec-shared");
+    for n in 0..874 {
+        tree.file(&format!("src/m{n:03}.rs"), &format!("pub fn f{n}() {{}}\n"));
+    }
+    let cache = Tree::new("exec-shared-cache");
+    let patterns = vec!["**".to_string()];
+    let (files, one, two) = (Memory::default(), Memory::default(), Memory::default());
+
+    // The first host: one listing finds the bucket holds none of them, and
+    // each goes up once into the shared folder; the tree list under its prefix.
+    let first = push(&tree.0, &patterns, &cache.0, "game", place(), &one, &files).unwrap();
+    assert_eq!(requests(&files), (vec!["list sync/files".to_string()], 874));
+    assert_eq!(requests(&one), (vec![], 1));
+    assert_eq!(
+        (&first.summary["sent_files"], &first.summary["lookup_requests"]),
+        (&json!(874), &json!(1))
+    );
+    assert!(files.names().iter().all(|n| n.starts_with("sync/files/")));
+    assert!(one.names() == [format!("sync/trees/{}.json", first.tree_sha256)]);
+
+    // A second host with its own prefix, the same tree: the cache is the
+    // bucket's, so nothing is asked about or sent but the tree list.
+    let second = push(&tree.0, &patterns, &cache.0, "game", place(), &two, &files).unwrap();
+    assert_eq!(requests(&files), (vec!["list sync/files".to_string()], 874));
+    assert_eq!(requests(&two), (vec![], 1));
+    assert_eq!(
+        (&second.summary["sent_files"], &second.summary["hashes_checked"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(second.tree_sha256, first.tree_sha256);
+
+    // Another workspace on the same files, with no cache of its own: one
+    // listing shows the bucket has them all, and nothing is sent.
+    let three = Memory::default();
+    let fresh = push(&tree.0, &patterns, &cache.0, "game-copy", place(), &three, &files).unwrap();
+    assert_eq!(fresh.summary["sent_files"], 0);
+    assert_eq!(files.asked.borrow().len(), 2);
+    assert_eq!(files.puts.borrow().len(), 874);
+
+    // A few unknown files are asked about one by one, not listed.
+    tree.file("src/m000.rs", "pub fn changed() {}\n");
+    let edited = push(&tree.0, &patterns, &cache.0, "game", place(), &one, &files).unwrap();
+    assert_eq!(edited.summary["sent_files"], 1);
+    assert_eq!(
+        files.asked.borrow().last().unwrap(),
+        &format!(
+            "exists sync/files/{}",
+            file_sha256(&tree.0.join("src/m000.rs")).unwrap()
+        )
+    );
+}
+
+#[test]
+fn outputs_are_read_from_where_the_runner_says_it_put_them() {
+    let (prefixed, shared) = (Memory::default(), Memory::default());
+    let (old, new) = (b"old runner".to_vec(), b"new runner".to_vec());
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    prefixed
+        .objects
+        .borrow_mut()
+        .insert(format!("sync/files/{}", sha(&old)), old.clone());
+    shared
+        .objects
+        .borrow_mut()
+        .insert(format!("sync/files/{}", sha(&new)), new.clone());
+    let dir = Tree::new("exec-pull-where");
+    // A runner from before the shared folder: its listing has no files_at.
+    let before = listing(json!([["a.bin", sha(&old), old.len()]]));
+    assert_eq!(pull_outputs(&before, &dir.0, &prefixed, &shared).unwrap()["pulled"], 1);
+    let mut after = listing(json!([["b.bin", sha(&new), new.len()]]));
+    after[FILES_AT] = json!(FILES_AT_BUCKET);
+    assert_eq!(pull_outputs(&after, &dir.0, &prefixed, &shared).unwrap()["pulled"], 1);
+    assert_eq!(fs::read(dir.0.join("b.bin")).unwrap(), new);
+    // Each is looked for only where its listing says.
+    after[FILES_AT] = Value::Null;
+    fs::remove_file(dir.0.join("b.bin")).unwrap();
+    assert!(pull_outputs(&after, &dir.0, &prefixed, &shared).is_err());
 }
 
 fn listing(files: Value) -> Value {
@@ -280,13 +377,13 @@ fn outputs_come_back_by_path_and_only_when_they_differ() {
         ["captures/bad", "nothex", 1]
     ]));
     let dir = Tree::new("exec-pull");
-    let first = pull_outputs(&list, &dir.0, &store).unwrap();
+    let first = pull_outputs(&list, &dir.0, &store, &store).unwrap();
     assert_eq!(
         (&first["pulled"], &first["present"], &first["refused"]),
         (&json!(1), &json!(0), &json!(4))
     );
     assert_eq!(fs::read(dir.0.join("captures").join("shot.png")).unwrap(), shot);
-    let second = pull_outputs(&list, &dir.0, &store).unwrap();
+    let second = pull_outputs(&list, &dir.0, &store, &store).unwrap();
     assert_eq!((&second["pulled"], &second["present"]), (&json!(0), &json!(1)));
     // Bytes that do not match their hash are not kept, and nothing is left half written.
     store
@@ -294,7 +391,7 @@ fn outputs_come_back_by_path_and_only_when_they_differ() {
         .borrow_mut()
         .insert(format!("sync/files/{digest}"), b"tampered!".to_vec());
     fs::remove_file(dir.0.join("captures").join("shot.png")).unwrap();
-    assert!(pull_outputs(&list, &dir.0, &store).is_err());
+    assert!(pull_outputs(&list, &dir.0, &store, &store).is_err());
     let left: Vec<_> = fs::read_dir(dir.0.join("captures")).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
 }
@@ -409,9 +506,12 @@ fn a_run_names_its_platform_and_the_pull_reports_it() {
     let mut list = listing(json!([]));
     list["platform"] = json!("linux-x86_64");
     let dir = Tree::new("exec-platform-pull");
-    assert_eq!(pull_outputs(&list, &dir.0, &store).unwrap()["platform"], "linux-x86_64");
+    assert_eq!(
+        pull_outputs(&list, &dir.0, &store, &store).unwrap()["platform"],
+        "linux-x86_64"
+    );
     list["platform"] = json!("BAD PLATFORM");
-    assert!(pull_outputs(&list, &dir.0, &store).unwrap()["platform"].is_null());
+    assert!(pull_outputs(&list, &dir.0, &store, &store).unwrap()["platform"].is_null());
 }
 
 #[test]
@@ -464,7 +564,7 @@ fn a_run_may_name_a_blender_the_runner_knows_and_the_pull_reports_it() {
     let mut list = listing(json!([]));
     list["blender"] = json!("5.3.0");
     let dir = Tree::new("exec-blender-pull");
-    assert_eq!(pull_outputs(&list, &dir.0, &store).unwrap()["blender"], "5.3.0");
+    assert_eq!(pull_outputs(&list, &dir.0, &store, &store).unwrap()["blender"], "5.3.0");
     list["blender"] = json!("5.3.0; rm");
-    assert!(pull_outputs(&list, &dir.0, &store).unwrap()["blender"].is_null());
+    assert!(pull_outputs(&list, &dir.0, &store, &store).unwrap()["blender"].is_null());
 }

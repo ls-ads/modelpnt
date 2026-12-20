@@ -2737,6 +2737,11 @@ type Objects = Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
 /// port: objects are kept in memory, the VM is stopped until started.
 /// Returns its address, its objects and each request's method and path.
 fn worker_stand_in() -> (String, Objects, Arc<Mutex<Vec<String>>>) {
+    worker_stand_in_at("TERMINATED")
+}
+
+/// As `worker_stand_in`, with the VM in this state to begin with.
+fn worker_stand_in_at(state: &'static str) -> (String, Objects, Arc<Mutex<Vec<String>>>) {
     fn unescape(text: &str) -> String {
         let bytes = text.as_bytes();
         let (mut out, mut i) = (Vec::new(), 0);
@@ -2757,7 +2762,7 @@ fn worker_stand_in() -> (String, Objects, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (held, log) = (objects.clone(), seen.clone());
     thread::spawn(move || {
-        let mut vm = "TERMINATED";
+        let mut vm = state;
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -3064,6 +3069,219 @@ fn a_task_is_queued_watched_and_its_artifact_pulled() {
         after.iter().all(|r| r.starts_with("GET ")),
         "refused calls and plans write nothing: {after:?}"
     );
+}
+
+/// An exec host's run from the command line and over MCP: the same
+/// arguments are accepted for a command, its files go up once into the
+/// bucket's shared folder whichever host runs it, and `artifact pull` and
+/// MCP `pull_artifact` both bring the output folders back.
+#[test]
+fn an_exec_host_run_is_the_same_from_the_cli_and_mcp_and_its_files_are_sent_once_per_bucket() {
+    let (api, _) = stand_in();
+    let run = Run::new(api, "exec-hosts");
+    let (cloud, objects, seen) = worker_stand_in_at("RUNNING");
+    run.set("GOOGLE_ACCESS_TOKEN", "token");
+    run.set("MODELPNT_GOOGLE_API", &cloud);
+    run.set("MODELPNT_GOOGLE_STORAGE_API", &cloud);
+    let json = |args: &[&str]| -> Value {
+        let (ok, out, err) = run.modelpnt(args);
+        assert!(ok, "{args:?}: {err}");
+        serde_json::from_str(&out).unwrap()
+    };
+    // A tree of 300 small files.
+    let tree = run.home.join("game");
+    std::fs::create_dir_all(tree.join("src")).unwrap();
+    for n in 0..300 {
+        std::fs::write(tree.join(format!("src/m{n:03}.rs")), format!("pub fn f{n}() {{}}\n")).unwrap();
+    }
+    for (name, prefix) in [("heavy-1", "hosts/one"), ("heavy-2", "hosts/two")] {
+        json(&[
+            "worker",
+            "add",
+            name,
+            "--project",
+            "worker-project",
+            "--zone",
+            "us-central1-a",
+            "--instance",
+            "build-1",
+            "--bucket",
+            "my-bucket",
+            "--prefix",
+            prefix,
+            "--machine-type",
+            "c2d-standard-8",
+            "--hourly-cents",
+            "37",
+            "--profile",
+            "exec-host",
+            "--owner",
+            "tester",
+            "--purpose",
+            "builds",
+        ]);
+    }
+    json(&[
+        "workspace",
+        "add",
+        "game",
+        "--root",
+        tree.to_str().unwrap(),
+        "--worker",
+        "heavy-1",
+        "--pattern",
+        "**",
+    ]);
+    let command = [
+        "task",
+        "run",
+        "game",
+        "--recipe",
+        "run-command",
+        "--outputs",
+        "captures",
+        "--platform",
+        "linux-x86_64",
+        "--blender",
+        "5.3.0",
+        "--yes",
+        "--",
+        "cargo",
+        "run",
+        "--bin",
+        "capture",
+    ];
+    let uploads = |seen: &[String], what: &str| {
+        seen.iter()
+            .filter(|r| r.starts_with("POST /upload/") && r.contains(what))
+            .count()
+    };
+    let lists = |seen: &[String]| {
+        seen.iter()
+            .filter(|r| r.starts_with("GET /storage/v1/b/my-bucket/o?prefix=sync%2Ffiles%2F"))
+            .count()
+    };
+
+    // The first host: one listing, each file once into the shared folder.
+    let first = json(&command);
+    let id = first["task_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (&first["sync"]["sent_files"], &first["sync"]["lookup_requests"]),
+        (&json!(300), &json!(1)),
+        "{first}"
+    );
+    {
+        let asked = seen.lock().unwrap().clone();
+        assert_eq!(
+            uploads(&asked, "name=sync%2Ffiles%2F"),
+            300,
+            "the files are outside every prefix"
+        );
+        assert_eq!(uploads(&asked, "name=hosts%2Fone%2Fsync%2Ftrees%2F"), 1);
+        assert_eq!(lists(&asked), 1);
+    }
+    let manifest: Value =
+        serde_json::from_slice(&objects.lock().unwrap()[&format!("hosts/one/queue/heavy-1/{id}.json")]).unwrap();
+    assert_eq!(manifest["files_at"], "bucket");
+    assert_eq!(
+        manifest["params"],
+        json!({"command": ["cargo", "run", "--bin", "capture"], "outputs": ["captures"],
+               "platform": "linux-x86_64", "blender": "5.3.0"})
+    );
+
+    // The second host, its own prefix, the same tree: only the tree list goes up.
+    let before = seen.lock().unwrap().len();
+    let mut second_command = command.to_vec();
+    second_command.splice(3..3, ["--worker", "heavy-2"]);
+    // Other work, so it is not the first host's task returned again.
+    second_command.push("--again");
+    let second = json(&second_command);
+    assert_eq!(second["sync"]["sent_files"], 0, "{second}");
+    {
+        let asked = seen.lock().unwrap()[before..].to_vec();
+        assert_eq!(uploads(&asked, "name=sync%2Ffiles%2F"), 0);
+        assert_eq!(lists(&asked), 0);
+        assert_eq!(uploads(&asked, "name=hosts%2Ftwo%2Fsync%2Ftrees%2F"), 1);
+    }
+
+    // Over MCP, run_task and plan_task offer the run-command fields, and a
+    // plan with all of them is taken as the command line takes them.
+    run.allow("content");
+    let plan = json!({"workspace": "game", "recipe": "run-command", "command": ["cargo", "run"],
+                      "outputs": ["captures"], "platform": "linux-x86_64", "blender": "5.3.0"});
+    let replies = run.serve_with(
+        &["--allow-content"],
+        &[
+            initialize(),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            tool_call(2, "plan_task", plan),
+        ],
+    );
+    let tools = &replies.iter().find(|r| r["id"] == 1).unwrap()["result"]["tools"];
+    for name in ["run_task", "plan_task"] {
+        let schema = &tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+        for field in ["command", "outputs", "platform", "blender"] {
+            assert!(
+                schema["properties"][field].is_object(),
+                "{name} lacks {field}: {schema}"
+            );
+        }
+        let recipes = schema["properties"]["recipe"]["enum"].as_array().unwrap();
+        assert!(recipes.contains(&json!("run-command")), "{name}: {recipes:?}");
+    }
+    let (failed, text) = tool_text(&replies, 2);
+    assert!(!failed && text.contains("\"dry_run\":true"), "{text}");
+
+    // The runner ends the first task with one output file in the shared folder.
+    let frame = b"frame bytes".to_vec();
+    let sha = |bytes: &[u8]| {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    };
+    let listing = json!({"protocol": 1, "task_id": id, "platform": "linux-x86_64", "blender": "5.3.0",
+                         "files": [["captures/frame.png", sha(&frame), frame.len()]], "truncated": false,
+                         "files_at": "bucket"})
+    .to_string()
+    .into_bytes();
+    {
+        let mut held = objects.lock().unwrap();
+        held.insert(format!("sync/files/{}", sha(&frame)), frame.clone());
+        held.insert(format!("hosts/one/tasks/{id}/artifacts/outputs.json"), listing.clone());
+        held.insert(format!("hosts/one/tasks/{id}/log.txt"), b"done\n".to_vec());
+        held.insert(
+            format!("hosts/one/tasks/{id}/result.json"),
+            json!({"protocol": 1, "task_id": id, "state": "passed", "exit_code": 0,
+                   "artifacts": [{"name": "outputs.json", "sha256": sha(&listing), "bytes": listing.len()}]})
+            .to_string()
+            .into_bytes(),
+        );
+    }
+    let (by_cli, by_mcp) = (run.home.join("pulled-cli"), run.home.join("pulled-mcp"));
+    let pulled = json(&["artifact", "pull", &id, "--dir", by_cli.to_str().unwrap()]);
+    let replies = run.serve_with(
+        &["--allow-content"],
+        &[
+            initialize(),
+            tool_call(
+                1,
+                "pull_artifact",
+                json!({"task_id": id, "dir": by_mcp.to_str().unwrap()}),
+            ),
+        ],
+    );
+    let (failed, text) = tool_text(&replies, 1);
+    assert!(!failed, "{text}");
+    let over_mcp: Value = serde_json::from_str(&text).unwrap();
+    for (dir, answer) in [(&by_cli, &pulled), (&by_mcp, &over_mcp)] {
+        assert_eq!(
+            std::fs::read(dir.join("captures").join("frame.png")).unwrap(),
+            frame,
+            "{answer}"
+        );
+        assert_eq!(answer["outputs"]["pulled"], 1, "{answer}");
+        assert_eq!(answer["outputs"]["blender"], "5.3.0", "{answer}");
+        assert!(dir.join("outputs.json").is_file(), "{answer}");
+    }
 }
 
 /// A batch recipe's own prebuilt image is named by digest or not at all:

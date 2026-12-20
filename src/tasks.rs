@@ -109,6 +109,9 @@ impl Machine for NamedVm {
 /// A worker's bucket prefix and VM.
 pub struct Remote<'a> {
     pub store: &'a dyn Store,
+    /// The bucket's shared `sync/files`, outside any prefix: an exec host's
+    /// synced files and outputs, one copy for every host in the bucket.
+    pub files: &'a dyn Store,
     pub vm: &'a dyn Machine,
 }
 
@@ -330,7 +333,7 @@ fn rule(key: &str) -> String {
 
 /// The queue manifest: exactly the protocol's fields, and nothing else.
 fn manifest(row: &TaskRow) -> Value {
-    json!({
+    let mut manifest = json!({
         "protocol": 1,
         "task_id": row.task_id,
         "workspace": row.workspace,
@@ -340,7 +343,13 @@ fn manifest(row: &TaskRow) -> Value {
         "timeout_s": row.timeout_s,
         "submitted_at": ledger::rfc3339(row.submitted_at),
         "owner": row.owner,
-    })
+    });
+    // A command's files are in the bucket's shared folder. Said in the
+    // manifest, so a runner that only knows its prefix refuses the task.
+    if row.recipe == exec_host::RECIPE {
+        manifest[exec_host::FILES_AT] = json!(exec_host::FILES_AT_BUCKET);
+    }
+    manifest
 }
 
 /// What names the work itself: the same workspace, recipe, params and
@@ -936,9 +945,9 @@ fn ops_dir(ops: &Ops) -> PathBuf {
     ops.db_path.parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
-/// Which bucket and prefix a worker's synced files are in.
+/// Which bucket a worker's synced files are in: every prefix of it shares them.
 fn place(worker: &Worker) -> String {
-    format!("{}/{}", worker.bucket, worker.prefix)
+    worker.bucket.clone()
 }
 
 fn run_task(ops: &Ops, p: &Prepared, remote: &Remote, replacing: Option<&str>) -> Result<Value> {
@@ -962,6 +971,7 @@ fn run_task(ops: &Ops, p: &Prepared, remote: &Remote, replacing: Option<&str>) -
             &p.workspace.name,
             &place(&p.worker),
             remote.store,
+            remote.files,
         )?;
         let sent = synced.summary["sent_files"].as_u64().unwrap_or_default() > 0;
         let files = synced.summary["files"].as_u64().unwrap_or_default();
@@ -1191,6 +1201,17 @@ fn refresh(ops: &Ops, task_id: &str, remote: &Remote) -> Result<Value> {
             let workspace = shown["workspace"].as_str().unwrap_or_default().to_string();
             exec_host::forget_stored(&ops_dir(ops), &workspace);
         }
+        // A runner from before the bucket's shared folder: say what to do.
+        if result["refusal"]
+            .as_str()
+            .is_some_and(|r| r.starts_with(exec_host::OLD_RUNNER))
+        {
+            shown["fix"] = json!(format!(
+                "the host runs a runner older than this modelpnt, which looks for synced files only under its \
+                 own prefix. Move it to this build's runner with `modelpnt runner set {worker} --yes` (MCP \
+                 set_runner), let it reboot, then run again"
+            ));
+        }
         shown["artifacts"] = json!(good);
         shown["artifacts_refused"] = if refused > 0 { json!(refused) } else { Value::Null };
         // A result for other source than was queued is not this task's.
@@ -1323,7 +1344,8 @@ impl Write for Hashing {
     }
 }
 
-fn pull_artifacts(ops: &Ops, args: &Value, store: &dyn Store) -> Result<Value> {
+fn pull_artifacts(ops: &Ops, args: &Value, remote: &Remote) -> Result<Value> {
+    let store = remote.store;
     let task_id = text(args, "task_id")?;
     let listed = artifacts_of(ops, task_id, store)?;
     let wanted = texts(args, "names");
@@ -1388,7 +1410,7 @@ fn pull_artifacts(ops: &Ops, args: &Value, store: &dyn Store) -> Result<Value> {
         && (wanted.is_empty() || wanted.iter().any(|w| w == "outputs.json"))
         && let Some(listing) = exec_host::outputs_listing(store, task_id)?
     {
-        outputs = exec_host::pull_outputs(&listing, &dir, store)?;
+        outputs = exec_host::pull_outputs(&listing, &dir, store, remote.files)?;
     }
     ops.ledger.record(
         &ops.actor,
@@ -1408,9 +1430,11 @@ fn pull_artifacts(ops: &Ops, args: &Value, store: &dyn Store) -> Result<Value> {
 
 fn live_remote(ops: &Ops, worker: &Worker, step: &mut dyn FnMut(&Remote) -> Result<()>) -> Result<()> {
     let bucket = Bucket::new(&ops.settings, &worker.bucket, &worker.prefix)?;
+    let files = bucket.shared_files();
     let vm = NamedVm::new(&ops.settings, &worker.project, &worker.zone, &worker.instance)?;
     step(&Remote {
         store: &bucket,
+        files: &files,
         vm: &vm,
     })
 }
@@ -1445,9 +1469,11 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
         "plan_task" => {
             return plan_task(ops, args, |worker, source_sha256| {
                 let bucket = Bucket::new(&ops.settings, &worker.bucket, &worker.prefix)?;
+                let files = bucket.shared_files();
                 let vm = NamedVm::new(&ops.settings, &worker.project, &worker.zone, &worker.instance)?;
                 let remote = Remote {
                     store: &bucket,
+                    files: &files,
                     vm: &vm,
                 };
                 plan_remote(&remote, source_sha256, worker.exec_host())
@@ -1461,9 +1487,11 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
         }
     };
     let bucket = Bucket::new(&ops.settings, &worker.bucket, &worker.prefix)?;
+    let files = bucket.shared_files();
     let vm = NamedVm::new(&ops.settings, &worker.project, &worker.zone, &worker.instance)?;
     let remote = Remote {
         store: &bucket,
+        files: &files,
         vm: &vm,
     };
     match tool {
@@ -1488,7 +1516,7 @@ pub fn call(ops: &Ops, tool: &str, args: &Value) -> Result<Value> {
         ),
         "cancel_task" => cancel_task(ops, text(args, "task_id")?, &remote),
         "list_artifacts" => page(artifacts_of(ops, text(args, "task_id")?, remote.store)?),
-        "pull_artifact" => pull_artifacts(ops, args, remote.store),
+        "pull_artifact" => pull_artifacts(ops, args, &remote),
         other => bail!("`{other}` is not a task operation"),
     }
 }

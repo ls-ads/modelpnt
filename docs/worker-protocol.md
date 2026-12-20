@@ -171,19 +171,26 @@ and producing task for every artifact listed.
   platform refuses the task.
 - Its `source_sha256` names `sync/trees/<sha256>.json`:
   `{"protocol":1,"files":[[path,sha256,bytes,executable],...]}`, sorted by path. Each file's
-  bytes are at `sync/files/<sha256>`. The runner checks the list's hash and every path, then
+  bytes are at `sync/files/<sha256>`: under the prefix when the manifest has no `files_at`, and
+  at the top of the bucket, outside every prefix, when it has `"files_at": "bucket"`. modelpnt
+  sends `files_at` with every `run-command` manifest, so every exec host in one bucket reads one
+  copy of each file. A runner from before the field refuses such a manifest with
+  `unknown manifest field 'files_at'`, and modelpnt's `show_task` then says to run `runner set`. The runner checks the list's hash and every path, then
   applies the difference from the last tree it applied to `/work/<workspace>/tree`. It records
   the applied tree in `/work/<workspace>/.mp-tree.json`, beside the tree.
 - A missing file is refused with a refusal starting `a synced file is missing from the bucket`.
   modelpnt then checks every file again on the next run.
 - Before the command, files in the output folders that the tree does not hold are removed. After
-  it, each output file is stored at `sync/files/<sha256>`, and the artifact `outputs.json` lists
-  them: `{protocol, task_id, platform, files: [[path, sha256, bytes]], truncated}`.
+  it, each output file is stored at `sync/files/<sha256>`, in the same place as the tree's files,
+  and the artifact `outputs.json` lists them: `{protocol, task_id, platform, files: [[path,
+  sha256, bytes]], truncated}`, with `files_at` copied from the manifest when it had one.
   `toolchain.platform` in `result.json` is the runner's platform, `<system>-<machine>`.
 - The command runs as the user `mpcmd`, through `sudo` and the helper
   `/usr/local/sbin/mp-run-command`, with only the environment the runner gives it. A firewall
-  rule rejects `mpcmd`'s connections to the metadata server; the runner refuses every command
-  until it has seen that rule work. After each command every `mpcmd` process is killed and the
+  rule rejects `mpcmd`'s connections to the metadata server, except DNS (UDP and TCP port 53):
+  the metadata server is also the VM's resolver. The runner refuses every command until it has
+  seen, as `mpcmd`, both that the metadata server refuses it and that a public name resolves
+  within 5 s; a refusal names which failed. After each command every `mpcmd` process is killed and the
   tree is given back to the runner.
 - An exec host checks its queue every second for ten minutes after a task, then every 5 s.
 - The command runs with the cargo environment, `VK_ICD_FILENAMES` set to lavapipe's driver,

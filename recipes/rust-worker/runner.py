@@ -85,10 +85,30 @@ COMMAND_GROUP = "mpwork"        # the command user and the runner's user share i
 RUN_AS_COMMAND_USER = "/usr/local/sbin/mp-run-command"
 STOP_COMMAND_USER = "/usr/local/sbin/mp-command-stop"
 RECLAIM = "/usr/local/sbin/mp-work-reclaim"
-# Connects to the metadata server and exits 0 if it could, 3 if it could not.
-METADATA_PROBE = ("import socket, sys\n"
-                  "try:\n socket.create_connection(('169.254.169.254', 80), 3).close()\n"
-                  "except OSError:\n sys.exit(3)\n")
+# What the command user must and must not reach, checked as that user before its first command.
+# The metadata server is also the VM's DNS resolver, so a rule that blocked too much would leave
+# every command without names (cargo: "Could not resolve host"): both halves are checked.
+PROBE_NAME = "storage.googleapis.com"   # a public name any working host resolves
+PROBE_DNS_S = 5
+PROBE_READY, PROBE_NO_DNS = 3, 4        # exit codes; 0 means the metadata server answered
+
+
+def command_probe(dns_s=PROBE_DNS_S):
+    """A script that exits 0 if it can connect to the metadata server, 4 if it cannot but cannot
+    look up a public name either within `dns_s` seconds, and 3 when it can do only the lookup.
+    The lookup runs in a thread because the resolver's own timeouts can add up to many seconds."""
+    return ("import socket, sys, threading\n"
+            "try:\n socket.create_connection(('169.254.169.254', 80), 3).close()\n sys.exit(0)\n"
+            "except OSError:\n pass\n"
+            "found = []\n"
+            "def look():\n"
+            " try:\n"
+            f"  found.append(socket.getaddrinfo({PROBE_NAME!r}, 443, proto=socket.IPPROTO_TCP))\n"
+            " except OSError:\n"
+            "  pass\n"
+            "t = threading.Thread(target=look, daemon=True)\n"
+            f"t.start()\nt.join({float(dns_s)!r})\n"
+            f"sys.exit({PROBE_READY} if found else {PROBE_NO_DNS})\n")
 # Mesa's software Vulkan driver, so wgpu and Vulkan programs draw on the CPU.
 LAVAPIPE_ICD = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
 # An exec host is called many times an hour: after a task it looks at its queue every
@@ -138,7 +158,13 @@ GLB_SCRIPTS = {"render-glb": (RENDER_SCRIPT, RENDER_SCRIPT_SHA256),
                "decimate-glb": (DECIMATE_SCRIPT, DECIMATE_SCRIPT_SHA256)}
 IMAGE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,100}\.png")
 MANIFEST_KEYS = {"protocol", "task_id", "workspace", "recipe", "source_sha256", "params",
-                 "timeout_s", "submitted_at", "owner"}
+                 "timeout_s", "submitted_at", "owner", "files_at"}
+# Where a run-command task's synced files are. Absent: under this runner's own prefix, at
+# PREFIX/sync/files/<sha256>, as modelpnt stored them before. "bucket": at sync/files/<sha256>
+# at the top of the bucket, one copy shared by every exec host the bucket serves, so a second
+# host with the same tree is sent nothing but the tree's list. A runner older than this field
+# refuses a manifest that has it ("unknown manifest field"), rather than look in the wrong place.
+FILES_AT_BUCKET = "bucket"
 # Cargo keeps these four profiles in a directory with a different name.
 PROFILE_DIR = {"dev": "debug", "test": "debug", "release": "release", "bench": "release"}
 
@@ -466,8 +492,11 @@ def parse_manifest(data, task_id):
     if not _is_int(timeout) or not 1 <= timeout <= MAX_TIMEOUT_S:
         raise Refusal(f"timeout_s must be an integer from 1 to {MAX_TIMEOUT_S}")
     params = validate_params(obj.get("recipe"), obj.get("params"))
+    files_at = obj.get("files_at")
+    if files_at is not None and files_at != FILES_AT_BUCKET:
+        raise Refusal(f"files_at must be {FILES_AT_BUCKET!r} when given")
     return {"task_id": task_id, "workspace": workspace, "recipe": obj["recipe"],
-            "source_sha256": digest, "timeout_s": timeout, "params": params}
+            "source_sha256": digest, "timeout_s": timeout, "params": params, "files_at": files_at}
 
 
 def build_argv(recipe, params):
@@ -689,7 +718,7 @@ class Runner:
         self.tmp = self.work / "_tmp"
         self.current = None
         self.idle_since = clock.now()
-        self.metadata_blocked = None     # unknown until a command is about to run
+        self.command_user_ready = False  # seen only when a command is about to run
         self.next_heartbeat = 0.0
         self.next_runner_check = 0.0
         self.stopping = False
@@ -700,6 +729,13 @@ class Runner:
 
     def key(self, *parts):
         return "/".join((self.config.prefix,) + parts)
+
+    def file_key(self, task, sha):
+        """Where a synced or output file is stored by its hash: shared at the top of the bucket
+        when the manifest says so, else under this runner's prefix."""
+        if task.get("files_at") == FILES_AT_BUCKET:
+            return "/".join(("sync", "files", sha))
+        return self.key("sync", "files", sha)
 
     def put_json(self, key, value):
         data = json.dumps(value, indent=1, sort_keys=True).encode() + b"\n"
@@ -1118,7 +1154,7 @@ class Runner:
                     continue
             fresh = self.tmp / (task["task_id"] + ".file")
             try:
-                if not self.storage.download(self.key("sync", "files", sha), fresh):
+                if not self.storage.download(self.file_key(task, sha), fresh):
                     raise Refusal(f"{MISSING}: {path[:200]}")
                 if file_sha256(fresh) != sha:
                     raise Refusal(f"a synced file does not match its hash: {path[:200]}")
@@ -1170,13 +1206,22 @@ class Runner:
 
     def command_ready(self, log_path):
         """Fail closed: a command runs only after its user has been seen unable to reach the
-        metadata server, once per runner start."""
-        if self.metadata_blocked is None:
-            probe = self.as_command_user(["python3", "-I", "-c", METADATA_PROBE], {"PATH": "/usr/bin:/bin"})
-            self.metadata_blocked = self.launcher.capture(probe, self.work, None)[0] == 3
-        if not self.metadata_blocked:
-            raise Refusal("this host's command user can reach the metadata server, so no command runs: "
-                          "the startup script did not finish setting the host up")
+        metadata server and able to look up a public name. Once seen, that holds for this runner;
+        until then every command looks again, so a resolver slow at boot does not stick."""
+        if self.command_user_ready:
+            return
+        probe = self.as_command_user(["python3", "-I", "-c", command_probe()], {"PATH": "/usr/bin:/bin"})
+        code = self.launcher.capture(probe, self.work, None)[0]
+        if code == PROBE_READY:
+            self.command_user_ready = True
+            return
+        if code == PROBE_NO_DNS:
+            raise Refusal(f"this host's command user cannot look up names (DNS: {PROBE_NAME} did not resolve "
+                          f"within {PROBE_DNS_S} s), so no command runs: a build could fetch nothing. The "
+                          "metadata server is also the VM's DNS resolver, and the firewall rule in the "
+                          "startup script must let DNS through to it")
+        raise Refusal("this host's command user can reach the metadata server, so no command runs: "
+                      "the startup script did not finish setting the host up")
 
     def command_env(self, workspace, task_id, blender, named=False):
         """The command's whole environment: the cargo one with the command user's own home,
@@ -1210,7 +1255,7 @@ class Runner:
                 if path.is_symlink() or path.is_file():
                     path.unlink()
 
-    def collect_outputs(self, task_id, tree, outputs, log_path, blender=None):
+    def collect_outputs(self, task, tree, outputs, log_path, blender=None):
         """Send the output folders' files, each stored once by its hash, and list them with
         where they were made: the platform and the Blender version the command had."""
         files, total, truncated = [], 0, False
@@ -1228,17 +1273,20 @@ class Runner:
                     truncated = True
                     break
                 digest = file_sha256(path)
-                key = self.key("sync", "files", digest)
+                key = self.file_key(task, digest)
                 if not self.storage.exists(key):
                     self.storage.upload(key, path)
                 files.append([path.relative_to(tree).as_posix(), digest, size])
                 total += size
         if truncated:
             self.note(log_path, f"outputs cut at {len(files)} files: the rest stayed on the host")
+        task_id = task["task_id"]
+        listing = {"protocol": PROTOCOL, "task_id": task_id, "platform": self.host.platform(),
+                   "blender": blender, "files": files, "truncated": truncated}
+        if task.get("files_at"):
+            listing["files_at"] = task["files_at"]
         report = self.tmp / (task_id + ".outputs.json")
-        report.write_text(json.dumps({"protocol": PROTOCOL, "task_id": task_id, "platform": self.host.platform(),
-                                      "blender": blender, "files": files, "truncated": truncated}) + "\n",
-                          encoding="utf-8")
+        report.write_text(json.dumps(listing) + "\n", encoding="utf-8")
         try:
             return self.upload_artifact(task_id, "outputs.json", report)
         finally:
@@ -1292,7 +1340,7 @@ class Runner:
             state = "passed" if exit_code == 0 else "failed"
         artifacts = []
         if params["outputs"]:
-            artifacts.append(self.collect_outputs(task_id, tree, params["outputs"], log_path,
+            artifacts.append(self.collect_outputs(manifest, tree, params["outputs"], log_path,
                                                   toolchain["blender"]))
         return {"state": state, "exit_code": exit_code}, {"toolchain": toolchain, "artifacts": artifacts}
 
