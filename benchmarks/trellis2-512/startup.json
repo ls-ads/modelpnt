@@ -1,0 +1,68 @@
+[
+  {
+    "hardware": "RTX 4090",
+    "profile": "serial private restore",
+    "sessions": 1,
+    "requested_to_ready_s": 1100.0,
+    "prepare_s": 300.0,
+    "install_s": 190.881,
+    "weights_s": 21.109,
+    "load_s": 79.186,
+    "transfers": {
+      "native": {
+        "route": "ssh",
+        "bytes": 54297800,
+        "seconds": 756.609,
+        "MB_per_s": 0.072
+      },
+      "encoder": {
+        "route": "huggingface",
+        "bytes": 1212559808,
+        "seconds": 6.128,
+        "MB_per_s": 197.881
+      }
+    }
+  },
+  {
+    "hardware": "L40",
+    "profile": "parallel private restore",
+    "sessions": 1,
+    "requested_to_ready_s": 246.0,
+    "prepare_s": 176.0,
+    "install_s": 64.28,
+    "weights_s": 17.93,
+    "load_s": 85.098,
+    "transfers": {
+      "native": {
+        "route": "gcs",
+        "bytes": 54297800,
+        "seconds": 12.886,
+        "MB_per_s": 4.214
+      },
+      "encoder": {
+        "route": "huggingface",
+        "bytes": 1212559808,
+        "seconds": 5.552,
+        "MB_per_s": 218.408
+      }
+    }
+  },
+  {
+    "hardware": "RTX A5000",
+    "profile": "prebuilt with encoder comparison",
+    "sessions": 1,
+    "requested_to_ready_s": 414.0,
+    "prepare_s": 220.0,
+    "install_s": 4.066,
+    "weights_s": 11.085,
+    "load_s": 96.757,
+    "transfers": {
+      "encoder": {
+        "route": "huggingface",
+        "bytes": 1212559808,
+        "seconds": 4.036,
+        "MB_per_s": 300.42
+      }
+    }
+  }
+]

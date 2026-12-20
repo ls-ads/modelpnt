@@ -1,0 +1,1827 @@
+{
+  "schema": "modelpnt.benchmark.v1",
+  "model": "trellis2-512",
+  "component": "DINOv3 encoder",
+  "seed": 42,
+  "texture_size": 512,
+  "decimation_target": 700,
+  "warmup": {
+    "device": "NVIDIA RTX A5000",
+    "torch": "2.6.0+cu124",
+    "cuda": "12.4",
+    "baseline": {
+      "max_ms": 82.40579,
+      "median_ms": 79.1928
+    },
+    "repeats": 15,
+    "candidates": {
+      "onnx": {
+        "available": true,
+        "build_s": 1.7624,
+        "flipped": {
+          "cosine": 1.0,
+          "max_abs": 0.0068817138671875,
+          "relative_rmse": 0.00029874526080675423
+        },
+        "gate": "pass",
+        "max_ms": 50.91254,
+        "median_ms": 50.41718,
+        "phase": "done",
+        "precision": "fp32",
+        "sample": {
+          "cosine": 0.9999999403953552,
+          "max_abs": 0.006242036819458008,
+          "relative_rmse": 0.0003148007090203464
+        },
+        "version": "1.21.0"
+      },
+      "trt": {
+        "available": true,
+        "build_s": 26.4805,
+        "engine_bytes": 1214978116,
+        "flipped": {
+          "cosine": 1.0,
+          "max_abs": 2.9087066650390625e-05,
+          "relative_rmse": 8.952657140071096e-07
+        },
+        "gate": "latency",
+        "max_ms": 80.27418,
+        "median_ms": 74.19386,
+        "phase": "done",
+        "precision": "fp32",
+        "sample": {
+          "cosine": 1.0,
+          "max_abs": 2.574920654296875e-05,
+          "relative_rmse": 8.836322535898944e-07
+        },
+        "version": "10.9.0.34"
+      }
+    },
+    "graph_sha256": "36c2ac947ab2b59196939b232a7dd27efece7bf470d3a11a2c3eb672942c2b1f",
+    "first_probe_s": 49.338,
+    "install": {
+      "onnx": {
+        "seconds": 12.7011,
+        "state": "installed"
+      },
+      "trt": {
+        "seconds": 86.6014,
+        "state": "installed"
+      }
+    }
+  },
+  "summary": {
+    "torch": {
+      "samples": 8,
+      "paired_samples": 4,
+      "median_sample_s": 17.1175,
+      "median_worker_s": 23.35,
+      "median_f": 0.24506045001581483,
+      "median_iou": 0.6364344775291216,
+      "median_vs_first_torch_f": 0.9613119727030002,
+      "open_meshes": 6
+    },
+    "onnx": {
+      "samples": 4,
+      "paired_samples": 4,
+      "median_sample_s": 17.0605,
+      "median_worker_s": 23.2095,
+      "median_f": 0.2377512484134039,
+      "median_iou": 0.6075015227588187,
+      "median_vs_first_torch_f": 0.9375507090821875,
+      "open_meshes": 3
+    },
+    "trt": {
+      "samples": 4,
+      "paired_samples": 4,
+      "median_sample_s": 17.274500000000003,
+      "median_worker_s": 23.3685,
+      "median_f": 0.2643912864279053,
+      "median_iou": 0.7020268580023341,
+      "median_vs_first_torch_f": 0.8552424606703022,
+      "open_meshes": 3
+    }
+  },
+  "outputs": [
+    {
+      "index": 1,
+      "case": "round",
+      "backend": "torch",
+      "input_sha256": "c20bd79bc1ff4d363f31e783f0c189dec0d09229c024082b02765413204d2b49",
+      "sample_s": 20.501,
+      "export_s": 3.591,
+      "worker_s": 26.837,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "aed24a5c64e2959f8bf5afba5066f971ac012a3251629bd61a4d1ca40b64aa99",
+          "original_max_extent": 0.9872949719429016,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 0,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 654,
+          "positions": 334,
+          "components": 4,
+          "degenerate": 0,
+          "duplicates": 7,
+          "boundary": 14,
+          "nonmanifold": 10,
+          "inconsistent": 0,
+          "euler": 10
+        },
+        "reference": {
+          "sha256": "1aa5179cbfcced637dfec5e2a9870092febdc0cf4be4f33e56aa7a74144d580a",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 1280,
+          "positions": 642,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              -1,
+              0
+            ],
+            [
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ],
+          "mean_distance": 0.09146039522211835,
+          "p95_distance": 0.21364919315615616,
+          "precision": 0.272216796875,
+          "recall": 0.15447998046875,
+          "f_at_02": 0.19710505303694034,
+          "silhouette_iou": [
+            0.6134281416655272,
+            0.7218089157049967,
+            0.45275636083269083
+          ],
+          "mean_iou": 0.5959978060677382
+        }
+      },
+      "embedded_pngs": 2
+    },
+    {
+      "index": 2,
+      "case": "round",
+      "backend": "onnx",
+      "input_sha256": "c20bd79bc1ff4d363f31e783f0c189dec0d09229c024082b02765413204d2b49",
+      "sample_s": 17.3,
+      "export_s": 3.246,
+      "worker_s": 23.036,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "0626f816338634ffcadd11de4d57312211cb4841f7e9f6433953d844aef75a7a",
+          "original_max_extent": 0.9825088381767273,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 0,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 678,
+          "positions": 347,
+          "components": 4,
+          "degenerate": 0,
+          "duplicates": 11,
+          "boundary": 21,
+          "nonmanifold": 12,
+          "inconsistent": 1,
+          "euler": 10
+        },
+        "reference": {
+          "sha256": "1aa5179cbfcced637dfec5e2a9870092febdc0cf4be4f33e56aa7a74144d580a",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 1280,
+          "positions": 642,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              0,
+              -1
+            ],
+            [
+              -1,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              0
+            ]
+          ],
+          "mean_distance": 0.09486587482859668,
+          "p95_distance": 0.22455618930945,
+          "precision": 0.28448486328125,
+          "recall": 0.15020751953125,
+          "f_at_02": 0.19660692180150413,
+          "silhouette_iou": [
+            0.6792795254078526,
+            0.5758546591131081,
+            0.4053046483631704
+          ],
+          "mean_iou": 0.553479610961377
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.00974237258055741,
+        "p95_distance": 0.031829574743119364,
+        "precision": 0.94268798828125,
+        "recall": 0.903564453125,
+        "f_at_02": 0.9227116915280257,
+        "silhouette_iou": [
+          0.8866116829964034,
+          0.7733364500545427,
+          0.9045220802629487
+        ],
+        "mean_iou": 0.8548234044379649
+      }
+    },
+    {
+      "index": 3,
+      "case": "round",
+      "backend": "trt",
+      "input_sha256": "c20bd79bc1ff4d363f31e783f0c189dec0d09229c024082b02765413204d2b49",
+      "sample_s": 18.234,
+      "export_s": 3.675,
+      "worker_s": 24.396,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "329488348dbb0fc778570025a5d15a824e65addda21c6c5798ba79e663dda376",
+          "original_max_extent": 0.9756317734718323,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 1,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 697,
+          "positions": 348,
+          "components": 2,
+          "degenerate": 1,
+          "duplicates": 2,
+          "boundary": 3,
+          "nonmanifold": 4,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "reference": {
+          "sha256": "1aa5179cbfcced637dfec5e2a9870092febdc0cf4be4f33e56aa7a74144d580a",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 1280,
+          "positions": 642,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              -1,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              1
+            ],
+            [
+              0,
+              1,
+              0
+            ]
+          ],
+          "mean_distance": 0.070323658934909,
+          "p95_distance": 0.19966733030129744,
+          "precision": 0.29315185546875,
+          "recall": 0.22369384765625,
+          "f_at_02": 0.2537556802770356,
+          "silhouette_iou": [
+            0.691134377101143,
+            0.8208439148271147,
+            0.7193400836623793
+          ],
+          "mean_iou": 0.7437727918635456
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.034832855940155394,
+        "p95_distance": 0.170266020769666,
+        "precision": 0.632080078125,
+        "recall": 0.864501953125,
+        "f_at_02": 0.7302432484961257,
+        "silhouette_iou": [
+          0.7463588767253688,
+          0.5812870339224261,
+          0.8888092739974921
+        ],
+        "mean_iou": 0.7388183948817623
+      }
+    },
+    {
+      "index": 4,
+      "case": "round",
+      "backend": "torch",
+      "input_sha256": "c20bd79bc1ff4d363f31e783f0c189dec0d09229c024082b02765413204d2b49",
+      "sample_s": 17.408,
+      "export_s": 3.505,
+      "worker_s": 23.458000000000002,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "c615294998ca670bd1dce9d306851f6801bb274246f7181781a5f9788bcd7a20",
+          "original_max_extent": 0.9840036034584045,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 0,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 696,
+          "positions": 353,
+          "components": 3,
+          "degenerate": 0,
+          "duplicates": 12,
+          "boundary": 16,
+          "nonmanifold": 8,
+          "inconsistent": 1,
+          "euler": 8
+        },
+        "reference": {
+          "sha256": "1aa5179cbfcced637dfec5e2a9870092febdc0cf4be4f33e56aa7a74144d580a",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 1280,
+          "positions": 642,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              0,
+              -1
+            ],
+            [
+              -1,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              0
+            ]
+          ],
+          "mean_distance": 0.08778784306503325,
+          "p95_distance": 0.20895154487779743,
+          "precision": 0.296630859375,
+          "recall": 0.1728515625,
+          "f_at_02": 0.21842397133385336,
+          "silhouette_iou": [
+            0.7328569197125898,
+            0.6364328970502051,
+            0.4676658126408661
+          ],
+          "mean_iou": 0.6123185431345537
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.008506196047147616,
+        "p95_distance": 0.01588933226200231,
+        "precision": 0.94927978515625,
+        "recall": 0.97991943359375,
+        "f_at_02": 0.9643562990814727,
+        "silhouette_iou": [
+          0.9315076774271551,
+          0.9002698535080956,
+          0.9411764705882353
+        ],
+        "mean_iou": 0.9243180005078285
+      }
+    },
+    {
+      "index": 5,
+      "case": "ring",
+      "backend": "onnx",
+      "input_sha256": "d01c9abf3a85e1367110268037519ec629db28a32f22933fe35b922fcc7b3423",
+      "sample_s": 17.885,
+      "export_s": 3.443,
+      "worker_s": 23.781,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "95d326290e7cf5465ec2c666ee2d17e8a2043dc556b3a41a20ee63f8231aeea5",
+          "original_max_extent": 0.9901324212551117,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 0,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 698,
+          "positions": 349,
+          "components": 2,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 0
+        },
+        "reference": {
+          "sha256": "ccfb66f4be00838420f8284d526da5fe1aa25b7b21ce461d2883fb76c72e7adf",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 2048,
+          "positions": 1024,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 0
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              -1,
+              0,
+              0
+            ],
+            [
+              0,
+              -1,
+              0
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ],
+          "mean_distance": 0.049048720557669005,
+          "p95_distance": 0.11192631327647021,
+          "precision": 0.280029296875,
+          "recall": 0.27777099609375,
+          "f_at_02": 0.27889557502530365,
+          "silhouette_iou": [
+            0.5561899720184527,
+            0.9304361101216223,
+            0.4979442215287066
+          ],
+          "mean_iou": 0.6615234345562605
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.00675943104977201,
+        "p95_distance": 0.01173698547352848,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f_at_02": 1.0,
+        "silhouette_iou": [
+          0.9876024659575909,
+          0.9699096523914043,
+          0.9782360448713643
+        ],
+        "mean_iou": 0.9785827210734531
+      }
+    },
+    {
+      "index": 6,
+      "case": "ring",
+      "backend": "trt",
+      "input_sha256": "d01c9abf3a85e1367110268037519ec629db28a32f22933fe35b922fcc7b3423",
+      "sample_s": 16.315,
+      "export_s": 3.469,
+      "worker_s": 22.341,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "f55e7be29e29aeba8dc2aa8878fd2dc28a38e0b98de1e8c4a2c3bd391178388e",
+          "original_max_extent": 0.9900072515010834,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 0,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 664,
+          "positions": 332,
+          "components": 2,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 0
+        },
+        "reference": {
+          "sha256": "ccfb66f4be00838420f8284d526da5fe1aa25b7b21ce461d2883fb76c72e7adf",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 2048,
+          "positions": 1024,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 0
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              -1,
+              0,
+              0
+            ],
+            [
+              0,
+              -1,
+              0
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ],
+          "mean_distance": 0.04924449888717643,
+          "p95_distance": 0.11250001938008002,
+          "precision": 0.27227783203125,
+          "recall": 0.27783203125,
+          "f_at_02": 0.2750268925787751,
+          "silhouette_iou": [
+            0.5505520266182699,
+            0.9283525686855275,
+            0.5019381771195707
+          ],
+          "mean_iou": 0.6602809241411226
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.006855171903716337,
+        "p95_distance": 0.011938877369807149,
+        "precision": 0.999755859375,
+        "recall": 0.99993896484375,
+        "f_at_02": 0.9998474037261926,
+        "silhouette_iou": [
+          0.9831521739130434,
+          0.9721509240246407,
+          0.9867026662166722
+        ],
+        "mean_iou": 0.9806685880514521
+      }
+    },
+    {
+      "index": 7,
+      "case": "ring",
+      "backend": "torch",
+      "input_sha256": "d01c9abf3a85e1367110268037519ec629db28a32f22933fe35b922fcc7b3423",
+      "sample_s": 15.74,
+      "export_s": 3.457,
+      "worker_s": 21.616999999999997,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "057137b7f63870ccc7e89b13828108aae4fdfebc606c76f1b96ef6f9d4382482",
+          "original_max_extent": 0.9892337620258331,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 0,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 678,
+          "positions": 339,
+          "components": 2,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 0
+        },
+        "reference": {
+          "sha256": "ccfb66f4be00838420f8284d526da5fe1aa25b7b21ce461d2883fb76c72e7adf",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 2048,
+          "positions": 1024,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 0
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              0,
+              1
+            ],
+            [
+              0,
+              -1,
+              0
+            ],
+            [
+              1,
+              0,
+              0
+            ]
+          ],
+          "mean_distance": 0.049515373382661015,
+          "p95_distance": 0.11203520596536781,
+          "precision": 0.268798828125,
+          "recall": 0.274658203125,
+          "f_at_02": 0.2716969286977763,
+          "silhouette_iou": [
+            0.5545430483608726,
+            0.9288370434516836,
+            0.5039025602783992
+          ],
+          "mean_iou": 0.6624275506969851
+        }
+      },
+      "embedded_pngs": 2
+    },
+    {
+      "index": 8,
+      "case": "ring",
+      "backend": "torch",
+      "input_sha256": "d01c9abf3a85e1367110268037519ec629db28a32f22933fe35b922fcc7b3423",
+      "sample_s": 15.921,
+      "export_s": 3.661,
+      "worker_s": 22.07,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "c686117598940962108ab6975f491f17a8e62b516166368a6e6df49563907566",
+          "original_max_extent": 0.9875110983848572,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 0,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 684,
+          "positions": 342,
+          "components": 2,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 0
+        },
+        "reference": {
+          "sha256": "ccfb66f4be00838420f8284d526da5fe1aa25b7b21ce461d2883fb76c72e7adf",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 2048,
+          "positions": 1024,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 0
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              0
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ],
+          "mean_distance": 0.04949354536294477,
+          "p95_distance": 0.11219079422544652,
+          "precision": 0.267578125,
+          "recall": 0.28338623046875,
+          "f_at_02": 0.27525539700343415,
+          "silhouette_iou": [
+            0.5578326464249254,
+            0.9226055379028597,
+            0.5012130514432837
+          ],
+          "mean_iou": 0.6605504119236896
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.007076398909952934,
+        "p95_distance": 0.012205375662546506,
+        "precision": 0.99993896484375,
+        "recall": 1.0,
+        "f_at_02": 0.999969481490524,
+        "silhouette_iou": [
+          0.9817899777433061,
+          0.9638145400217771,
+          0.9774340431230749
+        ],
+        "mean_iou": 0.9743461869627194
+      }
+    },
+    {
+      "index": 9,
+      "case": "steps",
+      "backend": "trt",
+      "input_sha256": "95bb5920f70f8f00f006dc970d911dfca6649b8fef18d08aebd6d3076553a46f",
+      "sample_s": 31.38,
+      "export_s": 4.957,
+      "worker_s": 38.946,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "1c0d14ce1e0c0d2dc880e163f35ff37cd4861defbd7eaf816edb499cb0c71374",
+          "original_max_extent": 1.0039007663726807,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 2,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 576,
+          "positions": 322,
+          "components": 5,
+          "degenerate": 2,
+          "duplicates": 1,
+          "boundary": 135,
+          "nonmanifold": 15,
+          "inconsistent": 0,
+          "euler": -16
+        },
+        "reference": {
+          "sha256": "0c8f41e953ccc4f02514bc6733ee753347696047f470c1d5c42bb55ad7d95150",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 72,
+          "positions": 38,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              0,
+              1
+            ],
+            [
+              0,
+              1,
+              0
+            ],
+            [
+              -1,
+              0,
+              0
+            ]
+          ],
+          "mean_distance": 0.03938154559615646,
+          "p95_distance": 0.10159603183094716,
+          "precision": 0.25390625,
+          "recall": 0.4136962890625,
+          "f_at_02": 0.3146784718412873,
+          "silhouette_iou": [
+            0.8110390718307456,
+            0.7674586963828632,
+            0.7644700576296668
+          ],
+          "mean_iou": 0.7809892752810917
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.01719856290519472,
+        "p95_distance": 0.049178396901456076,
+        "precision": 0.694091796875,
+        "recall": 0.76422119140625,
+        "f_at_02": 0.7274702539381304,
+        "silhouette_iou": [
+          0.9852594818484528,
+          0.9743681911187303,
+          0.946617300572198
+        ],
+        "mean_iou": 0.9687483245131271
+      }
+    },
+    {
+      "index": 10,
+      "case": "steps",
+      "backend": "torch",
+      "input_sha256": "95bb5920f70f8f00f006dc970d911dfca6649b8fef18d08aebd6d3076553a46f",
+      "sample_s": 18.461,
+      "export_s": 4.015,
+      "worker_s": 24.996000000000002,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "e53b66f25baeb064d59861fb36a74f7348b4a73f1d7caf2e0b993c3f023a6fdd",
+          "original_max_extent": 1.0039002895355225,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 3,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 585,
+          "positions": 315,
+          "components": 3,
+          "degenerate": 3,
+          "duplicates": 1,
+          "boundary": 104,
+          "nonmanifold": 13,
+          "inconsistent": 0,
+          "euler": -15
+        },
+        "reference": {
+          "sha256": "0c8f41e953ccc4f02514bc6733ee753347696047f470c1d5c42bb55ad7d95150",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 72,
+          "positions": 38,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              0,
+              1
+            ],
+            [
+              0,
+              1,
+              0
+            ],
+            [
+              -1,
+              0,
+              0
+            ]
+          ],
+          "mean_distance": 0.04342499887082586,
+          "p95_distance": 0.108465332653373,
+          "precision": 0.24774169921875,
+          "recall": 0.36944580078125,
+          "f_at_02": 0.2965942455243461,
+          "silhouette_iou": [
+            0.7949470206220804,
+            0.7667068262797673,
+            0.7577847291340822
+          ],
+          "mean_iou": 0.7731461920119767
+        }
+      },
+      "embedded_pngs": 2
+    },
+    {
+      "index": 11,
+      "case": "steps",
+      "backend": "torch",
+      "input_sha256": "95bb5920f70f8f00f006dc970d911dfca6649b8fef18d08aebd6d3076553a46f",
+      "sample_s": 16.827,
+      "export_s": 3.957,
+      "worker_s": 23.242,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "dab0b0417cdcb3646e68407aa0d1f1bd3f71254979ae314708d59d3732fddce7",
+          "original_max_extent": 1.0038994550704956,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 6,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 595,
+          "positions": 327,
+          "components": 4,
+          "degenerate": 6,
+          "duplicates": 3,
+          "boundary": 136,
+          "nonmanifold": 11,
+          "inconsistent": 0,
+          "euler": -24
+        },
+        "reference": {
+          "sha256": "0c8f41e953ccc4f02514bc6733ee753347696047f470c1d5c42bb55ad7d95150",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 72,
+          "positions": 38,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              0,
+              1
+            ],
+            [
+              0,
+              1,
+              0
+            ],
+            [
+              -1,
+              0,
+              0
+            ]
+          ],
+          "mean_distance": 0.04333003837776298,
+          "p95_distance": 0.10650217635843941,
+          "precision": 0.24951171875,
+          "recall": 0.359130859375,
+          "f_at_02": 0.2944498502055756,
+          "silhouette_iou": [
+            0.8057678647535161,
+            0.773154988723851,
+            0.762051649928264
+          ],
+          "mean_iou": 0.7803248344685437
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.012702083017118823,
+        "p95_distance": 0.02986461579916497,
+        "precision": 0.87432861328125,
+        "recall": 0.8277587890625,
+        "f_at_02": 0.8504066162240694,
+        "silhouette_iou": [
+          0.9835077574622307,
+          0.9805889856358494,
+          0.9542760372565622
+        ],
+        "mean_iou": 0.9727909267848807
+      }
+    },
+    {
+      "index": 12,
+      "case": "steps",
+      "backend": "onnx",
+      "input_sha256": "95bb5920f70f8f00f006dc970d911dfca6649b8fef18d08aebd6d3076553a46f",
+      "sample_s": 16.821,
+      "export_s": 4.037,
+      "worker_s": 23.383,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "7cb85ef5221d60d3b5d3ffae938e85fff546ea0b50e5a26d6bfb95ab8b437e85",
+          "original_max_extent": 1.003897488117218,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 6,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 576,
+          "positions": 311,
+          "components": 3,
+          "degenerate": 6,
+          "duplicates": 6,
+          "boundary": 126,
+          "nonmanifold": 25,
+          "inconsistent": 0,
+          "euler": -11
+        },
+        "reference": {
+          "sha256": "0c8f41e953ccc4f02514bc6733ee753347696047f470c1d5c42bb55ad7d95150",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 72,
+          "positions": 38,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              0,
+              1
+            ],
+            [
+              0,
+              1,
+              0
+            ],
+            [
+              -1,
+              0,
+              0
+            ]
+          ],
+          "mean_distance": 0.039787659470321785,
+          "p95_distance": 0.09603982122644163,
+          "precision": 0.280029296875,
+          "recall": 0.38330078125,
+          "f_at_02": 0.32362605527695987,
+          "silhouette_iou": [
+            0.7757951236224518,
+            0.7814818769017242,
+            0.7722539590715164
+          ],
+          "mean_iou": 0.7765103198652308
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.01869415228125075,
+        "p95_distance": 0.051736174993839736,
+        "precision": 0.6990966796875,
+        "recall": 0.6865234375,
+        "f_at_02": 0.692753013225707,
+        "silhouette_iou": [
+          0.9747622531089978,
+          0.9397181845974264,
+          0.9189336420278506
+        ],
+        "mean_iou": 0.9444713599114248
+      }
+    },
+    {
+      "index": 13,
+      "case": "table",
+      "backend": "torch",
+      "input_sha256": "4a5ace847db7207feee842eb451017cb8b1d93c677641ac2e87f2c0675c3c09f",
+      "sample_s": 18.392,
+      "export_s": 3.241,
+      "worker_s": 24.060000000000002,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "964e90bc91b411809b52a46faf9803522e8933c7a328575e8441213a20a6501d",
+          "original_max_extent": 1.0028369426727295,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 2,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 593,
+          "positions": 315,
+          "components": 2,
+          "degenerate": 2,
+          "duplicates": 0,
+          "boundary": 93,
+          "nonmanifold": 4,
+          "inconsistent": 0,
+          "euler": -23
+        },
+        "reference": {
+          "sha256": "080b475193d847711b72d4d37edf338eee26da4163301199a3f6a1e7d860ae24",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 92,
+          "positions": 48,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              0,
+              1
+            ],
+            [
+              0,
+              1,
+              0
+            ],
+            [
+              -1,
+              0,
+              0
+            ]
+          ],
+          "mean_distance": 0.0905976316093921,
+          "p95_distance": 0.21664827606465709,
+          "precision": 0.1536865234375,
+          "recall": 0.18115234375,
+          "f_at_02": 0.16629296447776157,
+          "silhouette_iou": [
+            0.405363091272485,
+            0.6469376486578321,
+            0.17925140219008737
+          ],
+          "mean_iou": 0.41051738070680144
+        }
+      },
+      "embedded_pngs": 2
+    },
+    {
+      "index": 14,
+      "case": "table",
+      "backend": "torch",
+      "input_sha256": "4a5ace847db7207feee842eb451017cb8b1d93c677641ac2e87f2c0675c3c09f",
+      "sample_s": 15.473,
+      "export_s": 3.185,
+      "worker_s": 21.072,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "d94736e83a34a3fecf72621380e8ed62edc4874ee361fc580477893f425ed78c",
+          "original_max_extent": 1.0039108395576477,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 1,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 595,
+          "positions": 324,
+          "components": 2,
+          "degenerate": 1,
+          "duplicates": 3,
+          "boundary": 126,
+          "nonmanifold": 11,
+          "inconsistent": 0,
+          "euler": -24
+        },
+        "reference": {
+          "sha256": "080b475193d847711b72d4d37edf338eee26da4163301199a3f6a1e7d860ae24",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 92,
+          "positions": 48,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              0,
+              1
+            ],
+            [
+              0,
+              1,
+              0
+            ],
+            [
+              -1,
+              0,
+              0
+            ]
+          ],
+          "mean_distance": 0.09020899648935977,
+          "p95_distance": 0.23202229376762315,
+          "precision": 0.17822265625,
+          "recall": 0.1976318359375,
+          "f_at_02": 0.1874260996873985,
+          "silhouette_iou": [
+            0.3890207615927251,
+            0.650373839807494,
+            0.18796388400030606
+          ],
+          "mean_iou": 0.4091194951335084
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.008988198917149358,
+        "p95_distance": 0.01884389817043774,
+        "precision": 0.96490478515625,
+        "recall": 0.95172119140625,
+        "f_at_02": 0.9582676463245275,
+        "silhouette_iou": [
+          0.8679229619790801,
+          0.9803315019160626,
+          0.871021897810219
+        ],
+        "mean_iou": 0.9064254539017872
+      }
+    },
+    {
+      "index": 15,
+      "case": "table",
+      "backend": "onnx",
+      "input_sha256": "4a5ace847db7207feee842eb451017cb8b1d93c677641ac2e87f2c0675c3c09f",
+      "sample_s": 15.4,
+      "export_s": 3.19,
+      "worker_s": 20.996,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "b46b931850c2ba854650d7e095cca4790defdc317b2ad5fd0b7a7f398c154134",
+          "original_max_extent": 1.0039112567901611,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 3,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 593,
+          "positions": 318,
+          "components": 2,
+          "degenerate": 3,
+          "duplicates": 2,
+          "boundary": 111,
+          "nonmanifold": 10,
+          "inconsistent": 0,
+          "euler": -23
+        },
+        "reference": {
+          "sha256": "080b475193d847711b72d4d37edf338eee26da4163301199a3f6a1e7d860ae24",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 92,
+          "positions": 48,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              0,
+              -1
+            ],
+            [
+              0,
+              1,
+              0
+            ],
+            [
+              1,
+              0,
+              0
+            ]
+          ],
+          "mean_distance": 0.08562005575694542,
+          "p95_distance": 0.21563859013050438,
+          "precision": 0.17913818359375,
+          "recall": 0.20135498046875,
+          "f_at_02": 0.18959796845549606,
+          "silhouette_iou": [
+            0.41804881337648325,
+            0.643125517417054,
+            0.18938278483027576
+          ],
+          "mean_iou": 0.4168523718746044
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.011420916036394434,
+        "p95_distance": 0.019788658616001324,
+        "precision": 0.95074462890625,
+        "recall": 0.95404052734375,
+        "f_at_02": 0.9523897266363492,
+        "silhouette_iou": [
+          0.7966912999664091,
+          0.9850358587716072,
+          0.8151103094213958
+        ],
+        "mean_iou": 0.8656124893864706
+      }
+    },
+    {
+      "index": 16,
+      "case": "table",
+      "backend": "trt",
+      "input_sha256": "4a5ace847db7207feee842eb451017cb8b1d93c677641ac2e87f2c0675c3c09f",
+      "sample_s": 15.85,
+      "export_s": 3.347,
+      "worker_s": 21.603,
+      "mesh": {
+        "schema": "modelpnt.mesh.v1",
+        "candidate": {
+          "sha256": "f500711603bfb4a6bfe8bb0c530471d669007beb136f72e2f51ccde3a47cfef9",
+          "original_max_extent": 1.0039064288139343,
+          "materials": {
+            "textured_primitives": 1,
+            "missing_uv": 0,
+            "collapsed_uv_triangles": 4,
+            "outside_unit_square": 0,
+            "base_color_sizes": [
+              [
+                512,
+                512
+              ]
+            ]
+          }
+        },
+        "topology": {
+          "triangles": 593,
+          "positions": 312,
+          "components": 2,
+          "degenerate": 3,
+          "duplicates": 0,
+          "boundary": 78,
+          "nonmanifold": 5,
+          "inconsistent": 0,
+          "euler": -17
+        },
+        "reference": {
+          "sha256": "080b475193d847711b72d4d37edf338eee26da4163301199a3f6a1e7d860ae24",
+          "original_max_extent": 1.0
+        },
+        "reference_topology": {
+          "triangles": 92,
+          "positions": 48,
+          "components": 1,
+          "degenerate": 0,
+          "duplicates": 0,
+          "boundary": 0,
+          "nonmanifold": 0,
+          "inconsistent": 0,
+          "euler": 2
+        },
+        "shape": {
+          "axis_rotation": [
+            [
+              0,
+              0,
+              -1
+            ],
+            [
+              0,
+              1,
+              0
+            ],
+            [
+              1,
+              0,
+              0
+            ]
+          ],
+          "mean_distance": 0.09172601546471557,
+          "p95_distance": 0.2202034000694074,
+          "precision": 0.1552734375,
+          "recall": 0.18341064453125,
+          "f_at_02": 0.16817324912146334,
+          "silhouette_iou": [
+            0.39933317928234247,
+            0.6444373605355435,
+            0.18360281529389386
+          ],
+          "mean_iou": 0.40912445170392653
+        }
+      },
+      "embedded_pngs": 2,
+      "vs_first_torch": {
+        "axis_rotation": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            0,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "mean_distance": 0.008469569490764465,
+        "p95_distance": 0.01584885466112098,
+        "precision": 0.97662353515625,
+        "recall": 0.98388671875,
+        "f_at_02": 0.9802416728444787,
+        "silhouette_iou": [
+          0.8900067069081153,
+          0.9916983742649602,
+          0.8722429708970474
+        ],
+        "mean_iou": 0.9179826840233742
+      }
+    }
+  ]
+}
