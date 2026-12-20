@@ -131,7 +131,7 @@ def settings():
     # nvidia-smi are mounted by the operator's NVIDIA container runtime.
     return {"PATH": "/usr/local/nvidia/bin:/usr/local/bin:/usr/bin:/bin",
             "LD_LIBRARY_PATH": "/usr/local/nvidia/lib64:/usr/local/nvidia/lib",
-            "HOME": "/tmp", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+            "HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
             "PYTHONNOUSERSITE": "1", "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1"}
 
 
@@ -141,33 +141,145 @@ def probe(root, code):
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
 
 
-def handoff(root, session, fp):
-    """Only a trusted controller-staged private mailbox, never a caller's command."""
-    session = session.resolve(strict=True)
-    require(not session.is_relative_to(root) and re.fullmatch("ps-[0-9a-f]{12}", session.name))
-    work = session / "prepare"
-    path = work / "job.json"
-    require(not work.is_symlink() and not (session / "resident.json").exists())
+DINO = ("dino/config.json", "dino/preprocessor_config.json", "dino/model.safetensors")
+
+
+def session_info(root, session, fp):
+    require(not session.is_relative_to(root) and not root.is_relative_to(session)
+            and re.fullmatch("ps-[0-9a-f]{12}", session.name))
+    # A new private mailbox only. No previous resident, jobs, or release.
+    require({p.name for p in session.iterdir()} == {"session.json", "weights"})
     info = json.loads(small(session / "session.json"))
-    job = json.loads(small(path))
-    for obj in (job, info):
-        require(obj["session_id"] == session.name and obj["resident"] is True
-                and not obj.get("bucket") and obj["recipe"]["name"] == RECIPE)
-    require(info["ssh_files"] is True and info["slots"] == 1 and job["session_dir"] == str(session))
-    require(job["recipe"] == info["recipe"] and job["work_dir"] == str(root))
-    params = job["recipe"]["params"]
+    recipe = info["recipe"]
+    require(info["session_id"] == session.name and info["resident"] is True
+            and not info.get("bucket") and info["ssh_files"] is True and info["slots"] == 1
+            and info["entry"] == "run.py" and not info.get("prebuilt_image")
+            and (info.get("work_dir") or str(session / "work")) == str(session / "work")
+            and recipe["name"] == RECIPE and recipe["output_use"] == "owner-accepted")
+    params = recipe["params"]
     require(params["background"] == "alpha-only" and params["session_pipeline"] == "resident")
-    pins = {k: v for k, v in job["recipe"]["pins"].items() if k != "native_pack"}
+    pins = {k: v for k, v in recipe["pins"].items() if k != "native_pack"}
     require(sha256(json.dumps(pins, sort_keys=True).encode()).hexdigest() == fp["pins_sha256"])
     now = time.time()
-    require(now < job["stop_at_unix"] <= info["stop_at_unix"] <= now + 43200)
-    env = settings()
-    env.update(MODELPNT_JOB=str(path), MODELPNT_RUN_DIR=str(work),
-               MODELPNT_OUT_DIR=str(work / "out"), MODELPNT_INPUT_DIR=str(session / "weights"),
-               MODELPNT_OUTPUT_USE=job["output_use"])
-    os.chdir(root)
-    python = str(root / INTERPRETER)
-    os.execve(python, [python, "-B", "-u", str(root / ENTRY), "--serve"], env)
+    require(now + 30 < info["stop_at_unix"] <= now + 43200
+            and 30 < info["max_life_s"] <= 43200 and 0 < info["idle_s"] <= 43200
+            and 0 < info.get("poll_s", 1) <= 10)
+    return info
+
+
+def encoder(root, session, info):
+    import configparser
+
+    recipe = info["recipe"]
+    config = configparser.ConfigParser(interpolation=None)
+    config.read_string(small(root / "scripts/recipe.ini").decode("utf-8"))
+    for key in ("checkpoint", "revision"):
+        require(config["recipe"][key] == recipe[key])
+    weights = session / "weights"
+    dino = weights / "dino"
+    require(not weights.is_symlink() and not dino.is_symlink()
+            and set(weights.iterdir()) == {dino}
+            and set(dino.iterdir()) == {weights / name for name in DINO})
+    require(sorted(info["weights"]) == sorted(DINO)
+            and sorted(item["input"] for item in recipe["fetch"]) == sorted(DINO))
+    for item in recipe["fetch"]:
+        name = item["input"]
+        safe(weights / name)
+        repo, revision, source, digest = config["fetch"][name].split()
+        kind, value = digest.split(":")
+        require(repo == recipe["pins"]["dino_repo"] and revision == recipe["pins"]["dino"]
+                and source == Path(name).name and kind in ("blob", "sha256")
+                and value and item[kind] == value)
+    import stages
+    stages.check_fetched(recipe, weights, DINO)
+    return dino
+
+
+def workspace(root, session, dino):
+    config = json.loads(small(root / "weights/pipeline.json"))
+    args = config["args"]
+    require(args["rembg_model"] == {"name": "AlphaOnly", "args": {}} and args["models"])
+    args["image_cond_model"]["args"]["model_name"] = str(dino)
+    for stem in args["models"].values():
+        require(re.fullmatch(r"ckpts/[A-Za-z0-9_][A-Za-z0-9_.-]*", stem))
+        for suffix in (".json", ".safetensors"):
+            require((root / "weights" / (stem + suffix)).is_file())
+    work = session / "work"
+    work.mkdir()
+    (work / "weights").mkdir()
+    for name in ("env", "trellis", "weights/ckpts"):
+        (work / name).symlink_to(root / name, target_is_directory=True)
+    (work / "weights/pipeline.json").write_bytes(encoded(config))
+    return work
+
+
+def handoff(root, session, fp):
+    """BATCH-045. One verified, offline resident in the standard SSH queue."""
+    session = session.resolve(strict=True)
+    info = session_info(root, session, fp)
+    # The normal queue also launches validation and preview children.
+    os.environ.update(settings())
+    sys.path[:0] = [str(root / "supervisor"), str(root / "scripts")]
+    import pod_session
+    import launcher
+    import run as recipe
+
+    dino = encoder(root, session, info)
+    work = workspace(root, session, dino)
+    (session / "scripts").symlink_to(root / "scripts", target_is_directory=True)
+    child = None
+    ready = False
+    cutoff = None
+
+    def prepare(folder, current, deadline):
+        nonlocal child, ready, cutoff
+        require(current == info and folder == session and time.time() < deadline)
+        job = pod_session.prepare_job(folder, info)
+        job["stop_at_unix"] = min(job["stop_at_unix"], int(deadline))
+        cutoff = job["stop_at_unix"]
+        directory = session / "prepare"
+        out = directory / "out"
+        out.mkdir(parents=True)
+        path = directory / "job.json"
+        launcher.write_json(path, job)
+        env = settings()
+        env.update(MODELPNT_JOB=str(path), MODELPNT_RUN_DIR=str(directory),
+                   MODELPNT_OUT_DIR=str(out), MODELPNT_INPUT_DIR=str(session / "weights"),
+                   MODELPNT_OUTPUT_USE=job["output_use"])
+        child = subprocess.Popen([str(root / INTERPRETER), "-B", "-u", str(root / ENTRY), "--serve"],
+                                 cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while child.poll() is None and time.time() < deadline:
+            state = launcher.read_json(session / "resident.json", {}) or {}
+            if state.get("state") == "ready":
+                require(state["pid"] == child.pid and state["session_id"] == session.name
+                        and state["weights_key"] == recipe.weights_key(info["recipe"]))
+                target = fp["target"]
+                receipt = dict(serving=state, gpu={"name": target["gpu"]},
+                               environment={"sealed": True, "target": target},
+                               stages={"install": {"sealed": True}, "weights": {"verified": True}})
+                launcher.write_json(out / "prepared.json", receipt)
+                ready = True
+                return receipt
+            time.sleep(0.1)
+        raise RuntimeError("sealed resident did not become ready")
+
+    def wait(seconds):
+        if child is not None and child.poll() is not None and time.time() < cutoff:
+            raise RuntimeError("sealed resident exited")
+        time.sleep(seconds)
+
+    try:
+        reason = pod_session.supervise(session, prepare=prepare, sleep=wait)
+        require(ready and reason in ("idle", "lifetime"))
+    finally:
+        if child is not None:
+            (session / "release").touch()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
 
 
 def report(stage, start, **fields):

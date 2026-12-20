@@ -1,6 +1,6 @@
 # Private TRELLIS runtime bootstrap
 
-BATCH-043 pilot. This small image checks a private **complete, already installed**
+BATCH-043 and BATCH-045 pilot. This small image checks a private **complete, already installed**
 TRELLIS.2 512 runtime mounted read-only at its original Linux path. It never
 downloads files, accepts commands from the network, listens on a port or starts
 a rental. The CPU path verifies the inventory. Inference still requires the
@@ -15,8 +15,10 @@ private runtime mounts, weights or wheels with this image.
 
 * Prepare a clean Linux x86-64 root with the managed `env/bin/python`, its
   backing interpreter and libraries, `trellis/trellis2`, and the current
-  recipe scripts flattened under `scripts/` as in the session staging layout.
-  Include `trellis_pack.py` from the same reviewed source revision. The startup
+  recipe and supervisor sources. Run `python -B tools/runtime/stage.py /opt/trellis`
+  from a reviewed checkout to add fresh `scripts/` and `supervisor/` folders.
+  Place the managed interpreter inside the assembly at install time, for
+  example by setting `UV_PYTHON_INSTALL_DIR` inside the root. The startup
   probe and CuMesh and FlexGEMM smoke programs come from that verified file.
 * Include `weights/pipeline.json` and its staged offline files. Use the recipe's
   normal install and weight preparation first. Preserve the absolute path used
@@ -30,7 +32,8 @@ private runtime mounts, weights or wheels with this image.
 * Use a separately mounted private writable session directory for the
   supervisor, its staged job metadata and outputs. The session controller
   owns this directory and the provider deadline. Never expose it to another
-  tenant. The work directory in the metadata must be the verified runtime root.
+  tenant. Set the work directory to the session's `work` child.
+  The writable session and immutable runtime must have disjoint paths.
 
 ## Offline commands
 
@@ -78,16 +81,28 @@ The NVIDIA container runtime must mount the matching driver libraries and
 unprivileged worker UID is 65532. Supply appropriate read or write access to
 the respective mounts.
 
-Only a trusted local controller should opt into `serve`. Add a separate writable
-session mount at the session's original absolute path, use the same arguments
-as `smoke`, and add `--session /absolute/path/ps-0123456789ab`. Supply an
-existing SSH-files preparation job and session record, one slot, alpha-only
-background, no bucket, no active resident and a bounded stop time. After
-verification the bootstrap replaces itself with the fixed resident
-`scripts/run.py --serve` command. The real readiness signal is the existing
-`resident.json` record with state `ready`. The supervisor still owns job
-admission and termination. Never start two resident processes for one session.
-This is a standalone pilot and does not change the default launch path.
+Only a trusted local controller should opt into `serve`. Use the same
+arguments as `smoke`, add a private writable mount and supply
+`--session /absolute/path/ps-0123456789ab`. Start with exactly two entries
+in the new mount. The first is the controller's stock `session.json` for a
+single-slot SSH-files resident with a bounded lifetime, no bucket or
+prebuilt image, owner-accepted output and alpha-only background. The second
+is `weights/dino/` with the three regular files pinned by the sealed
+`recipe.ini`. Keep this directory and all job metadata under exclusive
+controller ownership. Anyone able to change the queue can run code as the
+worker. Never mount a credential directory or expose this queue to clients.
+
+The bootstrap checks the DINO files and local checkpoint stems, copies the
+pipeline configuration with the new DINO location into `work/weights`, and
+links the installed dependencies and checkpoints from the read-only mount.
+It starts the existing supervisor with a sealed preparation step. Only a
+matching resident PID, session ID and weight identity in the ready state
+allow the supervisor to publish `prepare/out/prepared.json`. Use the
+existing supervisor's `--status` and `--job` file interface from the
+trusted controller. The idle and lifetime guards release the resident.
+Keep the provider lifetime guard in place independently. Do not run the
+default supervisor concurrently. This standalone pilot does not change
+the default launch path or provision a remote mount.
 
 On rejection stop and inspect the local stage record. The original stock
 recipe remains an explicitly selectable fallback. No silent recompilation or
@@ -99,10 +114,18 @@ automatic provider retry occurs.
 python -B -m unittest discover -s tests -p 'test_runtime*.py'
 ~~~
 
-Tests use a temporary fixture, a real verification subprocess and mocked GPU
-probes and process handoff. A local Podman build with docker.io/library/python@sha256:868a6a1e674d0095a1d8b8c1521a647d7fe811ce10f30a25cad6ab056e921411
-occupied 134,627,486 bytes including its Python base. With all capabilities
-dropped, networking disabled and a read-only root, UID 65532 sealed a
-synthetic fixture, verified it and rejected a same-length mutation. This
-checks the CPU verifier. The full mounted NVIDIA environment, shared
-libraries and GLB path still need a separate deployment test.
+For a local Linux container test, build as above with tag
+`localhost/modelpnt-bootstrap:pilot` using Podman. Run
+`python -B tests/runtime_container.py` from the checkout. The test sends
+only the allowlisted sources and fixture by standard input. No host mount
+or GPU is needed.
+
+The local build with docker.io/library/python@sha256:868a6a1e674d0095a1d8b8c1521a647d7fe811ce10f30a25cad6ab056e921411
+occupied 134,632,606 bytes including its Python base. With capabilities
+dropped, networking disabled and a read-only container root, UID 65532
+ran the real queue and launcher using a temporary synthetic assembly,
+stub GPU probes and a CPU model double. The test rejected changed DINO
+bytes, reached resident readiness, rejected an unsupported queued job
+in the recipe, released on idle, reaped the child, checked the inventory
+and refused replay. The full mounted NVIDIA environment, shared libraries,
+successful image generation and startup timing remain unverified.

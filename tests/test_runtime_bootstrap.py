@@ -101,37 +101,45 @@ class RuntimeTests(unittest.TestCase):
 
     def session(self):
         path = self.base / "ps-0123456789ab"
-        (path / "prepare").mkdir(parents=True)
+        (path / "weights").mkdir(parents=True)
         self.args.action = "serve"
         self.args.session = path
         recipe = dict(name="trellis2-512", params=dict(background="alpha-only", session_pipeline="resident"),
-                      pins={})
-        job = dict(recipe=recipe, work_dir=str(self.work), resident=True, stop_at_unix=time.time()+120,
-                   session_id=path.name, session_dir=str(path), output_use="owner-accepted")
-        (path / "session.json").write_bytes(runtime.encoded(dict(job, ssh_files=True, slots=1)))
-        location = path / "prepare/job.json"
-        location.write_bytes(runtime.encoded(job))
-        return location, job
+                      pins={}, output_use="owner-accepted")
+        info = dict(recipe=recipe, work_dir=str(path / "work"), resident=True, stop_at_unix=time.time()+120,
+                    max_life_s=120, idle_s=30, session_id=path.name, entry="run.py", ssh_files=True, slots=1)
+        location = path / "session.json"
+        location.write_bytes(runtime.encoded(info))
+        return location, info
 
-    def test_handoff_uses_recipe_smoke_and_fixed_command(self):
+    def test_handoff_follows_smoke(self):
         self.session()
         with patch.object(runtime, "probe", side_effect=[runtime.encoded(self.target), b""]) as probe, \
-                patch.object(runtime.os, "chdir"), patch.object(runtime.os, "execve") as execute:
+                patch.object(runtime, "handoff") as execute:
             rows = self.events(0)
         self.assertEqual(rows[-1]["smoke"], "passed")
         self.assertIn("grid_sample_3d", probe.call_args.args[1])
-        execute.assert_called_once()
-        binary, command, settings = execute.call_args.args
-        self.assertEqual(binary, str(self.work / runtime.INTERPRETER))
-        self.assertEqual(command, [binary, "-B", "-u", str(self.work / runtime.ENTRY), "--serve"])
-        self.assertEqual(settings["HF_HUB_OFFLINE"], "1")
+        execute.assert_called_once_with(self.work, self.args.session, self.fp)
+        self.assertEqual(runtime.settings()["HF_HUB_OFFLINE"], "1")
 
-    def test_bad_deadline_wrong_recipe_and_nonresident_session_rejected(self):
-        path, job = self.session()
+    def test_session_restrictions(self):
+        location, info = self.session()
+        check = lambda: runtime.session_info(self.work, location.parent, self.fp)
+        self.assertEqual(check(), info)
         for changed in (dict(stop_at_unix=0), dict(resident=False), dict(bucket="unexpected"),
-                        dict(recipe=dict(job["recipe"], name="other"))):
-            path.write_bytes(runtime.encoded(dict(job, **changed)))
-            with patch.object(runtime, "probe", side_effect=[runtime.encoded(self.target), b""]), \
-                    patch.object(runtime.os, "execve") as execute:
-                self.assertEqual(self.events(1)[-1]["stage"], "handoff")
-                execute.assert_not_called()
+                        dict(recipe=dict(info["recipe"], name="other")), dict(entry="other.py"),
+                        dict(work_dir=str(self.work)), dict(slots=2), dict(max_life_s=43201),
+                        dict(recipe=dict(info["recipe"], pins={"a": "b"}))):
+            with self.subTest(change=changed):
+                location.write_bytes(runtime.encoded(dict(info, **changed)))
+                self.assertRaises(ValueError, check)
+        location.write_bytes(runtime.encoded(info))
+        (location.parent / "resident.json").touch()
+        self.assertRaises(ValueError, check)
+
+    def test_missing_and_escaping_checkpoints(self):
+        for stem in ("ckpts/../other", "/tmp/ckpts/x", "ckpts/missing"):
+            config = dict(args=dict(models={"test": stem}, image_cond_model={"args": {}},
+                                    rembg_model={"name": "AlphaOnly", "args": {}}))
+            (self.work / "weights/pipeline.json").write_bytes(runtime.encoded(config))
+            self.assertRaises(ValueError, runtime.workspace, self.work, self.base, self.base)
