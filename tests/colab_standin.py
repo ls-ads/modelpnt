@@ -73,7 +73,11 @@ class Bucket:
             name = urllib.parse.unquote(url.path.split("/o/", 1)[1])
             if name not in self.objects:
                 raise self.error(request, 404)
-            return Reply(self.objects[name])
+            data, asked = self.objects[name], request.get_header("Range")
+            if asked:
+                start, end = (int(part) for part in asked.removeprefix("bytes=").split("-"))
+                data = data[start:end + 1]
+            return Reply(data)
         prefix = query["prefix"][0]
         items = [{"name": n, "size": str(len(d))} for n, d in sorted(self.objects.items()) if n.startswith(prefix)]
         return Reply(json.dumps({"items": items}).encode())

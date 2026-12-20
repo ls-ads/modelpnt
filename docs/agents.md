@@ -316,6 +316,17 @@ It differs in one way that matters. Each step is a Pod of its own, and a Pod cos
 
 `show_pipeline` never creates a Pod. For one recipe alone, `plan_batch` shows the price and the most the run can cost, and `run_batch` runs it. Check `plan.problems` first: a recipe that has finished on Colab may not have on RunPod.
 
+### One recipe, many times: a RunPod session
+
+A batch run pays for everything before its work every time: a new Pod, the install, and every staged file fetched from the bucket, which for a video model is tens of GB. When one recipe will run several times soon, start a session instead and queue jobs on it:
+
+1. `plan_podsession` with the recipe, `max_life_s` and, when the staged files are under another prefix, `weights_prefix`: the GPU, the most the session can cost, how long preparing and one job took on earlier sessions, and which inputs a job brings.
+2. `start_podsession` with `confirm`. When it answers `booting`, call `show_podsession` about once a minute until `running`.
+3. `run_podjob` with `session_id`, `inputs` (each input name to a file on your machine, such as `{"source.png": "...", "prompt.txt": "..."}`) and `confirm`. Jobs may be queued while the session still prepares; they wait for it.
+4. `wait_podjob`, then `pull_podjob` with `dir`.
+
+The session ends itself `idle_s` after its last job, when its preparation fails, and at `max_life_s` at the latest; `stop_podsession` ends it now. A queue longer than an hour needs a `show_podsession` (or another `run_podjob`) within the hour: each brings the session a fresh storage token. At the command line: `modelpnt podsession plan|start|show|list|stop --recipe RECIPE ...` and `modelpnt podjob run|show|wait|pull`.
+
 ## Where you run, and where the heavy work runs
 
 You, the agent, run on the person's machine, and so do your credentials: your model login, your API keys and the person's tokens. modelpnt never installs or runs an agent CLI on a worker, Pod, Colab session or VM. It never copies, syncs, tunnels or relays a key, login or token to one. What goes to a remote host is heavy work: a build, a render, a capture, a model run. You send the command and get its outputs and log back. Commits are made here, never on the host.

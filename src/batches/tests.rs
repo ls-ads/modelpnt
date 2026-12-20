@@ -1510,3 +1510,6 @@ fn recipe_environment_images_are_built_by_hand_by_the_one_recipe_images_workflow
     }
     assert!(!workflow.contains("load: true"));
 }
+
+/// RunPod sessions, on the same stand-ins.
+mod sessions;

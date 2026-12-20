@@ -205,12 +205,12 @@ class Script(batch.Script):
     """
 
     def __init__(self, file, doc, bodies, product, needs, check=None, extra=None, python=None, licensed=None,
-                 many=None):
+                 many=None, warm=None):
         self.licensed = dict(licensed or {})
         self.more = extra
         self.run = None
         super().__init__(file, doc, bodies, product, needs, mesh=False, check=check, extra=self.facts,
-                         python=python, many=many)
+                         python=python, many=many, warm=warm)
 
     def facts(self, recipe):
         found = dict(self.more(recipe)) if self.more else {}

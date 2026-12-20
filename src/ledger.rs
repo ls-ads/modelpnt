@@ -629,6 +629,16 @@ impl Ledger {
         self.run_events("run_batch", "batch_id")
     }
 
+    /// Every record of a RunPod session, oldest first.
+    pub(crate) fn pod_session_events(&self) -> Result<Vec<(f64, String, Value)>> {
+        self.run_events("start_podsession", "session_id")
+    }
+
+    /// Every record of a job queued on a RunPod session, oldest first.
+    pub(crate) fn pod_job_events(&self) -> Result<Vec<(f64, String, Value)>> {
+        self.run_events("run_podjob", "job_id")
+    }
+
     /// The events of one kind whose detail carries a run's id.
     fn run_events(&self, kind: &str, id_key: &str) -> Result<Vec<(f64, String, Value)>> {
         let mut statement = self.db.prepare(

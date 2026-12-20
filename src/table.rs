@@ -437,6 +437,87 @@ const RUN_BATCH_PARAMS: [Param; 8] = [
     BATCH_PARAMS[6],
     CONFIRM,
 ];
+const PODSESSION_ID: Param = must("session_id", TEXT, "The session_id start_podsession returned.");
+const PODJOB_ID: Param = must("job_id", TEXT, "The job_id run_podjob returned.");
+/// What a RunPod session is: the same for its plan and for its start.
+const PODSESSION_PARAMS: [Param; 11] = [
+    INPUT_RECIPE,
+    INPUT_BUCKET,
+    p(
+        "prefix",
+        TEXT,
+        "Path inside the bucket under which the session keeps its record and its jobs, each in a folder of its \
+         own (PREFIX/sessions/SESSION_ID/). Left out, it is the configured prefix root and the recipe's name.",
+    ),
+    p(
+        "weights_prefix",
+        TEXT,
+        "Where the recipe's staged files ([fetch]) are, as add_input or an earlier run left them: \
+         WEIGHTS_PREFIX/inputs/. Left out, it is prefix.",
+    ),
+    must(
+        "max_life_s",
+        Kind::Int {
+            min: crate::batches::sessions::MIN_LIFE_S,
+            max: crate::batches::sessions::MAX_LIFE_S,
+        },
+        "Hard limit in seconds from this call: the Pod is terminated by then whatever it is doing. The most the \
+         session can cost is the GPU's hourly price for this long.",
+    ),
+    or(
+        "idle_s",
+        Kind::Int {
+            min: crate::batches::sessions::MIN_IDLE_S,
+            max: crate::batches::sessions::MAX_IDLE_S,
+        },
+        Default::Int(crate::batches::sessions::IDLE_S),
+        "The session ends itself once nothing has been queued or running for this long.",
+    ),
+    or(
+        "first_job_grace_s",
+        Kind::Int {
+            min: 0,
+            max: crate::batches::sessions::MAX_GRACE_S,
+        },
+        Default::Int(crate::batches::sessions::GRACE_S),
+        "Once prepared, how much longer than idle_s the session waits for its first job.",
+    ),
+    p(
+        "gpu",
+        TEXT,
+        "A RunPod GPU type by id or name, instead of the cheapest with the recipe's memory.",
+    ),
+    or(
+        "secure",
+        Kind::Bool,
+        Default::Bool(false),
+        "Use Secure Cloud only. Otherwise Community Cloud is preferred and Secure is the fallback.",
+    ),
+    p(
+        "countries",
+        TEXT,
+        "ISO country codes, comma separated (US,CA): the Pod is placed only in Secure Cloud data centers in them.",
+    ),
+    p(
+        "purpose",
+        TEXT,
+        "One line: what the session is for. Kept in its record and on the Pod's ledger entry.",
+    ),
+];
+const START_PODSESSION_PARAMS: [Param; 12] = [
+    PODSESSION_PARAMS[0],
+    PODSESSION_PARAMS[1],
+    PODSESSION_PARAMS[2],
+    PODSESSION_PARAMS[3],
+    PODSESSION_PARAMS[4],
+    PODSESSION_PARAMS[5],
+    PODSESSION_PARAMS[6],
+    PODSESSION_PARAMS[7],
+    PODSESSION_PARAMS[8],
+    PODSESSION_PARAMS[9],
+    PODSESSION_PARAMS[10],
+    CONFIRM,
+];
 /// The states `list_tasks` filters by: the worker's, and `unsent` for a
 /// task whose queue write was never confirmed.
 pub const TASK_STATES: &[&str] = &[
@@ -1068,6 +1149,137 @@ pub const OPS: &[Op] = &[
         params: &[BATCH_ID, CONFIRM],
         powers: &[Power::Deploy],
         hints: acts(true, true, true),
+    },
+    Op {
+        name: "plan_podsession",
+        summary: "Call before start_podsession to see what a RunPod session of one batch recipe would cost: the \
+                  GPU, its hourly price, the most the session can cost (price times max_life_s), the balance, how \
+                  long preparing took and how long one job took on earlier sessions of the recipe, the staged \
+                  files it fetches once and the inputs each job brings. Creates and spends nothing. Next: \
+                  start_podsession with the same arguments and confirm.",
+        params: &PODSESSION_PARAMS,
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "start_podsession",
+        summary: "Call when one batch recipe will run several times soon: starts one RunPod Pod that fetches the \
+                  recipe's staged files once, installs and prepares the recipe once (a recipe that can keeps its \
+                  model loaded) and then runs each job queued with run_podjob. The Pod ends itself idle_s after \
+                  its last job, when its preparation fails, and at max_life_s at the latest. Refuses a session \
+                  that can cost more than the balance or the MCP compute budget. Next: when state is booting \
+                  nothing is prepared yet: call show_podsession until it is running. Jobs may be queued as soon as \
+                  it is running; they wait for the preparation.",
+        params: &START_PODSESSION_PARAMS,
+        powers: &[Power::Deploy, Power::Content],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "show_podsession",
+        summary: "Call after start_podsession to read a session in one short call: its state, how far its \
+                  preparation is (the staged files' progress and rate), what is queued, running and done, time \
+                  left before idle and lifetime, and its jobs. Starts a session whose Pod was still booting (only \
+                  this call can), hands the session a fresh storage token, and once the Pod is gone reads how the \
+                  session ended from the bucket.",
+        params: &[PODSESSION_ID],
+        powers: &[],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "list_podsessions",
+        summary: "Call to find a session_id: RunPod sessions as the ledger last recorded them, newest first. Asks \
+                  RunPod nothing, except to terminate the Pod of a session past its delete-by time.",
+        params: &[LIMIT, CURSOR],
+        powers: &[],
+        hints: REMOTE,
+    },
+    Op {
+        name: "stop_podsession",
+        summary: "Call to end a RunPod session now instead of at its idle window: terminates its Pod. Queued and \
+                  running jobs are lost; outputs already in the bucket stay.",
+        params: &[PODSESSION_ID, CONFIRM],
+        powers: &[Power::Deploy],
+        hints: acts(true, true, true),
+    },
+    Op {
+        name: "run_podjob",
+        summary: "Call to run the session's recipe once more on its prepared Pod: sends each input file (the \
+                  recipe's inputs other than its staged files, such as source.png and prompt.txt) to the job's own \
+                  folder in the bucket and queues the job, with a fresh storage token for the session. Spends the \
+                  session's time, so it needs confirm. Next: wait_podjob, then pull_podjob.",
+        params: &[
+            PODSESSION_ID,
+            p(
+                "inputs",
+                Kind::TextMap,
+                "Each input the job brings, by the name the recipe reads it under, to the path of a file on this \
+                 machine (at most 64 MiB each): {\"source.png\": \"C:/in/frame.png\", \"prompt.txt\": \"C:/in/p.txt\"}.",
+            ),
+            p(
+                "params",
+                Kind::TextMap,
+                "Values for this job only, among the recipe's [params], such as {\"seed\": \"11\"}.",
+            ),
+            or(
+                "max_run_s",
+                Kind::Int {
+                    min: crate::batches::sessions::MIN_JOB_RUN_S,
+                    max: crate::batches::sessions::MAX_LIFE_S,
+                },
+                Default::Int(crate::batches::sessions::JOB_RUN_S),
+                "The job's own hard limit, from its turn. The session's lifetime still ends it.",
+            ),
+            CONFIRM,
+        ],
+        powers: &[Power::Deploy, Power::Content],
+        hints: acts(false, false, true),
+    },
+    Op {
+        name: "show_podjob",
+        summary: "Call after run_podjob to read one job: queued, running (with its stage), or how it ended, the \
+                  end of its log and its outputs. Sends a fresh token to a job that ended with outputs not yet \
+                  stored. Once the session's Pod is gone, reads the job's end from the bucket.",
+        params: &[
+            PODJOB_ID,
+            or(
+                "log_bytes",
+                Kind::Int { min: 0, max: 16384 },
+                Default::Int(2000),
+                "How much of the end of the log to return.",
+            ),
+        ],
+        powers: &[],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "wait_podjob",
+        summary: "Call to wait for one job to end, reading it every ten seconds, for at most timeout_s. Next: \
+                  pull_podjob when it has finished.",
+        params: &[
+            PODJOB_ID,
+            or(
+                "timeout_s",
+                Kind::Int {
+                    min: 1,
+                    max: crate::batches::sessions::MAX_WAIT_S,
+                },
+                Default::Int(crate::batches::sessions::WAIT_S),
+                "The longest this call waits.",
+            ),
+        ],
+        powers: &[],
+        hints: acts(false, true, true),
+    },
+    Op {
+        name: "pull_podjob",
+        summary: "Call to copy one job's outputs from the bucket to a folder on this machine, as DIR/JOB_ID/. Reads \
+                  the bucket only.",
+        params: &[
+            PODJOB_ID,
+            must("dir", TEXT, "The folder on this machine to write into."),
+        ],
+        powers: &[Power::Content],
+        hints: acts(false, true, true),
     },
     Op {
         name: "plan_pipeline",

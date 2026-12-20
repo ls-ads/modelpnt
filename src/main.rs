@@ -235,6 +235,12 @@ enum Command {
     /// Run a batch recipe on a RunPod Pod that ends itself; the recipe is --recipe.
     #[command(subcommand)]
     Batch(BatchCommand),
+    /// Keep one batch recipe prepared on a RunPod Pod and queue jobs on it; the recipe is --recipe.
+    #[command(subcommand)]
+    Podsession(PodSessionCommand),
+    /// Run, read, wait for and pull jobs on a RunPod session.
+    #[command(subcommand)]
+    Podjob(PodJobCommand),
     /// Stage a batch recipe's pinned Hugging Face files in its bucket; the recipe is --recipe.
     #[command(subcommand)]
     Input(InputCommand),
@@ -1025,6 +1031,146 @@ impl BatchCommand {
     }
 }
 
+/// What a RunPod session is, for its plan and its start.
+#[derive(clap::Args)]
+struct PodSessionSpec {
+    #[arg(long)]
+    bucket: Option<String>,
+    #[arg(long)]
+    prefix: Option<String>,
+    #[arg(long)]
+    weights_prefix: Option<String>,
+    #[arg(long)]
+    max_life_s: i64,
+    #[arg(long, default_value_t = modelpnt::batches::sessions::IDLE_S)]
+    idle_s: i64,
+    #[arg(long, default_value_t = modelpnt::batches::sessions::GRACE_S)]
+    first_job_grace_s: i64,
+    #[arg(long)]
+    gpu: Option<String>,
+    #[arg(long)]
+    secure: bool,
+    #[arg(long)]
+    countries: Option<String>,
+    #[arg(long)]
+    purpose: Option<String>,
+}
+
+impl PodSessionSpec {
+    fn args(self, recipe: Option<&str>) -> Value {
+        modelpnt::table::compact(json!({"recipe": recipe, "bucket": self.bucket, "prefix": self.prefix,
+            "weights_prefix": self.weights_prefix, "max_life_s": self.max_life_s, "idle_s": self.idle_s,
+            "first_job_grace_s": self.first_job_grace_s, "gpu": self.gpu, "secure": self.secure,
+            "countries": self.countries, "purpose": self.purpose}))
+    }
+}
+
+#[derive(Subcommand)]
+enum PodSessionCommand {
+    Plan(PodSessionSpec),
+    Start {
+        #[command(flatten)]
+        spec: PodSessionSpec,
+        #[arg(long)]
+        yes: bool,
+    },
+    Show {
+        #[arg(long)]
+        session_id: String,
+    },
+    List(Page),
+    Stop {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl PodSessionCommand {
+    /// `recipe` is the global `--recipe`: a batch recipe's file or name.
+    fn arguments(self, recipe: Option<&str>) -> (&'static str, Value) {
+        match self {
+            Self::Plan(spec) => ("plan_podsession", spec.args(recipe)),
+            Self::Start { spec, yes } => {
+                let mut args = spec.args(recipe);
+                args["confirm"] = json!(yes);
+                ("start_podsession", args)
+            }
+            Self::Show { session_id } => ("show_podsession", json!({"session_id": session_id})),
+            Self::List(page) => ("list_podsessions", page.args()),
+            Self::Stop { session_id, yes } => ("stop_podsession", json!({"session_id": session_id, "confirm": yes})),
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum PodJobCommand {
+    Run {
+        #[arg(long)]
+        session_id: String,
+        /// NAME=PATH: an input the job brings, as the recipe reads it, from a file on this machine.
+        #[arg(long = "inputs", value_name = "NAME=PATH")]
+        inputs: Vec<String>,
+        /// NAME=VALUE: one of the recipe's params, for this job only.
+        #[arg(long = "params", value_name = "NAME=VALUE")]
+        params: Vec<String>,
+        #[arg(long, default_value_t = modelpnt::batches::sessions::JOB_RUN_S)]
+        max_run_s: i64,
+        #[arg(long)]
+        yes: bool,
+    },
+    Show {
+        #[arg(long)]
+        job_id: String,
+        #[arg(long, default_value_t = 2000)]
+        log_bytes: i64,
+    },
+    Wait {
+        #[arg(long)]
+        job_id: String,
+        #[arg(long, default_value_t = modelpnt::batches::sessions::WAIT_S)]
+        timeout_s: i64,
+    },
+    Pull {
+        #[arg(long)]
+        job_id: String,
+        #[arg(long)]
+        dir: String,
+    },
+}
+
+impl PodJobCommand {
+    fn arguments(self) -> Result<(&'static str, Value)> {
+        let map = |pairs: &[String], flag: &str| -> Result<Value> {
+            let mut map = serde_json::Map::new();
+            for pair in pairs {
+                let (name, value) = pair
+                    .split_once('=')
+                    .with_context(|| format!("--{flag} takes NAME=VALUE"))?;
+                map.insert(name.trim().to_string(), json!(value.trim()));
+            }
+            Ok(Value::Object(map))
+        };
+        Ok(match self {
+            Self::Run {
+                session_id,
+                inputs,
+                params,
+                max_run_s,
+                yes,
+            } => (
+                "run_podjob",
+                json!({"session_id": session_id, "inputs": map(&inputs, "inputs")?,
+                       "params": map(&params, "params")?, "max_run_s": max_run_s, "confirm": yes}),
+            ),
+            Self::Show { job_id, log_bytes } => ("show_podjob", json!({"job_id": job_id, "log_bytes": log_bytes})),
+            Self::Wait { job_id, timeout_s } => ("wait_podjob", json!({"job_id": job_id, "timeout_s": timeout_s})),
+            Self::Pull { job_id, dir } => ("pull_podjob", json!({"job_id": job_id, "dir": dir})),
+        })
+    }
+}
+
 /// The bucket folder a batch run reads its inputs from.
 #[derive(clap::Args)]
 struct InputPlace {
@@ -1563,6 +1709,8 @@ fn run() -> Result<u8> {
                 | Command::Colab(ColabCommand::Run { .. })
                 | Command::Session(SessionCommand::Start { .. })
                 | Command::Batch(BatchCommand::Run { .. })
+                | Command::Podsession(PodSessionCommand::Start { .. })
+                | Command::Podjob(PodJobCommand::Wait { .. })
                 | Command::Pipeline(PipelineCommand::Run { .. })
                 | Command::Wait { .. }
                 | Command::Fanout { .. }
@@ -1677,6 +1825,14 @@ fn run() -> Result<u8> {
         }
         Command::Batch(command) => {
             let (tool, arguments) = command.arguments(args.recipe.as_deref());
+            print(&call(tool, arguments)?)
+        }
+        Command::Podsession(command) => {
+            let (tool, arguments) = command.arguments(args.recipe.as_deref());
+            print(&call(tool, arguments)?)
+        }
+        Command::Podjob(command) => {
+            let (tool, arguments) = command.arguments()?;
             print(&call(tool, arguments)?)
         }
         Command::Input(command) => {

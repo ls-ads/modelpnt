@@ -113,13 +113,16 @@ def settings_key(recipe):
     return hashlib.sha256(material.encode()).hexdigest()
 
 
-def run_key(recipe, inputs):
+def run_key(recipe, inputs, known=None):
     """What a finished generate stage is finished for: these input files,
-    these pins, these settings. Change any and it runs again."""
+    these pins, these settings. Change any and it runs again. `known` holds
+    digests a session's preparation already took of files every job shares
+    (tens of GB of weights), so a job hashes only its own inputs."""
+    known = known or {}
     missing = [name for name in recipe["inputs"] if not (inputs / name).is_file()]
     if missing:
         raise FileNotFoundError(f"missing inputs: {', '.join(missing)}")
-    files = [stages.sha256(inputs / name) for name in recipe["inputs"]]
+    files = [known.get(name) or stages.sha256(inputs / name) for name in recipe["inputs"]]
     return hashlib.sha256(json.dumps([files, settings_key(recipe)]).encode()).hexdigest()
 
 
@@ -370,15 +373,20 @@ class Script:
     many         function(script, run, inputs, child) for a recipe with a
                  many-items form (many.py): it returns that run's result,
                  or None when the run is the single form
+    warm         function(run, inputs) -> facts, run last by `--prepare` on
+                 a RunPod session, to load what the recipe can keep loaded
+                 for every job (a model server); without it a session keeps
+                 the environment and the weights ready, and each job loads
+                 the model itself
     """
 
     revisions = staticmethod(revisions)
 
     def __init__(self, file, doc, bodies, product, needs, mesh=True, check=None, extra=None, local="upstream",
-                 python=None, many=None):
+                 python=None, many=None, warm=None):
         self.file, self.doc, self.bodies, self.product = Path(file).resolve(), doc, dict(bodies), product
         self.needs, self.mesh, self.check, self.extra, self.local = needs, mesh, check, extra, local
-        self.python, self.many = python, many
+        self.python, self.many, self.warm = python, many, warm
         if python and mesh:
             self.bodies.update(validate=self.validate, preview=self.preview)
         self.stages = tuple(name for name in CHILD_STAGES + READING_STAGES if name in self.bodies)
@@ -395,6 +403,8 @@ class Script:
     def parse_args(self, argv=None):
         parser = argparse.ArgumentParser(description=self.doc.strip().splitlines()[0])
         parser.add_argument("--stage", choices=self.stages, help="run one stage's body in this process")
+        parser.add_argument("--prepare", action="store_true",
+                            help="a RunPod session's preparation: everything before generate, once")
         return parser.parse_args(argv)
 
     def refuse(self, recipe):
@@ -411,8 +421,12 @@ class Script:
 
     def prepare(self, run, child):
         """Everything before generate: the card, the install, the weights.
-        Returns what the gpu stage found."""
+        Returns what the gpu stage found. A job on a RunPod session finds
+        all of it done once by the session's preparation, on this Pod."""
         recipe = run.recipe
+        prepared = session_prepared(run.job)
+        if prepared:
+            return dict(prepared.get("gpu") or {}, note="checked once by the session's preparation")
         gpu = child("gpu")
         work = Path.cwd()
         local = [work / self.local]
@@ -432,7 +446,7 @@ class Script:
                 return result
         recipe = run.recipe
         product = run.name(self.product)
-        key = run_key(recipe, inputs)
+        key = run_key(recipe, inputs, (session_prepared(run.job) or {}).get("digests"))
         gpu = {}
         # A fresh runtime that restored a finished product needs no GPU
         # stack to validate and preview it.
@@ -476,6 +490,10 @@ class Script:
             # reaches for beyond it fails instead of arriving unpinned.
             os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
         run = stages.Run(job, out)
+        if args.prepare:
+            prepared = self.session_prepare(run, inputs)
+            print(json.dumps({"prepared": run.name(PREPARED)}))
+            return 0 if prepared else 1
         if args.stage:
             stages.write_json(Path(f"{args.stage}.info.json"), self.bodies[args.stage](run, inputs))
             return 0
@@ -484,6 +502,44 @@ class Script:
         # Only a run of many items says how it went as a whole, and it
         # fails only when no item finished.
         return 1 if result.get("result") == "failed" else 0
+
+
+    def session_prepare(self, run, inputs, child=None):
+        """A RunPod session's preparation, once, before any job: the card,
+        the install and the weights stages as a run has them, the digests of
+        the files every job shares, and whatever `warm` loads. Writes
+        prepared.json, which every job on the session reads."""
+        child = child or self.child
+        self.refuse(run.recipe)
+        started = time.perf_counter()
+        gpu = self.prepare(run, child)
+        stages_s = round(time.perf_counter() - started, 1)
+        shared = [name for name in run.recipe["inputs"] if (inputs / name).is_file()]
+        # Hashed side by side: hashlib lets go of the interpreter lock, and
+        # tens of GB one file after another is most of a minute.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=max(1, min(8, len(shared)))) as pool:
+            digests = dict(zip(shared, pool.map(lambda name: stages.sha256(inputs / name), shared)))
+        serving = self.warm(run, inputs) if self.warm else None
+        prepared = {"gpu": gpu, "digests": digests, "stages_s": stages_s, "serving": serving,
+                    "stages": {name: stages.stage_summary(run.recorded(name)) for name in ("install", "weights")
+                               if run.recorded(name)}}
+        stages.write_json(run.out / PREPARED, prepared)
+        return prepared
+
+
+# A RunPod session's preparation, read by every job on it.
+PREPARED = "prepared.json"
+
+
+def session_prepared(job):
+    """What the session this job runs on prepared, or None for a run of
+    its own. Only a file in the session's own folder counts."""
+    folder = job.get("session_dir")
+    if not folder:
+        return None
+    return stages.read_json(Path(folder) / "prepare" / "out" / PREPARED)
 
 
 class Stub:

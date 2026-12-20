@@ -153,6 +153,81 @@ class Ltx25ImageToVideoTest(anim_cases.Runs, unittest.TestCase):
         self.assertEqual((stage(1), stage(5)), (2, 6))
         self.assertEqual(seconds, [2.5, 1.0])
 
+    def test_a_session_builds_the_pipeline_once_and_rebuilds_only_for_another_model(self):
+        told = recipe_run.settings(self.recipe, self.root / "work", self.inputs)
+        folder = self.root / "serve"
+        (folder / "inbox").mkdir(parents=True)
+        ltx_generate.write_json(folder / "model.json", recipe_run.model_of(told))
+        built, drawn = [], []
+
+        class Built:
+            def __init__(self, settings):
+                built.append(settings["quantization"])
+                self.key, self.build_s = ltx_generate.model_key(settings), 30.0
+
+        def draw(loaded, settings):
+            drawn.append(settings["seed"])
+            if settings["seed"] == 13:
+                raise RuntimeError("out of memory")
+            return {"generate_s": 9.0, "seed": settings["seed"]}
+
+        for name, changes in (("a", {}), ("b", {"seed": 12}), ("c", {"seed": 13}),
+                              ("d", {"quantization": "none"})):
+            ltx_generate.write_json(folder / "inbox" / f"{name}.json", dict(told, **changes))
+        self.assertEqual(ltx_generate.serve(folder, build=Built, draw=draw, sleep=lambda _s: None, turns=1), 0)
+        self.assertEqual(built, ["fp8-cast", "none"])
+        self.assertEqual(drawn, [10, 12, 13, 10])
+        answers = {p.stem: json.loads(p.read_text()) for p in (folder / "outbox").iterdir()}
+        self.assertEqual(answers["b"], {"ok": True, "report": {"generate_s": 9.0, "seed": 12, "build_s": 0.0}})
+        self.assertEqual(answers["c"], {"ok": False, "error": "RuntimeError: out of memory"})
+        self.assertEqual(list((folder / "inbox").iterdir()), [])
+        server = json.loads((folder / "server.json").read_text())
+        self.assertEqual((server["state"], server["requests"]), ("ready", 4))
+        # Told to stop, it stops; a pipeline it cannot build is said once.
+        (folder / "stop").write_text("")
+        self.assertEqual(ltx_generate.serve(folder, build=Built, draw=draw, sleep=lambda _s: None), 0)
+
+        def broken(settings):
+            raise RuntimeError("no card")
+
+        (folder / "stop").unlink()
+        self.assertEqual(ltx_generate.serve(folder, build=broken, sleep=lambda _s: None, turns=1), 1)
+        self.assertEqual(json.loads((folder / "server.json").read_text())["error"], "RuntimeError: no card")
+
+    def test_a_job_on_a_session_asks_the_loaded_model_and_keeps_the_answer(self):
+        import os
+
+        told = recipe_run.settings(self.recipe, self.root / "work", self.inputs)
+        folder = self.root / "serve"
+        folder.mkdir()
+        ltx_generate.write_json(folder / "model.json", recipe_run.model_of(told))
+        ltx_generate.write_json(folder / "server.json", {"pid": os.getpid(), "state": "ready"})
+        (self.root / "work").mkdir(exist_ok=True)
+
+        def answer(_seconds):
+            # The server's side: one request in, the clip and its report out.
+            request = next((folder / "inbox").glob("*.json"))
+            Path(told["output"]).write_bytes(b"mp4")
+            ltx_generate.write_json(folder / "outbox" / request.name,
+                                    {"ok": True, "report": {"torch_peak_bytes": 5, "gpu": "card", "frames": 121}})
+            request.unlink()
+
+        (folder / "outbox").mkdir()
+        facts, made = recipe_run.ask_server(folder, told, "j-1", sleep=answer)
+        self.assertEqual(made["frames"], 121)
+        self.assertEqual((facts["peak_vram_bytes"], facts["model_loaded"]), (5, True))
+        self.assertEqual(json.loads(Path(told["report"]).read_text())["gpu"], "card")
+        with self.assertRaises(ValueError):
+            recipe_run.ask_server(folder, told, "../j")
+
+        def refuse(_seconds):
+            request = next((folder / "inbox").glob("*.json"))
+            ltx_generate.write_json(folder / "outbox" / request.name, {"ok": False, "error": "RuntimeError: oom"})
+
+        with self.assertRaises(RuntimeError) as raised:
+            recipe_run.ask_server(folder, told, "j-2", sleep=refuse)
+        self.assertIn("oom", str(raised.exception))
+
     def test_audio_is_left_out_of_every_segment(self):
         import dataclasses
 

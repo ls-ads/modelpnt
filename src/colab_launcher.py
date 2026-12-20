@@ -149,6 +149,25 @@ class Store:
                     out.write(chunk)
         os.replace(partial, path)
 
+    def fetch_range(self, name, start, end, out, counted=None):
+        """Bytes `start` to `end` (inclusive) of an object, written at the
+        same place in the open file `out`. Fewer bytes than asked is a
+        failure, never a short file."""
+        url = f"{API}/storage/v1/b/{self.bucket}/o/{self._object(name)}?alt=media"
+        place, want = start, end - start + 1
+        with self._open(url, headers={"Range": f"bytes={start}-{end}"}) as reply:
+            while place <= end:
+                chunk = reply.read(min(1 << 20, end + 1 - place))
+                if not chunk:
+                    break
+                out.seek(place)
+                out.write(chunk)
+                place += len(chunk)
+                if counted:
+                    counted(len(chunk))
+        if place - start != want:
+            raise StoreError("short")
+
     def send(self, path, name):
         path = Path(path)
         url = f"{API}/upload/storage/v1/b/{self.bucket}/o?uploadType=media&name={self._object(name)}"
@@ -156,6 +175,132 @@ class Store:
         with path.open("rb") as body:
             with self._open(url, data=body, headers=headers) as reply:
                 reply.read()
+
+
+# A large input is fetched as many ranges at once: one stream from a
+# rented GPU host to Cloud Storage was measured at about 27 MB/s, and a
+# 71 GB set of weights then took 44 minutes. Ranges of this size, this
+# many at a time across every file, keep the host's link full.
+PART_BYTES = 64 << 20
+STREAMS = 16
+# A range that failed for a reason worth retrying is asked for again.
+TRIES = 4
+RETRY_CODES = ("network", "short", 408, 429, 500, 502, 503, 504)
+
+
+class Progress:
+    """How far a restore has come, for status.json: bytes and files done
+    of all, and the rate so far. `report` is called at most every
+    `every_s` seconds, and once at the end."""
+
+    def __init__(self, total, files, report=None, clock=time.time, every_s=2.0):
+        import threading
+
+        self.total, self.files, self.report, self.clock, self.every_s = total, files, report, clock, every_s
+        self.done, self.files_done, self.started, self.last = 0, 0, clock(), 0.0
+        self.lock = threading.Lock()
+
+    def add(self, count):
+        with self.lock:
+            self.done += count
+            due = self.clock() - self.last >= self.every_s
+            if due:
+                self.last = self.clock()
+        if due and self.report:
+            self.report(self.facts())
+
+    def file_done(self):
+        with self.lock:
+            self.files_done += 1
+
+    def facts(self):
+        seconds = max(self.clock() - self.started, 1e-6)
+        return {"bytes": self.done, "of_bytes": self.total, "files": self.files_done, "of_files": self.files,
+                "seconds": round(seconds, 1), "mb_per_s": round(self.done / seconds / 1e6, 1)}
+
+
+def fetch_all(store, wanted, report=None, streams=STREAMS, part=PART_BYTES, sleep=time.sleep):
+    """Fetch every (object name, path, size) in `wanted`, many ranges at
+    once. A file whose size is not known, or is small, is one request. Each
+    file is written under a `.part` name and renamed only when every range
+    of it has arrived, so a file of the final name is always whole. Returns
+    the restore's facts. The first range that fails for good fails all."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    progress = Progress(sum(size or 0 for _n, _p, size in wanted), len(wanted), report)
+    plans = []
+    for name, path, size in wanted:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Below two ranges a file is one request: splitting it gains nothing.
+        if not size or size < 2 * part:
+            plans.append((name, path, size, None))
+            continue
+        partial = path.with_name(path.name + ".part")
+        with partial.open("wb") as out:
+            out.truncate(size)
+        ranges = [(start, min(start + part, size) - 1) for start in range(0, size, part)]
+        plans.append((name, path, size, ranges))
+
+    def whole(name, path, size):
+        store.fetch(name, path)
+        progress.add(size or path.stat().st_size)
+
+    def one_range(name, path, start, end):
+        partial = path.with_name(path.name + ".part")
+        for attempt in range(TRIES):
+            before = [0]
+
+            def counted(count):
+                before[0] += count
+                progress.add(count)
+
+            try:
+                with partial.open("r+b") as out:
+                    store.fetch_range(name, start, end, out, counted)
+                return
+            except StoreError as error:
+                # What this attempt counted is counted again by the next.
+                progress.add(-before[0])
+                if error.code not in RETRY_CODES or attempt == TRIES - 1:
+                    raise
+                sleep(2 ** attempt)
+
+    with ThreadPoolExecutor(max_workers=streams) as pool:
+        futures = {}
+        for name, path, size, ranges in plans:
+            if ranges is None:
+                futures[pool.submit(whole, name, path, size)] = (path, None)
+            else:
+                for start, end in ranges:
+                    futures[pool.submit(one_range, name, path, start, end)] = (path, len(ranges))
+        left = {path: count for path, count in futures.values() if count}
+        failed = None
+        for future in futures:
+            path, count = futures[future]
+            try:
+                future.result()
+            except StoreError as error:
+                failed = failed or error
+                continue
+            if count is None:
+                progress.file_done()
+                continue
+            left[path] -= 1
+            if left[path] == 0:
+                os.replace(path.with_name(path.name + ".part"), path)
+                progress.file_done()
+        if failed:
+            # A half-fetched file takes the disk a retry needs.
+            for path, count in left.items():
+                if count:
+                    path.with_name(path.name + ".part").unlink(missing_ok=True)
+            raise failed
+    facts = progress.facts()
+    if report:
+        report(facts)
+    return facts
+
 
 
 def check_quarantine(job):
@@ -380,17 +525,24 @@ def staged_form(store, job):
     return [archive if name == single else name for name in inputs] if archive in held else inputs
 
 
-def pull(store, job, run, storage=None):
+def pull(store, job, run, storage=None, report=None):
     """Fetch the declared inputs, and whatever an earlier run of this
     prefix already uploaded, so finished stages can be proven and skipped.
     `storage`, the run's storage record, is told which shared inputs came
-    from elsewhere in the bucket."""
+    from elsewhere in the bucket and how the restore went; `report(facts)`
+    is told as it goes, so a long restore shows its progress."""
     linked = link_input(store, job, run)
+    wanted = []
     for name in staged_form(store, job):
         if not inside(name):
             raise ValueError("unexpected input name")
         if name != linked:
-            store.fetch(f"inputs/{name}", run / "inputs" / name)
+            wanted.append(name)
+    # One listing gives every size, so large files can be fetched in ranges.
+    sizes = dict(store.names("inputs")) if wanted else {}
+    facts = fetch_all(store, [(f"inputs/{name}", run / "inputs" / name, sizes.get(name)) for name in wanted], report)
+    if storage is not None and wanted:
+        storage["restore"] = facts
     shared = fetch_shared(store, job, run)
     if shared and storage is not None:
         storage["shared"] = shared
@@ -537,7 +689,12 @@ def watch(run, token, tick=None, limit=None):
         check_quarantine(job)
         if job.get("bucket") and bearer(token):
             store = Store(job["bucket"], job["prefix"], token)
-            storage["restored"] = pull(store, job, run, storage)
+
+            def restoring(facts):
+                storage["restore"] = facts
+                save(stage="restore")
+
+            storage["restored"] = pull(store, job, run, storage, restoring)
             storage["state"] = "ok"
         elif job.get("inputs"):
             raise ValueError("inputs need a bucket and a storage token")

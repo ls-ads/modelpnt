@@ -234,6 +234,10 @@ fn allowed_under_compute_budget(tool: &str, args: &Value) -> bool {
             // A batch run reserves its own cost; stopping one is cleanup.
             | "run_batch"
             | "stop_batch"
+            // A session reserves its own cost, which bounds its jobs.
+            | "start_podsession"
+            | "run_podjob"
+            | "stop_podsession"
             | "stop_pipeline"
             | "cancel_task"
             | "remove_worker"
@@ -252,6 +256,7 @@ fn planned_by(tool: &str) -> Option<&'static str> {
         "plan_task" => "run_task",
         "plan_workspace" => "add_workspace",
         "plan_batch" => "run_batch",
+        "plan_podsession" => "start_podsession",
         "plan_pipeline" => "run_pipeline",
         "plan_session" => "start_session",
         "plan_input" => "send_input",
@@ -805,6 +810,7 @@ mod tests {
             "plan_task",
             "plan_workspace",
             "plan_batch",
+            "plan_podsession",
             "plan_pipeline",
             "plan_session",
             "plan_input",
