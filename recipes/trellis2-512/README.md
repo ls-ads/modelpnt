@@ -274,3 +274,53 @@ A separate session verified the same archive from private storage in 11.27
 seconds and the 1.21 GB checkpoint from the Hub in 6.00 seconds. The host
 stopped answering during preparation and was removed. This validates the
 transfer only. These single-host measurements are not startup guarantees.
+
+## Parallel dependency restore pilot
+
+The default profile retains its serial installer. To compare the same
+private native archive on a fresh stock-image session, generate a second
+profile from this checkout.
+
+~~~console
+python -B recipes/trellis2-512/native_recipe.py SHA256 --pack PATH/native-pack.zip --parallel
+modelpnt --db target/parallel.sqlite --recipe target/trellis-native/parallel/SHA256/recipe.ini podsession plan --secure --gpu "NVIDIA GeForce RTX 4090" --ssh-files --direct-weights --worker-https --worker-base-image --bucket BUCKET --prefix UNIQUE_PREFIX --weights-prefix WEIGHTS_PREFIX --max-life-s 2400 --idle-s 300
+~~~
+
+Use the trusted archive digest and an already staged private weights prefix
+as described above. Review the live quote and confirm the exact price with
+`--expect-hourly` before any authorized start. Secure placement keeps a
+newly available Community offer from changing the planned tier. Record
+startup, transfers and per-job timings separately. Keep the session under
+local supervision until confirmed closed.
+
+The installer overlaps the pinned recursive source checkout and checked
+FlashAttention download with binary-only installation using the same uv
+that provisions Python. It selects CUDA-tagged torch and torchvision
+wheels from the recipe's CUDA index, then resolves the other dependencies
+under the existing constraints. Only one installer writes at a time. The
+FlashAttention and native wheel installs remain offline and do not resolve
+dependencies. The profile retains the native fingerprint, operator smoke
+and version checks. Unpinned transitive packages still resolve at install
+time. Any failure aborts this profile. No silent rebuild or fallback.
+
+After successful inference, inspect `environment.parallel_restore` in
+`result.json`. The five phase durations overlap. Use `wall_s` for their
+combined time. It excludes environment creation, native restoration,
+pipeline weights and resident loading. The serial profile uses a separate
+install identity.
+
+Poll `podsession show` during preparation. SSH sessions retain the last
+observed phase and its first observation time in `last_prepare_phase` and
+`last_prepare_seen`. These are samples, not proof that the worker is
+currently ready. If a subsequent lookup finds a terminal or missing pod,
+`provider_end` distinguishes `terminated`, `exited`, `error`, `not_found` and
+`unconfirmed`. The observation time `provider_end_seen` is separate from
+the provider's billing clock. No provider reply or installation log is
+copied into those fields.
+
+In the first parallel trial the 54,297,800-byte archive came from GCS
+in 15.45 s and the 1,212,559,808-byte DINO snapshot came from Hugging Face
+in 17.80 s. The last live preparation log showed Python package downloads.
+The session then ended before a readiness receipt or inference. The
+terminal observations above were added afterward. The cause and any
+end-to-end startup improvement remain unverified.

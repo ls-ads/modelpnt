@@ -370,6 +370,10 @@ impl Record {
             "hf_probe",
             "direct_weights",
             "weight_transfers",
+            "provider_end",
+            "provider_end_seen",
+            "last_prepare_phase",
+            "last_prepare_seen",
             "ssh_files",
             "session_id",
             "pod_id",
@@ -1355,17 +1359,37 @@ pub(super) fn start(
 /// The Pod a session runs on, when RunPod still has it running. None when
 /// it is gone or has stopped.
 pub(super) fn live_pod(runpod: &Runpod, session: &Record) -> Result<Option<Instance>> {
+    Ok(observe_pod(runpod, session)?.0)
+}
+
+// BATCH-047. Preserve only an allowlisted outcome. Do not archive the response.
+fn observe_pod(runpod: &Runpod, session: &Record) -> Result<(Option<Instance>, &'static str)> {
     let Some(pod_id) = session.detail["pod_id"].as_str() else {
-        return Ok(None);
+        return Ok((None, "unconfirmed"));
     };
     match runpod.instance(pod_id) {
-        Ok(pod) if !["TERMINATED", "EXITED", "ERROR"].contains(&pod.status.as_str()) => Ok(Some(pod)),
-        Ok(_) => Ok(None),
-        Err(error) if provider::status_of(&error) == Some(404) => Ok(None),
+        Ok(pod) => match pod.status.as_str() {
+            "TERMINATED" => Ok((None, "terminated")),
+            "EXITED" => Ok((None, "exited")),
+            "ERROR" => Ok((None, "error")),
+            _ => Ok((Some(pod), "present")),
+        },
+        Err(error) if provider::status_of(&error) == Some(404) => Ok((None, "not_found")),
         Err(error) => Err(error.context(format!(
             "cannot read Pod {pod_id} of session {}",
             session.text("session_id")
         ))),
+    }
+}
+
+fn observed_phase(prepare: &Value) -> Option<&str> {
+    match prepare["step"].as_str()? {
+        "prepare" => match prepare["phase"].as_str() {
+            Some(stage @ ("torch" | "packages" | "flash" | "native" | "verify" | "load")) => Some(stage),
+            _ => Some("prepare"),
+        },
+        step @ ("weights" | "failed" | "ready") => Some(step),
+        _ => None,
     }
 }
 
@@ -1407,13 +1431,21 @@ pub(super) fn show(
     if session.pod_gone() {
         return with_jobs(ops, &session);
     }
-    let Some(pod) = live_pod(runpod, &session)? else {
+    let (pod, observation) = observe_pod(runpod, &session)?;
+    let Some(pod) = pod else {
         if session.detail["pod_id"].is_null() && !pods_of(runpod, &session)?.is_empty() {
             let mut result = with_jobs(ops, &session)?;
             result["next"] = json!("the Pod's creation was never confirmed: podsession stop removes it");
             return Ok(result);
         }
         let never_started = session.outcome == "booting";
+        if session.detail["provider_end"].is_null() {
+            session.note(
+                ops,
+                None,
+                json!({"provider_end":observation,"provider_end_seen":rfc3339(now())}),
+            )?;
+        }
         remove_pods(ops, runpod, &session)?;
         close(
             ops,
@@ -1497,6 +1529,16 @@ pub(super) fn show(
     };
     let activity = seen["state"].as_str().unwrap_or_default().to_string();
     let prepare = &seen["prepare"];
+    if ssh_files
+        && let Some(phase) = observed_phase(prepare)
+        && session.text("last_prepare_phase") != phase
+    {
+        session.note(
+            ops,
+            None,
+            json!({"last_prepare_phase":phase,"last_prepare_seen":rfc3339(now())}),
+        )?;
+    }
     if let Some(ready) = prepare["ready_after_s"].as_f64()
         && session.detail["ready_after_s"].is_null()
     {

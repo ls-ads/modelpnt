@@ -252,6 +252,13 @@ def report(folder, clock=time.time):
     result["prepare"] = launcher.read_json(folder / "prepare.json", {}) or {}
     result["released"] = release_file(folder).exists()
     progress = result["prepare"]
+    if progress.get("step") == "prepare":
+        phase = launcher.read_json(folder / "prepare" / "out" / "native-phase.json", {})
+        if isinstance(phase, dict) and phase.get("phase") in ("torch", "packages", "flash", "native", "verify"):
+            progress["phase"] = phase["phase"]
+        resident = launcher.read_json(folder / "resident.json", {})
+        if isinstance(resident, dict) and resident.get("state") == "loading":
+            progress["phase"] = "load"
     if progress.get("step") == "ready" and not result["released"] and read(folder).get("resident"):
         expected = progress.get("prepared", {}).get("serving")
         current = launcher.read_json(folder / "resident.json", {}) or {}

@@ -124,3 +124,96 @@ class TestNative(unittest.TestCase):
                 self.assertTrue((folder / script).is_file())
         with self.assertRaises(ValueError):
             native_recipe.generate("../../x", self.root)
+
+    def test_parallel_is_restore_only_and_has_a_distinct_install_key(self):
+        with self.assertRaisesRegex(ValueError, "only for restore"):
+            native_recipe.generate("build", self.root, parallel=True)
+        self.recipe["params"]["native_install"] = "parallel"
+        with self.assertRaisesRegex(ValueError, "requires a native restore"):
+            pack.Pack(self.run, self.root)
+        self.recipe["pins"]["native_pack"] = "a" * 64
+        folder = native_recipe.generate("a" * 64, self.root, parallel=True)
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg.read(folder / "recipe.ini")
+        self.assertEqual(cfg["params"]["native_install"], "parallel")
+        self.assertTrue(pack.Pack(self.run, self.root).parallel)
+        key = run.install_key(self.recipe)
+        del self.recipe["params"]["native_install"]
+        self.assertNotEqual(key, run.install_key(self.recipe))
+        self.assertFalse(pack.Pack(self.run, self.root).parallel)
+
+    def test_parallel_overlaps_transfers_but_serializes_installs(self):
+        import hashlib
+        import threading
+        barrier = threading.Barrier(3, timeout=5)
+        self.recipe["pins"]["flash_attn_wheel_sha256"] = hashlib.sha256(b"wheel").hexdigest()
+
+        def fetch(url, path):
+            barrier.wait()
+            path.write_bytes(b"wheel")
+
+        def call(cmd):
+            if cmd[0] == "git":
+                if "fetch" in cmd:
+                    self.assertEqual(cmd[-1], self.recipe["pins"]["code"])
+                    barrier.wait()
+                return
+            if "--index-url" in cmd:
+                barrier.wait()
+            self.calls.append(cmd)
+
+        with mock.patch.object(Path, "cwd", return_value=self.root):
+            phases = []
+            facts = pack.parallel_dependencies(self.recipe, "uv", "code", ["pillow"], call, fetch, phases.append)
+        self.assertEqual(phases, ["torch", "packages", "flash"])
+        torch, deps, flash = self.calls
+        self.assertEqual(torch[-2:], ["torch==2.6.0+cu124", "torchvision==0.21.0+cu124"])
+        self.assertIn(self.recipe["pins"]["torch_index"], torch)
+        for cmd in (torch, deps):
+            self.assertIn("--only-binary=:all:", cmd)
+            self.assertIn("--constraints", cmd)
+            self.assertIn("--no-python-downloads", cmd)
+        self.assertNotIn("--index-url", deps)
+        self.assertEqual(deps[-1], "pillow")
+        self.assertIn("--no-index", flash)
+        self.assertIn("--no-deps", flash)
+        self.assertTrue(facts["flash_attn_wheel_sha256_pinned"])
+        self.assertEqual(set(facts["parallel_restore"]), {"torch_s", "packages_s", "checkout_s",
+                         "flash_download_s", "flash_install_s", "wall_s"})
+
+    def test_parallel_rejects_corrupt_flash_without_pip_fallback(self):
+        with mock.patch.object(Path, "cwd", return_value=self.root), self.assertRaisesRegex(ValueError, "SHA-256"):
+            pack.parallel_dependencies(self.recipe, "uv", "code", ["pillow"], self.fake_call,
+                                       lambda url, path: path.write_bytes(b"wrong"), lambda stage: None)
+        self.assertFalse(any("-m" in cmd for cmd in self.calls))
+        self.assertFalse(list((self.root / "wheels").iterdir()))
+
+    def test_binary_installer_with_real_uv_and_local_wheel(self):
+        import shutil
+        import subprocess
+        import venv
+        uv = shutil.which("uv")
+        if not uv:
+            self.skipTest("uv not installed")
+        venv.EnvBuilder(with_pip=False).create(self.root / "sandbox")
+        python = self.root / "sandbox" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+        wheel = self.root / "fixture-1.0+cu124-py3-none-any.whl"
+        info = "fixture-1.0+cu124.dist-info/"
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr("fixture.py", "VALUE = 42")
+            archive.writestr(info+"METADATA", "Metadata-Version: 2.1\nName: fixture\nVersion: 1.0+cu124\n")
+            archive.writestr(info+"WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+            archive.writestr(info+"RECORD", "".join(name+",,\n" for name in archive.namelist()+[info+"RECORD"]))
+        constraints = self.root / "constraints.txt"
+        constraints.write_text("fixture==1.0\n")
+
+        def offline(cmd):
+            subprocess.run([cmd[0], "--offline", "--no-cache", *cmd[1:], "--no-index", "--find-links",
+                            str(self.root)], check=True, capture_output=True, timeout=20)
+
+        pack.binary_install(uv, python, constraints, ["fixture==1.0+cu124"], offline)
+        subprocess.run([str(python), "-I", "-B", "-c", "import fixture; assert fixture.VALUE == 42"],
+                       check=True, capture_output=True, timeout=10)
+        constraints.write_text("fixture==2.0\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            pack.binary_install(uv, python, constraints, ["fixture==1.0+cu124"], offline)

@@ -203,6 +203,19 @@ class PodSessionTest(unittest.TestCase):
             launcher.write_json(self.dir / "resident.json", dict(ready, pid=43))
             self.assertEqual(pod.report(self.dir)["prepare"]["step"], "failed")
 
+    def test_install_phase_is_bounded_and_cannot_claim_readiness(self):
+        launcher.write_json(self.dir / "status.json", {"state": "preparing", "pid": os.getpid()})
+        launcher.write_json(self.dir / "prepare.json", {"step": "prepare"})
+        phase = self.dir / "prepare" / "out" / "native-phase.json"
+        phase.parent.mkdir(parents=True)
+        for name in ("torch", "packages", "flash", "native", "verify"):
+            launcher.write_json(phase, {"phase": name, "unrelated": "ignored"})
+            self.assertEqual(pod.report(self.dir)["prepare"], {"step": "prepare", "phase": name})
+        launcher.write_json(phase, {"phase": "ready"})
+        self.assertEqual(pod.report(self.dir)["prepare"], {"step": "prepare"})
+        launcher.write_json(self.dir / "resident.json", {"state": "loading"})
+        self.assertEqual(pod.report(self.dir)["prepare"], {"step": "prepare", "phase": "load"})
+
     def test_a_job_queued_while_the_session_prepares_waits_in_the_queue(self):
         launcher.write_json(self.dir / "status.json", {"state": "preparing", "pid": os.getpid()})
         run = self.dir / "jobs" / "j-1"

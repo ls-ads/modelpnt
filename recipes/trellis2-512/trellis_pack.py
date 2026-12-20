@@ -152,16 +152,73 @@ def build(sources, directory, target, call):
     return {"fingerprint": target, "wheels": wheels}
 
 
+def binary_install(uv, python, constraints, packages, call, index=None):
+    """One writer per environment. No source distributions or project config."""
+    cmd = [uv, "--no-config", "--no-python-downloads", "pip", "install", "--python", str(python),
+           "--only-binary=:all:", "--constraints", str(constraints)]
+    if index:
+        cmd.extend(["--index-url", index])
+    call([*cmd, *packages])
+
+
+def parallel_dependencies(recipe, uv, code, packages, call, fetch, phase):
+    """BATCH-046. Overlap independent transfers, never two package installers."""
+    from concurrent.futures import ThreadPoolExecutor
+    import pinned_env as base
+
+    start = time.monotonic()
+
+    def timed(fn, *args, **options):
+        before = time.monotonic()
+        result = fn(*args, **options)
+        return result, round(time.monotonic() - before, 3)
+
+    if not base.digest_pin(recipe, base.WHEEL_DIGEST):
+        raise ValueError("parallel restore requires pinned FlashAttention")
+    index = base.pin(recipe, "torch_index", base.URL)
+    cuda = "cu" + base.pin(recipe, "cuda", base.VERSION).replace(".", "")
+    torch = [f"{name}=={base.pin(recipe, name, base.VERSION)}+{cuda}" for name in ("torch", "torchvision")]
+    install = (uv, env.interpreter(), Path.cwd() / base.CONSTRAINTS)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        source = pool.submit(timed, env.checkout, "trellis", "https://github.com/microsoft/TRELLIS.2.git",
+                             base.pin(recipe, code), call)
+        flash = pool.submit(timed, base.fetch_pinned, recipe, base.WHEEL_PIN, Path.cwd() / "wheels", fetch)
+        phase("torch")
+        _, torch_s = timed(binary_install, *install, torch, call, index)
+        phase("packages")
+        _, packages_s = timed(binary_install, *install, packages, call)
+        _, checkout_s = source.result()
+        (wheel, digest, pinned), download_s = flash.result()
+    if not pinned:
+        raise ValueError("unverified FlashAttention wheel")
+    phase("flash")
+    _, flash_s = timed(env.pip, str(wheel), options=("--no-deps", "--no-index"), call=call)
+    return {base.WHEEL_DIGEST: digest, base.WHEEL_DIGEST + "_pinned": True,
+            "parallel_restore": {"torch_s": torch_s, "packages_s": packages_s, "checkout_s": checkout_s,
+                                 "flash_download_s": download_s, "flash_install_s": flash_s,
+                                 "wall_s": round(time.monotonic() - start, 3)}}
+
+
 class Pack:
     def __init__(self, run, inputs):
         self.recipe = run.recipe
         self.pin = self.recipe["pins"]["native_pack"]
         self.restoring = self.pin != "build"
+        mode = self.recipe.get("params", {}).get("native_install", "serial")
+        if mode not in ("serial", "parallel") or (mode == "parallel" and not self.restoring):
+            raise ValueError("parallel installation requires a native restore")
+        self.parallel = mode == "parallel"
+        self.out = run.out
         self.path = inputs / NAME if self.restoring else run.out / NAME
         if self.restoring and not re.fullmatch(r"[a-f0-9]{64}", self.pin):
             raise ValueError("native_pack requires build or a SHA-256 pin")
 
+    def phase(self, name):
+        if self.parallel:
+            stages.write_json(self.out / "native-phase.json", {"phase": name})
+
     def install(self, sources, call, output):
+        self.phase("native")
         start = time.monotonic()
         target = fingerprint(self.recipe, output)
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
@@ -172,6 +229,7 @@ class Pack:
                 env.pip(*paths, options=("--no-deps", "--no-index", "--only-binary=:all:"), call=call)
             else:
                 manifest = build(sources, directory, target, call)
+            self.phase("verify")
             call([str(env.interpreter()), "-c", SMOKE])
             if not self.restoring:
                 with zipfile.ZipFile(self.path, "w") as bundle:

@@ -479,6 +479,33 @@ fn a_stop_and_an_overdue_session_both_leave_no_pod() {
 }
 
 #[test]
+fn an_interruption_keeps_only_the_observed_phase_and_provider_outcome() {
+    let world = world();
+    let pod = Pod::new();
+    let buckets = Memories::default();
+    let spec = spec(&session_args(json!({"ssh_files":true}))).unwrap();
+    let session = start(&world.ops, &world.runpod, &pod, &spec, Duration::ZERO).unwrap();
+    let args = json!({"session_id":session["session_id"]});
+    let read = || show(&world.ops, &world.runpod, &pod, &buckets, &args).unwrap();
+    pod.status.borrow_mut()["prepare"] = json!({"step":"prepare","phase":"untrusted text"});
+    assert_eq!(read()["last_prepare_phase"], "prepare");
+    pod.status.borrow_mut()["prepare"] = json!({"step":"prepare","phase":"packages"});
+    let during = read();
+    assert_eq!(during["last_prepare_phase"], "packages");
+    assert!(during["last_prepare_seen"].is_string());
+    world.account.lock().unwrap().pods.clear();
+    let ended = read();
+    assert_eq!(ended["state"], "interrupted");
+    assert_eq!(ended["provider_end"], "not_found");
+    assert!(ended["provider_end_seen"].is_string());
+    assert_eq!(ended["last_prepare_phase"], "packages");
+    assert_eq!(ended["last_prepare_seen"], during["last_prepare_seen"]);
+    assert!(ended["ready_after_s"].is_null());
+    assert!(!ended.to_string().contains("untrusted text"));
+    assert_eq!(read()["provider_end_seen"], ended["provider_end_seen"]);
+}
+
+#[test]
 fn ssh_files_keep_tokens_local_through_session_job_and_collection() {
     let world = world();
     let pod = Pod::new();

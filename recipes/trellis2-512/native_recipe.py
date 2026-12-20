@@ -11,11 +11,13 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1] / "target" / "trellis-native"
 
 
-def generate(pin, root=ROOT):
+def generate(pin, root=ROOT, parallel=False):
     build = pin == "build"
     if not build and not re.fullmatch(r"[a-f0-9]{64}", pin):
         raise ValueError("expected build or a trusted SHA-256 digest")
-    folder = root / pin
+    if parallel and build:
+        raise ValueError("parallel is only for restore")
+    folder = root / "parallel" / pin if parallel else root / pin
     folder.mkdir(parents=True, exist_ok=False)
     recipe = configparser.ConfigParser(interpolation=None)
     recipe.read(HERE / "recipe.ini", encoding="utf-8")
@@ -27,6 +29,8 @@ def generate(pin, root=ROOT):
         shutil.copyfile(HERE / script, folder / Path(script).name)
     settings["support"] = ", ".join(Path(script).name for script in support)
     recipe["pins"]["native_pack"] = pin
+    if parallel:
+        recipe["params"]["native_install"] = "parallel"
     if build:
         recipe["recipe"]["title"] = "TRELLIS.2 private native wheel build"
         del recipe["fetch"]
@@ -45,14 +49,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pin", help="build or the trusted SHA-256 of a private bundle")
     parser.add_argument("--pack", type=Path, help="native-pack.zip collected from a trusted build")
+    parser.add_argument("--parallel", action="store_true", help="overlap checkout and binary downloads on restore")
     args = parser.parse_args()
+    if args.parallel and args.pin == "build":
+        parser.error("--parallel is only for restore")
     if args.pin == "build":
         if args.pack:
             parser.error("build takes no archive")
     elif (not args.pack or args.pack.name != "native-pack.zip" or args.pack.is_symlink()
           or not args.pack.is_file() or not 0 < args.pack.stat().st_size <= 2 * 1024**3):
         parser.error("restore requires a local native-pack.zip up to 2 GiB")
-    folder = generate(args.pin)
+    folder = generate(args.pin, parallel=args.parallel)
     if args.pack:
         target = folder / "native-pack.zip"
         digest = hashlib.sha256()

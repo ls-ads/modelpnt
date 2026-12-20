@@ -122,7 +122,7 @@ class TrellisTest(unittest.TestCase):
 
     def test_one_loaded_pipeline_three_independent_jobs(self):
         from concurrent.futures import ThreadPoolExecutor
-        import time
+        import threading
         session, prep = self.resident()
         model = object()
         loader = mock.Mock(return_value=(model, "voxel", 68))
@@ -140,6 +140,16 @@ class TrellisTest(unittest.TestCase):
             self.assertIn(name, {"validate", "preview"})
             return {"stage": name}
 
+        # Opening the previous status during os.replace locks it on Windows.
+        # Observe publication of the real file before reading the ready state.
+        published = threading.Event()
+        write = stages.write_json
+
+        def record(path, value):
+            write(path, value)
+            if path == session / "resident.json" and value.get("state") == "ready":
+                published.set()
+
         torch = mock.Mock()
         torch.cuda.max_memory_allocated.return_value = 123
         torch.cuda.get_device_name.return_value = "test"
@@ -147,16 +157,15 @@ class TrellisTest(unittest.TestCase):
                 mock.patch.dict(sys.modules, {"torch": torch}), \
                 mock.patch.object(recipe_run, "make_glb", make), \
                 mock.patch.object(recipe_run, "check_source", lambda p, alpha: p.read_bytes()), \
+                mock.patch.object(stages, "write_json", record), \
                 ThreadPoolExecutor(max_workers=1) as pool:
             task = pool.submit(recipe_run.serve, prep, loader, deadlines.append)
             try:
-                for _ in range(200):
-                    serving = stages.read_json(session / "resident.json") or {}
+                if not published.wait(timeout=3):
                     if task.done():
                         task.result()
-                    if serving.get("state") == "ready":
-                        break
-                    time.sleep(0.01)
+                    self.fail("resident did not publish readiness")
+                serving = stages.read_json(session / "resident.json")
                 self.assertEqual(serving["state"], "ready")
                 stages.write_json(prep.out / "prepared.json", {"serving": serving, "gpu": {"name": "test"}})
                 receipts = []
