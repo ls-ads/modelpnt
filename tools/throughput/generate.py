@@ -8,7 +8,9 @@ ROOT = HERE.parents[1]
 SOURCE = ROOT / "recipes" / "trellis2-512"
 
 
-def generate(folder=ROOT / "target" / "throughput"):
+def generate(folder=ROOT / "target" / "throughput", runtime="torch"):
+    if runtime not in ("torch", "onnx", "trt"):
+        raise ValueError("unsupported runtime")
     cfg = configparser.ConfigParser(interpolation=None)
     cfg.read(SOURCE / "recipe.ini", encoding="utf8")
     if cfg["pins"]["code"] != "75fbf0183001ed9876c8dbb35de6b68552ee08bd":
@@ -17,6 +19,10 @@ def generate(folder=ROOT / "target" / "throughput"):
     for key in ("takes", "product", "many_takes", "many_product"):
         del batch[key]
     scripts = [SOURCE / f.strip() for f in batch["support"].split(",")] + [HERE / "batch_probe.py"]
+    if runtime != "torch":
+        scripts += [HERE.parent / "trellis_accel" / "encoder_pilot.py", HERE / "onnx_probe.py"]
+        if runtime == "trt":
+            scripts.append(HERE / "trt_probe.py")
     batch.update(support=", ".join(f.name for f in scripts), outputs="meshes.tar, result.json")
     code = (SOURCE / "run.py").read_text("utf8")
     start = code.index('    report_name = run.name("validation.json")')
@@ -32,6 +38,17 @@ def generate(folder=ROOT / "target" / "throughput"):
          '        import batch_probe\n        made, pieces = batch_probe.generate(recipe, pipeline, o_voxel,'
          ' image, run.path("meshes.tar"), export_member, validate_export)'),
     ]
+    if runtime != "torch":
+        hooks.extend([
+            ("    gpu = prepare(run, child)\n    serving = start_resident(run)",
+             f"    gpu = prepare(run, child)\n    import {runtime}_probe as backend\n"
+             "    backend.install(trellis_env.interpreter())\n    serving = start_resident(run)"),
+            ("    pipeline.cuda()\n", f"    pipeline.cuda()\n    import {runtime}_probe as backend\n"
+             "    backend.attach(pipeline)\n"),
+            ("    times.update(made)\n", "    times.update(made)\n"
+             "    if made['phase'] == 'complete':\n"
+             "        times['backend'] = pipeline.image_cond_model.report()\n"),
+        ])
     for old, new in hooks:
         if code.count(old) != 1:
             raise ValueError("review stage hooks")
@@ -46,4 +63,9 @@ def generate(folder=ROOT / "target" / "throughput"):
 
 
 if __name__ == "__main__":
-    generate()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--runtime", choices=("torch", "onnx", "trt"), default="torch")
+    parser.add_argument("--folder", type=Path, default=ROOT / "target" / "throughput")
+    args = parser.parse_args()
+    generate(args.folder, args.runtime)

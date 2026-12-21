@@ -34,3 +34,5 @@ open edges and all 16 had multiple components after exact welding. Every
 export contained a decoded color map. Nine had at least one collapsed UV
 triangle. Material likeness and collision suitability remain untested.
 These results support keeping the original encoder as the default.
+
+[Wider batches and queue depth across three runtimes](saturation.md)

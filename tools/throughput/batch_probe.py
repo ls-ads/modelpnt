@@ -8,6 +8,9 @@ import time
 import types
 
 
+WIDTHS = (1, 2, 4, 8, 16, 32, 64)
+
+
 class Noise:
     """Give each sample its serial CPU noise stream, without changing global torch."""
 
@@ -71,8 +74,8 @@ def sample(p, images, seed, trace):
 
 
 def split(image):
-    if image.mode != "RGBA" or image.width != 512 or image.height not in (512, 1024, 2048):
-        raise ValueError("expected 1, 2 or 4 cutouts")
+    if image.mode != "RGBA" or image.width != 512 or image.height % 512 or image.height // 512 not in WIDTHS:
+        raise ValueError(f"expected a vertical strip of 512 RGBA cutouts, count in {WIDTHS}")
     return [image.crop((0, y, 512, y+512)) for y in range(0, image.height, 512)]
 
 
@@ -80,7 +83,9 @@ def generate(recipe, pipeline, voxel, image, target, export, validate):
     import torch
 
     images = split(image)
-    trace = dict(width=len(images), members=[], start=time.time(), phase="sample")
+    free, total = torch.cuda.mem_get_info()
+    trace = dict(width=len(images), members=[], start=time.time(), phase="sample",
+                 device_free_before_bytes=free, device_total_bytes=total)
     with tempfile.TemporaryDirectory(dir=target.parent) as folder, tarfile.open(target, "w") as archive:
         try:
             meshes = sample(pipeline, images, int(recipe["params"]["seed"]), trace)
@@ -101,5 +106,7 @@ def generate(recipe, pipeline, voxel, image, target, export, validate):
         except Exception as error:
             # Return only diagnostic type and stage. The driver halts on any failed receipt.
             trace["error"] = type(error).__name__
+            trace["cuda_oom"] = isinstance(error, torch.cuda.OutOfMemoryError)
     trace["end"] = time.time()
+    trace["peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
     return trace, None

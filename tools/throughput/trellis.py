@@ -47,7 +47,7 @@ def verify(folder, session, job, source, images):
     return dict(job=job, peak=result["peak_vram_bytes"], **probe)
 
 
-def run(args):
+def run(args, sweep=None):
     if not re.fullmatch("ps-[a-f0-9]{12}", args.session) or not args.db.is_file():
         raise ValueError("supply an existing isolated session")
     images = {name: Image.open(args.inputs / (name+".png")).copy() for name in CASES}
@@ -68,7 +68,7 @@ def run(args):
         pack(members, source)
         result = cli(i, "run", "--session-id", args.session, "--inputs", "source.png="+str(source),
                      "--params", "seed=42", "--params", "decimation_target=700",
-                     "--params", "texture_size=512", "--max-run-s", "600", "--yes")
+                     "--params", "texture_size=512", "--max-run-s", "2400" if sweep else "600", "--yes")
         job = result["job_id"]
         if job in seen or not re.fullmatch("pj-[a-f0-9]{12}", job) or result["session_id"] != args.session:
             raise ValueError("wrong submission")
@@ -78,13 +78,15 @@ def run(args):
 
     def collect(ticket):
         i, job, source, members, position = ticket
-        if cli(i, "wait", "--job-id", job, "--timeout-s", "650")["state"] != "finished":
+        if cli(i, "wait", "--job-id", job, "--timeout-s", "3600" if sweep else "650")["state"] != "finished":
             raise RuntimeError("job did not finish")
         cli(i, "pull", "--job-id", job, "--dir", args.out)
         return dict(position=position, **verify(args.out / job, args.session, job, source, members))
 
     items = CASES * 2
-    collect(submit(items[:1]))
+    warm = collect(submit(items[:1]))
+    if sweep:
+        return sweep(args, submit, collect, warm)
     for depth, width in grid(len(items)):
         cell = measure(items, depth, width, submit, collect)
         with (args.out / "cells.jsonl").open("a", encoding="utf8") as out:
