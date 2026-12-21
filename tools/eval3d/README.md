@@ -76,7 +76,10 @@ and self-intersections are outside this mesh test. Do not run on untrusted files
    and a same-input baseline repeat. For other output types provide a suitable
    task metric, its implementation and known limitations. Never convert a
    missing quality measurement to a passing score.
-5. Publish reviewed aggregate measurements with hardware, precision, version,
+5. Run the [queue and tensor batch sweep](../throughput/README.md) on
+   each actual runtime. Record unsupported modes. Screen every output
+   against repeated serial controls before ranking passing configurations.
+6. Publish reviewed aggregate measurements with hardware, precision, version,
    sample count, method and a reproducible command. Exclude private paths,
    provider identifiers and credentials. Stop the session and verify deletion.
    Keep candidates disabled until speed, quality and usage rights are reviewed.

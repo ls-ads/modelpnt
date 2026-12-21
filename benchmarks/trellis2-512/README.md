@@ -1,5 +1,7 @@
 # TRELLIS.2 runtime quality on RunPod
 
+[Queue depth, tensor batching and quality on an A40](throughput.md)
+
 Measured 2026-12-20 UTC, using [modelpnt 7a056ca](https://github.com/ls-ads/modelpnt/tree/7a056caed6a2809a995f8cd9d57958cda0415a7a).
 See [reproduction commands](../../tools/trellis_accel/README.md#measure-generated-meshes)
 and [evaluation definitions](../../tools/eval3d/README.md).
