@@ -46,6 +46,7 @@ Submit-CompilerPhase $file 1200
 # Once the pinned weights verify, run a single batch.
 & tools/colab_compile/pack.ps1 $repo $file build fp16 1 5
 Submit-CompilerPhase $file 1800
+# For the optional decoder sweep, use action sweep with 10800 seconds.
 # Stop only the session you created after collecting the reports.
 modelpnt session stop --session-id $sid --yes
 modelpnt colab status

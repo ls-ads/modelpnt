@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('test','fetch','build')][string]$Action = 'test',
+    [ValidateSet('test','fetch','build','sweep')][string]$Action = 'test',
     [ValidateSet('fp32','fp16','bf16')][string]$Precision = 'fp16',
     [ValidateSet(1,2,4,8,16,32)][int]$Batch = 1,
     [ValidateRange(0,5)][int]$Level = 5
@@ -9,17 +9,26 @@ param(
 $ErrorActionPreference = 'Stop'
 $base = (Resolve-Path -LiteralPath (Join-Path $Repository 'compiler')).Path
 $files = [ordered]@{}
-foreach ($name in 'adapter.py','engines.py','profiles.py','build.py','test_compiler.py','model.json','requirements.txt') {
+$names = @('adapter.py','engines.py','profiles.py','build.py','test_compiler.py','model.json','requirements.txt')
+if (Test-Path -LiteralPath (Join-Path $base 'sparse.py')) { $names += 'sparse.py' }
+if ($Action -eq 'sweep') { $names += 'sweep.py' }
+foreach ($name in $names) {
     $path = Join-Path $base $name
     $files[$name] = @((Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant(),[Convert]::ToBase64String([IO.File]::ReadAllBytes($path)))
 }
-$payload = ConvertTo-Json -InputObject $files -Compress
+$json = ConvertTo-Json -InputObject $files -Compress
+$bytes = [Text.Encoding]::UTF8.GetBytes($json)
+$memory = [IO.MemoryStream]::new()
+$gzip = [IO.Compression.GZipStream]::new($memory,[IO.Compression.CompressionMode]::Compress,$true)
+try { $gzip.Write($bytes,0,$bytes.Length) } finally { $gzip.Dispose() }
+$payload = [Convert]::ToBase64String($memory.ToArray())
+$memory.Dispose()
 $body = @"
 from pathlib import Path
-import base64, hashlib, json, subprocess, tempfile
+import base64, gzip, hashlib, json, subprocess, tempfile
 root = Path('/content/modelpnt-compile')
 python = root/'venv/bin/python'
-files = json.loads(r'''$payload''')
+files = json.loads(gzip.decompress(base64.b64decode('$payload', validate=True)))
 src = Path(tempfile.mkdtemp(dir=root))
 for name, (expected, encoded) in files.items():
     data = base64.b64decode(encoded, validate=True)
@@ -41,6 +50,8 @@ action = '$Action'
 if action == 'fetch':
     execute('-c', 'import adapter,sys,pathlib; adapter.fetch(pathlib.Path(sys.argv[1]))', weights)
     print('verified', flush=True)
+if action == 'sweep':
+    subprocess.run([python, '-B', 'sweep.py', weights, src/'sweep'], cwd=src, check=True)
 if action == 'build':
     try:
         execute('build.py', '--weights', weights, '--out', src/'out', '--precision', '$Precision',
