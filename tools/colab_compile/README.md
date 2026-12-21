@@ -78,3 +78,20 @@ per probe and separate intermediate states for each backend. These actions
 report failures for excessive drift. Collect the JSON lines even for
 rejected profiles, using colab show with --log-bytes 8000. A zero process
 exit alone does not authorize production use.
+
+## More checks
+
+The same pack command accepts additional actions. The selected checkout
+must include its matching compiler scripts. Fetch the public weights once
+before using the TRELLIS.2 actions.
+
+| Action | Repository | Scope |
+| --- | --- | --- |
+| fixture | modelpnt-dinov3 | One randomly initialized layer, batch one and two. No gated files. |
+| conv | modelpnt-trellis2 | Every sparse ConvNeXt block at batch two on 512 sites. |
+| decoder | modelpnt-trellis2 | Projection, subdivision and channel-to-space decoder stages. |
+
+For reproducibility, record the checked-out revision, preview SHA-256, actual
+accelerator, process exit code and JSON result lines. Each run consumes
+part of the same lifetime. Lower the run allowance if less time remains.
+Do not use a partially written report as a successful benchmark.

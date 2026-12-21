@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('test','fetch','build','sweep','chain','flows')][string]$Action = 'test',
+    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv')][string]$Action = 'test',
     [ValidateSet('fp32','fp16','bf16')][string]$Precision = 'fp16',
     [ValidateSet(1,2,4,8,16,32)][int]$Batch = 1,
     [ValidateRange(0,5)][int]$Level = 5
@@ -11,6 +11,10 @@ $base = (Resolve-Path -LiteralPath (Join-Path $Repository 'compiler')).Path
 $files = [ordered]@{}
 $names = @('adapter.py','engines.py','profiles.py','build.py','test_compiler.py','model.json','requirements.txt')
 if (Test-Path -LiteralPath (Join-Path $base 'sparse.py')) { $names += 'sparse.py' }
+if (Test-Path -LiteralPath (Join-Path $base 'expand.py')) { $names += 'expand.py' }
+if ($Action -eq 'fixture') { $names += 'test_graph.py' }
+if ($Action -eq 'conv') { $names += 'conv_grid.py' }
+if ($Action -eq 'decoder') { $names += 'decoder_grid.py' }
 if ($Action -eq 'flows') { $names += @('chain.py','all_flows.py') }
 if ($Action -eq 'chain') { $names += 'chain.py' }
 if ($Action -eq 'sweep') { $names += 'sweep.py' }
@@ -52,6 +56,13 @@ action = '$Action'
 if action == 'fetch':
     execute('-c', 'import adapter,sys,pathlib; adapter.fetch(pathlib.Path(sys.argv[1]))', weights)
     print('verified', flush=True)
+if action == 'fixture':
+    execute('test_graph.py')
+    print('synthetic graph tests passed', flush=True)
+if action == 'conv':
+    subprocess.run([python, '-B', 'conv_grid.py', weights, src/'conv'], cwd=src, check=True)
+if action == 'decoder':
+    subprocess.run([python, '-B', 'decoder_grid.py', weights, src/'decoder'], cwd=src, check=True)
 if action == 'flows':
     subprocess.run([python, '-B', 'all_flows.py', weights, src/'flows'], cwd=src, check=True)
 if action == 'chain':
