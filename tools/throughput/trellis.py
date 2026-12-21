@@ -17,13 +17,17 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def pack(images, path):
+def pack(images, path, config=None):
     strip = Image.new("RGBA", (512, 512*len(images)))
     for i, image in enumerate(images):
         if image.size != (512, 512) or image.mode != "RGBA":
             raise ValueError("need 512 RGBA")
         strip.paste(image, (0, i*512))
-    strip.save(path)
+    from PIL.PngImagePlugin import PngInfo
+    meta = PngInfo()
+    if config is not None:
+        meta.add_text("modelpnt_grid", json.dumps(config))
+    strip.save(path, pnginfo=meta)
 
 
 def verify(folder, session, job, source, images):
@@ -61,11 +65,11 @@ def run(args, sweep=None):
                             "podjob", action, *options], stdout=out, stderr=err, check=True)
         return json.loads(path.with_suffix(".json").read_bytes())
 
-    def submit(group):
+    def submit(group, config=None):
         i = len(seen)
         source = args.out / f"{i:03}.png"
         members = [images[c] for c in group]
-        pack(members, source)
+        pack(members, source, config)
         result = cli(i, "run", "--session-id", args.session, "--inputs", "source.png="+str(source),
                      "--params", "seed=42", "--params", "decimation_target=700",
                      "--params", "texture_size=512", "--max-run-s", "2400" if sweep else "600", "--yes")
@@ -84,7 +88,7 @@ def run(args, sweep=None):
         return dict(position=position, **verify(args.out / job, args.session, job, source, members))
 
     items = CASES * 2
-    warm = collect(submit(items[:1]))
+    warm = collect(submit(items[:1], getattr(args, 'warm_config', None)))
     if sweep:
         return sweep(args, submit, collect, warm)
     for depth, width in grid(len(items)):

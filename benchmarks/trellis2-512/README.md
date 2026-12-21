@@ -36,3 +36,5 @@ triangle. Material likeness and collision suitability remain untested.
 These results support keeping the original encoder as the default.
 
 [Wider batches and queue depth across three runtimes](saturation.md)
+
+[Matched A100 SXM scheduling grid](grid/README.md)

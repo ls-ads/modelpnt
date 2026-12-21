@@ -100,3 +100,5 @@ the first serial output. Allow 0.01 additional mean absolute RGB error on
 [0,1] and 0.01 loss of matched surface fraction against repeat drift.
 This screen measures surface color stability. Lighting, texture semantics and
 perceived quality still need visual review.
+
+[Single-resident scheduling grid and reproduction](GRID.md)

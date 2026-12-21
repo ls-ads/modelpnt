@@ -38,11 +38,11 @@ class Noise:
         return result
 
 
-def sample(p, images, seed, trace):
+def sample(p, images, seed, trace, resident=False):
     import torch
 
     n = len(images)
-    if n == 1:
+    if n == 1 and not resident:
         return p.run(images[0], seed=seed, pipeline_type="512")
 
     def counts(coords):
@@ -55,7 +55,8 @@ def sample(p, images, seed, trace):
     with torch.no_grad():
         streams = [torch.Generator().manual_seed(seed) for _ in images]
         prepared = [p.preprocess_image(im) for im in images]
-        torch.manual_seed(seed)
+        if not resident:
+            torch.manual_seed(seed)
         trace["phase"] = "conditioning"
         cond = p.get_cond(prepared, 512)
         if cond["cond"].shape[0] != n:
@@ -68,7 +69,8 @@ def sample(p, images, seed, trace):
         trace["phase"] = "texture"
         tex = Noise(torch, streams, counts(shape.coords)).call(
             p.sample_tex_slat, cond, p.models["tex_slat_flow_model_512"], shape, {})
-        torch.cuda.empty_cache()
+        if not resident:
+            torch.cuda.empty_cache()
         trace["phase"] = "decode"
         return p.decode_latent(shape, tex, 512)
 

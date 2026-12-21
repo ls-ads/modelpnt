@@ -8,7 +8,7 @@ ROOT = HERE.parents[1]
 SOURCE = ROOT / "recipes" / "trellis2-512"
 
 
-def generate(folder=ROOT / "target" / "throughput", runtime="torch"):
+def generate(folder=ROOT / "target" / "throughput", runtime="torch", grid=False):
     if runtime not in ("torch", "onnx", "trt"):
         raise ValueError("unsupported runtime")
     cfg = configparser.ConfigParser(interpolation=None)
@@ -23,6 +23,8 @@ def generate(folder=ROOT / "target" / "throughput", runtime="torch"):
         scripts += [HERE.parent / "trellis_accel" / "encoder_pilot.py", HERE / "onnx_probe.py"]
         if runtime == "trt":
             scripts.append(HERE / "trt_probe.py")
+    if grid:
+        scripts.append(HERE / "resident_grid.py")
     batch.update(support=", ".join(f.name for f in scripts), outputs="meshes.tar, result.json")
     code = (SOURCE / "run.py").read_text("utf8")
     start = code.index('    report_name = run.name("validation.json")')
@@ -49,6 +51,13 @@ def generate(folder=ROOT / "target" / "throughput", runtime="torch"):
              "    if made['phase'] == 'complete':\n"
              "        times['backend'] = pipeline.image_cond_model.report()\n"),
         ])
+    if grid:
+        hooks.extend([
+            ('args["low_vram"] = True', 'args["low_vram"] = False'),
+            ('        import batch_probe\n        made, pieces = batch_probe.generate(',
+             '        import resident_grid\n        made, pieces = resident_grid.generate('),
+            ('    glb.export(str(target), extension_webp=False)', '    return glb'),
+        ])
     for old, new in hooks:
         if code.count(old) != 1:
             raise ValueError("review stage hooks")
@@ -67,5 +76,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--runtime", choices=("torch", "onnx", "trt"), default="torch")
     parser.add_argument("--folder", type=Path, default=ROOT / "target" / "throughput")
+    parser.add_argument("--grid", action="store_true")
     args = parser.parse_args()
-    generate(args.folder, args.runtime)
+    generate(args.folder, args.runtime, args.grid)
