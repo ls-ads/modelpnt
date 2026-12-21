@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32')][string]$Action = 'test',
+    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder')][string]$Action = 'test',
     [ValidateSet('fp32','fp16','bf16')][string]$Precision = 'fp16',
     [ValidateSet(1,2,4,8,16,32)][int]$Batch = 1,
     [ValidateRange(0,5)][int]$Level = 5
@@ -12,7 +12,7 @@ $files = [ordered]@{}
 $names = @('adapter.py','engines.py','profiles.py','build.py','test_compiler.py','model.json','requirements.txt')
 if (Test-Path -LiteralPath (Join-Path $base 'sparse.py')) { $names += 'sparse.py' }
 if (Test-Path -LiteralPath (Join-Path $base 'expand.py')) { $names += 'expand.py' }
-if ($Action -eq 'fixture') { $names += 'test_graph.py' }
+if ($Action -in 'fixture','encoder') { $names += 'test_graph.py' }
 if ($Action -eq 'latents') { $names += @('chain.py','latents.py') }
 if ($Action -eq 'occupancy') { $names += @('occupancy.py','reload_build.py','qualify_ort.py') }
 if ($Action -eq 'conv') { $names += 'conv_grid.py' }
@@ -66,6 +66,10 @@ action = '$Action'
 if action == 'fetch':
     execute('-c', 'import adapter,sys,pathlib; adapter.fetch(pathlib.Path(sys.argv[1]))', weights)
     print('verified', flush=True)
+if action == 'encoder':
+    with (src/'encoder.log').open('w') as log:
+        subprocess.run([python, '-B', 'test_graph.py', '--depth', '24', '--batch', '$Batch',
+                        '--precision', '$Precision', '--level', '$Level'], cwd=src, stderr=log, check=True)
 if action == 'fixture':
     execute('test_graph.py')
     print('synthetic graph tests passed', flush=True)

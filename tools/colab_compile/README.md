@@ -87,6 +87,7 @@ before using the TRELLIS.2 actions.
 
 | Action | Repository | Scope |
 | --- | --- | --- |
+| encoder | modelpnt-dinov3 | Test all 24 layers with random weights and the selected precision, batch and builder level. This checks graph compatibility only. |
 | fixture | modelpnt-dinov3 | One randomly initialized layer, batch one and two. No gated files. |
 | conv | modelpnt-trellis2 | Every sparse ConvNeXt block at batch two on 512 sites. |
 | decoder | modelpnt-trellis2 | Projection, subdivision and channel-to-space decoder stages. |
