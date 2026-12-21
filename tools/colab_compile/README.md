@@ -95,3 +95,67 @@ For reproducibility, record the checked-out revision, preview SHA-256, actual
 accelerator, process exit code and JSON result lines. Each run consumes
 part of the same lifetime. Lower the run allowance if less time remains.
 Do not use a partially written report as a successful benchmark.
+
+## Reproduce the A100 quality checks
+
+Use the [structure decoder](https://github.com/ls-ads/modelpnt-trellis-image-large)
+and the [full flows](https://github.com/ls-ads/modelpnt-trellis2/tree/codex/colab-compiler)
+in separate checkouts. The commands above prepare one isolated runtime. After
+bootstrap, run the fetch action for both repositories. Use these actions in
+the order listed for the paired tests. They reuse private scratch files.
+Submit one phase at a time. Save the stdout from each completed job locally.
+The code-file preview verifies bytes. It cannot guarantee model quality.
+
+| Action | Repository | What happens |
+| --- | --- | --- |
+| latents | modelpnt-trellis2 | Generate 32 unconditional 12-step latent tensors. |
+| occupancy | modelpnt-trellis-image-large | Build, reload, compare occupied grids and check ORT on 64 probes. |
+| replay | modelpnt-trellis-image-large | Compare batches 1 to 16 with native batch one including CUDA graph replay. |
+| replay32 | modelpnt-trellis-image-large | Extend replay to a 32-item batch. |
+| grids | modelpnt-trellis-image-large | Write private 32-cubed native, ORT and TensorRT masks. |
+| geometry | modelpnt-trellis2 | Decode the three largest pooled disagreements and compare final cells and surfaces. |
+| trajectories | modelpnt-trellis2 | Keep native masks and test shape and texture substitutions at three site counts. |
+
+The trajectory action runs one example. The trajectories action runs
+indices 20, 1, and 8 from the recorded grid. Geometry auto-selects its three examples, so indices
+may differ across hardware. Inspect them before comparing results.
+The other modelpnt-trellis2 comparisons are independent after fetch.
+
+| Action | Study |
+| --- | --- |
+| attention | Compare first blocks with standard ONNX, FP16 and FP32 fused attention. |
+| fused | Use FP16 ORT attention across all 30 blocks of each flow. |
+| precision | Compare pre-export drift with FP32 ORT attention. |
+| rotation | Compare native complex rotation with fused ORT rotary embedding. |
+| routes | Build all five flows and search mixed schedules with a calibration margin. |
+
+The tests do not require access to image-encoder or background-removal
+weights. Conditioning is zero for the geometry experiments. These are
+diagnostics for the public components and do not reproduce image-conditioned
+generation. The geometry test uses a gather-based sparse convolution and a
+tensor implementation of dual grid extraction. Treat cell changes as material
+even when intermediate tensor norms pass. Keep single-item PyTorch for native
+occupancy until the downstream impacts are acceptable.
+
+Use `modelpnt colab show --colab-id ID --log-bytes 8000` to collect
+results, including when a comparison rejects an optimization. Expensive
+runs can exhaust available disk. Use a fresh session for additional sweeps
+if necessary and regenerate its prerequisites. Previews, IDs and private
+session information stay out of the public result files.
+
+## Evidence and limitations
+
+The [ordered flow comparison](https://github.com/ls-ads/modelpnt-trellis2/blob/codex/colab-compiler/compiler/results/ordered-flows.json)
+found full-chain numerical drift even when all five-block groups passed
+individually. The [geometry comparison](https://github.com/ls-ads/modelpnt-trellis2/blob/codex/colab-compiler/compiler/results/geometry.json)
+shows the effect of changed occupancy cells. The
+[12-step tests](https://github.com/ls-ads/modelpnt-trellis2/blob/codex/colab-compiler/compiler/results/trajectories.json)
+keep native occupancy and evaluate smaller compiled substitutions. These
+tests do not change any production runtime or activate a profile.
+
+Colab control requests can be rate-limited. Keep the original local
+database, preview hash and run ID. If a submission is unconfirmed, check
+the session, allow time for the quota window to recover and reconcile the
+identical request. Do not create a second runtime to resolve a missing
+acknowledgment. Check process state and exit code separately from each
+profile's reported quality. Review numerical metrics even for completed jobs.

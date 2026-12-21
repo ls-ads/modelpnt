@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv')][string]$Action = 'test',
+    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32')][string]$Action = 'test',
     [ValidateSet('fp32','fp16','bf16')][string]$Precision = 'fp16',
     [ValidateSet(1,2,4,8,16,32)][int]$Batch = 1,
     [ValidateRange(0,5)][int]$Level = 5
@@ -13,9 +13,19 @@ $names = @('adapter.py','engines.py','profiles.py','build.py','test_compiler.py'
 if (Test-Path -LiteralPath (Join-Path $base 'sparse.py')) { $names += 'sparse.py' }
 if (Test-Path -LiteralPath (Join-Path $base 'expand.py')) { $names += 'expand.py' }
 if ($Action -eq 'fixture') { $names += 'test_graph.py' }
+if ($Action -eq 'latents') { $names += @('chain.py','latents.py') }
+if ($Action -eq 'occupancy') { $names += @('occupancy.py','reload_build.py','qualify_ort.py') }
 if ($Action -eq 'conv') { $names += 'conv_grid.py' }
 if ($Action -eq 'decoder') { $names += 'decoder_grid.py' }
-if ($Action -eq 'flows') { $names += @('chain.py','all_flows.py') }
+if ($Action -in 'trajectory','trajectories') { $names += @('chain.py','geometry.py','routing.py','compare_geometry.py','trajectory.py') }
+if ($Action -eq 'rotation') { $names += @('chain.py','rotation_grid.py') }
+if ($Action -eq 'precision') { $names += @('chain.py','precision.py') }
+if ($Action -eq 'geometry') { $names += @('chain.py','geometry.py','compare_geometry.py') }
+if ($Action -in 'replay','replay32') { $names += @('reload_build.py','replay.py') }
+if ($Action -eq 'grids') { $names += @('reload_build.py','grid_inputs.py') }
+if ($Action -eq 'attention') { $names += 'attention_grid.py' }
+if ($Action -eq 'routes') { $names += @('chain.py','all_flows.py','routing.py') }
+if ($Action -in 'flows','fused') { $names += @('chain.py','all_flows.py') }
 if ($Action -eq 'chain') { $names += 'chain.py' }
 if ($Action -eq 'sweep') { $names += 'sweep.py' }
 foreach ($name in $names) {
@@ -59,10 +69,82 @@ if action == 'fetch':
 if action == 'fixture':
     execute('test_graph.py')
     print('synthetic graph tests passed', flush=True)
+if action == 'latents':
+    subprocess.run([python, '-B', 'latents.py', weights, root/'unconditional.safetensors'], cwd=src, check=True)
+if action == 'occupancy':
+    execute('build.py', '--weights', weights, '--out', src/'out', '--precision', 'fp16',
+            '--batch', '1', '--level', '3')
+    report, = (src/'out').glob('*/report.json')
+    for test in ('reload_build.py', 'occupancy.py', 'qualify_ort.py'):
+        args = [] if test == 'reload_build.py' else [root/'unconditional.safetensors']
+        with (src/'validation.log').open('a') as log:
+            subprocess.run([python, '-B', test, report.parent, weights, *args],
+                           cwd=src, stderr=log, check=True)
 if action == 'conv':
     subprocess.run([python, '-B', 'conv_grid.py', weights, src/'conv'], cwd=src, check=True)
 if action == 'decoder':
     subprocess.run([python, '-B', 'decoder_grid.py', weights, src/'decoder'], cwd=src, check=True)
+if action == 'replay32':
+    subprocess.run([python, '-B', 'replay.py', weights, root/'unconditional.safetensors', src/'batches', '32'],
+                   cwd=src, check=True)
+if action == 'replay':
+    subprocess.run([python, '-B', 'replay.py', weights, root/'unconditional.safetensors', src/'batches'],
+                   cwd=src, check=True)
+if action == 'grids':
+    execute('build.py', '--weights', weights, '--out', src/'out', '--precision', 'fp16',
+            '--batch', '1', '--level', '3')
+    report, = (src/'out').glob('*/report.json')
+    with (src/'grids.log').open('w') as log:
+        subprocess.run([python, '-B', 'grid_inputs.py', report.parent, weights, root/'unconditional.safetensors',
+                        root/'pooled.safetensors'], cwd=src, stderr=log, check=True)
+if action == 'trajectories':
+    for idx in ('20', '1', '8'):
+        path = src/('path'+idx+'.log')
+        with path.open('w') as log:
+            rc = subprocess.call([python, '-B', 'trajectory.py', weights, root/'pooled.safetensors',
+                                  src/('path'+idx), idx], cwd=src, stderr=log, stdout=log)
+        for line in path.read_text(errors='ignore').splitlines():
+            if line.startswith('{"backend":'):
+                print(line, flush=True)
+        if rc:
+            raise RuntimeError('trajectory group failed')
+if action == 'trajectory':
+    with (src/'trajectory.log').open('w') as log:
+        rc = subprocess.call([python, '-B', 'trajectory.py', weights, root/'pooled.safetensors', src/'trajectory'],
+                             cwd=src, stderr=log, stdout=log)
+    for line in (src/'trajectory.log').read_text(errors='ignore').splitlines():
+        if line.startswith('{"backend":'):
+            print(line)
+    if rc:
+        raise RuntimeError('trajectory check failed')
+if action == 'rotation':
+    with (src/'rotation.log').open('w') as log:
+        subprocess.run([python, '-B', 'rotation_grid.py', weights], cwd=src, stderr=log, check=True)
+if action == 'precision':
+    with (src/'precision.log').open('w') as log:
+        subprocess.run([python, '-B', 'precision.py', weights], cwd=src, stderr=log, check=True)
+if action == 'geometry':
+    with (src/'geometry.log').open('w') as log:
+        subprocess.run([python, '-B', 'geometry.py', weights, root/'pooled.safetensors', src/'scene'],
+                       cwd=src, stderr=log, check=True)
+        subprocess.run([python, '-B', 'compare_geometry.py', src/'scene'], cwd=src, stderr=log, check=True)
+if action == 'attention':
+    with (src/'attention.log').open('w') as log:
+        subprocess.run([python, '-B', 'attention_grid.py', weights, src/'attention'],
+                       cwd=src, stderr=log, check=True)
+if action == 'routes':
+    failures = []
+    for tool in ('all_flows.py', 'routing.py'):
+        with (src/'routing.log').open('a') as log:
+            rc = subprocess.call([python, '-B', tool, weights, src/'flows'], cwd=src, stderr=log)
+        if rc:
+            failures.append(tool)
+    if failures:
+        raise RuntimeError('unqualified profiles in '+','.join(failures))
+if action == 'fused':
+    with (src/'fused.log').open('w') as log:
+        subprocess.run([python, '-B', 'all_flows.py', weights, src/'flows', 'fp16'],
+                       cwd=src, stderr=log, check=True)
 if action == 'flows':
     subprocess.run([python, '-B', 'all_flows.py', weights, src/'flows'], cwd=src, check=True)
 if action == 'chain':
