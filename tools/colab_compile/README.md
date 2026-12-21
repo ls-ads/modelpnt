@@ -87,6 +87,7 @@ before using the TRELLIS.2 actions.
 
 | Action | Repository | Scope |
 | --- | --- | --- |
+| encodergrid | modelpnt-dinov3 | Compile and validate trained weights at batches 1, 2, 4, 8, 16 and 32. Use FP16 and level 3 for the A100 comparison. |
 | encoder | modelpnt-dinov3 | Test all 24 layers with random weights and the selected precision, batch and builder level. This checks graph compatibility only. |
 | fixture | modelpnt-dinov3 | One randomly initialized layer, batch one and two. No gated files. |
 | conv | modelpnt-trellis2 | Every sparse ConvNeXt block at batch two on 512 sites. |
@@ -160,3 +161,22 @@ the session, allow time for the quota window to recover and reconcile the
 identical request. Do not create a second runtime to resolve a missing
 acknowledgment. Check process state and exit code separately from each
 profile's reported quality. Review numerical metrics even for completed jobs.
+
+## Trained encoder comparison
+
+With an authorized, verified DINOv3 snapshot in the session's
+`/content/modelpnt-compile/weights/<revision>` directory, select
+`../modelpnt-dinov3` as the repository. Use the same helper as above.
+
+```powershell
+& tools/colab_compile/pack.ps1 ../modelpnt-dinov3 $file encodergrid fp16 1 3
+Submit-CompilerPhase $file 2400
+```
+
+This action sweeps all six sizes regardless of the single batch argument.
+Each size gets a fresh process. Plans are temporary. Save the per-size
+JSON summaries with colab show before releasing the runtime. The sweep
+continues past a rejected size and exits unsuccessfully if any size failed.
+Check the measured output errors and compare the results to the matching
+PyTorch batch. The generated input tensor differs across sizes. The sweep
+does not test identical-image consistency between batch sizes.

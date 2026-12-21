@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder')][string]$Action = 'test',
+    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder','encodergrid')][string]$Action = 'test',
     [ValidateSet('fp32','fp16','bf16')][string]$Precision = 'fp16',
     [ValidateSet(1,2,4,8,16,32)][int]$Batch = 1,
     [ValidateRange(0,5)][int]$Level = 5
@@ -66,6 +66,30 @@ action = '$Action'
 if action == 'fetch':
     execute('-c', 'import adapter,sys,pathlib; adapter.fetch(pathlib.Path(sys.argv[1]))', weights)
     print('verified', flush=True)
+if action == 'encodergrid':
+    if pin['model'] != 'facebook/dinov3-vitl16-pretrain-lvd1689m':
+        raise ValueError('expected DINOv3')
+    failed = []
+    for size in (1, 2, 4, 8, 16, 32):
+        with tempfile.TemporaryDirectory(dir=src) as out:
+            try:
+                execute('build.py', '--weights', weights, '--out', out, '--precision', '$Precision',
+                        '--batch', str(size), '--level', '$Level')
+            except RuntimeError:
+                failed.append(size)
+            row = dict(batch=size, state='missing')
+            for path in Path(out).glob('*/report.json'):
+                r = json.loads(path.read_bytes())
+                row.update(state=r['state'], precision=r['profile']['precision'], level=r['profile']['level'])
+                for key in ('native','onnx','trt'):
+                    scores = r.get(key, {})
+                    row[key] = {k: scores[k] for k in ('state','cuda_median_ms','items_per_second','error') if k in scores}
+                    if scores.get('parity'):
+                        row[key]['max_l2'] = max(v['relative_l2_max'] for v in scores['parity'])
+                        row[key]['min_cosine'] = min(v['cosine_min'] for v in scores['parity'])
+            print(json.dumps(row), flush=True)
+    if failed:
+        raise RuntimeError('rejected batches '+str(failed))
 if action == 'encoder':
     with (src/'encoder.log').open('w') as log:
         subprocess.run([python, '-B', 'test_graph.py', '--depth', '24', '--batch', '$Batch',
