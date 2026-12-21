@@ -46,7 +46,7 @@ Submit-CompilerPhase $file 1200
 # Once the pinned weights verify, run a single batch.
 & tools/colab_compile/pack.ps1 $repo $file build fp16 1 5
 Submit-CompilerPhase $file 1800
-# For the optional decoder sweep, use action sweep with 10800 seconds.
+# For the optional dense decoder sweep, use action sweep with 10800 seconds.
 # Stop only the session you created after collecting the reports.
 modelpnt session stop --session-id $sid --yes
 modelpnt colab status
@@ -59,3 +59,22 @@ adapter with a fetch function. Gated snapshots need an independently authorized
 staging route. Never paste a token into a code file. Job stdout contains
 summaries, while build logs, graphs and engine plans stay on the runtime.
 No candidate is activated automatically.
+
+## Transformer and sparse decoder checks
+
+The [TRELLIS.2 compiler branch](https://github.com/ls-ads/modelpnt-trellis2/tree/codex/colab-compiler)
+has a different checkpoint set. Set $repo to that checkout and repeat fetch
+before these runs. Use a new output file for each phase and reuse the
+existing session with enough remaining time. For example:
+
+```powershell
+& tools/colab_compile/pack.ps1 $repo $file flows
+Submit-CompilerPhase $file 14000
+```
+
+The chain action checks just the structure flow. The flows action tests all
+five towers in turn. Each uses 30 blocks, one synthetic denoising evaluation
+per probe and separate intermediate states for each backend. These actions
+report failures for excessive drift. Collect the JSON lines even for
+rejected profiles, using colab show with --log-bytes 8000. A zero process
+exit alone does not authorize production use.

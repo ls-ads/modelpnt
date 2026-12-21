@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('test','fetch','build','sweep')][string]$Action = 'test',
+    [ValidateSet('test','fetch','build','sweep','chain','flows')][string]$Action = 'test',
     [ValidateSet('fp32','fp16','bf16')][string]$Precision = 'fp16',
     [ValidateSet(1,2,4,8,16,32)][int]$Batch = 1,
     [ValidateRange(0,5)][int]$Level = 5
@@ -11,6 +11,8 @@ $base = (Resolve-Path -LiteralPath (Join-Path $Repository 'compiler')).Path
 $files = [ordered]@{}
 $names = @('adapter.py','engines.py','profiles.py','build.py','test_compiler.py','model.json','requirements.txt')
 if (Test-Path -LiteralPath (Join-Path $base 'sparse.py')) { $names += 'sparse.py' }
+if ($Action -eq 'flows') { $names += @('chain.py','all_flows.py') }
+if ($Action -eq 'chain') { $names += 'chain.py' }
 if ($Action -eq 'sweep') { $names += 'sweep.py' }
 foreach ($name in $names) {
     $path = Join-Path $base $name
@@ -50,6 +52,10 @@ action = '$Action'
 if action == 'fetch':
     execute('-c', 'import adapter,sys,pathlib; adapter.fetch(pathlib.Path(sys.argv[1]))', weights)
     print('verified', flush=True)
+if action == 'flows':
+    subprocess.run([python, '-B', 'all_flows.py', weights, src/'flows'], cwd=src, check=True)
+if action == 'chain':
+    subprocess.run([python, '-B', 'chain.py', weights, src/'chain'], cwd=src, check=True)
 if action == 'sweep':
     subprocess.run([python, '-B', 'sweep.py', weights, src/'sweep'], cwd=src, check=True)
 if action == 'build':
