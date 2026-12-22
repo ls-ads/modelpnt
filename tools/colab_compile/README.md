@@ -229,3 +229,42 @@ of `meshes`. That control uses the PyTorch branch's structure grid for
 all three downstream runs while retaining each branch's own features
 for shape and texture. It requires the native branch's earlier work.
 Report the extra cost before considering this as a deployment option.
+
+## Isolate compiled shape and texture denoising
+
+The shared native photo route generates the dog and pottery references
+without compiling either upstream dependency. Start with one fresh Colab
+session using the bootstrap step above. Stage the two authorized weight
+snapshots as for the paired photo experiment. Fetch the two public model
+snapshots using the fetch phase. Run the following actions in order,
+checking each exit before starting its dependent phase. Set $repo to the
+indicated checkout and $action to the named phase.
+
+| Checkout | Action | Result |
+| --- | --- | --- |
+| modelpnt-rmbg2 | nativephoto | Native crops |
+| modelpnt-dinov3 | nativephoto | Native features |
+| modelpnt-trellis2 | nativephoto | Native guided structure latents |
+| modelpnt-trellis-image-large | nativephoto | Native binary occupancy |
+| modelpnt-trellis2 | photoflow | Selected five-block groups |
+| modelpnt-trellis2 | fullflow | All groups attempted |
+
+```powershell
+& tools/colab_compile/pack.ps1 $repo $file $action
+Submit-CompilerPhase $file 1200
+```
+
+Adjust the last argument to 3600 for photoflow or 10800 for fullflow,
+and check the remaining session lifetime before queueing. The run limit
+includes building, warming, repeating and decoding. Query the job with
+`modelpnt colab show --colab-id ID --log-bytes 8000`. Keep summary lines
+before releasing the machine. Each image uses a fresh process and
+temporary directory. Plans are discarded after the image comparison.
+The reference tensors live under the session's reference directory and
+are separate from the three-way mask and encoder comparison.
+
+The full run shares a private TensorRT timing cache between same-shaped
+groups of the same flow. Each group still builds its own engine. A
+nonempty skipped list means some five-block groups used native PyTorch.
+Review those entries before interpreting a time as a compiled result.
+Per-backend repeatability does not prove agreement between backends.

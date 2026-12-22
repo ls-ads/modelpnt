@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder','encodergrid','condition','guided','photomasks','meshes','fixedmeshes')][string]$Action = 'test',
+    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder','encodergrid','condition','guided','photomasks','meshes','fixedmeshes','nativephoto','photoflow','fullflow')][string]$Action = 'test',
     [ValidateSet('fp32','fp16','bf16')][string]$Precision = 'fp16',
     [ValidateSet(1,2,4,8,16,32)][int]$Batch = 1,
     [ValidateRange(0,5)][int]$Level = 5,
@@ -18,7 +18,7 @@ if ($Action -eq 'latents') { $names += @('chain.py','latents.py') }
 if ($Action -eq 'occupancy') { $names += @('occupancy.py','reload_build.py','qualify_ort.py') }
 if ($Action -eq 'conv') { $names += 'conv_grid.py' }
 if ($Action -eq 'decoder') { $names += 'decoder_grid.py' }
-if ($Action -in 'trajectory','trajectories') { $names += @('chain.py','geometry.py','routing.py','compare_geometry.py','trajectory.py') }
+if ($Action -in 'trajectory','trajectories','photoflow','fullflow') { $names += @('chain.py','geometry.py','routing.py','compare_geometry.py','trajectory.py') }
 if ($Action -eq 'rotation') { $names += @('chain.py','rotation_grid.py') }
 if ($Action -eq 'precision') { $names += @('chain.py','precision.py') }
 if ($Action -eq 'geometry') { $names += @('chain.py','geometry.py','compare_geometry.py') }
@@ -31,8 +31,15 @@ if ($Action -eq 'chain') { $names += 'chain.py' }
 if ($Action -eq 'sweep') { $names += 'sweep.py' }
 if ($Action -in 'guided','meshes','fixedmeshes') { $names += @('chain.py','geometry.py','compare_geometry.py','photographs.py','test_guidance.py') }
 if ($Action -eq 'photomasks') { $names += 'photo_masks.py' }
-if ($Action -eq 'condition') {
-    if (!$BuildDir) { throw 'Specify the trusted session build directory' }
+if ($Action -eq 'nativephoto') {
+    if (Test-Path -LiteralPath (Join-Path $base 'photographs.py')) {
+        $names += @('chain.py','geometry.py','compare_geometry.py','photographs.py','test_guidance.py')
+    } elseif (Test-Path -LiteralPath (Join-Path $base 'photo_masks.py')) {
+        $names += 'photo_masks.py'
+    }
+}
+if ($Action -in 'condition','nativephoto') {
+    if ($Action -eq 'condition' -and !$BuildDir) { throw 'Specify the trusted session build directory' }
     $helper = Join-Path $PSScriptRoot 'condition.py'
     $files['condition.py'] = @((Get-FileHash -LiteralPath $helper).Hash.ToLowerInvariant(),[Convert]::ToBase64String([IO.File]::ReadAllBytes($helper)))
 }
@@ -106,6 +113,19 @@ if action in ('guided','meshes','fixedmeshes'):
     subprocess.run([python, '-B', 'photographs.py', action, weights, root, src/'meshes'], cwd=src, check=True)
 if action == 'photomasks':
     subprocess.run([python, '-B', 'photo_masks.py', weights, root], cwd=src, check=True)
+if action == 'nativephoto':
+    work = root/'reference'
+    work.mkdir(exist_ok=True)
+    if pin['model'] == 'microsoft/TRELLIS.2-4B':
+        args = ['photographs.py', 'nativephoto', weights, work, src/'unused']
+    elif pin['model'] == 'microsoft/TRELLIS-image-large':
+        args = ['photo_masks.py', weights, work, 'native']
+    elif pin['model'] in ('briaai/RMBG-2.0', 'facebook/dinov3-vitl16-pretrain-lvd1689m'):
+        args = ['condition.py', weights, 'native', work]
+    else:
+        raise ValueError('unexpected model')
+    subprocess.run([python, '-B', *args], cwd=src, check=True)
+    print('reference phase finished', flush=True)
 if action == 'condition':
     if pin['model'] not in ('briaai/RMBG-2.0', 'facebook/dinov3-vitl16-pretrain-lvd1689m'):
         raise ValueError('unexpected encoder')
@@ -141,6 +161,16 @@ if action == 'grids':
     with (src/'grids.log').open('w') as log:
         subprocess.run([python, '-B', 'grid_inputs.py', report.parent, weights, root/'unconditional.safetensors',
                         root/'pooled.safetensors'], cwd=src, stderr=log, check=True)
+if action in ('photoflow','fullflow'):
+    work = root/'reference'
+    extra = ['full'] if action == 'fullflow' else []
+    for idx in ('0','1'):
+        print('building', action, idx, flush=True)
+        log = src/('sample'+idx+'.log')
+        with log.open('w') as dst, tempfile.TemporaryDirectory(dir=src) as scratch:
+            subprocess.run([python, '-B', 'trajectory.py', weights, work/'photo-masks.safetensors',
+                            scratch, idx, work/'features.safetensors', *extra],
+                           cwd=src, stderr=dst, check=True)
 if action == 'trajectories':
     for idx in ('20', '1', '8'):
         path = src/('path'+idx+'.log')

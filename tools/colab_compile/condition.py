@@ -115,17 +115,20 @@ def run(weights, build, root):
     import onnxruntime as ort
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    path, = (build/"out").glob("*/report.json")
-    report = json.loads(path.read_bytes())
-    facts = report["provenance"]
-    profile = Profile(**report["profile"])
-    if (report["state"] != "pass" or profile.batch != 1 or facts["model"] != adapter.MODEL
-            or adapter.REVISION != facts["revision"] or facts["gpu"] != torch.cuda.get_device_name()
-            or facts["trt"] != trt.__version__ or facts["ort"] != ort.__version__
-            or facts["sources"]["adapter.py"] != digest(Path(adapter.__file__))):
-        raise ValueError("incompatible build")
-    for name, sha in report["files"].items():
-        verify_file(path.parent/name, sha)
+    native_only = build == Path("native")
+    profile = Profile()
+    if not native_only:
+        path, = (build/"out").glob("*/report.json")
+        report = json.loads(path.read_bytes())
+        facts = report["provenance"]
+        profile = Profile(**report["profile"])
+        if (report["state"] != "pass" or profile.batch != 1 or facts["model"] != adapter.MODEL
+                or adapter.REVISION != facts["revision"] or facts["gpu"] != torch.cuda.get_device_name()
+                or facts["trt"] != trt.__version__ or facts["ort"] != ort.__version__
+                or facts["sources"]["adapter.py"] != digest(Path(adapter.__file__))):
+            raise ValueError("incompatible build")
+        for name, sha in report["files"].items():
+            verify_file(path.parent/name, sha)
     mask = adapter.MODEL == "briaai/RMBG-2.0"
     torch.manual_seed(42)
     with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
@@ -142,7 +145,7 @@ def run(weights, build, root):
     del model
     torch.cuda.synchronize()
     with explicit_stream(torch):
-        for tag in BACKENDS[1:]:
+        for tag in (() if native_only else BACKENDS[1:]):
             runner = load_runner(tag, path.parent, outputs["native"][0])
             outputs[tag] = [runner(x).clone() for x in inputs[tag]]
             for index, (y, ref) in enumerate(zip(outputs[tag], outputs["native"], strict=True)):
