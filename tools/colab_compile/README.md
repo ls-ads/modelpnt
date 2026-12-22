@@ -180,3 +180,52 @@ continues past a rejected size and exits unsuccessfully if any size failed.
 Check the measured output errors and compare the results to the matching
 PyTorch batch. The generated input tensor differs across sizes. The sweep
 does not test identical-image consistency between batch sizes.
+
+## Paired photo experiment
+
+Use a fresh, single-slot Colab A100 session. Follow the bootstrap and
+submission procedure above. Use trusted builds from that same session
+only. Never accept a TensorRT plan or report from an untrusted party.
+The report check protects against accidental mismatches, not tampering.
+
+1. Stage the reviewed snapshots described in modelpnt-rmbg2 and
+   modelpnt-dinov3 under `/content/modelpnt-compile/weights/<revision>`.
+   Keep account credentials local. Run the build phase on each checkout
+   with FP16, batch 1 and builder level 3. Allow at least 1800 seconds
+   per build. Check for a passing report and save the temporary directory
+   name printed alongside each model ID.
+2. Run fetch for modelpnt-trellis2 and modelpnt-trellis-image-large.
+3. Run condition on modelpnt-rmbg2, then condition on modelpnt-dinov3.
+   Set `-BuildDir` to the matching name from step 1. For example, using
+   the local variables from the submission procedure above and the
+   directory name recorded in `$maskBuild`:
+
+```powershell
+& tools/colab_compile/pack.ps1 ../modelpnt-rmbg2 $file condition -BuildDir $maskBuild
+Submit-CompilerPhase $file 900
+```
+
+4. Run guided on modelpnt-trellis2, photomasks on
+   modelpnt-trellis-image-large, and meshes on modelpnt-trellis2.
+   Check every exit before submitting the next phase. Keep the same
+   scratch directory and run the entire sequence in order. A failed
+   job can leave an older intermediate on disk.
+5. Save the JSON lines from colab show. Stop the session and verify
+   release with colab status.
+
+The inputs are two photographs from the pinned torchvision gallery.
+The upstream 1024-pixel size limit, mask alpha conversion, tight square
+crop and 512-pixel normalization precede DINOv3. Each branch uses its own
+predicted masks and features. Reported encoder differences therefore
+include preprocessing differences. The structure decoder stays native,
+one input at a time. All three branches use the same diagnostic PyTorch
+flow and sparse decoder code and matched noise. The final surface and
+material differences measure propagation of the upstream changes.
+This does not compare fully compiled generation, the production sparse
+kernels, textured exports, or fidelity to known 3D ground truth.
+
+To isolate occupancy, repeat the last phase with `fixedmeshes` instead
+of `meshes`. That control uses the PyTorch branch's structure grid for
+all three downstream runs while retaining each branch's own features
+for shape and texture. It requires the native branch's earlier work.
+Report the extra cost before considering this as a deployment option.

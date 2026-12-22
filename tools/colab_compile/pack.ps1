@@ -1,10 +1,11 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder','encodergrid')][string]$Action = 'test',
+    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder','encodergrid','condition','guided','photomasks','meshes','fixedmeshes')][string]$Action = 'test',
     [ValidateSet('fp32','fp16','bf16')][string]$Precision = 'fp16',
     [ValidateSet(1,2,4,8,16,32)][int]$Batch = 1,
-    [ValidateRange(0,5)][int]$Level = 5
+    [ValidateRange(0,5)][int]$Level = 5,
+    [ValidatePattern('^tmp[a-z0-9_]{8}$')][string]$BuildDir
 )
 $ErrorActionPreference = 'Stop'
 $base = (Resolve-Path -LiteralPath (Join-Path $Repository 'compiler')).Path
@@ -28,6 +29,13 @@ if ($Action -eq 'routes') { $names += @('chain.py','all_flows.py','routing.py') 
 if ($Action -in 'flows','fused') { $names += @('chain.py','all_flows.py') }
 if ($Action -eq 'chain') { $names += 'chain.py' }
 if ($Action -eq 'sweep') { $names += 'sweep.py' }
+if ($Action -in 'guided','meshes','fixedmeshes') { $names += @('chain.py','geometry.py','compare_geometry.py','photographs.py','test_guidance.py') }
+if ($Action -eq 'photomasks') { $names += 'photo_masks.py' }
+if ($Action -eq 'condition') {
+    if (!$BuildDir) { throw 'Specify the trusted session build directory' }
+    $helper = Join-Path $PSScriptRoot 'condition.py'
+    $files['condition.py'] = @((Get-FileHash -LiteralPath $helper).Hash.ToLowerInvariant(),[Convert]::ToBase64String([IO.File]::ReadAllBytes($helper)))
+}
 foreach ($name in $names) {
     $path = Join-Path $base $name
     $files[$name] = @((Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant(),[Convert]::ToBase64String([IO.File]::ReadAllBytes($path)))
@@ -94,6 +102,14 @@ if action == 'encoder':
     with (src/'encoder.log').open('w') as log:
         subprocess.run([python, '-B', 'test_graph.py', '--depth', '24', '--batch', '$Batch',
                         '--precision', '$Precision', '--level', '$Level'], cwd=src, stderr=log, check=True)
+if action in ('guided','meshes','fixedmeshes'):
+    subprocess.run([python, '-B', 'photographs.py', action, weights, root, src/'meshes'], cwd=src, check=True)
+if action == 'photomasks':
+    subprocess.run([python, '-B', 'photo_masks.py', weights, root], cwd=src, check=True)
+if action == 'condition':
+    if pin['model'] not in ('briaai/RMBG-2.0', 'facebook/dinov3-vitl16-pretrain-lvd1689m'):
+        raise ValueError('unexpected encoder')
+    subprocess.run([python, '-B', 'condition.py', weights, root/'$BuildDir', root], cwd=src, check=True)
 if action == 'fixture':
     execute('test_graph.py')
     print('synthetic graph tests passed', flush=True)
