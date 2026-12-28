@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder','encodergrid','condition','guided','photomasks','meshes','fixedmeshes','nativephoto','photoflow','fullflow')][string]$Action = 'test',
+    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder','encodergrid','condition','guided','photomasks','meshes','fixedmeshes','nativephoto','photoflow','fullflow','structureflow','structuregrids','structuremeshes')][string]$Action = 'test',
     [ValidateSet('fp32','fp16','bf16')][string]$Precision = 'fp16',
     [ValidateSet(1,2,4,8,16,32)][int]$Batch = 1,
     [ValidateRange(0,5)][int]$Level = 5,
@@ -30,6 +30,12 @@ if ($Action -in 'flows','fused') { $names += @('chain.py','all_flows.py') }
 if ($Action -eq 'chain') { $names += 'chain.py' }
 if ($Action -eq 'sweep') { $names += 'sweep.py' }
 if ($Action -in 'guided','meshes','fixedmeshes') { $names += @('chain.py','geometry.py','compare_geometry.py','photographs.py','test_guidance.py') }
+if ($Action -in 'structureflow','structuremeshes') {
+    $names += @('chain.py','geometry.py','routing.py','compare_geometry.py','trajectory.py',
+                'structure_routes.py','test_structure_routes.py','test_guidance.py')
+}
+if ($Action -eq 'structuremeshes') { $names += @('structure_meshes.py','test_structure_meshes.py') }
+if ($Action -eq 'structuregrids') { $names += @('structure_compare.py','test_structure_compare.py') }
 if ($Action -eq 'photomasks') { $names += 'photo_masks.py' }
 if ($Action -eq 'nativephoto') {
     if (Test-Path -LiteralPath (Join-Path $base 'photographs.py')) {
@@ -161,6 +167,16 @@ if action == 'grids':
     with (src/'grids.log').open('w') as log:
         subprocess.run([python, '-B', 'grid_inputs.py', report.parent, weights, root/'unconditional.safetensors',
                         root/'pooled.safetensors'], cwd=src, stderr=log, check=True)
+if action == 'structureflow':
+    with (src/'structure.log').open('w') as dst, tempfile.TemporaryDirectory(dir=src) as scratch:
+        subprocess.run([python, '-B', 'structure_routes.py', weights, root/'reference', scratch],
+                       cwd=src, stderr=dst, check=True)
+if action == 'structuremeshes':
+    with tempfile.TemporaryDirectory(dir=src) as scratch:
+        subprocess.run([python, '-B', 'structure_meshes.py', weights, root/'reference', Path(scratch)/'meshes'],
+                       cwd=src, check=True)
+if action == 'structuregrids':
+    subprocess.run([python, '-B', 'structure_compare.py', weights, root/'reference'], cwd=src, check=True)
 if action in ('photoflow','fullflow'):
     work = root/'reference'
     extra = ['full'] if action == 'fullflow' else []

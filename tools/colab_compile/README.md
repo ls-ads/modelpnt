@@ -268,3 +268,29 @@ groups of the same flow. Each group still builds its own engine. A
 nonempty skipped list means some five-block groups used native PyTorch.
 Review those entries before interpreting a time as a compiled result.
 Per-backend repeatability does not prove agreement between backends.
+
+## Compare structure schedules
+
+Start with the four nativephoto actions above in the same session. Keep
+the same CLI database and session ID. Run each pair of lines separately.
+Wait for finished state and exit code zero before continuing.
+
+```powershell
+& tools/colab_compile/pack.ps1 ../modelpnt-trellis2 $file structureflow
+Submit-CompilerPhase $file 7200
+
+& tools/colab_compile/pack.ps1 ../modelpnt-trellis-image-large $file structuregrids
+Submit-CompilerPhase $file 900
+
+& tools/colab_compile/pack.ps1 ../modelpnt-trellis2 $file structuremeshes
+Submit-CompilerPhase $file 3600
+```
+
+The flow action sets builder level 3, BF16 blocks and FP16 ONNX
+attention internally. It builds two static batch sizes, 1 and 2.
+The serial schedule evaluates one photo and one guidance branch at a time.
+Guidance pairs both branches during guided steps. Photos pairs both
+images with the same branch. Check for nine timing rows, nine grid rows
+and sixteen mesh comparisons. Each timing measures a warm two-image
+sampler run. Preserve stdout before releasing the runtime. Reject a
+speed comparison if skipped groups conceal native fallback.
