@@ -413,3 +413,51 @@ The photo actions always run batches 1 and 2 with FP16 projections.
 The last argument selects TensorRT builder level. Results include
 per-image feature error, sensitivity to order and batch size, and warm
 encoder performance. They exclude segmentation, loading and 3D inference.
+
+## FP16 encoder attention and mesh replay
+
+Use the mask inputs from the trained encoder steps above. The following
+actions use FP16 projections and attention in modelpnt-dinov3. Run each
+pair separately, checking the exit and quality report before advancing.
+
+```powershell
+& tools/colab_compile/pack.ps1 ../modelpnt-dinov3 $file mha512 fp16 1 3
+Submit-CompilerPhase $file 2700
+
+& tools/colab_compile/pack.ps1 ../modelpnt-dinov3 $file mha1024 fp16 1 3
+Submit-CompilerPhase $file 3600
+```
+
+For a fresh batch sweep replace mha512 with width512 (batches 1 to 32
+in powers of two) or mha1024 with width1024 (1 to 8). Use 3600 seconds
+for either sweep. Each batch has an independent build and process.
+Check for a passing record with 24 ORT attention nodes for every size.
+Wide profiles alternate the two photos and repeat in reverse order.
+Only after verifying every repeated pair does the runner retain one
+pair of features for downstream replay.
+
+For 512 only, save the successful encoder directory name in $encoderDir
+and set $batch to a batch number from that run. Run the following
+commands separately, checking each result. The first action requires
+the serial native reference from the four nativephoto stages. Use
+a new encoder directory for repeated experiments at the same batch.
+
+```powershell
+& tools/colab_compile/pack.ps1 ../modelpnt-trellis2 $file guided -Batch $batch -BuildDir $encoderDir
+Submit-CompilerPhase $file 900
+
+& tools/colab_compile/pack.ps1 ../modelpnt-trellis-image-large $file photomasks -Batch $batch -BuildDir $encoderDir
+Submit-CompilerPhase $file 900
+
+& tools/colab_compile/pack.ps1 ../modelpnt-trellis2 $file meshes -Batch $batch -BuildDir $encoderDir
+Submit-CompilerPhase $file 1200
+
+& tools/colab_compile/pack.ps1 ../modelpnt-trellis2 $file fixedmeshes -Batch $batch -BuildDir $encoderDir
+Submit-CompilerPhase $file 1200
+```
+
+Compare the full and fixed versions using surfaces with the respective
+mesh job directories. Each reports six surfaces, including the two
+serial references. Keep encoder, decoder and mesh directory names
+private. The fixed version measures a control with native occupancy.
+Do not treat an encoder-only throughput gain as a 3D job speedup.

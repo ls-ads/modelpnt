@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder','encodergrid','condition','guided','photomasks','meshes','fixedmeshes','nativephoto','photoflow','fullflow','structureflow','structuregrids','structuremeshes','tailflow','tailgrids','tailmeshes','surfaces','gatedcheck','crop1024','photos512','photos1024')][string]$Action = 'test',
+    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder','encodergrid','condition','guided','photomasks','meshes','fixedmeshes','nativephoto','photoflow','fullflow','structureflow','structuregrids','structuremeshes','tailflow','tailgrids','tailmeshes','surfaces','gatedcheck','crop1024','photos512','photos1024','mha512','mha1024','width512','width1024')][string]$Action = 'test',
     [ValidateSet('fp32','fp16','bf16')][string]$Precision = 'fp16',
     [ValidateSet(1,2,4,8,16,32)][int]$Batch = 1,
     [ValidateRange(0,5)][int]$Level = 5,
@@ -45,7 +45,7 @@ if ($Action -eq 'nativephoto') {
         $names += 'photo_masks.py'
     }
 }
-if ($Action -in 'photos512','photos1024') { $names += @('photo_grid.py','test_photo_grid.py') }
+if ($Action -in 'photos512','photos1024','mha512','mha1024','width512','width1024') { $names += @('photo_grid.py','test_photo_grid.py') }
 if ($Action -in 'condition','nativephoto','crop1024') {
     if ($Action -eq 'condition' -and !$BuildDir) { throw 'Specify the trusted session build directory' }
     $helper = Join-Path $PSScriptRoot 'condition.py'
@@ -147,10 +147,43 @@ if action == 'encoder':
     with (src/'encoder.log').open('w') as log:
         subprocess.run([python, '-B', 'test_graph.py', '--depth', '24', '--batch', '$Batch',
                         '--precision', '$Precision', '--level', '$Level'], cwd=src, stderr=log, check=True)
-if action in ('guided','meshes','fixedmeshes'):
-    subprocess.run([python, '-B', 'photographs.py', action, weights, root, src/'meshes'], cwd=src, check=True)
-if action == 'photomasks':
-    subprocess.run([python, '-B', 'photo_masks.py', weights, root], cwd=src, check=True)
+if action in ('guided','meshes','fixedmeshes','photomasks'):
+    work = root
+    if '$BuildDir':
+        build = root/'$BuildDir'
+        work = build/'replay-$Batch'
+        if action == 'guided':
+            prepare = '''
+import sys
+from pathlib import Path
+import torch
+from safetensors.torch import load_file, save_file
+source, serial, dest = map(Path, sys.argv[1:])
+data = load_file(str(source))
+native = load_file(str(serial))["native"]
+if set(data) != {"onnx","trt","native"} or any(
+        v.shape != (2,1029,1024) or not torch.isfinite(v).all() for v in [native,*data.values()]):
+    raise ValueError("expected complete 512 features")
+if source.name == "photos-1.safetensors" and not torch.equal(data["native"], native):
+    raise ValueError("serial encoder reference changed")
+if source.name != "photos-1.safetensors":
+    single = load_file(str(source.with_name("photos-1.safetensors")))
+    if not torch.equal(single["native"], native):
+        raise ValueError("mismatched reference photo set")
+data["native"] = native
+dest.mkdir(exist_ok=False)
+save_file(data, str(dest/"features.safetensors"))
+'''
+            subprocess.run([python,'-B','-c',prepare,build/'out'/'photos-$Batch.safetensors',
+                            root/'reference'/'features.safetensors',work], cwd=src, check=True)
+    if action == 'photomasks':
+        subprocess.run([python, '-B', 'photo_masks.py', weights, work], cwd=src, check=True)
+    else:
+        subprocess.run([python, '-B', 'photographs.py', action, weights, work, src/'meshes'], cwd=src, check=True)
+        if action in ('meshes','fixedmeshes') and '$BuildDir':
+            for i in (0,1):
+                (src/'meshes'/f'{i}-native.safetensors').rename(src/'meshes'/f'{i}-native_serial.safetensors')
+            (src/'mesh.complete').touch()
 if action == 'crop1024':
     if pin['model'] != 'briaai/RMBG-2.0':
         raise ValueError('expected mask adapter')
@@ -158,15 +191,20 @@ if action == 'crop1024':
     work.mkdir(exist_ok=True)
     subprocess.run([python, '-B', 'condition.py', weights, 'native', work, '1024'], cwd=src, check=True)
     print('native 1024 crops ready', flush=True)
-if action in ('photos512','photos1024'):
+if action in ('photos512','photos1024','mha512','mha1024','width512','width1024'):
     if pin['model'] != 'facebook/dinov3-vitl16-pretrain-lvd1689m':
         raise ValueError('expected trained encoder')
-    size = action.removeprefix('photos')
+    size = '1024' if action.endswith('1024') else '512'
+    attention = 'standard' if action.startswith('photos') else 'fp16'
+    batches = [1, 2]
+    if action.startswith('width'):
+        batches += [4, 8] if size == '1024' else [4, 8, 16, 32]
     work = root/('reference' if size == '512' else 'reference1024')
     with (src/'photo.log').open('w') as dst:
-        for batch in ('1','2'):
+        for batch in batches:
+            print('building encoder', size, batch, flush=True)
             subprocess.run([python, '-B', 'photo_grid.py', weights, src/'out', work/'crops.safetensors',
-                            size, batch, '$Level'], cwd=src, stderr=dst, check=True)
+                            size, str(batch), '$Level', attention], cwd=src, stderr=dst, check=True)
 if action == 'nativephoto':
     work = root/'reference'
     work.mkdir(exist_ok=True)
