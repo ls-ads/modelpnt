@@ -635,16 +635,12 @@ fn start(ops: &Ops, client: &dyn Colab, spec: &Spec, live: &[Value]) -> Result<S
     // so this one name is reconciled and nothing else is created or borrowed.
     let runtime = match client.create_runtime(&short, &runtime_spec, &id) {
         Ok(runtime) => runtime,
-        Err(error) => match client.runtimes().ok().and_then(|mut list| {
-            let index = list.iter().position(|r| r["name"] == name)?;
-            Some(list.swap_remove(index))
-        }) {
-            Some(runtime) => runtime,
-            None => {
+        Err(error) => match crate::colab::reconcile_creation(client.runtimes(), &name, error) {
+            Ok(runtime) => runtime,
+            Err(error) => {
                 ops.ledger
                     .record(&ops.actor, None, "start_session", "unconfirmed", detail)?;
-                return Err(error)
-                    .with_context(|| format!("creation unconfirmed, inspect colab status for {name} before retrying"));
+                return Err(error);
             }
         },
     };

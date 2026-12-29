@@ -133,7 +133,7 @@ impl Client {
             .limit(16 * 1024 * 1024)
             .read_to_string()
             .map_err(|_| anyhow!("cannot read Colab response"))?;
-        decode(&text, stream, name == "delete_runtime").with_context(|| format!("Colab {name} failed"))
+        decode(&text, stream, name).with_context(|| format!("Colab {name} failed"))
     }
 }
 
@@ -211,6 +211,22 @@ impl Colab for Client {
     }
 }
 
+/// A create reply can be lost after allocation. Look for that exact handle
+/// once. A failed listing is never evidence that no runtime exists.
+pub(crate) fn reconcile_creation(listing: Result<Vec<Value>>, name: &str, error: anyhow::Error) -> Result<Value> {
+    let reason = match listing {
+        Ok(list) => {
+            if let Some(runtime) = list.into_iter().find(|r| r["name"] == name) {
+                return Ok(runtime);
+            }
+            "runtime absent from the follow-up listing"
+        }
+        Err(_) => "follow-up listing failed",
+    };
+    Err(error)
+        .with_context(|| format!("creation unconfirmed, {reason}, inspect colab status for {name} before retrying"))
+}
+
 fn segment(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
@@ -249,7 +265,163 @@ fn execution(data: &Value) -> Result<Value> {
     Ok(json!({"stdout": stdout}))
 }
 
-fn decode(text: &str, stream: bool, deleting: bool) -> Result<Value> {
+// Only classify allocation failures. Kernel errors can include arbitrary
+// program text. Never return provider strings, even if they look like codes.
+fn allocation_reason(result: &Value) -> &'static str {
+    let error = &result["structuredContent"]["error"];
+    let mut text = String::new();
+    for value in [
+        &error["status"],
+        &error["message"],
+        &result["structuredContent"]["status"],
+        &result["structuredContent"]["message"],
+        &result["message"],
+    ]
+    .into_iter()
+    .chain(
+        result["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|part| &part["text"]),
+    ) {
+        if let Some(message) = value.as_str() {
+            text.push(' ');
+            text.push_str(message);
+        }
+    }
+    text.make_ascii_lowercase();
+    let has = |patterns: &[&str]| patterns.iter().any(|p| text.contains(p));
+    if has(&[
+        "captcha",
+        "verify your identity",
+        "human verification",
+        "verify it's you",
+    ]) {
+        "INTERACTIVE_VERIFICATION"
+    } else if has(&[
+        "too many sessions",
+        "too many active",
+        "concurrent session",
+        "concurrent runtime",
+        "maximum number of",
+        "simultaneous session",
+        "session limit",
+        "runtime limit",
+    ]) {
+        "SESSION_LIMIT"
+    } else if has(&[
+        "usage limit",
+        "usage restrictions",
+        "usage cap",
+        "usage quota",
+        "usage threshold",
+        "usage policy",
+        "usage is restricted",
+        "due to usage",
+        "gpu usage",
+        "usage patterns",
+    ]) {
+        "USAGE_LIMIT"
+    } else if has(&[
+        "insufficient compute units",
+        "not enough compute units",
+        "no compute units",
+        "out of compute units",
+    ]) {
+        "INSUFFICIENT_UNITS"
+    } else if has(&[
+        "capacity",
+        "no available",
+        "no gpu",
+        "no resources",
+        "no accelerator",
+        "out of resources",
+        "no backend",
+        "none available",
+        "insufficient resources",
+        "high demand",
+        "try again at a later time",
+        "not available",
+        "unavailable gpu",
+    ]) {
+        "AVAILABILITY"
+    } else {
+        if has(&["failed precondition", "failedprecondition", "precondition failed"]) {
+            return "FAILED_PRECONDITION";
+        }
+        for status in [
+            "UNAUTHENTICATED",
+            "PERMISSION_DENIED",
+            "INVALID_ARGUMENT",
+            "FAILED_PRECONDITION",
+            "RESOURCE_EXHAUSTED",
+            "ALREADY_EXISTS",
+            "DEADLINE_EXCEEDED",
+            "NOT_FOUND",
+            "UNAVAILABLE",
+            "ABORTED",
+            "INTERNAL",
+            "UNIMPLEMENTED",
+            "CANCELLED",
+            "UNKNOWN",
+        ] {
+            let key = status.to_ascii_lowercase();
+            if text
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == key)
+            {
+                return status;
+            }
+        }
+        if has(&["quota", "rate limit", "exhausted", "too many requests"]) {
+            "RESOURCE_LIMIT"
+        } else if has(&["permission denied", "not authorized", "access denied", "not eligible"]) {
+            "ACCESS_DENIED"
+        } else if has(&["sign in", "authentication required", "reauthenticat"]) {
+            "AUTHENTICATION"
+        } else if has(&[
+            "cannot allocate",
+            "could not allocate",
+            "unable to allocate",
+            "failed to allocate",
+            "cannot connect to gpu",
+            "could not connect to gpu",
+            "cannot assign",
+            "could not assign",
+            "unable to assign",
+            "failed to assign",
+            "assignment failed",
+            "cannot connect to a gpu",
+            "could not connect to a gpu",
+            "unable to connect to a gpu",
+            "failed to create runtime",
+        ]) {
+            "ALLOCATION_FAILED"
+        } else if has(&["tool execution failed", "error executing tool", "error calling tool"]) {
+            "TOOL_EXECUTION"
+        } else {
+            match error["code"]
+                .as_i64()
+                .or_else(|| result["structuredContent"]["code"].as_i64())
+                .or_else(|| result["code"].as_i64())
+            {
+                Some(9) => "FAILED_PRECONDITION",
+                Some(8) => "RESOURCE_EXHAUSTED",
+                Some(400) => "HTTP_400",
+                Some(401) => "HTTP_401",
+                Some(403) => "HTTP_403",
+                Some(409) => "HTTP_409",
+                Some(429) => "HTTP_429",
+                Some(500) => "HTTP_500",
+                Some(503) => "HTTP_503",
+                _ => "UNCLASSIFIED",
+            }
+        }
+    }
+}
+
+fn decode(text: &str, stream: bool, operation: &str) -> Result<Value> {
     let parse = |s: &str| serde_json::from_str::<Value>(s).map_err(|_| anyhow!("invalid Colab JSON"));
     let message = if stream {
         let mut reply = None;
@@ -272,18 +444,24 @@ fn decode(text: &str, stream: bool, deleting: bool) -> Result<Value> {
     } else {
         parse(text)?
     };
-    ensure!(
-        message["id"] == 1 && message["jsonrpc"] == "2.0" && message.get("error").is_none(),
-        "Colab RPC failed"
-    );
+    ensure!(message["id"] == 1 && message["jsonrpc"] == "2.0", "Colab RPC failed");
     let result = &message["result"];
+    if operation == "create_runtime" {
+        if let Some(error) = message.get("error") {
+            anyhow::bail!("Colab RPC failed ({})", allocation_reason(error));
+        }
+        if result["isError"] == true {
+            anyhow::bail!("Colab tool failed ({})", allocation_reason(result));
+        }
+    }
+    ensure!(message.get("error").is_none(), "Colab RPC failed");
     ensure!(
         result.get("isError").is_none() || result["isError"] == false,
         "Colab tool failed"
     );
     // Empty protobuf replies may have no structured data. A missing or
     // malformed RPC envelope still fails, even for idempotent deletion.
-    if deleting
+    if operation == "delete_runtime"
         && (result == &json!({})
             || result == &json!({"content":[]})
             || result == &json!({"content":[],"isError":false}))
@@ -317,10 +495,10 @@ mod tests {
     #[test]
     fn empty_success_is_only_valid_for_delete() {
         let empty = json!({"jsonrpc":"2.0","id":1,"result":{"content":[]}}).to_string();
-        assert!(decode(&empty, false, true).is_ok());
-        assert!(decode(&empty, false, false).is_err());
-        assert!(decode("{}", false, true).is_err());
-        assert!(decode("", false, true).is_err());
+        assert!(decode(&empty, false, "delete_runtime").is_ok());
+        assert!(decode(&empty, false, "list_runtimes").is_err());
+        assert!(decode("{}", false, "delete_runtime").is_err());
+        assert!(decode("", false, "delete_runtime").is_err());
     }
 
     #[test]
@@ -332,11 +510,57 @@ mod tests {
         .to_string();
         let events = format!(": ping\r\n\r\ndata: {{\"method\":\"progress\"}}\r\n\r\ndata: {reply}\r\n\r\n");
         for raw in [
-            decode(&events, true, false).unwrap(),
-            decode(&reply, false, false).unwrap(),
+            decode(&events, true, "list_runtimes").unwrap(),
+            decode(&reply, false, "list_runtimes").unwrap(),
         ] {
             assert_eq!(runtime(&raw).unwrap(), json!({"name":"runtimes/a-1","runtimeSpec":key}));
         }
+    }
+
+    #[test]
+    fn reconcile_only_the_requested_runtime() {
+        let other = json!({"name":"runtimes/b"});
+        let wanted = json!({"name":"runtimes/a"});
+        let check = |list| reconcile_creation(list, "runtimes/a", anyhow!("allocation error"));
+        assert_eq!(check(Ok(vec![other.clone(), wanted.clone()])).unwrap(), wanted);
+        assert!(
+            check(Ok(vec![other]))
+                .unwrap_err()
+                .to_string()
+                .contains("runtime absent")
+        );
+        let msg = format!("{:#}", check(Err(anyhow!("private"))).unwrap_err());
+        assert!(msg.contains("listing failed") && !msg.contains("private"));
+    }
+
+    #[test]
+    fn allocation_errors_are_fixed_codes_only() {
+        for (msg, category) in [
+            ("RESOURCE_EXHAUSTED: too many active sessions", "SESSION_LIMIT"),
+            ("GPU unavailable due to usage limits", "USAGE_LIMIT"),
+            ("RESOURCE_EXHAUSTED: no available A100", "AVAILABILITY"),
+            ("PERMISSION_DENIED", "PERMISSION_DENIED"),
+            ("rpc error: code = FailedPrecondition", "FAILED_PRECONDITION"),
+            ("Could not assign a backend", "ALLOCATION_FAILED"),
+            ("Tool execution failed.", "TOOL_EXECUTION"),
+            ("Error: insufficient compute units", "INSUFFICIENT_UNITS"),
+            ("unrecognized reason", "UNCLASSIFIED"),
+        ] {
+            let raw = json!({"jsonrpc":"2.0","id":1,"result":{"isError":true,
+                          "content":[{"type":"text","text":format!("{msg} private")} ]}})
+            .to_string();
+            let error = decode(&format!("data: {raw}\n\n"), true, "create_runtime").unwrap_err();
+            assert_eq!(error.to_string(), format!("Colab tool failed ({category})"));
+            assert_eq!(
+                decode(&raw, false, "execute_code").unwrap_err().to_string(),
+                "Colab tool failed"
+            );
+        }
+        let raw = json!({"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"private"}}).to_string();
+        assert_eq!(
+            decode(&raw, false, "create_runtime").unwrap_err().to_string(),
+            "Colab RPC failed (HTTP_429)"
+        );
     }
 
     #[test]
@@ -346,13 +570,13 @@ mod tests {
             json!({"jsonrpc":"2.0","id":1,"result":{"isError":true,"structuredContent":{"token":"private"}}}),
         ] {
             assert!(
-                !decode(&raw.to_string(), false, false)
+                !decode(&raw.to_string(), false, "list_runtimes")
                     .unwrap_err()
                     .to_string()
                     .contains("private")
             );
         }
-        assert!(decode("data: [DONE]", true, false).is_err());
+        assert!(decode("data: [DONE]", true, "list_runtimes").is_err());
         assert!(execution(&json!({"outputTruncated":true})).is_err());
         let err = execution(&json!({"executionError":{"value":"private"}})).unwrap_err();
         assert!(!err.to_string().contains("private"));

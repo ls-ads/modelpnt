@@ -1076,15 +1076,11 @@ fn answer(
     // create or borrow an unrelated runtime to recover.
     let runtime = match client.create_runtime(&short, &spec, &id) {
         Ok(runtime) => runtime,
-        Err(error) => match client.runtimes().ok().and_then(|mut list| {
-            let index = list.iter().position(|r| r["name"] == name)?;
-            Some(list.swap_remove(index))
-        }) {
-            Some(runtime) => runtime,
-            None => {
+        Err(error) => match crate::colab::reconcile_creation(client.runtimes(), &name, error) {
+            Ok(runtime) => runtime,
+            Err(error) => {
                 ops.ledger.record(&ops.actor, None, tool, "unconfirmed", detail)?;
-                return Err(error)
-                    .with_context(|| format!("creation unconfirmed, inspect colab status for {name} before retrying"));
+                return Err(error);
             }
         },
     };
