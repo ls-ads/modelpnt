@@ -37,7 +37,7 @@ def originals():
     return examples
 
 
-def crop(rgb, logits):
+def crop(rgb, logits, size=512):
     alpha = to_pil_image(logits.sigmoid().cpu().squeeze()).resize(rgb.size)
     rgba = rgb.copy()
     rgba.putalpha(alpha)
@@ -50,7 +50,7 @@ def crop(rgb, logits):
         raise ValueError("invalid crop")
     image = np.asarray(rgba.crop((x-radius, y-radius, x+radius, y+radius)), dtype=np.float32)/255
     rgb = Image.fromarray((image[:, :, :3]*image[:, :, 3:]*255).astype(np.uint8))
-    return normalize(to_tensor(rgb.resize((512,512), Image.Resampling.LANCZOS)),
+    return normalize(to_tensor(rgb.resize((size,size), Image.Resampling.LANCZOS)),
                      [.485,.456,.406], [.229,.224,.225])[None].contiguous()
 
 
@@ -110,7 +110,7 @@ def load_runner(tag, folder, expected):
 
 
 @torch.no_grad()
-def run(weights, build, root):
+def run(weights, build, root, size=512):
     import tensorrt as trt
     import onnxruntime as ort
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -130,6 +130,8 @@ def run(weights, build, root):
         for name, sha in report["files"].items():
             verify_file(path.parent/name, sha)
     mask = adapter.MODEL == "briaai/RMBG-2.0"
+    if size not in (512, 1024) or (size != 512 and not (mask and native_only)):
+        raise ValueError("expected a native mask job for high-resolution crops")
     torch.manual_seed(42)
     with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
         model, _ = adapter.load(weights, profile)
@@ -154,10 +156,10 @@ def run(weights, build, root):
             del runner
             gc.collect()
     if mask:
-        outputs = {k:[crop(im, y) for im,y in zip(photos, ys, strict=True)] for k,ys in outputs.items()}
+        outputs = {k:[crop(im, y, size) for im,y in zip(photos, ys, strict=True)] for k,ys in outputs.items()}
     target = root/("crops.safetensors" if mask else "features.safetensors")
     save_file({k:torch.cat(ys).contiguous().cpu() for k,ys in outputs.items()}, str(target))
 
 
 if __name__ == "__main__":
-    run(*map(Path, sys.argv[1:]))
+    run(*map(Path, sys.argv[1:4]), *map(int, sys.argv[4:]))

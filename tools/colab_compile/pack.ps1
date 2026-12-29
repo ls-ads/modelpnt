@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder','encodergrid','condition','guided','photomasks','meshes','fixedmeshes','nativephoto','photoflow','fullflow','structureflow','structuregrids','structuremeshes')][string]$Action = 'test',
+    [ValidateSet('test','fetch','build','sweep','chain','flows','decoder','fixture','conv','occupancy','latents','routes','attention','grids','geometry','fused','replay','trajectory','precision','trajectories','rotation','replay32','encoder','encodergrid','condition','guided','photomasks','meshes','fixedmeshes','nativephoto','photoflow','fullflow','structureflow','structuregrids','structuremeshes','tailflow','tailgrids','tailmeshes','surfaces','gatedcheck','crop1024','photos512','photos1024')][string]$Action = 'test',
     [ValidateSet('fp32','fp16','bf16')][string]$Precision = 'fp16',
     [ValidateSet(1,2,4,8,16,32)][int]$Batch = 1,
     [ValidateRange(0,5)][int]$Level = 5,
@@ -30,12 +30,13 @@ if ($Action -in 'flows','fused') { $names += @('chain.py','all_flows.py') }
 if ($Action -eq 'chain') { $names += 'chain.py' }
 if ($Action -eq 'sweep') { $names += 'sweep.py' }
 if ($Action -in 'guided','meshes','fixedmeshes') { $names += @('chain.py','geometry.py','compare_geometry.py','photographs.py','test_guidance.py') }
-if ($Action -in 'structureflow','structuremeshes') {
+if ($Action -in 'structureflow','structuremeshes','tailflow','tailmeshes') {
     $names += @('chain.py','geometry.py','routing.py','compare_geometry.py','trajectory.py',
                 'structure_routes.py','test_structure_routes.py','test_guidance.py')
 }
-if ($Action -eq 'structuremeshes') { $names += @('structure_meshes.py','test_structure_meshes.py') }
-if ($Action -eq 'structuregrids') { $names += @('structure_compare.py','test_structure_compare.py') }
+if ($Action -in 'tailflow','tailmeshes') { $names += @('structure_tail.py','test_structure_tail.py') }
+if ($Action -in 'structuremeshes','tailmeshes') { $names += @('structure_meshes.py','test_structure_meshes.py') }
+if ($Action -in 'structuregrids','tailgrids') { $names += @('structure_compare.py','test_structure_compare.py') }
 if ($Action -eq 'photomasks') { $names += 'photo_masks.py' }
 if ($Action -eq 'nativephoto') {
     if (Test-Path -LiteralPath (Join-Path $base 'photographs.py')) {
@@ -44,10 +45,25 @@ if ($Action -eq 'nativephoto') {
         $names += 'photo_masks.py'
     }
 }
-if ($Action -in 'condition','nativephoto') {
+if ($Action -in 'photos512','photos1024') { $names += @('photo_grid.py','test_photo_grid.py') }
+if ($Action -in 'condition','nativephoto','crop1024') {
     if ($Action -eq 'condition' -and !$BuildDir) { throw 'Specify the trusted session build directory' }
     $helper = Join-Path $PSScriptRoot 'condition.py'
     $files['condition.py'] = @((Get-FileHash -LiteralPath $helper).Hash.ToLowerInvariant(),[Convert]::ToBase64String([IO.File]::ReadAllBytes($helper)))
+}
+if ($Action -eq 'gatedcheck') {
+    foreach ($name in 'gated.py','gated_checks.py','gated.json') {
+        $helper = Join-Path $PSScriptRoot $name
+        $files[$name] = @((Get-FileHash -LiteralPath $helper).Hash.ToLowerInvariant(),[Convert]::ToBase64String([IO.File]::ReadAllBytes($helper)))
+    }
+}
+if ($Action -eq 'surfaces') {
+    if (!$BuildDir) { throw 'Specify the trusted mesh job directory' }
+    $names = @('model.json')
+    foreach ($name in 'surfaces.py','surface_checks.py','../eval3d/evaluate.py','../eval3d/requirements.txt') {
+        $helper = Join-Path $PSScriptRoot $name
+        $files[(Split-Path $name -Leaf)] = @((Get-FileHash -LiteralPath $helper).Hash.ToLowerInvariant(),[Convert]::ToBase64String([IO.File]::ReadAllBytes($helper)))
+    }
 }
 foreach ($name in $names) {
     $path = Join-Path $base $name
@@ -81,9 +97,25 @@ def execute(*args):
     if rc:
         print('failed', rc, flush=True)
         raise RuntimeError('compiler subprocess')
-execute('-m', 'unittest', 'discover')
-print('tests passed', flush=True)
 action = '$Action'
+if action == 'surfaces':
+    inputs = root/'$BuildDir'/'meshes'
+    if not (inputs.parent/'mesh.complete').is_file():
+        raise ValueError('missing completed mesh job')
+    uv = root/'installer/bin/uv'
+    python = src/'eval/bin/python'
+    with (src/'run.log').open('a') as log:
+        subprocess.run([uv,'venv','--python',root/'venv/bin/python',python.parents[1]],
+                       stdout=log, stderr=log, check=True)
+        subprocess.run([uv,'pip','install','--python',python,'-r',src/'requirements.txt','safetensors==0.6.2'],
+                       stdout=log, stderr=log, check=True)
+    execute('-m', 'unittest', 'surface_checks')
+    subprocess.run([python,'-B','surfaces.py',inputs], cwd=src, check=True)
+else:
+    execute('-m', 'unittest', 'discover')
+    if action == 'gatedcheck':
+        execute('-m', 'unittest', 'gated_checks')
+print('tests passed', flush=True)
 if action == 'fetch':
     execute('-c', 'import adapter,sys,pathlib; adapter.fetch(pathlib.Path(sys.argv[1]))', weights)
     print('verified', flush=True)
@@ -119,6 +151,22 @@ if action in ('guided','meshes','fixedmeshes'):
     subprocess.run([python, '-B', 'photographs.py', action, weights, root, src/'meshes'], cwd=src, check=True)
 if action == 'photomasks':
     subprocess.run([python, '-B', 'photo_masks.py', weights, root], cwd=src, check=True)
+if action == 'crop1024':
+    if pin['model'] != 'briaai/RMBG-2.0':
+        raise ValueError('expected mask adapter')
+    work = root/'reference1024'
+    work.mkdir(exist_ok=True)
+    subprocess.run([python, '-B', 'condition.py', weights, 'native', work, '1024'], cwd=src, check=True)
+    print('native 1024 crops ready', flush=True)
+if action in ('photos512','photos1024'):
+    if pin['model'] != 'facebook/dinov3-vitl16-pretrain-lvd1689m':
+        raise ValueError('expected trained encoder')
+    size = action.removeprefix('photos')
+    work = root/('reference' if size == '512' else 'reference1024')
+    with (src/'photo.log').open('w') as dst:
+        for batch in ('1','2'):
+            subprocess.run([python, '-B', 'photo_grid.py', weights, src/'out', work/'crops.safetensors',
+                            size, batch, '$Level'], cwd=src, stderr=dst, check=True)
 if action == 'nativephoto':
     work = root/'reference'
     work.mkdir(exist_ok=True)
@@ -167,16 +215,18 @@ if action == 'grids':
     with (src/'grids.log').open('w') as log:
         subprocess.run([python, '-B', 'grid_inputs.py', report.parent, weights, root/'unconditional.safetensors',
                         root/'pooled.safetensors'], cwd=src, stderr=log, check=True)
-if action == 'structureflow':
+suite = 'tail' if action.startswith('tail') else 'structure'
+if action in ('structureflow', 'tailflow'):
+    script = 'structure_tail.py' if suite == 'tail' else 'structure_routes.py'
     with (src/'structure.log').open('w') as dst, tempfile.TemporaryDirectory(dir=src) as scratch:
-        subprocess.run([python, '-B', 'structure_routes.py', weights, root/'reference', scratch],
+        subprocess.run([python, '-B', script, weights, root/'reference', scratch],
                        cwd=src, stderr=dst, check=True)
-if action == 'structuremeshes':
-    with tempfile.TemporaryDirectory(dir=src) as scratch:
-        subprocess.run([python, '-B', 'structure_meshes.py', weights, root/'reference', Path(scratch)/'meshes'],
-                       cwd=src, check=True)
-if action == 'structuregrids':
-    subprocess.run([python, '-B', 'structure_compare.py', weights, root/'reference'], cwd=src, check=True)
+if action in ('structuremeshes', 'tailmeshes'):
+    subprocess.run([python, '-B', 'structure_meshes.py', weights, root/'reference', src/'meshes', suite],
+                   cwd=src, check=True)
+    (src/'mesh.complete').touch()
+if action in ('structuregrids', 'tailgrids'):
+    subprocess.run([python, '-B', 'structure_compare.py', weights, root/'reference', suite], cwd=src, check=True)
 if action in ('photoflow','fullflow'):
     work = root/'reference'
     extra = ['full'] if action == 'fullflow' else []

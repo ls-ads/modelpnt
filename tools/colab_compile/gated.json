@@ -1,0 +1,22 @@
+{
+  "dinov3": {
+    "model": "facebook/dinov3-vitl16-pretrain-lvd1689m",
+    "revision": "ea8dc2863c51be0a264bab82070e3e8836b02d51",
+    "bytes": 1212559808,
+    "sha256": "dcb2e45127cccbf1601e5f42fef165eea275c8e5213197e8dcf3f48822718179",
+    "blobs": {
+      "config.json": "ab2a8b183fd4fd5213e9898a7f499c7c857b1a86"
+    }
+  },
+  "rmbg2": {
+    "model": "briaai/RMBG-2.0",
+    "revision": "6a88d6a65119856a743be87ec1e6bee6f08e1f93",
+    "bytes": 884878856,
+    "sha256": "566ed80c3d95f87ada6864d4cbe2290a1c5eb1c7bb0b123e984f60f76b02c3a7",
+    "blobs": {
+      "config.json": "06d8fa9d7f2f4c6f1cf0dc6e7bfd194153176a42",
+      "BiRefNet_config.py": "37c8ac58bec2f52dac34204978a7b61b69e3da76",
+      "birefnet.py": "6d56778af0737ad21a8a877f79e534f848589f05"
+    }
+  }
+}

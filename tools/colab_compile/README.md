@@ -294,3 +294,122 @@ images with the same branch. Check for nine timing rows, nine grid rows
 and sixteen mesh comparisons. Each timing measures a warm two-image
 sampler run. Preserve stdout before releasing the runtime. Reject a
 speed comparison if skipped groups conceal native fallback.
+
+## Compare compiled final steps and rendered silhouettes
+
+Use the same four nativephoto actions and a fresh scratch directory.
+Run the following pairs separately and check for completion and zero exit
+status before advancing. The final action requires the unique directory
+printed next to the model name at the beginning of the successful mesh
+job. Save its name in `$meshDir`. Use only your own trusted session.
+
+```powershell
+& tools/colab_compile/pack.ps1 ../modelpnt-trellis2 $file tailflow
+Submit-CompilerPhase $file 7200
+
+& tools/colab_compile/pack.ps1 ../modelpnt-trellis-image-large $file tailgrids
+Submit-CompilerPhase $file 900
+
+& tools/colab_compile/pack.ps1 ../modelpnt-trellis2 $file tailmeshes
+Submit-CompilerPhase $file 3600
+
+& tools/colab_compile/pack.ps1 ../modelpnt-trellis2 $file surfaces -BuildDir $meshDir
+Submit-CompilerPhase $file 1800
+```
+
+Expect twelve warm timing rows, twelve grid rows, twenty-two mesh
+comparisons and twenty-four surface summaries, including both references.
+The surfaces action also works with a structuremeshes job from this
+version of the packer. That experiment has eighteen surfaces. Mesh jobs
+keep their diagnostic tensors under the private job directory until the
+session ends. The evaluator runs separately with the pinned eval3d
+requirements and safetensors. Only aggregate results and hashes are printed.
+
+The evaluator serializes the diagnostic mesh as binary PLY, then applies
+the standard modelpnt mesh loader, topology checks and fixed-axis shape
+comparison. The SHA-256 identifies that PLY. The original maximum extent
+is recorded before centering and independent scaling. Read F@2% and p95
+sample distance alongside the three-view mean silhouette IoU, edge
+counts and raw cell comparisons. The surface check omits materials.
+It cannot verify a production textured export.
+
+## Gated dependency staging
+
+Use an authorized snapshot and an existing private, single-slot A100
+session. This step never creates or renews a session. The two allowed
+revisions, checkpoint byte counts and hashes, and Git blob identities for
+the small source files are in `gated.json`. Preserve file bytes, including
+line endings. Review the two pinned Python sources before using RMBG-2.0.
+
+After bootstrap, run the stand-in download checks against each adapter
+in the same Colab session. No grant is needed for these checks.
+
+```powershell
+& tools/colab_compile/pack.ps1 ../modelpnt-rmbg2 $file gatedcheck
+Submit-CompilerPhase $file 300
+# Check for finished and exit 0 before the next job.
+& tools/colab_compile/pack.ps1 ../modelpnt-dinov3 $file gatedcheck
+Submit-CompilerPhase $file 300
+```
+
+Resolve one checkpoint at a time on the local computer. Use the user's
+approved local Hugging Face client and select the pinned repository and
+revision from the manifest. Save the small files under their exact
+names from the raw endpoint. For model.safetensors request
+`https://huggingface.co/<model>/resolve/<revision>/model.safetensors`
+without following redirects. Keep the account token local. Pass only the
+file-specific CDN Location as an in-memory PowerShell SecureString.
+Do not put grants in command arguments, history, files or transcripts.
+The script requires a signed HTTPS link with 900 to 3900 seconds left.
+
+```powershell
+# $grant is supplied in memory by the trusted local resolver.
+$params = @{
+    Model = 'rmbg2'
+    Snapshot = $sourceFolder
+    FileGrant = $grant
+    Database = $database
+    SessionId = $sid
+    Executable = $exe
+}
+& tools/colab_compile/stage.ps1 @params
+# Check the session and the preview. Only submit once.
+& tools/colab_compile/stage.ps1 @params -Submit
+```
+
+The helper checks the small files, packages the job on stdin, verifies
+the preview digest and session and submits only with -Submit. A preview
+alone does not establish that the session is running. The Colab queue
+temporarily stores the grant in workload.py. The transfer deletes that
+file at startup. Provider history may retain the link until after expiry.
+Use a trusted session, wait for an empty queue and never use an account
+token as the grant. The remote downloader rejects redirects and checks
+the exact checkpoint size and SHA-256 before publishing the directory.
+
+Check the job ID with colab show. Require finished, exit 0 and a verified
+record matching the manifest. Reconcile an unconfirmed operation before
+taking further action. Repeat with a fresh grant and the matching local
+folder for dinov3. Release the session after collecting evidence.
+
+## Compare trained encoder resolutions
+
+Use the bootstrap and gated staging steps above. Prepare the nativephoto
+mask outputs with modelpnt-rmbg2 first. Run each pair separately, checking
+for exit code zero and matching sizes before continuing.
+
+```powershell
+& tools/colab_compile/pack.ps1 ../modelpnt-rmbg2 $file crop1024
+Submit-CompilerPhase $file 900
+
+& tools/colab_compile/pack.ps1 ../modelpnt-dinov3 $file photos512 fp16 1 3
+Submit-CompilerPhase $file 2700
+
+& tools/colab_compile/pack.ps1 ../modelpnt-dinov3 $file photos1024 fp16 1 3
+Submit-CompilerPhase $file 3600
+```
+
+The original mask crop is resized independently to 512 and 1024.
+The photo actions always run batches 1 and 2 with FP16 projections.
+The last argument selects TensorRT builder level. Results include
+per-image feature error, sensitivity to order and batch size, and warm
+encoder performance. They exclude segmentation, loading and 3D inference.
