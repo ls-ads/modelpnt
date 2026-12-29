@@ -70,7 +70,17 @@ modelpnt --json colab run --project PROJECT_ID --code-file job.py --accelerator 
 
 Check both global and regional Compute Engine quotas. A positive regional limit alone cannot establish availability. Colab uses the project for API quota and the signed-in user's personal compute units. Subscription and eligibility checks cannot establish the remaining unit balance. No command purchases units or changes plans.
 
-The first run prints an offline plan. The confirmed run uploads a self-contained Python script to a new Colab runtime, checks the GPU, returns printed text in `result.stdout` and checks that the runtime disappears. Use A100, L4 or T4. Add `--highmem` for extra host memory. Keep source below 4 MiB and output short. Jobs must finish within the transport timeout of 300 seconds per call. Kernel files disappear on termination. Keep secrets out of input and output.
+The first run prints an offline plan. The confirmed run uploads a self-contained Python script to a new Colab runtime, checks the GPU, returns printed text in `result.stdout` and checks that the runtime disappears. Use an eligible A100, H100, G4, L4 or T4. Add `--highmem` only when the requested shape is eligible. Keep source below 4 MiB and output short. Jobs must finish within the transport timeout of 300 seconds per call. Kernel files disappear on termination. Keep secrets out of input and output.
+
+For a queue, choose a single accelerator at session creation. A100 remains
+the default. H100 and G4 use standard host memory. For example, preview
+an H100 session with `modelpnt session plan --accelerator H100 --max-life-s 28800 --idle-s 1200 --slots 1`.
+Pass the same options to `session start` after reviewing the plan.
+CLI and MCP code jobs inherit the GPU recorded for the session.
+Renewal preserves that choice. A conflicting accelerator or unsupported
+recipe is refused. A session cannot make an A100-only recipe compatible
+with a different card. See [allocation diagnostics](../tools/colab_compile/ALLOCATION.md)
+if Colab lists the requested GPU but cannot allocate it.
 
 The corresponding MCP tools are `quota_google`, `status_colab`, `run_colab` and `stop_colab`. Send source text in `code`. Execution requires deploy and content powers plus `confirm: true`. A confirmed stop requires deploy. The ledger stores runtime identifiers and outcomes. If creation or cleanup is uncertain, check status before retrying. Release an abandoned modelpnt runtime only after checking the exact name against the ledger.
 

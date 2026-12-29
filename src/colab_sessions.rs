@@ -1,4 +1,4 @@
-//! A Colab session: one A100 runtime kept for a bounded time, with a queue
+//! A Colab session: one GPU runtime kept for a bounded time, with a queue
 //! that detached runs are submitted to, so the environment the first run
 //! builds is still on the disk for the next.
 //!
@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-/// A session's runtime is always this one. (table: plan_session)
+/// Default for new sessions and for A100-only recipe pipelines.
 pub(crate) const ACCELERATOR: &str = "A100";
 /// The longest a session's runtime may exist. (table: `max_life_s`)
 pub const MAX_LIFE_S: i64 = 43_200;
@@ -76,6 +76,7 @@ fn session_dir(session_id: &str) -> String {
 
 /// What a session is asked to be, checked before anything is allocated.
 struct Spec {
+    accelerator: String,
     max_life_s: i64,
     idle_s: i64,
     slots: i64,
@@ -85,6 +86,15 @@ struct Spec {
 }
 
 fn spec(args: &Value) -> Result<Spec> {
+    let accelerator = args["accelerator"].as_str().unwrap_or(ACCELERATOR);
+    ensure!(
+        crate::table::SESSION_ACCELERATORS.contains(&accelerator),
+        "unsupported session accelerator"
+    );
+    ensure!(
+        accelerator == ACCELERATOR || args["highmem"] != true,
+        "{accelerator} requires standard host memory"
+    );
     let max_life_s = args["max_life_s"]
         .as_i64()
         .context("a session needs max_life_s, the hard limit on how long its runtime exists")?;
@@ -113,6 +123,7 @@ fn spec(args: &Value) -> Result<Spec> {
         "purpose is at most 80 letters, digits, spaces and ._-/"
     );
     Ok(Spec {
+        accelerator: accelerator.into(),
         max_life_s,
         idle_s,
         slots,
@@ -129,13 +140,13 @@ impl Spec {
         } else {
             "SHAPE_STANDARD"
         };
-        json!({"variant":"VARIANT_GPU","accelerator":ACCELERATOR,"shape":shape})
+        json!({"variant":"VARIANT_GPU","accelerator":self.accelerator,"shape":shape})
     }
 
     /// What `start_session` would do, and what it costs. Offline.
     fn plan(&self) -> Value {
         json!({
-            "runtimeSpec": self.runtime(), "accelerator": ACCELERATOR,
+            "runtimeSpec": self.runtime(), "accelerator": self.accelerator,
             "max_life_s": self.max_life_s, "idle_s": self.idle_s, "purpose": self.purpose,
             "slots": self.slots, "first_job_grace_s": self.first_job_grace_s,
             "sharing": if self.slots == 1 {
@@ -237,6 +248,31 @@ fn find(ops: &Ops, session_id: &str) -> Result<Session> {
         .into_iter()
         .find(|s| s.id() == session_id)
         .with_context(|| format!("there is no Colab session `{session_id}` in this ledger: see session list"))
+}
+
+/// Bind code jobs to the recorded GPU. A recipe can run only on a card it
+/// explicitly supports. Do this before staging inputs or requesting renewal.
+pub(crate) fn bind_job(ops: &Ops, job: &mut Job, explicit: bool) -> Result<()> {
+    let Some(id) = job.session_id.as_deref() else {
+        return Ok(());
+    };
+    let session = find(ops, id)?;
+    let gpu = session.detail["runtimeSpec"]["accelerator"]
+        .as_str()
+        .context("missing session accelerator")?;
+    ensure!(
+        crate::table::SESSION_ACCELERATORS.contains(&gpu),
+        "unsupported session accelerator"
+    );
+    ensure!(
+        (!explicit && job.recipe.is_none()) || job.accelerators.iter().any(|g| g == gpu),
+        "session {id} has {gpu}, incompatible with this request"
+    );
+    let highmem = session.detail["highmem"] == true;
+    ensure!(highmem || !job.highmem, "session {id} was started without highmem");
+    job.highmem = highmem;
+    job.accelerators = vec![gpu.to_string()];
+    Ok(())
 }
 
 /// The session on a runtime, if it has not ended.
@@ -612,7 +648,8 @@ fn start(ops: &Ops, client: &dyn Colab, spec: &Spec, live: &[Value]) -> Result<S
     let runtime_spec = spec.runtime();
     ensure!(
         client.eligible_specs()?.contains(&runtime_spec),
-        "this account cannot have an {ACCELERATOR} now, and a session is not started on anything else"
+        "this account cannot have an {} now, and a session is not started on anything else",
+        spec.accelerator
     );
     let id = colab_jobs::request_id();
     let short = format!("modelpnt-{}", id.replace('-', ""));
@@ -654,7 +691,7 @@ fn start(ops: &Ops, client: &dyn Colab, spec: &Spec, live: &[Value]) -> Result<S
             runtime["name"] == name && runtime["runtimeSpec"] == runtime_spec,
             "allocated Colab spec did not match"
         );
-        let (kernel, device) = colab_jobs::open(client, &name, ACCELERATOR)?;
+        let (kernel, device) = colab_jobs::open(client, &name, &spec.accelerator)?;
         let info = json!({
             "session_id": session_id, "runtime": name, "purpose": spec.purpose, "started_by": ops.actor,
             "idle_s": spec.idle_s, "max_life_s": spec.max_life_s, "stop_at_unix": stop_at.floor(),
@@ -724,6 +761,13 @@ pub(crate) fn submit(
         if session.live() { "released" } else { session.state() }
     );
     let highmem = session.detail["highmem"] == true;
+    let gpu = session.detail["runtimeSpec"]["accelerator"]
+        .as_str()
+        .context("missing session accelerator")?;
+    ensure!(
+        job.accelerators.iter().any(|g| g == gpu) && crate::table::SESSION_ACCELERATORS.contains(&gpu),
+        "this job does not support the session GPU {gpu}"
+    );
     ensure!(
         highmem || !job.highmem,
         "this work needs extra host memory and session {asked} was started without highmem"
@@ -765,6 +809,7 @@ pub(crate) fn submit(
             close(ops, &session, "released", "interrupted")?;
         }
         let like = Spec {
+            accelerator: gpu.to_string(),
             max_life_s: session.detail["max_life_s"].as_i64().unwrap_or(MIN_LIFE_S),
             idle_s: session.detail["idle_s"].as_i64().unwrap_or(IDLE_S),
             slots: session.detail["slots"].as_i64().unwrap_or(1),

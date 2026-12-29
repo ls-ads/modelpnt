@@ -909,6 +909,8 @@ impl BatchSpec {
 /// What a Colab session is, for its plan and its start.
 #[derive(clap::Args)]
 struct SessionSpec {
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(modelpnt::table::SESSION_ACCELERATORS))]
+    accelerator: Option<String>,
     #[arg(long)]
     max_life_s: Option<i64>,
     #[arg(long)]
@@ -927,7 +929,7 @@ impl SessionSpec {
     fn args(self) -> Value {
         modelpnt::table::compact(json!({"max_life_s": self.max_life_s, "idle_s": self.idle_s,
             "slots": self.slots, "first_job_grace_s": self.first_job_grace_s,
-            "highmem": self.highmem, "purpose": self.purpose}))
+            "highmem": self.highmem, "purpose": self.purpose, "accelerator": self.accelerator}))
     }
 }
 

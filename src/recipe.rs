@@ -1501,7 +1501,7 @@ mod tests {
                 "output_use = commercial",
                 "releasable, owner-accepted, private-study",
             ),
-            ("accelerators = L4, T4", "accelerators = L4, H100", "A100, L4, T4"),
+            ("accelerators = L4, T4", "accelerators = L4, unknown", "A100, L4, T4"),
             ("accelerators = L4, T4", "accelerators =", "A100, L4, T4"),
             ("entry = run.py", "entry = ../run.py", "plain names"),
             ("inputs = source.png", "inputs = /etc/passwd", "plain names"),

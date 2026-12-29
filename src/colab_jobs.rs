@@ -93,7 +93,7 @@ pub(crate) struct Job {
     pub(crate) input_from: Option<Value>,
 }
 
-/// The largest card Colab hands out is an 80 GB A100. (table: `vram_gb`)
+/// Conservative upper bound for shared job declarations. (table: `vram_gb`)
 pub const MAX_VRAM_GB: i64 = 80;
 
 pub(crate) fn bucket_name(name: &str) -> bool {
@@ -223,9 +223,11 @@ pub(crate) fn job(args: &Value) -> Result<Job> {
             "a run in a session is queued, not held: add detach and max_run_s"
         );
         ensure!(
-            accelerators.iter().any(|gpu| gpu == colab_sessions::ACCELERATOR),
-            "a session's runtime is an {}: this work asks for {}",
-            colab_sessions::ACCELERATOR,
+            accelerators
+                .iter()
+                .any(|gpu| crate::table::SESSION_ACCELERATORS.contains(&gpu.as_str())),
+            "session GPUs are {}: this work asks for {}",
+            crate::table::SESSION_ACCELERATORS.join(", "),
             accelerators.join(", ")
         );
     }
@@ -369,7 +371,6 @@ impl Job {
             ));
         }
         if let Some(id) = &self.session_id {
-            plan["runtimeSpec"] = self.spec(colab_sessions::ACCELERATOR);
             plan["session_id"] = json!(id);
             plan["renew"] = json!(self.renew);
             plan["billing"] = json!(
@@ -494,7 +495,11 @@ pub(crate) fn open(client: &dyn Colab, name: &str, gpu: &str) -> Result<(String,
     )?;
     let device = probe["stdout"].as_str().unwrap_or_default().trim().to_string();
     ensure!(
-        device.split([' ', '-']).any(|s| s == gpu),
+        if gpu == "G4" {
+            device.contains("RTX PRO 6000") && device.contains("Blackwell")
+        } else {
+            device.split([' ', '-']).any(|s| s == gpu)
+        },
         "allocated GPU does not match request"
     );
     Ok((session, device))
@@ -885,7 +890,8 @@ pub fn call(ops: &Ops, tool: &str, args: &Value, time: Duration) -> Result<Value
     let mut work = None;
     match tool {
         "run_colab" => {
-            let job = job(args)?;
+            let mut job = job(args)?;
+            colab_sessions::bind_job(ops, &mut job, args["accelerator"].is_string())?;
             if args["confirm"] != true {
                 let mut plan = job.plan();
                 plan["inputs"] = json!(job.staging_plan(ops));

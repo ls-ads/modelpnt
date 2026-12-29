@@ -56,8 +56,10 @@ if (!$Submit) {
 $sessions = & $binary --json --db $databasePath session list | ConvertFrom-Json
 $active = @($sessions.items | Where-Object { $_.session_id -ceq $SessionId })
 if ($LASTEXITCODE -or $active.Count -ne 1 -or $active[0].state -ne 'running' -or
-    $active[0].accelerator -ne 'A100' -or $active[0].overdue -or $active[0].slots -ne 1) {
-    throw 'Staging requires one running single-slot A100 session with the requested ID'
+    $active[0].accelerator -notin 'A100','H100','G4' -or
+    $active[0].accelerator -cne $preview.plan.runtimeSpec.accelerator -or
+    $active[0].overdue -or $active[0].slots -ne 1) {
+    throw 'Staging requires a matching running single-slot GPU session'
 }
 $job = $code | & $binary @cli --yes | ConvertFrom-Json
 if ($LASTEXITCODE -or !$job.colab_id) { throw 'Unconfirmed submission. Reconcile the session before retrying.' }

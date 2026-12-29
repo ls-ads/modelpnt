@@ -46,6 +46,7 @@ fn at_another_time(ops: &Ops, stop_at: f64) -> Ops {
 /// Colab as `Fake` has it, but for one answer a test changes.
 struct Altered<'a> {
     fake: &'a Fake,
+    placement: Option<(&'static str, &'static str)>,
     /// The account may have no A100.
     no_a100: bool,
     /// The kernel runs nothing that is uploaded to it.
@@ -58,6 +59,7 @@ impl<'a> Altered<'a> {
     fn of(fake: &'a Fake) -> Self {
         Altered {
             fake,
+            placement: None,
             no_a100: false,
             silent: false,
             lost: std::cell::Cell::new(0),
@@ -74,6 +76,9 @@ impl Colab for Altered<'_> {
     }
     fn eligible_specs(&self) -> Result<Vec<Value>> {
         let mut specs = self.fake.eligible_specs()?;
+        if let Some((gpu, _)) = self.placement {
+            specs.push(json!({"variant":"VARIANT_GPU","shape":"SHAPE_STANDARD","accelerator":gpu}));
+        }
         specs.retain(|spec| !(self.no_a100 && spec["accelerator"] == "A100"));
         Ok(specs)
     }
@@ -85,6 +90,9 @@ impl Colab for Altered<'_> {
     }
     fn execute(&self, session: &str, code: &str) -> Result<Value> {
         let mut reply = self.fake.execute(session, code)?;
+        if let Some((_, model)) = self.placement.filter(|_| code.contains("--query-gpu=name")) {
+            reply["stdout"] = json!(model);
+        }
         if self.silent && code.contains("exec(compile(") {
             reply["stdout"] = json!("");
         }
@@ -123,6 +131,51 @@ fn the_plan_shows_the_a100_both_limits_and_that_idle_time_is_paid_for() {
     assert!(refused(json!({"max_life_s":3600,"idle_s":3601})).contains("60 to 3600"));
     assert!(refused(json!({"max_life_s":3600,"purpose":"it's"})).contains("purpose"));
     assert!(offline("show_session", &json!({})).unwrap().is_none());
+}
+
+#[test]
+fn selected_session_gpu_is_checked_and_inherited() {
+    for (gpu, model) in [
+        ("H100", "NVIDIA H100 80GB HBM3"),
+        ("G4", "NVIDIA RTX PRO 6000 Blackwell Server Edition"),
+    ] {
+        let (ops, fake) = (ops(&[]), Fake::new());
+        let mut service = Altered::of(&fake);
+        service.placement = Some((gpu, model));
+        let args = json!({"max_life_s":3600,"accelerator":gpu,"confirm":true});
+        assert_eq!(spec(&args).unwrap().runtime()["accelerator"], gpu);
+        assert!(spec(&json!({"max_life_s":3600,"accelerator":gpu,"highmem":true})).is_err());
+        let session = op(&ops, &service, "start_session", args).unwrap();
+        assert_eq!(session["accelerator"], gpu);
+        let mut job = colab_jobs::job(&work(&session, "print(1)")).unwrap();
+        assert!(bind_job(&ops, &mut job, true).is_err());
+        bind_job(&ops, &mut job, false).unwrap();
+        assert_eq!(job.plan_for_test()["runtimeSpec"]["accelerator"], gpu);
+        assert_eq!(fake.live.borrow().len(), 1);
+        job.highmem = true;
+        assert!(bind_job(&ops, &mut job, false).is_err());
+        // A requested renewal keeps both the old GPU choice and limits.
+        fake.live.borrow_mut().clear();
+        let mut args = work(&session, "print('renew')");
+        args["renew"] = json!(true);
+        let mut next = colab_jobs::job(&args).unwrap();
+        bind_job(&ops, &mut next, false).unwrap();
+        let queued = call_with(&ops, &service, "run_colab", &args, Some(next), inputs::PERSON_TIME).unwrap();
+        assert_eq!(queued["renewed_from"], session["session_id"]);
+        assert_eq!(fake.live.borrow()[0]["runtimeSpec"]["accelerator"], gpu);
+        assert_eq!(sessions(&ops).unwrap()[0]["max_life_s"], 3600);
+    }
+}
+
+#[test]
+fn mismatched_session_gpu_is_released() {
+    let (ops, fake) = (ops(&[]), Fake::new());
+    let mut service = Altered::of(&fake);
+    service.placement = Some(("G4", "NVIDIA RTX 6000 Ada Generation"));
+    let args = json!({"max_life_s":3600,"accelerator":"G4","confirm":true});
+    assert!(op(&ops, &service, "start_session", args).is_err());
+    assert!(fake.live.borrow().is_empty());
+    assert_eq!(session_outcomes(&ops), ["requested", "failed"]);
 }
 
 #[test]

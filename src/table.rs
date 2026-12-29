@@ -265,10 +265,11 @@ const INPUT_PREFIX: Param = p(
     "Path inside the bucket that is the run's folder. Left out, it is the configured prefix root and the \
      recipe's name.",
 );
-pub const COLAB_ACCELERATORS: &[&str] = &["A100", "L4", "T4"];
+pub const COLAB_ACCELERATORS: &[&str] = &["A100", "L4", "T4", "H100", "G4"];
+pub const SESSION_ACCELERATORS: &[&str] = &["A100", "H100", "G4"];
 const SESSION_ID: Param = must("session_id", TEXT, "The session_id start_session returned.");
 /// What a Colab session is: the same for its plan and for its start.
-const SESSION_PARAMS: [Param; 6] = [
+const SESSION_PARAMS: [Param; 7] = [
     p(
         "max_life_s",
         Kind::Int {
@@ -316,6 +317,11 @@ const SESSION_PARAMS: [Param; 6] = [
         "purpose",
         TEXT,
         "What the session is for, in a few plain words: recorded with it. Never a secret.",
+    ),
+    p(
+        "accelerator",
+        Kind::Choice(SESSION_ACCELERATORS),
+        "Exact GPU for the session. Defaults to A100. H100 and G4 require standard host RAM.",
     ),
 ];
 const PIPELINE_ID: Param = must("pipeline_id", TEXT, "The pipeline_id run_pipeline returned.");
@@ -1064,7 +1070,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "plan_session",
-        summary: "Call before start_session to see what it would allocate: one A100 runtime, its hard lifetime, its \
+        summary: "Call before start_session to see what it would allocate: one GPU runtime, its hard lifetime, its \
                   idle window, how it is released and that compute units are consumed the whole time it is up, idle \
                   time included. Allocates and spends nothing. Next: start_session with the same arguments and \
                   confirm.",
@@ -1074,7 +1080,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "start_session",
-        summary: "Call once at the start of a stretch of GPU work, when status shows no session: allocates one A100 \
+        summary: "Call once at the start of a stretch of GPU work, when status shows no session: allocates one GPU \
                   Colab runtime with a queue, so every later run reuses it and a recipe's environment is installed \
                   once. The runtime is given back when the queue has been empty for idle_s, and at max_life_s at the \
                   latest; compute units are consumed while it is up. One session at a time. Next: run_pipeline, or \
@@ -1087,6 +1093,7 @@ pub const OPS: &[Op] = &[
             SESSION_PARAMS[3],
             SESSION_PARAMS[4],
             SESSION_PARAMS[5],
+            SESSION_PARAMS[6],
             CONFIRM,
         ],
         powers: &[Power::Deploy],
